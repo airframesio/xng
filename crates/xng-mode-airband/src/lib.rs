@@ -100,7 +100,10 @@ pub struct ChannelConfig {
     /// spacing with margin for carrier offset), 12.5 kHz for NFM.
     pub bandwidth_hz: Option<f64>,
     pub squelch: SquelchMode,
-    /// Signal must persist this long before the squelch opens (ms).
+    /// Signal must persist this long before the squelch opens (ms). The
+    /// audio of that wait is kept as pre-roll, so a longer wait costs only
+    /// latency, while it keeps impulses, key clicks and other blips (which
+    /// carry no speech) from becoming transmissions.
     pub open_ms: u32,
     /// Squelch stays open this long after the signal drops (ms).
     pub hang_ms: u32,
@@ -127,13 +130,18 @@ pub struct ChannelConfig {
     pub nfm_deviation_hz: f32,
 }
 
+/// Default `open_ms`. A real AM call keeps its carrier for the whole
+/// transmission, so waiting 200 ms loses nothing (it is pre-roll); a
+/// dongle-wide impulse or a key click is shorter and no longer opens.
+pub const DEFAULT_OPEN_MS: u32 = 200;
+
 impl Default for ChannelConfig {
     fn default() -> Self {
         Self {
             modulation: Modulation::Am,
             bandwidth_hz: None,
             squelch: SquelchMode::default(),
-            open_ms: 20,
+            open_ms: DEFAULT_OPEN_MS,
             hang_ms: 250,
             ctcss_hz: None,
             notch_hz: None,
@@ -254,7 +262,8 @@ pub struct AirbandChannelDecoder {
     block_power: f64,
     block_raw: Vec<f32>,
     block_audio: Vec<f32>,
-    preroll: VecDeque<Vec<f32>>,
+    /// Audio blocks (with their power) from before the squelch opened.
+    preroll: VecDeque<(Vec<f32>, f32)>,
     pos: u64,
     level_db: f32,
 
@@ -561,7 +570,13 @@ impl AirbandChannelDecoder {
         }
         match self.squelch.update(power_db, tone_ok) {
             Transition::Opened => {
-                let pre: Vec<Vec<f32>> = self.preroll.drain(..).collect();
+                // Leading blocks without carrier (kept while a CTCSS tone was
+                // being confirmed) are noise, not part of the call.
+                let quiet = self.squelch.threshold_db() - squelch::HYSTERESIS_DB;
+                while self.preroll.front().is_some_and(|(_, p)| *p < quiet) {
+                    self.preroll.pop_front();
+                }
+                let pre: Vec<Vec<f32>> = self.preroll.drain(..).map(|(b, _)| b).collect();
                 let pre_len: usize = pre.iter().map(|b| b.len()).sum();
                 let start = block_start - pre_len as u64;
                 self.tx_start = start;
@@ -629,7 +644,7 @@ impl AirbandChannelDecoder {
             self.preroll.clear();
             return;
         }
-        self.preroll.push_back(block);
+        self.preroll.push_back((block, power_db));
         while self.preroll.len() > keep {
             self.preroll.pop_front();
         }
@@ -914,6 +929,19 @@ mod tests {
         let mut dec = AirbandChannelDecoder::new(RATE, 10_000.0, ChannelConfig::default()).unwrap();
         assert!(run(&mut dec, &iq).is_empty());
         assert!((dec.noise_dbfs() - dec.level_dbfs()).abs() < 2.0);
+    }
+
+    #[test]
+    fn short_impulse_is_not_a_transmission() {
+        // A 130 ms burst (an impulse across the dongle, a key click) used to
+        // open every channel it hit; a real call after it still opens, from
+        // its first sample.
+        let iq = am_capture(RATE, 3.0, 0.0, &[burst(0.5, 0.13, 0.05), burst(1.5, 1.0, 0.05)], 1e-5, 13);
+        let mut dec = AirbandChannelDecoder::new(RATE, 0.0, ChannelConfig::default()).unwrap();
+        let (txs, _) = collect(&run(&mut dec, &iq));
+        assert_eq!(txs.len(), 1, "{txs:?}");
+        let start = txs[0].0 as f64 / CHANNEL_RATE;
+        assert!((start - 1.5).abs() < 0.03, "{start}");
     }
 
     #[test]

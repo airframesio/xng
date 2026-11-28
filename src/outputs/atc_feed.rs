@@ -366,6 +366,9 @@ impl Feed {
         if let Some(c) = t.confidence {
             v["confidence"] = json!((c as f64 * 1000.0).round() / 1000.0);
         }
+        if t.no_speech {
+            v["no_speech"] = json!(true);
+        }
         link.send_json(p::TRANSCRIPT, &v)
     }
 
@@ -1094,6 +1097,7 @@ mod tests {
             model: "base.en".into(),
             language: Some("en".into()),
             confidence: Some(0.8),
+            no_speech: false,
         }
     }
 
@@ -1139,6 +1143,13 @@ mod tests {
             ..transcript(118_300_000, 4, 1_000_000, 2_900_000)
         };
         single.transcript(&link, &other).unwrap();
+        // A transmission without speech is reported as such.
+        let silent = crate::airband::hub::Transcript {
+            text: String::new(),
+            no_speech: true,
+            ..transcript(118_300_000, 6, 10_000_000, 10_900_000)
+        };
+        single.transcript(&link, &silent).unwrap();
         // The link's writer task sends in the background; read until quiet.
         let mut got = Vec::new();
         while let Ok(Ok(Some((kind, payload)))) =
@@ -1148,7 +1159,12 @@ mod tests {
                 got.push(serde_json::from_slice::<Value>(&payload).unwrap());
             }
         }
-        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(
+            (got[3]["tx"].as_u64(), got[3]["text"].as_str(), got[3]["no_speech"].as_bool()),
+            (Some(6), Some(""), Some(true))
+        );
+        assert!(got[1].get("no_speech").is_none());
         assert_eq!((got[0]["ch"].as_u64(), got[0]["tx"].as_u64()), (Some(1), Some(4)));
         assert_eq!((got[1]["ch"].as_u64(), got[1]["tx"].as_u64()), (Some(2), Some(9)));
         assert_eq!(got[1]["text"], "Delta 22 roger");

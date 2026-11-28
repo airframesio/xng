@@ -52,10 +52,13 @@ Measured on 10 ms blocks of channel power.
 - `manual:<dBFS>`: a fixed open level.
 - `off`: always open (continuous audio).
 
-Close threshold = open threshold − 3 dB (hysteresis). `open-ms` (20 ms) is
+Close threshold = open threshold − 3 dB (hysteresis). `open-ms` (200 ms) is
 how long a signal must last before opening; the blocks that waited are kept
-as pre-roll so the first syllable is not lost. `hang-ms` (250 ms) keeps the
-squelch open over short gaps.
+as pre-roll so the first syllable is not lost. An AM call keeps its carrier
+for the whole transmission, so the wait costs only latency, while impulses
+(one hit every channel of a dongle at once for 130 ms on a test feeder), key
+clicks and other blips no longer become transmissions (it used to be 20 ms).
+`hang-ms` (250 ms) keeps the squelch open over short gaps.
 
 ## Streams and the audio hub
 
@@ -176,6 +179,10 @@ airframesio/aggregator-atc): ALPN `airframes-atc/1`, port 4433.
   "engine_version": "2.0.2", "model": "parakeet-110m", "lang": "en"}`); a
   TRANSCRIPT repeats `engine`, `engine_version` or `lang` only when they
   differ from what its feed's OPEN said.
+  When the engine heard nothing in a whole transmission (not one piece of
+  a long one), the TRANSCRIPT has empty `text` and `"no_speech": true`, so
+  Airframes ATC can hide the call. Such transmissions are not put on the
+  message bus, the dashboard or recordings.
 - The mix stream cannot be fed: listeners need to know which frequency is
   active.
 

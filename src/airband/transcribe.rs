@@ -72,6 +72,9 @@ pub struct Clip {
     pub tx: u64,
     pub start: DateTime<Utc>,
     pub samples: Vec<f32>,
+    /// The clip is the whole transmission (not a piece of a long one), so
+    /// "nothing said" means the transmission held no speech.
+    pub whole: bool,
 }
 
 impl Clip {
@@ -202,7 +205,7 @@ impl Collector {
                 }
                 self.open.insert(
                     stream,
-                    Clip { stream, chan: chan.clone(), tx: *tx, start: *at, samples: Vec::new() },
+                    Clip { stream, chan: chan.clone(), tx: *tx, start: *at, samples: Vec::new(), whole: true },
                 );
             }
             AudioEvent::Audio(f) => {
@@ -218,6 +221,8 @@ impl Collector {
                     tx: f.tx,
                     start: f.at,
                     samples: Vec::new(),
+                    // Its Open was lost: the start may be missing.
+                    whole: false,
                 });
                 if clip.samples.is_empty() {
                     clip.start = f.at;
@@ -231,7 +236,7 @@ impl Collector {
                     if clip.samples.len() >= max {
                         // Full window: send this piece, keep collecting.
                         let next_start = clip.end();
-                        let piece = std::mem::replace(
+                        let mut piece = std::mem::replace(
                             clip,
                             Clip {
                                 stream,
@@ -239,8 +244,10 @@ impl Collector {
                                 tx: clip.tx,
                                 start: next_start,
                                 samples: Vec::new(),
+                                whole: false,
                             },
                         );
+                        piece.whole = false;
                         out.push(piece);
                     }
                 }
@@ -253,6 +260,13 @@ impl Collector {
             AudioEvent::Status(_) | AudioEvent::Transcript(_) => {}
         }
         out
+    }
+
+    /// Events were lost: no open clip is a complete transmission any more.
+    fn mark_partial(&mut self) {
+        for c in self.open.values_mut() {
+            c.whole = false;
+        }
     }
 
     fn finish(&self, c: Clip, out: &mut Vec<Clip>) {
@@ -444,7 +458,11 @@ pub async fn run(
                         }
                     }
                 }
-                Err(RecvError::Lagged(n)) => tracing::warn!("airband transcription lagged, dropped {n} events"),
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!("airband transcription lagged, dropped {n} events");
+                    // Open clips lost audio: they are no longer whole.
+                    collector.mark_partial();
+                }
                 Err(RecvError::Closed) => break,
             },
             m = bus_rx.recv() => match m {
@@ -475,7 +493,8 @@ pub async fn run(
         }
     }
     // Transmissions still open at the end are transcribed as they are.
-    for (_, c) in collector.open.drain() {
+    for (_, mut c) in collector.open.drain() {
+        c.whole = false;
         if c.samples.len() >= collector.min_samples {
             queue.push(c);
         }
@@ -622,6 +641,25 @@ fn worker(queue: Arc<Queue>, prov: Arc<Mutex<HashMap<u64, Provenance>>>, bus: We
         let took = t0.elapsed();
         let Some((text, confidence)) = clean(&segs, s.no_speech_threshold) else {
             tracing::debug!("airband transcription of {} tx {}: nothing said", clip.chan.display(), clip.tx);
+            if clip.whole {
+                // Tell Airframes ATC (only; not the bus, recordings or the
+                // dashboard) so it can hide the empty call.
+                hub().publish(AudioEvent::Transcript(Arc::new(Transcript {
+                    stream: clip.stream,
+                    chan: clip.chan.clone(),
+                    freq_hz: clip.chan.freq_hz,
+                    tx: clip.tx,
+                    start: clip.start,
+                    end: clip.end(),
+                    text: String::new(),
+                    engine: info.engine.clone(),
+                    engine_version: info.version.clone(),
+                    model: info.model.clone(),
+                    language: (s.language != "auto").then(|| s.language.clone()),
+                    confidence: None,
+                    no_speech: true,
+                })));
+            }
             continue;
         };
         tracing::debug!(
@@ -644,6 +682,7 @@ fn worker(queue: Arc<Queue>, prov: Arc<Mutex<HashMap<u64, Provenance>>>, bus: We
             model: info.model.clone(),
             language: (s.language != "auto").then(|| s.language.clone()),
             confidence,
+            no_speech: false,
         });
         if let Some(source) = prov.lock().unwrap().get(&clip.chan.freq_hz).cloned() {
             bus.publish(to_message(&t, source));
@@ -1092,6 +1131,20 @@ mod tests {
         assert_eq!(clips[0].samples.len(), 16_000);
         assert_eq!(clips[0].tx, 1);
         assert_eq!(clips[0].start, t0);
+        assert!(clips[0].whole);
+        // Audio whose Open was lost may miss its start: not whole.
+        for i in 0..4 {
+            c.step(&audio(118_300_000, 3, t0 + chrono::Duration::milliseconds(i * 250), 4_000));
+        }
+        let clips = c.step(&close(118_300_000, 3, t0 + chrono::Duration::seconds(1)));
+        assert_eq!(clips.len(), 1);
+        assert!(!clips[0].whole);
+        // Events lost while a clip is open: not whole either.
+        c.step(&open(118_300_000, 4, t0));
+        c.step(&audio(118_300_000, 4, t0, 16_000));
+        c.mark_partial();
+        let clips = c.step(&close(118_300_000, 4, t0 + chrono::Duration::seconds(1)));
+        assert!(!clips[0].whole);
         // 0.25 s transmission: too short.
         c.step(&open(118_300_000, 2, t0));
         c.step(&audio(118_300_000, 2, t0, 4_000));
@@ -1118,6 +1171,9 @@ mod tests {
         let lens: Vec<usize> = clips.iter().map(|c| c.samples.len()).collect();
         assert_eq!(lens, vec![32_000, 32_000, 16_000]);
         assert!(clips.iter().all(|c| c.tx == 7));
+        // Pieces are not the whole transmission: "nothing said" in one of
+        // them does not make the call empty.
+        assert!(clips.iter().all(|c| !c.whole));
         assert_eq!(clips[1].start, t0 + chrono::Duration::seconds(2));
     }
 
@@ -1126,7 +1182,7 @@ mod tests {
         let q = Queue::new(2);
         let t0 = Utc::now();
         for tx in 1..=3 {
-            q.push(Clip { stream: StreamId::Channel(1), chan: chan(1), tx, start: t0, samples: vec![] });
+            q.push(Clip { stream: StreamId::Channel(1), chan: chan(1), tx, start: t0, samples: vec![], whole: true });
         }
         q.close();
         assert_eq!(q.pop().unwrap().tx, 2);
