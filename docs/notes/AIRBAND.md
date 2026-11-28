@@ -58,8 +58,7 @@ as pre-roll so the first syllable is not lost. An AM call keeps its carrier
 for the whole transmission, so the wait costs only latency, while impulses
 (one hit every channel of a dongle at once for 130 ms on a test feeder), key
 clicks and other blips no longer become transmissions (it used to be 20 ms).
-0.31. `hang-ms` (250 ms) keeps the
-squelch open over short gaps.
+`hang-ms` (250 ms) keeps the squelch open over short gaps.
 
 ## Streams and the audio hub
 
