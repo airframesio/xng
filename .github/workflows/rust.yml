@@ -41,8 +41,12 @@ jobs:
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Install protoc
-      run: choco install protoc -y --no-progress
+    # Chocolatey's feed fails now and then (503): take protoc from GitHub releases.
+    - name: Install protoc (Windows)
+      uses: arduino/setup-protoc@v3
+      with:
+        version: "29.x"
+        repo-token: ${{ secrets.GITHUB_TOKEN }}
     - uses: ./.github/actions/pothossdr
     - name: Build
       run: cargo build --verbose --release --features sherpa

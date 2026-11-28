@@ -105,9 +105,13 @@ jobs:
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS'
         run: brew install soapysdr airspy airspyhf protobuf
-      - name: Install dependencies (Windows)
+      # Chocolatey's feed fails now and then (503): take protoc from GitHub releases.
+      - name: Install protoc (Windows)
         if: matrix.windows
-        run: choco install protoc -y --no-progress
+        uses: arduino/setup-protoc@v3
+        with:
+          version: "29.x"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Install PothosSDR (Windows)
         if: matrix.windows
         uses: ./.github/actions/pothossdr
