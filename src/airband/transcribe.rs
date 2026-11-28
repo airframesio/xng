@@ -221,7 +221,8 @@ impl Collector {
                     tx: f.tx,
                     start: f.at,
                     samples: Vec::new(),
-                    whole: true,
+                    // Its Open was lost: the start may be missing.
+                    whole: false,
                 });
                 if clip.samples.is_empty() {
                     clip.start = f.at;
@@ -259,6 +260,13 @@ impl Collector {
             AudioEvent::Status(_) | AudioEvent::Transcript(_) => {}
         }
         out
+    }
+
+    /// Events were lost: no open clip is a complete transmission any more.
+    fn mark_partial(&mut self) {
+        for c in self.open.values_mut() {
+            c.whole = false;
+        }
     }
 
     fn finish(&self, c: Clip, out: &mut Vec<Clip>) {
@@ -450,7 +458,11 @@ pub async fn run(
                         }
                     }
                 }
-                Err(RecvError::Lagged(n)) => tracing::warn!("airband transcription lagged, dropped {n} events"),
+                Err(RecvError::Lagged(n)) => {
+                    tracing::warn!("airband transcription lagged, dropped {n} events");
+                    // Open clips lost audio: they are no longer whole.
+                    collector.mark_partial();
+                }
                 Err(RecvError::Closed) => break,
             },
             m = bus_rx.recv() => match m {
@@ -481,7 +493,8 @@ pub async fn run(
         }
     }
     // Transmissions still open at the end are transcribed as they are.
-    for (_, c) in collector.open.drain() {
+    for (_, mut c) in collector.open.drain() {
+        c.whole = false;
         if c.samples.len() >= collector.min_samples {
             queue.push(c);
         }
@@ -1119,6 +1132,19 @@ mod tests {
         assert_eq!(clips[0].tx, 1);
         assert_eq!(clips[0].start, t0);
         assert!(clips[0].whole);
+        // Audio whose Open was lost may miss its start: not whole.
+        for i in 0..4 {
+            c.step(&audio(118_300_000, 3, t0 + chrono::Duration::milliseconds(i * 250), 4_000));
+        }
+        let clips = c.step(&close(118_300_000, 3, t0 + chrono::Duration::seconds(1)));
+        assert_eq!(clips.len(), 1);
+        assert!(!clips[0].whole);
+        // Events lost while a clip is open: not whole either.
+        c.step(&open(118_300_000, 4, t0));
+        c.step(&audio(118_300_000, 4, t0, 16_000));
+        c.mark_partial();
+        let clips = c.step(&close(118_300_000, 4, t0 + chrono::Duration::seconds(1)));
+        assert!(!clips[0].whole);
         // 0.25 s transmission: too short.
         c.step(&open(118_300_000, 2, t0));
         c.step(&audio(118_300_000, 2, t0, 4_000));
