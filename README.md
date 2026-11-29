@@ -580,6 +580,14 @@ distress/emergency surface aggregating ADS-B emergency/7500/7600/7700,
 AIS-SART/MOB/EPIRB, STD-C distress, DSC distress, and every COSPAS-SARSAT
 406 beacon, keyed `mode:entity`.
 
+Programs that embed xng can follow it cheaply: `GET /api/state?messages=0`
+returns the snapshot without the (large) message log, and
+`GET /api/messages?after=<id>&limit=<n>` returns only the log entries newer
+than `<id>`, oldest first (at most 500), with `last_id`, the per-mode
+`totals` and `started` (which changes when xng restarts and its ids start
+again). The Airwaves OS manager uses these to show xng's messages, aircraft
+and vessels.
+
 The same data is exportable as geographic files —
 `GET /data/export.geojson` (RFC 7946), `GET /data/export.gpx` (GPX 1.1),
 and `GET /data/export.kml` (OGC KML 2.2) — each carrying the current fix
