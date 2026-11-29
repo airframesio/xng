@@ -1311,10 +1311,44 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
 /// Parse a `since=<unix>` value from a request path's query string (ECO-4).
 /// Manual scan — no URL-parse dependency. `None` when absent/unparseable.
 fn query_since(path: &str) -> Option<u64> {
+    query_u64(path, "since")
+}
+
+/// Parse an unsigned `<key>=<n>` value from a request path's query string.
+fn query_u64(path: &str, key: &str) -> Option<u64> {
     let q = path.split_once('?')?.1;
     q.split('&')
-        .find_map(|kv| kv.strip_prefix("since="))
+        .find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
         .and_then(|v| v.parse().ok())
+}
+
+/// Most messages one `/api/messages` call returns.
+const MESSAGES_PAGE_MAX: usize = 500;
+
+/// `/api/messages?after=<id>&limit=<n>`: log entries newer than `after`,
+/// oldest first, so an embedder (the Airwaves OS manager) can follow the
+/// message stream with a cursor instead of re-reading the whole `/api/state`
+/// log. Without `after` it returns the newest `limit` (default 100) entries.
+/// `last_id` is the newest id in the log; `started` changes when xng
+/// restarts, which resets the ids.
+fn messages_after(d: &Dash, after: Option<u64>, limit: Option<u64>) -> String {
+    let limit = (limit.unwrap_or(100) as usize).clamp(1, MESSAGES_PAGE_MAX);
+    let id_of = |v: &Value| v.get("id").and_then(Value::as_u64).unwrap_or(0);
+    let newer: Vec<&Value> = match after {
+        Some(a) => d.recent.iter().filter(|v| id_of(v) > a).take(limit).collect(),
+        None => {
+            let skip = d.recent.len().saturating_sub(limit);
+            d.recent.iter().skip(skip).collect()
+        }
+    };
+    json!({
+        "messages": newer,
+        "last_id": d.next_id,
+        "started": d.started,
+        "totals": d.totals,
+        "now": now_s(),
+    })
+    .to_string()
 }
 
 /// readsb/tar1090-compatible `aircraft.json`: every live aircraft entity that
@@ -1619,8 +1653,11 @@ pub async fn run(
                     ("application/json", crate::outputs::airband_web::state_json())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
+                } else if path.starts_with("/api/messages") {
+                    ("application/json", messages_after(&state.lock().unwrap(), query_u64(path, "after"), query_u64(path, "limit")))
                 } else if path.starts_with("/api/state") {
-                    ("application/json", snapshot(&mut state.lock().unwrap()))
+                    let include_messages = query_u64(path, "messages") != Some(0);
+                    ("application/json", snapshot_value(&mut state.lock().unwrap(), include_messages).to_string())
                 } else if path.starts_with("/data/aircraft.json") {
                     ("application/json", aircraft_json(&state.lock().unwrap(), query_since(path)))
                 } else if path.starts_with("/data/receiver.json") {
@@ -1987,6 +2024,36 @@ mod tests {
         // receiver.json carries version + (no position configured here).
         let r: Value = serde_json::from_str(&receiver_json(&d)).unwrap();
         assert!(r["version"].as_str().unwrap().starts_with("xng-"));
+    }
+
+    #[test]
+    fn query_u64_reads_named_keys() {
+        assert_eq!(query_u64("/api/messages?after=12&limit=5", "after"), Some(12));
+        assert_eq!(query_u64("/api/messages?after=12&limit=5", "limit"), Some(5));
+        assert_eq!(query_u64("/api/messages?xafter=3", "after"), None);
+        assert_eq!(query_u64("/api/state?messages=0", "messages"), Some(0));
+        assert_eq!(query_u64("/api/state", "messages"), None);
+    }
+
+    #[test]
+    fn messages_after_follows_a_cursor() {
+        let mut d = Dash::default();
+        for _ in 0..5 {
+            d.next_id += 1;
+            d.recent.push_back(json!({ "id": d.next_id, "text": format!("m{}", d.next_id) }));
+        }
+        let v: Value = serde_json::from_str(&messages_after(&d, Some(3), None)).unwrap();
+        let ids: Vec<u64> = v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, vec![4, 5]);
+        assert_eq!(v["last_id"].as_u64(), Some(5));
+        // Without a cursor: the newest `limit`, oldest first.
+        let v: Value = serde_json::from_str(&messages_after(&d, None, Some(2))).unwrap();
+        let ids: Vec<u64> = v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, vec![4, 5]);
+        // A page holds at most `limit`, starting just after the cursor.
+        let v: Value = serde_json::from_str(&messages_after(&d, Some(0), Some(2))).unwrap();
+        let ids: Vec<u64> = v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_u64().unwrap()).collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]
