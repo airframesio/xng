@@ -51,12 +51,15 @@ pub enum AcarsApp {
     },
     /// OHMA aircraft-health JSON (Boeing), inflated and parsed.
     Ohma { message: serde_json::Value },
-    /// CPDLC (FANS-1/A) message in an ARINC 622 envelope: header and the
-    /// first message element identified from the unaligned-PER body
-    /// (element arguments are a planned follow-up).
+    /// CPDLC (FANS-1/A) message in an ARINC 622 envelope, fully decoded:
+    /// header and every message element with its arguments (text and
+    /// typed values, the shared CPDLC structure).
     Cpdlc {
         #[serde(flatten)]
         envelope: arinc622::Envelope,
+        /// `message` (AT1), `connect_request` (CR1), `connect_confirm`
+        /// (CC1) or `disconnect` (DR1).
+        kind: &'static str,
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         message: Option<cpdlc::CpdlcMessage>,
         payload_hex: String,
@@ -226,9 +229,12 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
 pub fn summary(app: &AcarsApp) -> Option<String> {
     match app {
         AcarsApp::Adsc { message, .. } => message.summary(),
-        AcarsApp::Cpdlc { envelope, .. } => {
-            Some(format!("CPDLC {} ({})", envelope.imi.as_str(), envelope.gs_addr))
-        }
+        AcarsApp::Cpdlc { envelope, message, .. } => Some(match message {
+            Some(m) if !m.text.is_empty() => {
+                format!("CPDLC {} ({}) {}", envelope.imi.as_str(), envelope.gs_addr, m.text)
+            }
+            _ => format!("CPDLC {} ({})", envelope.imi.as_str(), envelope.gs_addr),
+        }),
         AcarsApp::MediaAdvisory(m) => Some(format!(
             "MEDIA-ADV link {} {} at {}",
             m.current_link,
