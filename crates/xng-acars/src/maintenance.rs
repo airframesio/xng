@@ -116,6 +116,46 @@ pub struct MaintenanceReport {
     pub faults: Vec<Fault>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub parameters: Vec<Parameter>,
+    /// APU run (Airbus APU usage and start reports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub apu: Option<Apu>,
+}
+
+/// One APU run, from an Airbus APU usage (REP230) or start (REP229) report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Apu {
+    /// APU serial number (ASN).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+    /// APU hours and cycles since new (AHRS, ACYC).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hours: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<u32>,
+    /// APU start and stop clocks, HHMMSS UTC.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<String>,
+    /// Fuel the APU burned on this run, in kg (APU BURN).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fuel_burn_kg: Option<u32>,
+    /// Minutes the APU ran (APU USAGE).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_minutes: Option<u32>,
+}
+
+/// One value of a titled Airbus report table (`C2 ASN   AHRS ...`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TableCell {
+    /// Table id as sent (`C2`).
+    pub table: String,
+    /// Value row in the table, from 0.
+    pub row: usize,
+    /// Column title (`APU START`).
+    pub name: String,
+    /// Value as sent, with its unit when printed (`87 kg`).
+    pub value: String,
 }
 
 impl MaintenanceReport {
@@ -148,6 +188,9 @@ impl MaintenanceReport {
         }
         if !self.faults.is_empty() {
             s.push_str(&format!(" ({} faults)", self.faults.len()));
+        }
+        if let Some(m) = self.apu.as_ref().and_then(|a| a.run_minutes) {
+            s.push_str(&format!(" (APU {m} min)"));
         }
         s
     }
@@ -250,6 +293,15 @@ pub fn utc_epoch(year: i64, month: u32, day: u32, h: u32, mi: u32, s: u32) -> Op
 
 fn num<T: std::str::FromStr>(s: &str) -> Option<T> {
     s.trim().parse().ok()
+}
+
+/// True for a valid HHMMSS clock.
+fn is_hhmmss(s: &str) -> bool {
+    s.len() == 6
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && s[0..2] < *"24"
+        && s[2..4] < *"60"
+        && s[4..6] < *"60"
 }
 
 fn hhmmss(s: &str) -> Option<String> {
@@ -802,8 +854,12 @@ re!(AIRBUS_TITLE, r"([A-Z][A-Z ]*[A-Z])\s*<(\d{2,3})>");
 re!(AIRBUS_TITLE2, r"^([A-Z]+),REPORT,");
 re!(
     AIRBUS_TABLE,
-    r"(?m)^C1 (\S+) ([A-Z]{3})(\d\d) (\d\d)\.(\d\d)\.(\d\d) ([A-Z]{4}) ([A-Z]{4}) (\d{1,4})\s*$"
+    r"(?m)^C1 (\S+) ([A-Z]{3})(\d\d) (\d\d)\.(\d\d)\.(\d\d)(?: +([A-Z]{4}|-{4}) +([A-Z]{4}|-{4}))? +(\d{1,4}|-{1,4})[ \t]*\r?$"
 );
+re!(TABLE_LINE, r"^(C[2-9]) +(\S.*?)\s*$");
+re!(SPACES2, r"\s{2,}");
+re!(TABLE_UNIT, r"(?i)^(kg|lbs?|min|hrs?|sec|deg|psi|%)$");
+re!(TABLE_NUMBER, r"^-?\d+(\.\d+)?$");
 re!(
     AIRBUS_H01,
     r"^H01,\d{3},\d\d,\d\d,\d+,\d+,\.?([A-Z0-9-]{2,8}),\d+,\d+,(\d\d),(\d\d),(\d\d),(\d\d),(\d\d),(\d\d),"
@@ -865,11 +921,14 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
         r.month = month_number(&c[2]);
         r.day = num(&c[3]);
         r.time = Some(format!("{}:{}:{}", &c[4], &c[5], &c[6]));
-        r.departure = Some(c[7].to_string());
-        r.arrival = Some(c[8].to_string());
-        if !c[9].bytes().all(|b| b == b'0') {
-            r.flight = Some(c[9].to_string());
+        // Airports and flight are dashes or blank when not entered.
+        let entered = |i: usize| c.get(i).map(|m| m.as_str()).filter(|v| !v.starts_with('-'));
+        r.departure = entered(7).map(str::to_string);
+        r.arrival = entered(8).map(str::to_string);
+        if let Some(f) = entered(9).filter(|f| !f.bytes().all(|b| b == b'0')) {
+            r.flight = Some(f.to_string());
         }
+        r.apu = apu_from_tables(&parse_airbus_tables(&lines(body)));
         return;
     }
     let Some(section) = body.split('/').find(|s| AIRBUS_CC.is_match(s)) else {
@@ -926,6 +985,119 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
             r.flight = Some(last.to_string());
         }
     }
+}
+
+/// Column titles of a table line: split on two or more spaces, and where the
+/// first word repeats (`APU START APU STOP`).
+fn table_columns(header: &str) -> Vec<String> {
+    let mut cols = Vec::new();
+    for group in SPACES2.split(header.trim()) {
+        let mut words: Vec<&str> = group.split_whitespace().collect();
+        while words.len() > 1 {
+            let Some(k) = words[1..].iter().position(|w| *w == words[0]) else {
+                break;
+            };
+            cols.push(words[..=k].join(" "));
+            words.drain(..=k);
+        }
+        cols.push(words.join(" "));
+    }
+    cols
+}
+
+fn table_values(row: &str, count: usize) -> Option<Vec<String>> {
+    let t = row.trim();
+    let spaced: Vec<String> = SPACES2.split(t).map(str::to_string).collect();
+    if spaced.len() == count {
+        return Some(spaced);
+    }
+    let mut values: Vec<String> = Vec::new();
+    for token in t.split_whitespace() {
+        match values.last_mut() {
+            Some(last) if TABLE_UNIT.is_match(token) && TABLE_NUMBER.is_match(last) => {
+                last.push(' ');
+                last.push_str(token);
+            }
+            _ => values.push(token.to_string()),
+        }
+    }
+    (values.len() == count).then_some(values)
+}
+
+/// Reads the C2, C3, ... tables of a titled Airbus report: a `Cn` line of
+/// column titles, then indented value rows until a blank line. Tables whose
+/// values do not line up with the titles are left out.
+pub fn parse_airbus_tables(ls: &[&str]) -> Vec<TableCell> {
+    let mut cells = Vec::new();
+    let mut i = 0;
+    while i < ls.len() {
+        let Some(m) = TABLE_LINE.captures(ls[i]) else {
+            i += 1;
+            continue;
+        };
+        let cols = table_columns(&m[2]);
+        let mut found = Vec::new();
+        let mut j = i + 1;
+        while j < ls.len() && ls[j].starts_with([' ', '\t']) && !ls[j].trim().is_empty() {
+            let Some(values) = table_values(ls[j], cols.len()) else {
+                break;
+            };
+            for (k, value) in values.into_iter().enumerate() {
+                found.push(TableCell {
+                    table: m[1].to_string(),
+                    row: j - i - 1,
+                    name: cols[k].clone(),
+                    value,
+                });
+            }
+            j += 1;
+        }
+        if j < ls.len() && !ls[j].trim().is_empty() {
+            i += 1;
+            continue;
+        }
+        if !found.is_empty() {
+            cells.append(&mut found);
+            i = j;
+        } else {
+            i += 1;
+        }
+    }
+    cells
+}
+
+/// APU run data from the cells of an APU usage or start report.
+fn apu_from_tables(cells: &[TableCell]) -> Option<Apu> {
+    let mut a = Apu::default();
+    let digits = |v: &str| {
+        (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.parse().ok())
+            .flatten()
+    };
+    let with_unit = |v: &str, unit: &str| {
+        let (n, u) = v.split_once(' ')?;
+        u.eq_ignore_ascii_case(unit).then(|| digits(n)).flatten()
+    };
+    for c in cells.iter().filter(|c| c.row == 0) {
+        let v = c.value.as_str();
+        match c.name.as_str() {
+            "ASN"
+                if !v.is_empty()
+                    && v.bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) =>
+            {
+                a.serial = Some(v.to_string())
+            }
+            "AHRS" => a.hours = digits(v),
+            "ACYC" => a.cycles = digits(v),
+            "APU START" if is_hhmmss(v) => a.start = Some(v.to_string()),
+            "APU STOP" if is_hhmmss(v) => a.stop = Some(v.to_string()),
+            "APU BURN" => a.fuel_burn_kg = with_unit(v, "kg"),
+            "APU USAGE" => a.run_minutes = with_unit(v, "min"),
+            _ => {}
+        }
+    }
+    (a != Apu::default()).then_some(a)
 }
 
 #[cfg(test)]
@@ -1133,6 +1305,75 @@ mod tests {
         assert_eq!((r.part, r.parts), (Some(2), Some(2)));
         assert_eq!(r.serial.as_deref(), Some("021092"));
         assert!(serde_json::to_value(&r).unwrap().get("report").is_none());
+    }
+
+    #[test]
+    fn airbus_apu_usage() {
+        let r = parse(
+            "A320,012329,1,1,TB000000/REP230,00,00,1/\r\n\r\n\r\n          APU USAGE REPORT <230>\r\n\r\n\
+             \x20  ACID   DATE  UTC      FROM TO   FLT\r\nC1 VH-X3H NOV30 22.37.28 YSSY YBBN 0812\r\n\r\n\
+             C2 ASN   AHRS  ACYC  APU START APU STOP\r\n    5615 23121 24024 214642    223728\r\n\r\n\
+             C3 APU BURN   APU USAGE\r\n      87 kg      51 min\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.name.as_deref(), Some("APU Usage Report"));
+        assert_eq!(r.tail.as_deref(), Some("VH-X3H"));
+        assert_eq!(r.departure.as_deref(), Some("YSSY"));
+        assert_eq!(r.flight.as_deref(), Some("0812"));
+        assert_eq!(r.time.as_deref(), Some("22:37:28"));
+        assert_eq!(
+            r.apu,
+            Some(Apu {
+                serial: Some("5615".into()),
+                hours: Some(23121),
+                cycles: Some(24024),
+                start: Some("214642".into()),
+                stop: Some("223728".into()),
+                fuel_burn_kg: Some(87),
+                run_minutes: Some(51),
+            })
+        );
+    }
+
+    #[test]
+    fn airbus_apu_start_without_route() {
+        let r = parse(
+            "A320,010688,1,1,TB000000/REP229,00,00,1/\r\n\r\n          APU START REPORT <229>\r\n\r\n\
+             \x20  ACID   DATE  UTC      FROM TO   FLT\r\nC1 VH-UVQ DEC01 04.36.23 ---- ---- ----\r\n\r\n\
+             C2 ASN   AHRS  ACYC  APU START\r\n    2899 41137 41127 023829\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.tail.as_deref(), Some("VH-UVQ"));
+        assert_eq!(r.departure, None);
+        assert_eq!(r.flight, None);
+        let a = r.apu.unwrap();
+        assert_eq!(
+            (a.hours, a.start.as_deref(), a.stop),
+            (Some(41137), Some("023829"), None)
+        );
+    }
+
+    #[test]
+    fn airbus_tables() {
+        let cells = parse_airbus_tables(&[
+            "C3 DOOR                      UTC CLOSED",
+            "   L1                        233429",
+            "   FWD Cargo                 230224",
+            "",
+        ]);
+        let got: Vec<(usize, &str, &str)> = cells
+            .iter()
+            .map(|c| (c.row, c.name.as_str(), c.value.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, "DOOR", "L1"),
+                (0, "UTC CLOSED", "233429"),
+                (1, "DOOR", "FWD Cargo"),
+                (1, "UTC CLOSED", "230224"),
+            ]
+        );
     }
 
     #[test]
