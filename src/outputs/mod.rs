@@ -20,7 +20,6 @@ pub mod atc_feed;
 pub mod console;
 pub mod dbinfo;
 pub mod dumphfdl_json;
-pub mod dumpvdl2_atn;
 pub mod dumpvdl2_json;
 pub mod gsmtap;
 pub mod http;

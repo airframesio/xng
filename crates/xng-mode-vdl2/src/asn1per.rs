@@ -2,10 +2,10 @@
 //! (ULCS/ACSE, protected-mode CPDLC, CM, ADS-C v2).
 //!
 //! The tables in `data/atn_asn1.json` describe each ASN.1 type: its kind,
-//! members, PER-visible constraints, defaults and enumeration names (see
-//! PROVENANCE.md). The decoder follows the asn1c PER runtime rules, so that
-//! a value decodes here exactly when the reference decoders accept it,
-//! including whole-buffer consumption ([`decode_complete`]).
+//! members, PER-visible constraints, defaults and enumeration names. They
+//! are compiled from the ICAO module text in `docs/asn1/` by
+//! `tools/asn1_tables.py` (see PROVENANCE.md). A value decodes only when it
+//! uses the whole buffer ([`decode_complete`]).
 //!
 //! Values come out as plain JSON named after the ASN.1 definitions:
 //! - SEQUENCE: an object of the members present (DEFAULT members filled in);
@@ -73,6 +73,9 @@ pub struct Member {
     /// DEFAULT value, filled in when the member is absent.
     #[serde(default)]
     pub dv: Option<Value>,
+    /// An extension addition (after the extension marker).
+    #[serde(default)]
+    pub x: u8,
 }
 
 #[derive(Debug, Deserialize)]
@@ -86,23 +89,19 @@ pub struct Type {
     pub pc: Option<Constraints>,
     #[serde(default)]
     pub el: Vec<Member>,
+    /// SEQUENCE: the number of OPTIONAL or DEFAULT root members.
     #[serde(default)]
     pub roms: usize,
+    /// SEQUENCE, CHOICE, ENUMERATED: has an extension marker.
     #[serde(default)]
-    pub aoms: usize,
-    #[serde(default)]
-    pub ext_after: i64,
-    #[serde(default)]
-    pub ext_before: i64,
-    #[serde(default)]
-    pub ext_start: i64,
+    pub ext: u8,
+    /// CHOICE: the textual index of each root alternative, in canonical
+    /// tag order (absent when that is the textual order).
     #[serde(default)]
     pub canon: Option<Vec<usize>>,
-    /// ENUMERATED: 1 + the number of root values when extensible, else 0.
+    /// ENUMERATED: the number of root items.
     #[serde(default)]
-    pub ext: i64,
-    #[serde(default)]
-    pub unsigned: i64,
+    pub roots: usize,
     /// (value, name) pairs in PER index order.
     #[serde(default, rename = "enum")]
     pub enums: Vec<(i64, String)>,
@@ -135,7 +134,10 @@ impl Schema {
 
     /// Index of a type by ASN.1 name.
     pub fn type_id(&self, name: &str) -> Option<usize> {
-        self.by_name.get(name).copied()
+        self.roots
+            .get(name)
+            .or_else(|| self.by_name.get(name))
+            .copied()
     }
 
     pub fn ty(&self, id: usize) -> &Type {
@@ -143,7 +145,7 @@ impl Schema {
     }
 }
 
-/// Defaults asn1c applies to OCTET STRING-based types without constraints.
+/// Constraints of an OCTET STRING-based type that has none of its own.
 const OCTET_STRING_VALUE: Constraint = Constraint(APC_CONSTRAINED, 8, 8, 0, 255);
 const OCTET_STRING_SIZE: Constraint = Constraint(APC_SEMI_CONSTRAINED, -1, -1, 0, 0);
 
@@ -225,26 +227,15 @@ impl<'a> Bits<'a> {
         }
     }
 
-    /// Normally small non-negative whole number, read the way the asn1c
-    /// runtime does.
+    /// Normally small non-negative whole number (X.691 11.6).
     fn nsnnwn(&mut self) -> Option<u32> {
-        let mut v = self.get(7)?;
-        if v & 64 != 0 {
-            v &= 63;
-            v <<= 2;
-            v |= self.get(2)?;
-            if v & 128 != 0 {
-                return None;
-            }
-            if v == 0 {
-                return Some(0);
-            }
-            if v >= 3 {
-                return None;
-            }
-            return self.get(8 * v as usize);
+        if self.get(1)? == 0 {
+            return self.get(6);
         }
-        Some(v)
+        match self.length(-1)? {
+            (n @ 1..=4, false) => self.get(8 * n),
+            _ => None,
+        }
     }
 
     /// Constrained whole number of `n` bits (more than 31 allowed).
@@ -265,7 +256,7 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Two's complement big-endian integer, as asn_INTEGER2long reads it.
+/// Two's complement big-endian integer.
 fn int_from_bytes(b: &[u8]) -> Option<i64> {
     if b.is_empty() {
         return Some(0);
@@ -316,12 +307,7 @@ impl Decoder<'_> {
     }
 
     fn sequence(&mut self, ty: &Type, b: &mut Bits) -> Option<Value> {
-        let in_ext = |i: usize| (i as i64) > ty.ext_after && (i as i64) < ty.ext_before;
-        let extended = if ty.ext_before >= 0 {
-            b.get(1)? == 1
-        } else {
-            false
-        };
+        let extended = ty.ext != 0 && b.get(1)? == 1;
         let presence = b.get_many(ty.roms)?;
         let mut pbits = Bits {
             buf: &presence,
@@ -329,8 +315,8 @@ impl Decoder<'_> {
             pos: 0,
         };
         let mut out = Map::new();
-        for (i, m) in ty.el.iter().enumerate() {
-            if in_ext(i) {
+        for m in &ty.el {
+            if m.x != 0 {
                 continue;
             }
             if m.o != 0 && pbits.get(1) == Some(0) {
@@ -350,11 +336,7 @@ impl Decoder<'_> {
                 nbits: n,
                 pos: 0,
             };
-            let start = (ty.ext_after + 1).max(0) as usize;
-            for (i, m) in ty.el.iter().enumerate().skip(start) {
-                if !in_ext(i) {
-                    continue;
-                }
+            for m in ty.el.iter().filter(|m| m.x != 0) {
                 match ebits.get(1) {
                     None => break,
                     Some(0) => continue,
@@ -363,19 +345,14 @@ impl Decoder<'_> {
                 let v = self.open_type(m.t, m.pc.as_ref(), b)?;
                 out.insert(m.n.clone(), v);
             }
-            // The runtime skips at most one unknown extension addition.
-            loop {
-                match ebits.get(1) {
-                    None => break,
-                    Some(0) => continue,
-                    Some(_) => {
-                        open_type_bytes(b)?;
-                        break;
-                    }
+            // Additions this schema does not know are skipped.
+            while let Some(bit) = ebits.get(1) {
+                if bit == 1 {
+                    open_type_bytes(b)?;
                 }
             }
         }
-        for m in ty.el.iter().skip(ty.roms).take(ty.aoms) {
+        for m in ty.el.iter().filter(|m| m.x != 0) {
             if let Some(d) = self.default(m) {
                 out.entry(m.n.clone()).or_insert(d);
             }
@@ -414,18 +391,19 @@ impl Decoder<'_> {
                 (v as usize, false)
             }
             _ => {
-                if ty.ext_start == -1 {
+                if ty.ext == 0 {
                     return None;
                 }
-                let v = b.nsnnwn()? as i64 + ty.ext_start;
-                if v >= ty.el.len() as i64 {
-                    return None;
-                }
-                (v as usize, true)
+                // The n-th extension addition, in textual order.
+                let n = b.nsnnwn()? as usize;
+                let i = ty.el.iter().enumerate().filter(|(_, m)| m.x != 0).nth(n)?.0;
+                (i, true)
             }
         };
-        if let Some(canon) = &ty.canon {
-            idx = *canon.get(idx)?;
+        if !open {
+            if let Some(canon) = &ty.canon {
+                idx = *canon.get(idx)?;
+            }
         }
         let m = ty.el.get(idx)?;
         let v = if open {
@@ -537,12 +515,7 @@ fn enumerated(ty: &Type, pc: Option<&Constraints>, b: &mut Bits) -> Option<Value
     let idx = match ct {
         Some(c) if c.range_bits() >= 0 => {
             let v = b.get(c.range_bits() as usize)? as i64;
-            let limit = if ty.ext != 0 {
-                ty.ext - 1
-            } else {
-                ty.enums.len() as i64
-            };
-            if v >= limit {
+            if v >= ty.roots as i64 {
                 return None;
             }
             v
@@ -551,7 +524,7 @@ fn enumerated(ty: &Type, pc: Option<&Constraints>, b: &mut Bits) -> Option<Value
             if ty.ext == 0 {
                 return None;
             }
-            let v = b.nsnnwn()? as i64 + ty.ext - 1;
+            let v = b.nsnnwn()? as i64 + ty.roots as i64;
             if v >= ty.enums.len() as i64 {
                 return None;
             }
@@ -627,8 +600,7 @@ fn octet_string(ty: &Type, pc: Option<&Constraints>, b: &mut Bits) -> Option<Val
     })
 }
 
-/// One character of a known-multiplier string (X.691 27.5.4), read the
-/// way the asn1c runtime does.
+/// One character of a known-multiplier string (X.691 30.5).
 fn character(b: &mut Bits, unit_bits: i64, cval: Constraint, c2v: Option<&Vec<i32>>) -> Option<u8> {
     if !(1..=31).contains(&unit_bits) {
         return None;
@@ -636,7 +608,9 @@ fn character(b: &mut Bits, unit_bits: i64, cval: Constraint, c2v: Option<&Vec<i3
     let ub = cval.upper();
     let code = b.get(unit_bits as usize)? as i64;
     let mut lb = cval.lower();
-    if (ub as u64) <= (2u64 << (unit_bits - 1)) {
+    // X.691 30.5.4: characters are sent as their own value when every
+    // permitted value fits in the bits, else as an index into the alphabet.
+    if ub < (1i64 << unit_bits) {
         lb = 0;
     } else if let Some(map) = c2v {
         return u8::try_from(*map.get(code as usize)?).ok();
@@ -668,7 +642,7 @@ fn any(b: &mut Bits) -> Option<Value> {
 
 /// Decode `buf` as the named type, requiring the value to use the whole
 /// buffer (all but the zero padding of the last octet), like
-/// `uper_decode_complete` and the reference decoders.
+/// X.691 requires of a complete encoding.
 pub fn decode_complete(type_name: &str, buf: &[u8]) -> Option<Value> {
     let s = Schema::atn();
     let t = s.type_id(type_name)?;
@@ -726,7 +700,7 @@ mod tests {
         let wilco = crate::atn_cpdlc::build_downlink_wilco_for_test();
         let fed = crate::ulcs::fully_encoded(&wilco, wilco.len() * 8);
         let v = decode_complete("Fully-encoded-data", &fed).unwrap();
-        let pdv = &v["data"];
+        let pdv = &v[0];
         assert_eq!(pdv["presentation-context-identifier"], 3);
         let (alt, bits) = choice(&pdv["presentation-data-values"]).unwrap();
         assert_eq!(alt, "arbitrary");

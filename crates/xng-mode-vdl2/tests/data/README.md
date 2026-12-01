@@ -26,6 +26,8 @@ compressed CLNP headers, air and ground), one per line as
 `<A|G> <label> <AVLC octets with FCS>`, and dumpvdl2 2.6.0's
 `decoded:json` output for each (`--raw-frames-file`, same order). The
 application values are random valid encodings made with the ASN.1 types of
-ICAO Doc 9880 (no real flight data). The xng feed test
-(`src/outputs/dumpvdl2_json.rs`, `atn_frames_match_dumpvdl2`) requires the
-feed's `avlc` object to equal dumpvdl2's.
+ICAO Doc 9880 (no real flight data). dumpvdl2's output is
+reference test data only. The xng feed test (`src/outputs/dumpvdl2_json.rs`,
+`atn_frames_agree_with_dumpvdl2`) requires the envelope (avlc, x25, clnp,
+COTP PDU list) to equal dumpvdl2's and the application decode to agree in
+meaning.

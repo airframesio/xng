@@ -9,16 +9,17 @@
 //!
 //! See PROVENANCE.md for clean-room sourcing (no GPL decoder code used).
 
+pub mod asn1per;
 pub mod atn;
 pub mod atn_cpdlc;
-pub mod asn1per;
-pub mod ulcs;
 pub mod avlc;
+pub mod cpdlc_text;
 pub mod demod;
 pub mod header;
 pub mod interleave;
 pub mod modulate;
 pub mod scramble;
+pub mod ulcs;
 
 use chrono::Utc;
 use num_complex::Complex;
@@ -78,6 +79,33 @@ impl AvlcDecoder {
         avlc::parse_octets(octets.to_vec()).map(|f| self.decode_frame(f, now))
     }
 
+    /// Decode the information field of an ATN I-frame on its own, for
+    /// decoders that print only that (vdlm2dec's hex): `air` is true when
+    /// the aircraft sent it, `None` when unknown; `src`/`dst` name the link
+    /// for reassembly. The result is the frame's `atn` value.
+    pub fn decode_atn_info(
+        &mut self,
+        info: &[u8],
+        air: Option<bool>,
+        src: &str,
+        dst: &str,
+        now: f64,
+    ) -> Option<serde_json::Value> {
+        let link = AtnLink {
+            air,
+            src: src.into(),
+            dst: dst.into(),
+        };
+        decode_atn(
+            info,
+            &link,
+            &mut self.x25,
+            &mut self.clnp,
+            &mut self.cotp,
+            now,
+        )
+    }
+
     fn decode_frame(&mut self, frame: avlc::AvlcFrame, now: f64) -> Vdl2Frame {
         let acars = match frame.payload {
             avlc::Payload::Acars => {
@@ -90,11 +118,25 @@ impl AvlcDecoder {
         // packet (most links) or bare CLNP/ES-IS/IDRP.
         let atn = if acars.is_none() && matches!(frame.control, avlc::Control::Info { .. }) {
             let link = AtnLink::of(&frame);
-            decode_atn(&frame.info, &link, &mut self.x25, &mut self.clnp, &mut self.cotp, now)
+            decode_atn(
+                &frame.info,
+                &link,
+                &mut self.x25,
+                &mut self.clnp,
+                &mut self.cotp,
+                now,
+            )
         } else {
             None
         };
-        Vdl2Frame { avlc: frame, acars, atn, rs_corrected: 0, freq_skew_hz: 0.0, snr_db: 0.0 }
+        Vdl2Frame {
+            avlc: frame,
+            acars,
+            atn,
+            rs_corrected: 0,
+            freq_skew_hz: 0.0,
+            snr_db: 0.0,
+        }
     }
 }
 
@@ -110,13 +152,10 @@ const CHANNEL_RATE_NATIVE: f64 = 105_000.0;
 /// removes it. Otherwise prefer the high channel rate when the capture divides
 /// into it; 50 kS/s remains the floor (and the vendored-fixture rate).
 fn channel_rate_for(input_rate: f64) -> f64 {
-    if input_rate >= CHANNEL_RATE_NATIVE
-        && (input_rate / CHANNEL_RATE_NATIVE).fract().abs() < 1e-9
+    if input_rate >= CHANNEL_RATE_NATIVE && (input_rate / CHANNEL_RATE_NATIVE).fract().abs() < 1e-9
     {
         CHANNEL_RATE_NATIVE
-    } else if input_rate >= CHANNEL_RATE_HI
-        && (input_rate / CHANNEL_RATE_HI).fract().abs() < 1e-9
-    {
+    } else if input_rate >= CHANNEL_RATE_HI && (input_rate / CHANNEL_RATE_HI).fract().abs() < 1e-9 {
         CHANNEL_RATE_HI
     } else {
         CHANNEL_RATE
@@ -217,7 +256,12 @@ impl Vdl2ChannelDecoder {
         let ddc = if (input_rate - channel_rate).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
         } else {
-            Some(Ddc::new(input_rate, channel_rate, freq_offset_hz, CHANNEL_PASSBAND_HZ)?)
+            Some(Ddc::new(
+                input_rate,
+                channel_rate,
+                freq_offset_hz,
+                CHANNEL_PASSBAND_HZ,
+            )?)
         };
         Ok(Self {
             ddc,
@@ -361,7 +405,12 @@ impl Vdl2MultiChannelDecoder {
                 })?,
             ),
         };
-        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+        Ok(Self::with_front(
+            front,
+            input_rate,
+            channel_rate,
+            offsets.len(),
+        ))
     }
 
     /// Build with the shared-decimation front end explicitly (no fallback).
@@ -373,7 +422,12 @@ impl Vdl2MultiChannelDecoder {
             offsets,
             shared_front_passband_hz(channel_rate),
         )?);
-        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+        Ok(Self::with_front(
+            front,
+            input_rate,
+            channel_rate,
+            offsets.len(),
+        ))
     }
 
     /// Build with the critically sampled channelizer front end explicitly
@@ -399,7 +453,12 @@ impl Vdl2MultiChannelDecoder {
             CHANNELIZER_PASSBAND_HZ,
             oversample,
         )?);
-        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+        Ok(Self::with_front(
+            front,
+            input_rate,
+            channel_rate,
+            offsets.len(),
+        ))
     }
 
     fn with_front(front: Front, input_rate: f64, channel_rate: f64, channels: usize) -> Self {
@@ -409,7 +468,9 @@ impl Vdl2MultiChannelDecoder {
         };
         Self {
             front,
-            backs: (0..channels).map(|_| ChannelBack::new(channel_rate, source)).collect(),
+            backs: (0..channels)
+                .map(|_| ChannelBack::new(channel_rate, source))
+                .collect(),
             channel_bufs: vec![Vec::new(); channels],
             samples_seen: 0,
             input_rate,
@@ -482,7 +543,11 @@ impl AtnLink {
             avlc::AddressType::GroundIcao | avlc::AddressType::GroundDelegated => Some(false),
             _ => None,
         };
-        AtnLink { air, src: frame.src.addr.clone(), dst: frame.dst.addr.clone() }
+        AtnLink {
+            air,
+            src: frame.src.addr.clone(),
+            dst: frame.dst.addr.clone(),
+        }
     }
 }
 
@@ -615,7 +680,12 @@ fn cotp_reassemble(
 }
 
 /// Convert a decoded frame into the normalized message model.
-pub fn to_message(f: &Vdl2Frame, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
+pub fn to_message(
+    f: &Vdl2Frame,
+    frequency_hz: u64,
+    level_dbfs: f32,
+    source: Provenance,
+) -> Message {
     let (body, crc_ok, errors) = match &f.acars {
         Some(b) => {
             // ACARS-over-AVLC: the body is the shared ACARS core, but the AVLC
@@ -741,14 +811,28 @@ mod cotp_pipeline_tests {
         let mut cotp = atn::CotpReassembler::new();
 
         // First CLNP DT (carrying COTP segment 0): TSDU still reassembling.
-        let v0 = decode_network(&clnp_dt(&s0), &AtnLink::default(), &mut clnp, &mut cotp, 0.0).unwrap();
+        let v0 = decode_network(
+            &clnp_dt(&s0),
+            &AtnLink::default(),
+            &mut clnp,
+            &mut cotp,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(v0["cotp"]["tpdu"], "DT");
         assert_eq!(v0["cotp"]["tsdu_segment"], true);
         assert!(v0["cotp"].get("app").is_none());
         assert_eq!(v0["cotp"]["tsdu_reassembling"], true);
 
         // Second CLNP DT (COTP segment 1, EOT): TSDU completes → CPDLC app.
-        let v1 = decode_network(&clnp_dt(&s1), &AtnLink::default(), &mut clnp, &mut cotp, 1.0).unwrap();
+        let v1 = decode_network(
+            &clnp_dt(&s1),
+            &AtnLink::default(),
+            &mut clnp,
+            &mut cotp,
+            1.0,
+        )
+        .unwrap();
         assert_eq!(v1["cotp"]["tsdu_reassembled"], true);
         let app = &v1["cotp"]["app"];
         assert_eq!(app["application"], "CPDLC");
@@ -765,7 +849,14 @@ mod cotp_pipeline_tests {
         let dt = cotp_dt(0x0002, true, 0, &apdu);
         let mut clnp = atn::ClnpReassembler::new();
         let mut cotp = atn::CotpReassembler::new();
-        let v = decode_network(&clnp_dt(&dt), &AtnLink::default(), &mut clnp, &mut cotp, 0.0).unwrap();
+        let v = decode_network(
+            &clnp_dt(&dt),
+            &AtnLink::default(),
+            &mut clnp,
+            &mut cotp,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(v["cotp"]["app"]["pdu"], "send");
         assert!(v["cotp"].get("tsdu_reassembled").is_none());
     }
@@ -788,7 +879,11 @@ mod cotp_pipeline_tests {
             b.extend(data);
             b
         };
-        let link = AtnLink { air: Some(true), src: "A1B2C3".into(), dst: "10ABCD".into() };
+        let link = AtnLink {
+            air: Some(true),
+            src: "A1B2C3".into(),
+            dst: "10ABCD".into(),
+        };
         let mut clnp = atn::ClnpReassembler::new();
         let mut cotp = atn::CotpReassembler::new();
         let first = seg(7, 0, &payload[..split]);

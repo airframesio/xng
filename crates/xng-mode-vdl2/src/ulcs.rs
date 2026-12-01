@@ -23,13 +23,14 @@
 //! Every structure is decoded with the table-driven unaligned PER decoder
 //! ([`crate::asn1per`]), and must use the whole buffer (up to seven padding
 //! bits), which is what keeps one application's PDU from being read as
-//! another's. The decoded trees are kept (`acse_asn1`, `app_asn1`) for the
-//! dumpvdl2-shaped feed; `acse` and `app` are short summaries.
+//! another's. The decoded trees are kept (`acse_asn1`, `app_asn1`); `acse`
+//! and `app` are summaries made from them (CPDLC message text through
+//! [`crate::cpdlc_text`]).
 
 use serde_json::{json, Value};
 
 use crate::asn1per::{choice, decode_complete, value_bytes};
-use crate::atn_cpdlc::{parse_cm_ground, parse_cm_logon, parse_pdus};
+use crate::cpdlc_text;
 
 /// ICAO application types (AE-qualifier form 2).
 const APP_ADS: i64 = 0;
@@ -120,7 +121,7 @@ fn parse_spdu(b: &[u8], air: Option<bool>) -> Option<Value> {
 /// X.226 Fully-encoded-data (null session and presentation encoding).
 fn parse_fully_encoded_data(b: &[u8], air: Option<bool>) -> Option<Value> {
     let fed = decode_complete("Fully-encoded-data", b)?;
-    let pdv = &fed["data"];
+    let pdv = &fed[0];
     let (alt, bits) = choice(&pdv["presentation-data-values"])?;
     if alt != "arbitrary" {
         return None;
@@ -159,7 +160,7 @@ fn parse_acse(b: &[u8], air: Option<bool>) -> Option<Value> {
     let Some(info) = apdu.get("user-information") else {
         return Some(out);
     };
-    let Some(("arbitrary", bits)) = choice(&info["data"]["encoding"]) else {
+    let Some(("arbitrary", bits)) = choice(&info[0]["encoding"]) else {
         return Some(out);
     };
     if let Some(data) = value_bytes(bits) {
@@ -300,24 +301,171 @@ fn adsc(data: &[u8], downlink: bool) -> Option<(String, Value)> {
 /// A short summary of the application PDU (`app`). CPDLC and CM use the
 /// field decoders in [`crate::atn_cpdlc`]; ADS-C is read from the tree.
 fn summary(key: &str, ty: &str, value: Option<&Value>, data: &[u8], downlink: bool) -> Value {
-    let fallback = || json!({ "application": key, "type": ty });
     match key {
-        "cpdlc" => parse_pdus(data, downlink)
-            .unwrap_or_else(|| json!({ "application": "CPDLC", "type": ty })),
-        "context_mgmt" => {
-            let cm = if downlink {
-                parse_cm_logon(data)
-            } else {
-                parse_cm_ground(data)
-            };
-            cm.unwrap_or_else(|| json!({ "application": "CM", "type": ty }))
-        }
-        "adsc_v2" => value.map(|v| adsc_summary(ty, v)).unwrap_or_else(fallback),
-        _ => fallback(),
+        "cpdlc" => cpdlc_summary(ty, value, data, downlink),
+        "context_mgmt" => value
+            .map(cm_summary)
+            .unwrap_or_else(|| json!({ "application": "CM", "type": ty })),
+        "adsc_v2" => value
+            .map(|v| adsc_summary(ty, v))
+            .unwrap_or_else(|| json!({ "application": key, "type": ty })),
+        _ => json!({ "application": key, "type": ty }),
     }
 }
 
-/// ADS-C v2 summary: the PDU kind, the contract and the position of a report.
+/// CPDLC: the PDU (start, send, forward, aborts), the abort reasons and
+/// the ATC message with its elements' text.
+fn cpdlc_summary(ty: &str, value: Option<&Value>, data: &[u8], downlink: bool) -> Value {
+    let mut out = json!({
+        "application": "CPDLC",
+        "version": "ATN-B1",
+        "direction": if downlink { "downlink" } else { "uplink" },
+    });
+    let outer = if downlink {
+        "ProtectedAircraftPDUs"
+    } else {
+        "ProtectedGroundPDUs"
+    };
+    let pdus = decode_complete(outer, data);
+    let Some((alt, v)) = pdus.as_ref().and_then(choice) else {
+        out["type"] = json!(ty);
+        return out;
+    };
+    out["pdu"] = json!(match alt {
+        "abortUser" => "abort-user",
+        "abortProvider" => "abort-provider",
+        "forwardresponse" => "forward-response",
+        other => other,
+    });
+    match alt {
+        "abortUser" | "abortProvider" | "forwardresponse" => {
+            out["reason"] = v.clone();
+        }
+        "startdown" => {
+            out["mode"] = v.get("mode").cloned().unwrap_or(json!("cpdlc"));
+        }
+        "forward" => {
+            let h = &v["forwardHeader"];
+            let mut fwd = json!({
+                "aircraft_id": h["aircraftID"],
+                "aircraft_address": h["aircraftAddress"]["hex"],
+            });
+            if let Some(ts) = cpdlc_text::timestamp(&h["dateTime"]) {
+                fwd["timestamp"] = json!(ts);
+            }
+            if let Some((dir, bits)) = choice(&v["forwardMessage"]) {
+                let carried_down = dir == "downElementIDs";
+                fwd["carried_direction"] = json!(if carried_down { "downlink" } else { "uplink" });
+                let inner = if carried_down {
+                    "ATCDownlinkMessageData"
+                } else {
+                    "ATCUplinkMessageData"
+                };
+                if let Some(d) = value_bytes(bits).and_then(|b| decode_complete(inner, &b)) {
+                    if let Value::Object(m) = cpdlc_text::message_data(&d, carried_down) {
+                        fwd.as_object_mut().map(|o| o.extend(m));
+                    }
+                }
+            }
+            out["forward"] = fwd;
+        }
+        _ => {}
+    }
+    if let Some(m) = value.filter(|_| matches!(ty, "ATCUplinkMessage" | "ATCDownlinkMessage")) {
+        out["message"] = cpdlc_text::message(m, downlink);
+    }
+    out
+}
+
+/// Context management: logons (flight, airports, the applications offered
+/// with their versions), logon responses, updates, contact and forward
+/// requests and responses, aborts.
+fn cm_summary(v: &Value) -> Value {
+    let mut out = json!({ "application": "CM" });
+    let Some((alt, body)) = choice(v) else {
+        return out;
+    };
+    let pdu = match alt {
+        "cmLogonRequest" => "logon-request",
+        "cmLogonResponse" => "logon-response",
+        "cmUpdate" => "update",
+        "cmContactRequest" => "contact-request",
+        "cmContactResponse" => "contact-response",
+        "cmForwardRequest" => "forward-request",
+        "cmForwardResponse" => "forward-response",
+        "cmAbortReason" => "abort",
+        other => other,
+    };
+    out["pdu"] = json!(pdu);
+    let apps = |k: &str| {
+        body.get(k).and_then(Value::as_array).map(|a| {
+            a.iter()
+                .map(|x| json!({ "ae_qualifier": x["aeQualifier"], "version": x["apVersion"] }))
+                .collect::<Vec<_>>()
+        })
+    };
+    match alt {
+        "cmLogonRequest" | "cmForwardRequest" => {
+            for (from, to) in [
+                ("aircraftFlightIdentification", "flight_id"),
+                ("facilityDesignation", "facility_designation"),
+                ("airportDeparture", "airport_departure"),
+                ("airportDestination", "airport_destination"),
+            ] {
+                if let Some(x) = body.get(from) {
+                    out[to] = x.clone();
+                }
+            }
+            if let Some(etd) = body.get("dateTimeDepartureETD") {
+                let (d, t) = (&etd["date"], &etd["time"]);
+                if let (Some(y), Some(mo), Some(dd), Some(h), Some(mi)) = (
+                    d["year"].as_i64(),
+                    d["month"].as_i64(),
+                    d["day"].as_i64(),
+                    t["hours"].as_i64(),
+                    t["minutes"].as_i64(),
+                ) {
+                    out["etd"] = json!(format!("{y:04}-{mo:02}-{dd:02}T{h:02}:{mi:02}Z"));
+                }
+            }
+            for (from, to) in [
+                (
+                    "groundInitiatedApplications",
+                    "ground_initiated_applications",
+                ),
+                (
+                    "airOnlyInitiatedApplications",
+                    "air_only_initiated_applications",
+                ),
+            ] {
+                if let Some(a) = apps(from) {
+                    out[to] = json!(a);
+                }
+            }
+        }
+        "cmLogonResponse" | "cmUpdate" => {
+            for (from, to) in [
+                ("airInitiatedApplications", "air_initiated_applications"),
+                (
+                    "groundOnlyInitiatedApplications",
+                    "ground_only_initiated_applications",
+                ),
+            ] {
+                if let Some(a) = apps(from) {
+                    out[to] = json!(a);
+                }
+            }
+        }
+        "cmContactRequest" => {
+            out["facility_designation"] = body["facilityDesignation"].clone();
+        }
+        "cmContactResponse" | "cmForwardResponse" => out["response"] = body.clone(),
+        "cmAbortReason" => out["reason"] = body.clone(),
+        _ => {}
+    }
+    out
+}
+
 fn adsc_summary(ty: &str, v: &Value) -> Value {
     let mut out = json!({ "application": "ADS-C", "version": "ATN-B1", "type": ty });
     let report = match ty {
@@ -329,11 +477,17 @@ fn adsc_summary(ty: &str, v: &Value) -> Value {
             }
             r.get("report").unwrap_or(r)
         }
-        "ADSAccept"
-        | "ADSReject"
-        | "ADSNonCompliance"
-        | "ADSPositiveAcknowledgement"
-        | "ADSRequestContract" => {
+        // An accepted contract carries the first report.
+        "ADSAccept" => {
+            let (kind, r) = choice(v).unwrap_or(("", &Value::Null));
+            out["pdu"] = json!("Accept");
+            out["contract"] = json!(kind);
+            if let Some(e) = r.get("event-type") {
+                out["event"] = e.clone();
+            }
+            r.get("report").unwrap_or(r)
+        }
+        "ADSReject" | "ADSNonCompliance" | "ADSPositiveAcknowledgement" | "ADSRequestContract" => {
             out["pdu"] = json!(ty.trim_start_matches("ADS"));
             if let Some((kind, _)) = choice(v) {
                 out["contract"] = json!(kind);
@@ -374,6 +528,25 @@ fn adsc_summary(ty: &str, v: &Value) -> Value {
     }
     if let Some(t) = report.get("time") {
         out["time"] = t.clone();
+    }
+    // Vectors: tracks and headings in 0.05 degree, ground speed in 0.5 kt,
+    // vertical rates in 10 ft/min.
+    let num = |v: &Value, k: &str| v.get(k).and_then(Value::as_f64);
+    if let Some(g) = report.get("ground-vector") {
+        if let Some(t) = num(g, "ground-track") {
+            out["track_deg"] = json!((t * 0.05 * 100.0).round() / 100.0);
+        }
+        if let Some(gs) = num(g, "ground-speed") {
+            out["ground_speed_kt"] = json!(gs * 0.5);
+        }
+        if let Some(vr) = num(g, "vertical-rate") {
+            out["vertical_rate_fpm"] = json!(vr * 10.0);
+        }
+    }
+    if let Some(a) = report.get("air-vector") {
+        if let Some(h) = num(a, "heading") {
+            out["heading_deg"] = json!((h * 0.05 * 100.0).round() / 100.0);
+        }
     }
     out
 }
