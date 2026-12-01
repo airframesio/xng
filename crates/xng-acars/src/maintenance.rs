@@ -68,8 +68,13 @@ pub struct MaintenanceReport {
     /// `boeing_acms`, `ge_engine`, `ual_hydraulic`, `ual_pneumatic`,
     /// `delta_239`.
     pub family: &'static str,
-    /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`).
+    /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`); empty
+    /// on later parts of an Airbus report, which carry no REP block.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub report: String,
+    /// Serial of this copy of the report (Airbus `016940`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -493,6 +498,11 @@ re!(FDE_ENTRY, r"^(\d{6})(\d{4,5})\s+(\d+)\s+(\d+)\s*$");
 fn parse_fde(text: &str) -> Option<MaintenanceReport> {
     let ls = lines(text);
     let h = FDE_HEADER.captures(ls[0])?;
+    let (hh, mm, ss): (u32, u32, u32) = (num(&h[1][0..2])?, num(&h[1][2..4])?, num(&h[1][4..6])?);
+    let (month, day): (u32, u32) = (num(&h[2])?, num(&h[3])?);
+    if hh > 23 || mm > 59 || ss > 59 || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
     let mut r = MaintenanceReport::new("fde", "FDE");
     r.name = Some("Flight Deck Effects".into());
     r.time = hhmmss(&h[1]);
@@ -700,7 +710,7 @@ re!(
 );
 re!(
     UAL_PNM,
-    r"^PNM(?:([0-9][A-Z0-9]{3})\d)?(N[0-9A-Z]{5})([\d ]+?)([A-Z]{4})([A-Z]{4})([A-Z][A-Z0-9]{2,3})"
+    r"^PNM([0-9][A-Z0-9]{4})?(N[0-9A-Z]{5})([\d ]+?)([A-Z]{4})([A-Z]{4})([A-Z][A-Z0-9 ]{3})"
 );
 
 fn parse_ual_hydraulic(text: &str) -> Option<MaintenanceReport> {
@@ -723,7 +733,8 @@ fn parse_ual_pneumatic(text: &str) -> Option<MaintenanceReport> {
     r.tail = Some(c[2].to_string());
     r.departure = Some(c[4].to_string());
     r.arrival = Some(c[5].to_string());
-    r.phase = Some(c[6].to_string());
+    // A 4-character field, space padded: CRS, CLMB, DESC, TOFF, SCR1, SCR2.
+    r.phase = Some(c[6].trim_end().to_string());
     Some(r)
 }
 
@@ -755,8 +766,8 @@ fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
     if lat.abs() > 90.0 || lon.abs() > 180.0 {
         return None;
     }
-    let (h, m): (u32, u32) = (num(&time[0..2])?, num(&time[2..4])?);
-    if h > 23 || m > 59 {
+    let (h, m, sec): (u32, u32, u32) = (num(&time[0..2])?, num(&time[2..4])?, num(&time[4..6])?);
+    if h > 23 || m > 59 || sec > 59 {
         return None;
     }
     let mut r = MaintenanceReport::new("delta_239", "239");
@@ -770,8 +781,10 @@ fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
     r.altitude_ft = int(&c[6]).map(|fl| fl * 100);
     r.param("TAT", int(&c[7]).map(|v| v as f64), Some("C"));
     r.param("SAT", int(&c[8]).map(|v| v as f64), Some("C"));
-    r.param("WIND DIRECTION", int(&c[9]).map(|v| v as f64), Some("DEG"));
-    r.param("WIND SPEED", int(&c[10]).map(|v| v as f64), Some("KT"));
+    if let Some(dir) = int(&c[9]).filter(|d| (0..=360).contains(d)) {
+        r.param("WIND DIRECTION", Some(dir as f64), Some("DEG"));
+        r.param("WIND SPEED", int(&c[10]).map(|v| v as f64), Some("KT"));
+    }
     if let Some(route) = ROUTE_END.captures(&text[c.get(0)?.end()..]) {
         r.departure = Some(route[1].to_string());
         r.arrival = Some(route[2].to_string());
@@ -805,6 +818,7 @@ fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
         "airbus_acms",
         rep.as_ref().map(|n| format!("REP{n}")).unwrap_or_default(),
     );
+    r.serial = Some(h[2].to_string());
     r.aircraft_type = Some(h[1].to_string());
     r.part = num(&h[3]);
     r.parts = num(&h[4]);
@@ -833,9 +847,12 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
     if let Some(c) = AIRBUS_H01.captures(body) {
         // DD,MM,YY,hh,mm,ss after the tail.
         r.tail = Some(c[1].to_string());
-        r.day = num(&c[2]);
-        r.month = num(&c[3]);
-        r.time = Some(format!("{}:{}:{}", &c[5], &c[6], &c[7]));
+        let n = |i: usize| num::<u32>(&c[i]);
+        r.timestamp = (|| utc_epoch(num(&c[4])?, n(3)?, n(2)?, n(5)?, n(6)?, n(7)?))();
+        if r.timestamp.is_some() {
+            r.day = n(2);
+            r.month = n(3);
+        }
         if let Some(h2) = AIRBUS_H02.captures(body) {
             r.departure = Some(h2[1].to_string());
             r.arrival = Some(h2[2].to_string());
@@ -1058,6 +1075,10 @@ mod tests {
             .unwrap();
         assert_eq!(r.tail.as_deref(), Some("N13750"));
         assert_eq!(r.phase.as_deref(), Some("SCR1"));
+        assert_eq!(r.aircraft_type.as_deref(), Some("4G941"));
+        let r =
+            parse("PNMN24202011215203227195919810KAUSKLAXCRS 3WB09890667875505SCRS401").unwrap();
+        assert_eq!(r.phase.as_deref(), Some("CRS"));
         let r = parse("239N391DA108012 126 33350777 3371-11163329-16-44278 88AA-528 18920\r\n 275 5400051 6385003020)KLAXKMEM")
             .unwrap();
         assert_eq!(r.tail.as_deref(), Some("N391DA"));
@@ -1065,6 +1086,10 @@ mod tests {
         assert_eq!((r.latitude, r.longitude), (Some(33.71), Some(-111.63)));
         assert_eq!(r.altitude_ft, Some(32900));
         assert_eq!(r.arrival.as_deref(), Some("KMEM"));
+        // Impossible seconds are rejected; a wind direction over 360 is skipped.
+        assert!(parse("239N391DA108012 126 33996777 3371-11163329-16-44278 88KLAXKMEM").is_none());
+        let r = parse("239N391DA108012 126 33350777 3371-11163329-16-44999 88KLAXKMEM").unwrap();
+        assert!(r.parameters.iter().all(|p| !p.name.starts_with("WIND")));
     }
 
     #[test]
@@ -1099,10 +1124,15 @@ mod tests {
         let r = parse("A350,000354,1,1,TB000000/REP035,01,02;H01,035,01,02,4000,00066,.F-HREV,3,0,08,12,19,06,58,42,071/H02,KSFO LFPO,FBU711  ,S0285").unwrap();
         assert_eq!(r.tail.as_deref(), Some("F-HREV"));
         assert_eq!(r.flight.as_deref(), Some("FBU711"));
+        // H01 is DD,MM,YY,hh,mm,ss: 8 December 2019, 06:58:42.
+        assert_eq!((r.day, r.month), (Some(8), Some(12)));
+        assert_eq!(r.timestamp, utc_epoch(2019, 12, 8, 6, 58, 42));
 
         let r = parse("A321,021092,2,2,TB000000/0,00000/I000000").unwrap();
         assert_eq!(r.name.as_deref(), Some("Airbus ACMS Report (part 2 of 2)"));
         assert_eq!((r.part, r.parts), (Some(2), Some(2)));
+        assert_eq!(r.serial.as_deref(), Some("021092"));
+        assert!(serde_json::to_value(&r).unwrap().get("report").is_none());
     }
 
     #[test]
@@ -1111,6 +1141,8 @@ mod tests {
             "PAGE 00001\nHELLO",
             "PLF NOT A REPORT",
             "FDE INVALID",
+            "FDE1722401330ABZ\n",
+            "FDE2522401130ABZ\n",
             "APM x",
             "ACMF",
             "ACM01 x",
