@@ -65,6 +65,8 @@ enum Ty {
     Int {
         lb: i64,
         bits: usize,
+        /// Largest legal value, when the bits can hold more.
+        ub: Option<i64>,
     },
     Bool,
     Null,
@@ -77,6 +79,7 @@ enum Ty {
         len_bits: usize,
         char_bits: usize,
         alphabet: Option<Vec<char>>,
+        ub: Option<usize>,
     },
     Seq(Vec<(String, String, bool)>),
     Choice {
@@ -86,6 +89,7 @@ enum Ty {
     SeqOf {
         lb: usize,
         len_bits: usize,
+        ub: Option<usize>,
         of: String,
     },
     Alias(String),
@@ -120,6 +124,7 @@ fn schema() -> &'static Schema {
                 "int" => Ty::Int {
                     lb: n(t, "lb"),
                     bits: n(t, "bits") as usize,
+                    ub: t["ub"].as_i64(),
                 },
                 "bool" => Ty::Bool,
                 "null" => Ty::Null,
@@ -132,6 +137,7 @@ fn schema() -> &'static Schema {
                     len_bits: n(t, "lenBits") as usize,
                     char_bits: n(t, "charBits") as usize,
                     alphabet: t["alphabet"].as_str().map(|a| a.chars().collect()),
+                    ub: t["ub"].as_u64().map(|u| u as usize),
                 },
                 "seq" => Ty::Seq(
                     t["m"]
@@ -153,6 +159,7 @@ fn schema() -> &'static Schema {
                 "seqof" => Ty::SeqOf {
                     lb: n(t, "lb") as usize,
                     len_bits: n(t, "lenBits") as usize,
+                    ub: t["ub"].as_u64().map(|u| u as usize),
                     of: s(&t["of"]),
                 },
                 "alias" => Ty::Alias(s(&t["of"])),
@@ -243,7 +250,14 @@ impl Bits<'_> {
 /// SEQUENCE OF → array.
 fn decode_type(name: &str, b: &mut Bits) -> Option<Value> {
     Some(match resolve(name).1 {
-        Ty::Int { lb, bits } => json!(lb + b.read(*bits)? as i64),
+        Ty::Int { lb, bits, ub } => {
+            let v = lb + b.read(*bits)? as i64;
+            // The codes above the range are not legal values (a heading of 512).
+            if ub.is_some_and(|ub| v > ub) {
+                return None;
+            }
+            json!(v)
+        }
         Ty::Bool => json!(b.read(1)? == 1),
         Ty::Null => Value::Null,
         Ty::Enum { bits, values } => json!(values.get(b.read(*bits)? as usize)?),
@@ -252,8 +266,12 @@ fn decode_type(name: &str, b: &mut Bits) -> Option<Value> {
             len_bits,
             char_bits,
             alphabet,
+            ub,
         } => {
             let len = lb + b.read(*len_bits)? as usize;
+            if ub.is_some_and(|ub| len > ub) {
+                return None;
+            }
             let mut s = String::with_capacity(len);
             for _ in 0..len {
                 let c = b.read(*char_bits)? as u32;
@@ -289,8 +307,16 @@ fn decode_type(name: &str, b: &mut Bits) -> Option<Value> {
             out.insert(alt.clone(), decode_type(ty, b)?);
             Value::Object(out)
         }
-        Ty::SeqOf { lb, len_bits, of } => {
+        Ty::SeqOf {
+            lb,
+            len_bits,
+            ub,
+            of,
+        } => {
             let n = lb + b.read(*len_bits)? as usize;
+            if ub.is_some_and(|ub| n > ub) {
+                return None;
+            }
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 out.push(decode_type(of, b)?);
@@ -323,6 +349,28 @@ fn alt_type(ty: &'static Ty, alt: &str) -> &'static str {
 
 fn enum_text(v: &str) -> String {
     match v {
+        "at" => "AT".into(),
+        "atorafter" => "AT OR AFTER".into(),
+        "atorbefore" => "AT OR BEFORE".into(),
+        "atorabove" => "AT OR ABOVE".into(),
+        "atorbelow" => "AT OR BELOW".into(),
+        // Equipment status: asn1c put the ICAO letter in front of each name.
+        "aloranA" => "LORAN A".into(),
+        "cloranC" => "LORAN C".into(),
+        "ddme" => "DME".into(),
+        "edecca" => "DECCA".into(),
+        "fadf" => "ADF".into(),
+        "ggnss" => "GNSS".into(),
+        "hhfRTF" => "HF RTF".into(),
+        "iinertialNavigation" => "INERTIAL NAVIGATION".into(),
+        "lils" => "ILS".into(),
+        "momega" => "OMEGA".into(),
+        "ovor" => "VOR".into(),
+        "pdoppler" => "DOPPLER".into(),
+        "rrnavRouteEquipment" => "RNAV ROUTE EQUIPMENT".into(),
+        "ttacan" => "TACAN".into(),
+        "uuhfRTF" => "UHF RTF".into(),
+        "vvhfRTF" => "VHF RTF".into(),
         "eitherSide" => "EITHER SIDE".into(),
         "northEast" => "NORTHEAST".into(),
         "northWest" => "NORTHWEST".into(),
@@ -652,6 +700,19 @@ fn route_clearance(v: &Value) -> Value {
     Value::Object(out)
 }
 
+/// A speed by its FANSSpeed alternative name and raw value.
+fn speed_value(alt: &str, n: i64) -> Value {
+    match alt {
+        "speedIndicated" => json!({"kt": n * 10}),
+        "speedIndicatedMetric" => json!({"kmh": n * 10}),
+        "speedTrue" => json!({"kt": n * 10, "true_airspeed": true}),
+        "speedTrueMetric" => json!({"kmh": n * 10, "true_airspeed": true}),
+        "speedGround" => json!({"kt": n * 10, "ground": true}),
+        "speedGroundMetric" => json!({"kmh": n * 10, "ground": true}),
+        _ => json!({"mach": n as f64 / 100.0}),
+    }
+}
+
 /// Structured value of an argument (see the shared CPDLC structure).
 fn value_of(name: &str, v: &Value) -> Value {
     let (rname, ty) = resolve(name);
@@ -673,16 +734,23 @@ fn value_of(name: &str, v: &Value) -> Value {
         }
         "FANSSpeed" => {
             let (alt, x) = choice_parts(v);
-            let n = x.as_i64().unwrap_or(0);
-            return match alt {
-                "speedIndicated" => json!({"kt": n * 10}),
-                "speedIndicatedMetric" => json!({"kmh": n * 10}),
-                "speedTrue" => json!({"kt": n * 10, "true_airspeed": true}),
-                "speedTrueMetric" => json!({"kmh": n * 10, "true_airspeed": true}),
-                "speedGround" => json!({"kt": n * 10, "ground": true}),
-                "speedGroundMetric" => json!({"kmh": n * 10, "ground": true}),
-                _ => json!({"mach": n as f64 / 100.0}),
-            };
+            return speed_value(alt, x.as_i64().unwrap_or(0));
+        }
+        // Typed directly (a position report's ground speed): same shape as
+        // one chosen in the FANSSpeed CHOICE.
+        "FANSSpeedIndicated"
+        | "FANSSpeedIndicatedMetric"
+        | "FANSSpeedTrue"
+        | "FANSSpeedTrueMetric"
+        | "FANSSpeedGround"
+        | "FANSSpeedGroundMetric"
+        | "FANSSpeedMach"
+        | "FANSSpeedMachLarge" => {
+            return speed_value(&format!("s{}", &rname[5..]), v.as_i64().unwrap_or(0));
+        }
+        "FANSFrequencyhf" => return json!({"khz": v}),
+        "FANSFrequencyvhf" | "FANSFrequencyuhf" => {
+            return json!({"mhz": v.as_i64().unwrap_or(0) as f64 / 1000.0})
         }
         "FANSLatitudeLongitude" => return lat_lon(v),
         "FANSTime" | "FANSRemainingFuel" => return json!({"hh": v["hours"], "mm": v["minutes"]}),
@@ -825,6 +893,25 @@ fn element_args<'a>(
             .iter()
             .map(|m| (m.1.as_str(), v.get(&m.0)))
             .collect(),
+        // A member that is a SEQUENCE OF fills one bracket per item (`CROSS
+        // [position] BETWEEN [time] AND [time]` is a position and a SEQUENCE
+        // OF two times).
+        Ty::Seq(members) if count > 1 => {
+            let mut out = Vec::new();
+            for m in members {
+                match (resolve(&m.1).1, v.get(&m.0)) {
+                    (Ty::SeqOf { of, .. }, Some(Value::Array(items))) => {
+                        out.extend(items.iter().map(|x| (of.as_str(), Some(x))))
+                    }
+                    (_, x) => out.push((m.1.as_str(), x)),
+                }
+            }
+            if out.len() == count {
+                out
+            } else {
+                vec![(ty_name, Some(v))]
+            }
+        }
         Ty::SeqOf { of, .. } if count > 1 && v.as_array().map(Vec::len) == Some(count) => v
             .as_array()
             .unwrap()
@@ -854,28 +941,58 @@ fn element(choice_type: &str, v: &Value) -> CpdlcElement {
         rest = &rest[s + e + 1..];
     }
     let args = element_args(arg_type, value, brackets.len());
+    // The template's spacing is collapsed; argument text (free text) is kept
+    // as sent.
+    let collapse = |s: &str| {
+        let mut out = String::new();
+        let mut space = false;
+        for c in s.chars() {
+            if c.is_whitespace() {
+                space = true;
+            } else {
+                if space {
+                    out.push(' ');
+                }
+                space = false;
+                out.push(c);
+            }
+        }
+        if space {
+            out.push(' ');
+        }
+        out
+    };
     let mut values = Map::new();
     let mut text = String::new();
+    let mut literal = String::new();
     let mut rest = label.as_str();
     for (n, bracket) in brackets.iter().enumerate() {
         let s = rest.find('[').unwrap();
         let e = s + rest[s..].find(']').unwrap();
-        text.push_str(&rest[..s]);
-        if let Some((t, Some(x))) = args.get(n) {
-            let base = bracket_key(bracket);
-            let mut key = base.to_string();
-            let mut k = 2;
-            while values.contains_key(&key) {
-                key = format!("{base}_{k}");
-                k += 1;
-            }
-            values.insert(key, value_of(t, x));
-            text.push_str(&text_of(t, x));
-        }
+        literal.push_str(&rest[..s]);
         rest = &rest[e + 1..];
+        let Some((t, Some(x))) = args.get(n) else {
+            continue;
+        };
+        let base = bracket_key(bracket);
+        let mut key = base.to_string();
+        let mut k = 2;
+        while values.contains_key(&key) {
+            key = format!("{base}_{k}");
+            k += 1;
+        }
+        values.insert(key, value_of(t, x));
+        let arg = text_of(t, x);
+        if arg.is_empty() {
+            continue;
+        }
+        text.push_str(&collapse(&literal));
+        text.push_str(&arg);
+        literal.clear();
     }
-    text.push_str(rest);
-    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    literal.push_str(rest);
+    text.push_str(&collapse(&literal));
+    let text = text.trim().to_string();
     let digits: String = tag[2..].chars().take_while(char::is_ascii_digit).collect();
     let id = format!("{}M{digits}", tag[..1].to_ascii_uppercase());
     CpdlcElement {
@@ -899,6 +1016,11 @@ pub fn decode(body: &[u8], downlink: bool) -> Option<CpdlcMessage> {
     let Ty::Seq(members) = resolve(msg_type).1 else {
         unreachable!()
     };
+    // A regenerated schema must keep header, first element, further elements.
+    if members.len() != 3 || members[0].0 != "aTCMessageheader" || !members[2].0.ends_with("seqOf")
+    {
+        return None;
+    }
     let mut b = Bits { data: body, pos: 0 };
     let has_more = b.read(1)? == 1;
     let header = decode_type(&members[0].1, &mut b)?;
@@ -962,7 +1084,7 @@ mod tests {
         // Encoded from the schema; acars-decoder-typescript and
         // event-digger decode the same vectors to the same values.
         let m = decode(
-            &hex("263822543EA972A34B8B1E64C78DE5C59D3A2C4B2D6428B52A45691214E9CC6085090A2D4A91639CC593336400250965A4D8B4A4D416403C22830A1C585122C64AEB3A0D48206CC0047800DA0008A001"),
+            &hex("263822543EA972A34B8B1E64C78D62458B6AD3590A2D4A915A44853A73182142428B52A458E73164CCD90009425969362D293505900F08A0C287161448B192BACE8352081B30011E00368002280040"),
             false,
         )
         .unwrap();
@@ -976,7 +1098,7 @@ mod tests {
                 "departure_airport": "KJFK",
                 "destination_airport": "EGLL",
                 "departure_runway": "31L",
-                "departure_procedure": {"name": "KENNEDY5", "transition": "BETTE"},
+                "departure_procedure": {"name": "DEEZZ5", "transition": "BETTE"},
                 "arrival_runway": "27R",
                 "arrival_procedure": {"name": "BNN1A"},
                 "route": [
@@ -1104,6 +1226,59 @@ mod tests {
         let m = decode(&hex("600145D34910"), true).unwrap();
         assert_eq!(m.elements[0].id, "DM73");
         assert_eq!(m.elements[0].values["version_number"], json!(1));
+    }
+
+    fn body(text: &str) -> Vec<u8> {
+        // ARINC 622 text without the envelope and the CRC trailer.
+        let h = &text["/KZNYCYA.AT1.N123AB".len()..];
+        hex(&h[..h.len() - 4])
+    }
+
+    #[test]
+    fn a_pair_of_values_fills_both_brackets() {
+        let cases = [
+            (
+                "/KZNYCYA.AT1.N123AB0399090A7C2A95725995408EEC",
+                "CROSS BOBTU BETWEEN FL330 AND FL370",
+                json!({"position": {"fix": "BOBTU"}, "altitude": {"fl": 330}, "altitude_2": {"fl": 370}}),
+            ),
+            (
+                "/KZNYCYA.AT1.N123AB039B297320D8600D78EBBA",
+                "CROSS KLAX BETWEEN 12:00 AND 13:30",
+                json!({"position": {"airport": "KLAX"}, "time": {"hh": 12, "mm": 0}, "time_2": {"hh": 13, "mm": 30}}),
+            ),
+            (
+                "/KZNYCYA.AT1.N123AB03B3A4512150A31C",
+                "AT 09:05 EXPECT 250 kts TO 280 kts",
+                json!({"time": {"hh": 9, "mm": 5}, "speed": {"kt": 250}, "speed_2": {"kt": 280}}),
+            ),
+            (
+                "/KZNYCYA.AT1.N123AB03B409362D29353475407F57",
+                "AT MERIT EXPECT M0.78 TO M0.82",
+                json!({"position": {"fix": "MERIT"}, "speed": {"mach": 0.78}, "speed_2": {"mach": 0.82}}),
+            ),
+            (
+                "/KZNYCYA.AT1.N123AB03B4E348545C10AB",
+                "AT FL240 EXPECT 280 kts TO 300 kts",
+                json!({"altitude": {"fl": 240}, "speed": {"kt": 280}, "speed_2": {"kt": 300}}),
+            ),
+        ];
+        for (text, sentence, values) in cases {
+            let m = decode(&body(text), false).unwrap();
+            assert!(m.complete, "{text}");
+            assert_eq!(m.text, sentence);
+            assert_eq!(Value::Object(m.elements[0].values.clone()), values);
+        }
+    }
+
+    #[test]
+    fn values_outside_the_legal_range_stop_the_decode() {
+        // Heading 512 (1..360) and hour 31 (0..23) fit the bits but are
+        // not legal.
+        let m = decode(&body("/KZNYCYA.AT1.N123AB03AF03FEDB15"), false);
+        assert!(m.map_or(true, |m| !m.complete && m.elements.is_empty()));
+        let m = decode(&body("/KZNYCYA.AT1.N123AB23FC000000FED4"), true);
+        assert!(m.map_or(true, |m| !m.complete));
     }
 
     #[test]
