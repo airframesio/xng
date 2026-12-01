@@ -14,6 +14,12 @@
 //!
 //! The older `4J` free-text form (`N5043.5E01121.8`, a literal decimal
 //! point separating degrees and decimal-minutes) is also handled.
+//!
+//! Also read, ported from acars-decoder-typescript `Label_15_FST`,
+//! `Label_5Z_OS` and `Label_H1_SWA_Snapshot`: label 15 `FST01` (British
+//! Airways; degrees then decimals, five or six latitude digits and seven
+//! longitude digits), label 5Z `OS <station> /POS` (American; `N037385` =
+//! 37° 38.5′) and the Southwest H1 `72740` snapshot (`N4128.0,W07416.0`).
 
 use serde::Serialize;
 
@@ -186,6 +192,7 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
             decode_scaled(first)
         }
         // H1 POS: "POS" preamble, comma-separated, field 0 decimal-minutes.
+        "H1" if text.starts_with("72740,") => decode_swa_snapshot(text),
         "H1" => {
             let body = text.strip_prefix("POS")?;
             let first = body.split(',').next()?;
@@ -203,8 +210,114 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
             }
             decode_dms(fields[0])
         }
+        "15" => decode_fst01(text),
+        "5Z" => decode_5z_os(text),
         _ => None,
     }
+}
+
+fn valid(p: Position) -> Option<Position> {
+    (p.latitude.abs() <= 90.0 && p.longitude.abs() <= 180.0).then_some(p)
+}
+
+/// `FST01EGLLDNAAN481099E0005807370...`: two ICAO codes, then the
+/// hemisphere, latitude digits (whole degrees then decimals, 5 or 6 digits),
+/// hemisphere and seven longitude digits (four decimals).
+fn decode_fst01(text: &str) -> Option<Position> {
+    let b = text.as_bytes();
+    if !text.starts_with("FST01") || b.len() < 13 + 1 + 5 + 1 + 7 {
+        return None;
+    }
+    if !b[5..13].iter().all(u8::is_ascii_uppercase) {
+        return None;
+    }
+    let lat_sign = match b[13] {
+        b'N' => 1.0,
+        b'S' => -1.0,
+        _ => return None,
+    };
+    let lat_len = b[14..].iter().take_while(|c| c.is_ascii_digit()).count();
+    if !(5..=6).contains(&lat_len) {
+        return None;
+    }
+    let lon_at = 14 + lat_len;
+    let lon_sign = match b.get(lon_at)? {
+        b'E' => 1.0,
+        b'W' => -1.0,
+        _ => return None,
+    };
+    let lon_digits = text.get(lon_at + 1..lon_at + 8)?;
+    if !lon_digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let lat: f64 = text[14..lon_at].parse().ok()?;
+    let lon: f64 = lon_digits.parse().ok()?;
+    valid(Position {
+        latitude: lat_sign * lat / 10f64.powi(lat_len as i32 - 2),
+        longitude: lon_sign * lon / 10_000.0,
+    })
+}
+
+/// `N037385` / `W157425`: hemisphere, three degree digits, minutes and
+/// tenths of a minute.
+fn ddd_mm_m(field: &str, lat: bool) -> Option<f64> {
+    let b = field.as_bytes();
+    if b.len() != 7 || !b[1..].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let sign = match (b[0], lat) {
+        (b'N', true) | (b'E', false) => 1.0,
+        (b'S', true) | (b'W', false) => -1.0,
+        _ => return None,
+    };
+    let deg: f64 = field[1..4].parse().ok()?;
+    let min: f64 = field[4..7].parse::<f64>().ok()? / 10.0;
+    (min < 60.0).then_some(sign * (deg + min / 60.0))
+}
+
+/// `OS KBDL /POS043329,N037385,W077219, 36985,...`: American label 5Z
+/// position report sent to an operations station.
+fn decode_5z_os(text: &str) -> Option<Position> {
+    let rest = text.strip_prefix("OS ")?;
+    let (_, body) = rest.split_once(" /POS")?;
+    let mut fields = body.split(',');
+    let time = fields.next()?;
+    if time.len() != 6 || !time.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    valid(Position {
+        latitude: ddd_mm_m(fields.next()?.trim(), true)?,
+        longitude: ddd_mm_m(fields.next()?.trim(), false)?,
+    })
+}
+
+/// `N4128.0` / `W07416.0`: degrees and decimal minutes.
+fn deg_decimal_minutes(field: &str, lat: bool) -> Option<f64> {
+    let (sign, rest) = match (field.as_bytes().first()?, lat) {
+        (b'N', true) | (b'E', false) => (1.0, &field[1..]),
+        (b'S', true) | (b'W', false) => (-1.0, &field[1..]),
+        _ => return None,
+    };
+    let deg_digits = if lat { 2 } else { 3 };
+    if rest.len() != deg_digits + 4 || rest.as_bytes()[deg_digits + 2] != b'.' {
+        return None;
+    }
+    Some(sign * parse_deg_min(rest, deg_digits)?)
+}
+
+/// Southwest H1 `72740` snapshot: the second line is
+/// `hh.mm.ss,phase,?,alt,CAS,Mach,SAT,TAT,N4128.0,W07416.0,gross weight`.
+fn decode_swa_snapshot(text: &str) -> Option<Position> {
+    // Lines end in CRLF, LF or a bare CR.
+    let line = text.split(['\r', '\n']).filter(|l| !l.is_empty()).nth(1)?;
+    let f: Vec<&str> = line.split(',').collect();
+    if f.len() != 11 {
+        return None;
+    }
+    valid(Position {
+        latitude: deg_decimal_minutes(f[8], true)?,
+        longitude: deg_decimal_minutes(f[9], false)?,
+    })
 }
 
 /// 4J carries the position in a `/PS` or `/POS ` IEI field.
@@ -320,6 +433,46 @@ mod tests {
         assert!(decode("22", "N 396038W 752038,-------,140706,11549, ,      , ,M  1,31175  14,  79,").is_none());
         assert!(decode("22", "N 394138W 752038,-------,140706").is_none());
         assert!(decode("22", "OFF01YX5763/21212240KDCAKLGA224047  77").is_none());
+    }
+
+    #[test]
+    fn fst01_short_and_long_haul() {
+        let p = decode(
+            "15",
+            "FST01LSGGEGLLN51156E0002939129  22  22     25245      312  15541535",
+        )
+        .unwrap();
+        assert!(close(p.latitude, 51.156) && close(p.longitude, 0.2939));
+        let p = decode(
+            "15",
+            "FST01EGLLKDFWN360723W0941883380 126 637 M54C072066194187450  00560011",
+        )
+        .unwrap();
+        assert!(close(p.latitude, 36.0723) && close(p.longitude, -94.1883));
+        assert!(decode("15", "FST01EGLLKJFKN951560W0002939129").is_none());
+        assert!(decode("15", "REQPOS").is_none());
+    }
+
+    #[test]
+    fn label_5z_os_position() {
+        let p = decode(
+            "5Z",
+            "OS PHNL /POS053128,N021026,W157425, 10041,452,309, 11 ,168120,127,013,0114",
+        )
+        .unwrap();
+        assert!(close(p.latitude, 21.0433) && close(p.longitude, -157.7083));
+        assert!(decode("5Z", "OS KDFW /IR KDFW0653").is_none());
+        assert!(decode("5Z", "OS KBDL /POS043329,N037785,W077219, 36985").is_none());
+    }
+
+    #[test]
+    fn swa_snapshot_position() {
+        let t = "72740,0944,B737-700,261130,WN4801,KPIT,KDAL,2919,SW2501\r\n15.33.46,CR,1498,35983,263.2,.794,-53.5,-25.8,N4014.7,W08215.7,139760\r\n   0.67,FHP,AIR";
+        let p = decode("H1", t).unwrap();
+        assert!(close(p.latitude, 40.245) && close(p.longitude, -82.2617));
+        let bare_cr = t.replace("\r\n", "\r");
+        let p = decode("H1", &bare_cr).unwrap();
+        assert!(close(p.latitude, 40.245) && close(p.longitude, -82.2617));
     }
 
     #[test]
