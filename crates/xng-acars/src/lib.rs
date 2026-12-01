@@ -28,6 +28,7 @@ pub mod position;
 pub mod qseries;
 pub mod reasm;
 pub mod sublabel;
+pub mod wxrq;
 
 use serde::Serialize;
 
@@ -83,6 +84,8 @@ pub enum AcarsApp {
     /// airline gate, stand and parking messages on 10, 11, 21, 25, 3M, 3T,
     /// 40, 41, 42, 5Z and C1.
     Gate(gate::GateInfo),
+    /// Weather report request (label 5U, and the label 32/17 CSV header).
+    WeatherRequest(wxrq::WeatherRequest),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -99,11 +102,12 @@ pub struct AppDecode {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub oooi: Option<oooi::Oooi>,
     /// Latitude/longitude extracted from a free-text position report
-    /// (labels `20`/POS, `4J`, `H1` POS).
+    /// (labels `20`/POS, `4J`, `H1` POS and `*POS`, `16`, `17`/`32` CSV).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<position::Position>,
     /// Winds-aloft / met fields from a position-weather report (label `4J`
-    /// POSWX).
+    /// POSWX), and the altitude, winds and temperature of label `16`,
+    /// `17`/`32` and H1 `*POS` position reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub met: Option<met::Met>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -186,6 +190,9 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         "MA" => miam::parse(body).map(|frame| AcarsApp::Miam { frame }),
         "SA" => media_adv::parse(body).map(AcarsApp::MediaAdvisory),
         "5Z" => airline5z::parse(body).map(AcarsApp::Airline5z),
+        "5U" | "17" | "32" => wxrq::parse(label, text)
+            .map(AcarsApp::WeatherRequest)
+            .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
         "RA" => gate::parse(text)
             .map(AcarsApp::Gate)
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
@@ -250,6 +257,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Military(m) => Some(m.summary()),
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
+        AcarsApp::WeatherRequest(w) => Some(w.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
                 "MIAM v{} {}{}{}",
