@@ -82,11 +82,25 @@ pub fn resolve_tune_auto(
 ) -> anyhow::Result<(xng_types::Mode, f64, u64, Vec<u64>)> {
     let mode: xng_types::Mode = tune.mode.parse().map_err(|e: String| anyhow::anyhow!(e))?;
     let (plan_rate, plan_channels) = crate::commands::scan::plan(mode);
+    // Explicit channels wider than the plan's capture (airband on an Airspy,
+    // say) need a faster rate: ask the device for one that holds them, so an
+    // Airspy Mini takes 6 MS/s and an R2 10 MS/s by themselves.
+    let floor = match explicit_span_hz(&tune.channels)? {
+        Some(span) => plan_rate.max(rate_for_span(span, crate::commands::scan::passband(mode))),
+        None => plan_rate,
+    };
     let rate = match tune.sample_rate {
         Some(r) => r,
         None => {
             let caps = crate::sdr_open::probe_rate_caps(sdr);
-            let r = crate::commands::scan::choose_rate(&caps, mode, plan_rate);
+            let r = crate::commands::scan::choose_rate(&caps, mode, floor);
+            if r < floor - 1e-6 {
+                tracing::warn!(
+                    "auto-tune: the channels span more than this radio can capture ({} S/s at most); \
+                     some will be refused",
+                    r as u64
+                );
+            }
             if r != plan_rate {
                 tracing::info!(
                     "auto-tune: using {} S/s (device does not offer the plan's {} S/s)",
@@ -149,6 +163,25 @@ pub fn resolve_tune_auto(
     Ok((mode, rate, center, channels))
 }
 
+/// Spread of explicitly listed channels in Hz (lowest to highest), or None
+/// when there are fewer than two.
+fn explicit_span_hz(channels: &[String]) -> anyhow::Result<Option<f64>> {
+    if channels.len() < 2 {
+        return Ok(None);
+    }
+    let hz = channels.iter().map(|c| crate::freq::parse_hz(c)).collect::<anyhow::Result<Vec<u64>>>()?;
+    let (lo, hi) = (*hz.iter().min().unwrap(), *hz.iter().max().unwrap());
+    Ok(Some((hi - lo) as f64))
+}
+
+/// Smallest sample rate that holds channels spread over `span` Hz, each
+/// `passband` Hz wide either side, with 50 kHz for the centre being nudged
+/// off a channel and 10% kept clear of the band edges. A 2 MHz airband
+/// spread stays within 2.4 MS/s; 4.8 MHz needs 6 MS/s (Airspy Mini).
+pub fn rate_for_span(span: f64, passband: f64) -> f64 {
+    (span + 2.0 * passband + 50_000.0) / 0.9
+}
+
 /// Midpoint of a channel set. For DDC modes (`avoid_dc`) the midpoint is
 /// nudged off any exact channel so no carrier sits at DC; whole-capture
 /// modes (Mode S) require the channel AT the center, so they pass
@@ -157,4 +190,35 @@ pub fn centroid_off_dc(channels: &[u64], avoid_dc: bool) -> u64 {
     let center =
         (channels.iter().min().unwrap() + channels.iter().max().unwrap()) / 2;
     if avoid_dc && channels.contains(&center) { center + 25_000 } else { center }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::rate_for_span;
+    use crate::commands::scan::{choose_rate, passband, RateCaps};
+    use xng_types::Mode;
+
+    fn floor(span_mhz: f64) -> f64 {
+        2_400_000f64.max(rate_for_span(span_mhz * 1e6, passband(Mode::Airband)))
+    }
+
+    #[test]
+    fn two_mhz_of_airband_keeps_the_plan_rate() {
+        assert_eq!(floor(2.0), 2_400_000.0);
+        let rtl = RateCaps::Ranges(vec![(225_001.0, 300_000.0, 0.0), (900_001.0, 3_200_000.0, 0.0)]);
+        assert_eq!(choose_rate(&rtl, Mode::Airband, floor(2.0)), 2_400_000.0);
+    }
+
+    #[test]
+    fn wide_airband_takes_the_airspy_fast_rate() {
+        let mini = RateCaps::Discrete(vec![6_000_000, 3_000_000]);
+        let r2 = RateCaps::Discrete(vec![10_000_000, 2_500_000]);
+        // Narrow lists stay on the slow rate.
+        assert_eq!(choose_rate(&mini, Mode::Airband, floor(2.0)), 3_000_000.0);
+        assert_eq!(choose_rate(&r2, Mode::Airband, floor(2.0)), 2_500_000.0);
+        // 4.8 MHz (the Mini's usable span) needs 6 MS/s; 8 MHz needs 10.
+        assert_eq!(choose_rate(&mini, Mode::Airband, floor(4.8)), 6_000_000.0);
+        assert_eq!(choose_rate(&r2, Mode::Airband, floor(4.8)), 10_000_000.0);
+        assert_eq!(choose_rate(&r2, Mode::Airband, floor(8.0)), 10_000_000.0);
+    }
 }
