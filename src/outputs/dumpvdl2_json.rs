@@ -28,8 +28,8 @@ fn addr_type(kind: &str) -> &'static str {
 
 /// Render a VDL2 message as dumpvdl2 `decoded:json`, stamping `station` as
 /// `vdl2.station` (the field the Airframes ingest reads as the station ident;
-/// dumpvdl2 `--station-id`). Only ACARS-over-AVLC frames (the
-/// Airframes-valuable content) are emitted today; `None` otherwise.
+/// dumpvdl2 `--station-id`). ACARS over AVLC, XID frames and ATN frames
+/// carrying CPDLC or CM are emitted; `None` otherwise.
 pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     if msg.mode != xng_types::Mode::Vdl2 {
         return None;
@@ -38,6 +38,10 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
         MessageBody::Acars(core) => core,
         MessageBody::Vdl2 { kind, details } if kind == "xid" => {
             let avlc = xid_avlc(details)?;
+            return Some(envelope(msg, avlc, station));
+        }
+        MessageBody::Vdl2 { kind, details } if kind == "atn" => {
+            let avlc = atn_avlc(details)?;
             return Some(envelope(msg, avlc, station));
         }
         _ => return None,
@@ -406,6 +410,280 @@ pub(crate) fn libacars_object(msg: &Message, core: &AcarsCore) -> serde_json::Ma
     acars
 }
 
+/// An ATN I-frame carrying CPDLC or CM, as dumpvdl2/libacars print it:
+/// `x25.clnp.cotp` holding `cpdlc` or `context_mgmt`, under `x225_spdu` and
+/// `x227_apdu` when the session and ACSE layers are present. `None` for
+/// other ATN traffic (link management, IDRP, ES-IS, transport only).
+fn atn_avlc(details: &Value) -> Option<Value> {
+    let atn = details.get("atn")?;
+    if atn.get("layer").and_then(Value::as_str) != Some("x25") {
+        return None;
+    }
+    let net = atn.get("network")?;
+    let cotp = net.get("cotp")?;
+    let src = details.get("src")?;
+    let dst = details.get("dst")?;
+    let control = details.get("control")?;
+    let air = src.get("kind").and_then(Value::as_str) == Some("aircraft");
+
+    let app = cotp.get("app")?;
+    let (key, node) = match app.get("application").and_then(Value::as_str)? {
+        "CPDLC" => ("cpdlc", cpdlc_node(app)?),
+        "CM" => ("context_mgmt", cm_node(app, air)?),
+        _ => return None,
+    };
+
+    let mut cotp_out = json!({ "pdu_list": tpdu_list(cotp) });
+    let acse = cotp.get("acse").and_then(acse_node);
+    if let Some(session) = cotp.get("session") {
+        let mut spdu = session.clone();
+        let mut apdu = json!({});
+        if let Some(a) = acse {
+            apdu["acse_apdu"] = a;
+        }
+        apdu[key] = node;
+        spdu["x227_apdu"] = apdu;
+        cotp_out["x225_spdu"] = spdu;
+    } else if let Some(a) = acse {
+        cotp_out["x227_apdu"] = json!({ "acse_apdu": a, key: node });
+    } else {
+        cotp_out[key] = node;
+    }
+
+    let mut clnp = json!({ "err": false, "cotp": cotp_out });
+    let compressed = net.get("compressed").and_then(Value::as_bool).unwrap_or(false);
+    clnp["compressed"] = json!(compressed);
+    if compressed {
+        for k in ["local_ref_a", "priority", "lifetime", "flags", "pdu_id"] {
+            if let Some(v) = net.get(k) {
+                clnp[k] = v.clone();
+            }
+        }
+    }
+    let lcn = atn.get("lcn").and_then(Value::as_u64).unwrap_or(0);
+    let x25 = json!({
+        "err": false,
+        "pkt_type": 0,
+        "pkt_type_name": "Data",
+        "chan_group": lcn >> 8,
+        "chan_num": lcn & 0xFF,
+        "sseq": atn.get("ps").cloned().unwrap_or(json!(0)),
+        "rseq": atn.get("pr").cloned().unwrap_or(json!(0)),
+        "more": atn.get("more").cloned().unwrap_or(json!(false)),
+        "clnp": clnp,
+    });
+
+    let ag_on_ground = dst.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
+    let cr_response = src.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
+    let kind = |e: &Value| addr_type(e.get("kind").and_then(Value::as_str).unwrap_or(""));
+    Some(json!({
+        "src": {
+            "addr": src.get("addr"),
+            "type": kind(src),
+            "status": if ag_on_ground { "On ground" } else { "Airborne" },
+        },
+        "dst": { "addr": dst.get("addr"), "type": kind(dst) },
+        "cr": if cr_response { "Response" } else { "Command" },
+        "frame_type": "I",
+        "rseq": control.get("nr").cloned().unwrap_or(json!(0)),
+        "sseq": control.get("ns").cloned().unwrap_or(json!(0)),
+        "poll": control.get("poll").and_then(Value::as_bool).unwrap_or(false),
+        "x25": x25,
+    }))
+}
+
+/// The COTP TPDUs of a network data unit, in order, as libacars lists them.
+fn tpdu_list(cotp: &Value) -> Vec<Value> {
+    let summary = |t: &Value| {
+        let name = t.get("tpdu").and_then(Value::as_str).unwrap_or("");
+        let (code, descr) = match name {
+            "CR" => (0xE0, "Connect Request"),
+            "CC" => (0xD0, "Connect Confirm"),
+            "DR" => (0x80, "Disconnect Request"),
+            "DC" => (0xC0, "Disconnect Confirm"),
+            "DT" => (0xF0, "Data"),
+            "ED" => (0x10, "Expedited Data"),
+            "AK" => (0x60, "Data Ack"),
+            "EA" => (0x20, "Expedited Data Ack"),
+            "RJ" => (0x50, "Reject"),
+            _ => (0x70, "Error"),
+        };
+        let mut v = json!({ "err": false, "tpdu_code": code, "tpdu_code_descr": descr });
+        for k in ["dst_ref", "src_ref", "eot"] {
+            if let Some(x) = t.get(k) {
+                v[k] = x.clone();
+            }
+        }
+        v
+    };
+    let mut out: Vec<Value> = cotp
+        .get("concatenated")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(summary).collect())
+        .unwrap_or_default();
+    out.push(summary(cotp));
+    out
+}
+
+/// xng's ACSE object as libacars prints an `acse_apdu`.
+fn acse_node(acse: &Value) -> Option<Value> {
+    let pdu = acse.get("pdu").and_then(Value::as_str)?;
+    let ctx = acse.get("application_context_name").cloned();
+    let data = match pdu {
+        "aarq" => {
+            let mut r = json!({});
+            if let Some(c) = ctx {
+                r["app_ctx_name"] = c;
+            }
+            if let Some(t) = acse.get("calling_ap_title") {
+                r["ap_title"] = json!({ "choice": "ap-title-form2", "data": { "ap_title_form2": t } });
+            }
+            if let Some(q) = acse.get("calling_ae_qualifier") {
+                r["ae_qualifier"] = json!({ "choice": "ae-qualifier-form2", "data": { "ae_qualifier_form2": q } });
+            }
+            json!({ "assoc_request": r })
+        }
+        "aare" => {
+            let mut r = json!({
+                "assoc_result": {
+                    "value": acse.get("result"),
+                    "value_descr": acse.get("result_text"),
+                },
+            });
+            if let Some(c) = ctx {
+                r["app_ctx_name"] = c;
+            }
+            json!({ "assoc_response": r })
+        }
+        "rlrq" | "rlre" => {
+            let key = if pdu == "rlrq" { "release_request" } else { "release_response" };
+            let mut r = json!({});
+            if let Some(reason) = acse.get("reason") {
+                r["reason"] = json!({ "value": reason, "value_descr": acse.get("reason_text") });
+            }
+            json!({ key: r })
+        }
+        "abrt" => {
+            let user = acse.get("abort_source").and_then(Value::as_str) == Some("acse-service-user");
+            let mut r = json!({
+                "abort_source": {
+                    "value": if user { 0 } else { 1 },
+                    "value_descr": if user { "user" } else { "provider" },
+                },
+            });
+            if let Some(d) = acse.get("abort_diagnostic") {
+                r["abort_diagnostics"] = d.clone();
+            }
+            json!({ "abort": r })
+        }
+        _ => return None,
+    };
+    Some(json!({ "choice": pdu, "data": data }))
+}
+
+/// xng's ATN-B1 CPDLC PDU as libacars prints `cpdlc`.
+fn cpdlc_node(app: &Value) -> Option<Value> {
+    let downlink = app.get("direction").and_then(Value::as_str) == Some("downlink");
+    let pdu = app.get("pdu").and_then(Value::as_str)?;
+    if let Some(user) = match pdu {
+        "abort-user" => Some(true),
+        "abort-provider" => Some(false),
+        _ => None,
+    } {
+        let wrapper = if downlink { "protected_aircraft_pdus" } else { "protected_ground_pdus" };
+        let (choice, field) = if user {
+            ("abortUser", "cpdlc_user_abort_reason")
+        } else {
+            ("abortProvider", "cpdlc_provider_abort_reason")
+        };
+        let reason = app.get("reason_text").or_else(|| app.get("reason")).cloned();
+        return Some(json!({ wrapper: { "choice": choice, "data": { field: reason } } }));
+    }
+    let Some(message) = app.get("message").filter(|m| m.get("elements").is_some()) else {
+        // Start and send PDUs without an ATC message (connect accepts).
+        return Some(json!({}));
+    };
+    let key = if downlink { "atc_downlink_message" } else { "atc_uplink_message" };
+    Some(json!({ key: atc_message_node(message)? }))
+}
+
+/// An ATC message: header and elements in libacars' layout. Element values
+/// are the decoded strings in phrase order, which is how the Airframes
+/// ingest fills the `[...]` placeholders.
+fn atc_message_node(m: &Value) -> Option<Value> {
+    let mut header = json!({ "msg_id": m.get("msg_id")? });
+    if let Some(r) = m.get("msg_ref").filter(|r| !r.is_null()) {
+        header["msg_ref"] = r.clone();
+    }
+    if let Some(ts) = m.get("timestamp").and_then(Value::as_str) {
+        let n = |a: usize, b: usize| ts.get(a..b).and_then(|x| x.parse::<u32>().ok());
+        if let (Some(y), Some(mo), Some(d), Some(h), Some(mi), Some(s)) =
+            (n(0, 4), n(5, 7), n(8, 10), n(11, 13), n(14, 16), n(17, 19))
+        {
+            header["timestamp"] = json!({
+                "date": { "year": y, "month": mo, "day": d },
+                "time": { "hour": h, "min": mi, "sec": s },
+            });
+        }
+    }
+    header["logical_ack"] = json!(match m.get("logical_ack").and_then(Value::as_str) {
+        Some("required") => "required",
+        _ => "notRequired",
+    });
+    let elements: Vec<Value> = m
+        .get("elements")?
+        .as_array()?
+        .iter()
+        .map(|e| {
+            let data = match e.get("arguments").and_then(Value::as_array) {
+                Some(a) if !a.is_empty() => json!({ "values": a }),
+                _ => json!({}),
+            };
+            json!({ "msg_element": {
+                "choice": e.get("element"),
+                "choice_label": e.get("phrase"),
+                "data": data,
+            } })
+        })
+        .collect();
+    Some(json!({ "header": header, "msg_data": { "msg_elements": elements } }))
+}
+
+/// xng's CM PDU as libacars prints `context_mgmt`.
+fn cm_node(app: &Value, air: bool) -> Option<Value> {
+    let pdu = app.get("pdu").and_then(Value::as_str)?;
+    let (side, choice) = match pdu {
+        "logon-request" => ("cm_aircraft_message", "cmLogonRequest"),
+        "contact-response" => ("cm_aircraft_message", "cmContactResponse"),
+        "logon-response" => ("cm_ground_message", "cmLogonResponse"),
+        "update" => ("cm_ground_message", "cmUpdate"),
+        "contact-request" => ("cm_ground_message", "cmContactRequest"),
+        "forward-request" => ("cm_ground_message", "cmForwardRequest"),
+        "forward-response" => ("cm_ground_message", "cmForwardResponse"),
+        "abort" if air => ("cm_aircraft_message", "cmAbortReason"),
+        "abort" => ("cm_ground_message", "cmAbortReason"),
+        _ => return None,
+    };
+    let data = match pdu {
+        "logon-request" => {
+            let mut r = json!({});
+            for (from, to) in [
+                ("flight_id", "flight_id"),
+                ("airport_departure", "departure_airport"),
+                ("airport_destination", "destination_airport"),
+            ] {
+                if let Some(v) = app.get(from) {
+                    r[to] = v.clone();
+                }
+            }
+            json!({ "atn_context_mgmt_logon_request": r })
+        }
+        "logon-response" => json!({ "atn_context_mgmt_logon_response": {} }),
+        _ => json!({}),
+    };
+    Some(json!({ side: { "choice": choice, "data": data } }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,11 +847,110 @@ mod tests {
     }
 
     #[test]
-    fn link_acks_and_atn_are_not_fed() {
+    fn link_acks_and_atn_without_applications_are_not_fed() {
         let mut msg = vdl2_message(MessageBody::Vdl2 { kind: "avlc-rr".into(), details: json!({}) });
         assert!(format_dumpvdl2(&msg, None).is_none());
         msg.body = MessageBody::Vdl2 { kind: "atn".into(), details: json!({}) };
         assert!(format_dumpvdl2(&msg, None).is_none());
+    }
+
+    fn atn_details(cotp: Value, src_kind: &str) -> Value {
+        let ground = if src_kind == "aircraft" { "ground_icao" } else { "aircraft" };
+        json!({
+            "src": { "kind": src_kind, "addr": "4A8B2C", "status_bit": false },
+            "dst": { "kind": ground, "addr": "10916E", "status_bit": false },
+            "control": { "type": "info", "nr": 5, "ns": 7, "poll": false },
+            "atn": {
+                "layer": "x25", "lcn": 0xBFE, "kind": "data", "ps": 2, "pr": 3, "more": false,
+                "network": {
+                    "protocol": "CLNP", "compressed": true, "local_ref_a": 65,
+                    "priority": 11, "lifetime": 46.5, "flags": 192, "pdu_id": 2324,
+                    "cotp": cotp,
+                },
+            },
+        })
+    }
+
+    #[test]
+    fn atn_cpdlc_uplink_is_fed_like_libacars() {
+        let cotp = json!({
+            "tpdu": "DT", "dst_ref": 27, "eot": true, "presentation_context": 3,
+            "app": {
+                "application": "CPDLC", "direction": "uplink", "pdu": "send",
+                "message": {
+                    "msg_id": 3, "msg_ref": null, "timestamp": "2026-12-01T08:39:47Z",
+                    "logical_ack": "required",
+                    "elements": [{
+                        "element": "uM20Level", "phrase": "CLIMB TO [level]",
+                        "argument_type": "Level", "arguments": ["FL300"], "text": "CLIMB TO FL300",
+                    }],
+                },
+            },
+        });
+        let msg = vdl2_message(MessageBody::Vdl2 { kind: "atn".into(), details: atn_details(cotp, "ground_icao") });
+        let v = format_dumpvdl2(&msg, Some("XX-TEST")).unwrap();
+        let avlc = &v["vdl2"]["avlc"];
+        assert_eq!(avlc["frame_type"], "I");
+        assert_eq!(avlc["src"]["type"], "Ground station");
+        let x25 = &avlc["x25"];
+        assert_eq!(x25["chan_group"], 11);
+        assert_eq!(x25["chan_num"], 254);
+        let clnp = &x25["clnp"];
+        assert_eq!(clnp["compressed"], true);
+        assert_eq!(clnp["local_ref_a"], 65);
+        assert_eq!(clnp["cotp"]["pdu_list"][0]["tpdu_code_descr"], "Data");
+        let m = &clnp["cotp"]["cpdlc"]["atc_uplink_message"];
+        assert_eq!(m["header"]["msg_id"], 3);
+        assert!(m["header"].get("msg_ref").is_none());
+        assert_eq!(m["header"]["timestamp"]["date"], json!({ "year": 2026, "month": 12, "day": 1 }));
+        assert_eq!(m["header"]["timestamp"]["time"], json!({ "hour": 8, "min": 39, "sec": 47 }));
+        let el = &m["msg_data"]["msg_elements"][0]["msg_element"];
+        assert_eq!(el["choice"], "uM20Level");
+        assert_eq!(el["choice_label"], "CLIMB TO [level]");
+        assert_eq!(el["data"]["values"], json!(["FL300"]));
+    }
+
+    #[test]
+    fn atn_cm_logon_is_fed_under_session_and_acse() {
+        let cotp = json!({
+            "tpdu": "DT", "dst_ref": 17346,
+            "session": { "spdu_id": 232, "spdu_type": "Short Connect" },
+            "acse": { "pdu": "aarq", "application_context_name": [1, 3, 27, 3, 1], "calling_ae_qualifier": 1 },
+            "app": {
+                "application": "CM", "pdu": "logon-request", "flight_id": "GAF159",
+                "airport_departure": "ETNW", "airport_destination": "OJMS",
+            },
+        });
+        let msg = vdl2_message(MessageBody::Vdl2 { kind: "atn".into(), details: atn_details(cotp, "aircraft") });
+        let v = format_dumpvdl2(&msg, None).unwrap();
+        let spdu = &v["vdl2"]["avlc"]["x25"]["clnp"]["cotp"]["x225_spdu"];
+        assert_eq!(spdu["spdu_type"], "Short Connect");
+        assert_eq!(spdu["x227_apdu"]["acse_apdu"]["choice"], "aarq");
+        let cm = &spdu["x227_apdu"]["context_mgmt"]["cm_aircraft_message"];
+        assert_eq!(cm["choice"], "cmLogonRequest");
+        let req = &cm["data"]["atn_context_mgmt_logon_request"];
+        assert_eq!(req["flight_id"], "GAF159");
+        assert_eq!(req["departure_airport"], "ETNW");
+        assert_eq!(req["destination_airport"], "OJMS");
+    }
+
+    #[test]
+    fn atn_cpdlc_abort_is_fed_with_its_reason() {
+        let cotp = json!({
+            "tpdu": "DT", "dst_ref": 30017,
+            "acse": { "pdu": "abrt", "abort_source": "acse-service-user", "abort_diagnostic": "no-reason-given" },
+            "app": {
+                "application": "CPDLC", "direction": "downlink", "pdu": "abort-user",
+                "reason": 1, "reason_text": "commanded-termination",
+            },
+        });
+        let msg = vdl2_message(MessageBody::Vdl2 { kind: "atn".into(), details: atn_details(cotp, "aircraft") });
+        let v = format_dumpvdl2(&msg, None).unwrap();
+        let apdu = &v["vdl2"]["avlc"]["x25"]["clnp"]["cotp"]["x227_apdu"];
+        assert_eq!(apdu["acse_apdu"]["data"]["abort"]["abort_source"]["value_descr"], "user");
+        let p = &apdu["cpdlc"]["protected_aircraft_pdus"];
+        assert_eq!(p["choice"], "abortUser");
+        assert_eq!(p["data"]["cpdlc_user_abort_reason"], "commanded-termination");
     }
 
     // FEED-2.1: decode the vendored VDL2 off-air fixture and assert the

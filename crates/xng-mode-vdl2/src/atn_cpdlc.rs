@@ -18,13 +18,13 @@ use serde_json::{Value, json};
 include!("atn_cpdlc_tables.rs");
 
 /// Unaligned-PER bit reader.
-struct Per<'a> {
-    bits: &'a [u8],
-    pos: usize,
+pub(crate) struct Per<'a> {
+    pub(crate) bits: &'a [u8],
+    pub(crate) pos: usize,
 }
 
 impl<'a> Per<'a> {
-    fn new(bytes: &'a [u8], store: &'a mut Vec<u8>) -> Per<'a> {
+    pub(crate) fn new(bytes: &'a [u8], store: &'a mut Vec<u8>) -> Per<'a> {
         store.clear();
         store.extend(
             bytes.iter().flat_map(|&b| (0..8).rev().map(move |i| (b >> i) & 1)),
@@ -32,13 +32,13 @@ impl<'a> Per<'a> {
         Per { bits: store, pos: 0 }
     }
 
-    fn bit(&mut self) -> Option<u8> {
+    pub(crate) fn bit(&mut self) -> Option<u8> {
         let b = *self.bits.get(self.pos)?;
         self.pos += 1;
         Some(b)
     }
 
-    fn uint(&mut self, n: usize) -> Option<u64> {
+    pub(crate) fn uint(&mut self, n: usize) -> Option<u64> {
         if self.pos + n > self.bits.len() {
             return None;
         }
@@ -51,7 +51,7 @@ impl<'a> Per<'a> {
 
     /// Constrained whole number (X.691 §10.5): bit-field of the minimal
     /// width for the range.
-    fn constrained(&mut self, lo: i64, hi: i64) -> Option<i64> {
+    pub(crate) fn constrained(&mut self, lo: i64, hi: i64) -> Option<i64> {
         let range = (hi - lo + 1) as u64;
         if range == 1 {
             return Some(lo);
@@ -64,7 +64,7 @@ impl<'a> Per<'a> {
     /// 10xxxxxx xxxxxxxx (128..16383), or the fragmented form 11xxxxxx where
     /// the low 6 bits (1..4) give a multiple of 16K (X.691 §10.9.3.8). Returns
     /// `(count, more_fragments)`; the caller iterates while `more_fragments`.
-    fn length_frag(&mut self) -> Option<(usize, bool)> {
+    pub(crate) fn length_frag(&mut self) -> Option<(usize, bool)> {
         if self.bit()? == 0 {
             return Some((self.uint(7)? as usize, false));
         }
@@ -84,7 +84,7 @@ impl<'a> Per<'a> {
     /// only. Now also recognises the fragmented form by chaining fragments
     /// (§10.9.3.8) so long BIT STRING / SEQUENCE-OF lengths decode rather than
     /// aborting the walk.
-    fn length(&mut self) -> Option<usize> {
+    pub(crate) fn length(&mut self) -> Option<usize> {
         let (mut total, mut more) = self.length_frag()?;
         while more {
             let (n, m) = self.length_frag()?;
@@ -99,7 +99,7 @@ impl<'a> Per<'a> {
     /// values: a single bit 0 then a 6-bit value (0..63), or bit 1 then a
     /// length-prefixed unconstrained integer (the latter unseen in ATN — the
     /// values are tiny — so it is decoded via the general length determinant).
-    fn normally_small(&mut self) -> Option<u64> {
+    pub(crate) fn normally_small(&mut self) -> Option<u64> {
         if self.bit()? == 0 {
             return self.uint(6);
         }
@@ -110,7 +110,7 @@ impl<'a> Per<'a> {
     }
 
     /// IA5String with a constrained SIZE: 7 bits per character (UPER).
-    fn ia5(&mut self, min: i64, max: i64) -> Option<String> {
+    pub(crate) fn ia5(&mut self, min: i64, max: i64) -> Option<String> {
         let n = self.constrained(min, max)? as usize;
         let mut s = String::with_capacity(n);
         for _ in 0..n {
@@ -119,7 +119,7 @@ impl<'a> Per<'a> {
         Some(s)
     }
 
-    fn remaining_bytes(&mut self, nbits: usize) -> Option<Vec<u8>> {
+    pub(crate) fn remaining_bytes(&mut self, nbits: usize) -> Option<Vec<u8>> {
         if self.pos + nbits > self.bits.len() {
             return None;
         }
@@ -344,7 +344,7 @@ fn read_acse_abrt(p: &mut Per, out: &mut Value) {
     }
 }
 
-fn parse_pdus(bytes: &[u8], downlink: bool) -> Option<Value> {
+pub(crate) fn parse_pdus(bytes: &[u8], downlink: bool) -> Option<Value> {
     let mut store = Vec::new();
     let mut p = Per::new(bytes, &mut store);
     // ProtectedAircraftPDUs / ProtectedGroundPDUs are extensible CHOICEs

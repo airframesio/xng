@@ -433,6 +433,8 @@ pub struct ClnpReassembler {
     /// expected data length (total_len − hdr_len), the first segment's full
     /// header bytes, and the last-seen timestamp.
     pending: HashMap<(Vec<u8>, Vec<u8>, u16), ClnpPending>,
+    /// Compressed-header PDUs, keyed by (AVLC source, destination, PDU id).
+    compressed: HashMap<(String, String, u16), CompressedPending>,
 }
 
 struct ClnpPending {
@@ -449,7 +451,7 @@ const CLNP_TIMEOUT_SECS: f64 = 60.0;
 
 impl ClnpReassembler {
     pub fn new() -> Self {
-        Self { pending: HashMap::new() }
+        Self { pending: HashMap::new(), compressed: HashMap::new() }
     }
 
     /// Push one raw CLNP PDU. Returns the reassembled, de-segmented CLNP PDU
@@ -517,6 +519,69 @@ impl ClnpReassembler {
     }
 }
 
+/// Segments of one compressed CLNP data PDU, by offset.
+struct CompressedPending {
+    first: Option<Vec<u8>>,
+    parts: Vec<(usize, Vec<u8>)>,
+    end: Option<usize>,
+    last: f64,
+}
+
+impl ClnpReassembler {
+    /// Push one compressed CLNP data PDU. The header carries no NSAP
+    /// addresses, so `link` (the AVLC source and destination) keys the PDU
+    /// with its PDU id. Returns the first segment (for its header) and the
+    /// reassembled payload once every segment has arrived; `None` while
+    /// segments are missing or when `b` is not a segment.
+    pub fn push_compressed(
+        &mut self,
+        b: &[u8],
+        link: (&str, &str),
+        now: f64,
+    ) -> Option<(Vec<u8>, Vec<u8>)> {
+        let (pdu_id, offset, more, hdr_len) = clnp_compressed_segment(b)?;
+        self.compressed.retain(|_, p| now - p.last < CLNP_TIMEOUT_SECS);
+        let key = (link.0.to_string(), link.1.to_string(), pdu_id);
+        let entry = self.compressed.entry(key.clone()).or_insert_with(|| CompressedPending {
+            first: None,
+            parts: Vec::new(),
+            end: None,
+            last: now,
+        });
+        entry.last = now;
+        let data = &b[hdr_len..];
+        let offset = offset as usize;
+        if offset == 0 {
+            entry.first = Some(b.to_vec());
+        }
+        if !more {
+            entry.end = Some(offset + data.len());
+        }
+        if !entry.parts.iter().any(|(o, _)| *o == offset) {
+            entry.parts.push((offset, data.to_vec()));
+        }
+        let end = entry.end?;
+        entry.first.as_ref()?;
+        entry.parts.sort_by_key(|(o, _)| *o);
+        let mut payload = Vec::with_capacity(end);
+        for (o, d) in &entry.parts {
+            if *o > payload.len() {
+                return None; // a hole: wait for the missing segment
+            }
+            let skip = payload.len() - o;
+            if skip < d.len() {
+                payload.extend_from_slice(&d[skip..]);
+            }
+        }
+        if payload.len() < end {
+            return None;
+        }
+        payload.truncate(end);
+        let done = self.compressed.remove(&key)?;
+        Some((done.first?, payload))
+    }
+}
+
 impl Default for ClnpReassembler {
     fn default() -> Self {
         Self::new()
@@ -570,19 +635,250 @@ pub fn clnp_cotp_tpdu(b: &[u8]) -> Option<&[u8]> {
 }
 
 /// Decode an ATN network-layer payload (after X.25 reassembly): full
-/// CLNP, or labels for the compressed forms and ES-IS/IDRP.
+/// CLNP, compressed-header CLNP, ES-IS or IDRP. The sender's direction is
+/// unknown, so the ATN applications are tried both ways.
 pub fn parse_network(b: &[u8]) -> Option<Value> {
-    match b.first()? {
-        0x81 => parse_clnp(b),
+    parse_network_dir(b, None)
+}
+
+/// [`parse_network`] for a frame whose sender is known: `air` is true when
+/// the aircraft sent it. The X.25 user-data dispatch follows dumpvdl2's
+/// `parse_x25_user_data`: 0x81 CLNP, 0x82 ES-IS, a type nibble of 0-3, 6,
+/// 7, 9 or 0xA the compressed CLNP data PDU (ICAO Doc 9705 5.7.6.3), 0xE0
+/// an SNDCF error report.
+pub fn parse_network_dir(b: &[u8], air: Option<bool>) -> Option<Value> {
+    let first = *b.first()?;
+    match first {
+        0x81 => parse_clnp_dir(b, air),
         0x82 => Some(parse_esis(b)),
-        0x83 => Some(parse_idrp(b)),
-        // ICAO 9705 LREF/deflate-compressed CLNP: leading octet is the
-        // local-reference type. Layout not yet verified — label only.
+        0x83 | 0x85 => Some(parse_idrp(b)),
+        0xE0 => Some(parse_sndcf_error(b, air)),
+        _ if matches!(first >> 4, 0..=3 | 6 | 7 | 9 | 0xA) => {
+            Some(parse_clnp_compressed(b, air).unwrap_or_else(|| {
+                json!({
+                    "protocol": "CLNP",
+                    "compressed": true,
+                    "err": true,
+                    "payload_len": b.len(),
+                })
+            }))
+        }
         _ => Some(json!({
-            "protocol": "clnp-compressed?",
-            "first": format!("{:#04x}", b[0]),
+            "protocol": "unknown",
+            "first": format!("{first:#04x}"),
             "payload_len": b.len(),
         })),
+    }
+}
+
+/// Segmentation view of a compressed-header CLNP data PDU: the PDU id, the
+/// segment offset, whether more segments follow, and the header length.
+/// `None` when the PDU is not a derived (segmented) one.
+pub fn clnp_compressed_segment(b: &[u8]) -> Option<(u16, u16, bool, usize)> {
+    let h = compressed_header(b)?;
+    h.derived.then_some((h.pdu_id?, h.offset, h.more, h.len))
+}
+
+struct CompressedHeader {
+    kind: u8,
+    priority: u8,
+    lifetime: u8,
+    flags: u8,
+    lref: u16,
+    pdu_id: Option<u16>,
+    derived: bool,
+    more: bool,
+    offset: u16,
+    total_len: u16,
+    len: usize,
+}
+
+/// Compressed CLNP data PDU header (dumpvdl2 `clnp_compressed_data_pdu_parse`):
+/// type and priority nibbles, lifetime in half seconds, flags, then the
+/// local reference (7 bits, or 15 when the EXP bit is set). Types 1 and 3
+/// and the derived types 6, 7, 9 and 0xA carry a PDU id; derived PDUs
+/// (segments) add the offset and total length, and 7 and 0xA have more
+/// segments to follow.
+fn compressed_header(b: &[u8]) -> Option<CompressedHeader> {
+    if b.len() < 4 {
+        return None;
+    }
+    let kind = b[0] >> 4;
+    let derived = matches!(kind, 6 | 7 | 9 | 0xA);
+    let exp = b[3] & 0x80 != 0;
+    let mut pos = 4;
+    let lref = if exp {
+        let lb = *b.get(4)?;
+        pos += 1;
+        (((b[3] & 0x7F) as u16) << 8) | lb as u16
+    } else {
+        (b[3] & 0x7F) as u16
+    };
+    let mut pdu_id = None;
+    if matches!(kind, 1 | 3) || derived {
+        pdu_id = Some(u16::from_be_bytes([*b.get(pos)?, *b.get(pos + 1)?]));
+        pos += 2;
+    }
+    let (mut offset, mut total_len) = (0, 0);
+    if derived {
+        offset = u16::from_be_bytes([*b.get(pos)?, *b.get(pos + 1)?]);
+        total_len = u16::from_be_bytes([*b.get(pos + 2)?, *b.get(pos + 3)?]);
+        pos += 4;
+        let data = b.len().checked_sub(pos)?;
+        // Not a derived PDU if the fragment overruns the total length, or
+        // carries no data (dumpvdl2 does the same check).
+        if offset as usize + data > total_len as usize || data == 0 {
+            return None;
+        }
+    }
+    if pos > b.len() {
+        return None;
+    }
+    Some(CompressedHeader {
+        kind,
+        priority: b[0] & 0x0F,
+        lifetime: b[1],
+        flags: b[2],
+        lref,
+        pdu_id,
+        derived,
+        more: matches!(kind, 7 | 0xA),
+        offset,
+        total_len,
+        len: pos,
+    })
+}
+
+/// Compressed CLNP data PDU and, unless it is a segment of a larger PDU,
+/// its payload.
+fn parse_clnp_compressed(b: &[u8], air: Option<bool>) -> Option<Value> {
+    let h = compressed_header(b)?;
+    let mut out = json!({
+        "protocol": "CLNP",
+        "compressed": true,
+        "type": h.kind,
+        "local_ref_a": h.lref,
+        "priority": h.priority,
+        "lifetime": h.lifetime as f64 / 2.0,
+        "flags": h.flags,
+    });
+    if let Some(id) = h.pdu_id {
+        out["pdu_id"] = json!(id);
+    }
+    if h.derived {
+        out["offset"] = json!(h.offset);
+        out["pdu_total_len"] = json!(h.total_len);
+        out["more"] = json!(h.more);
+        out["segmented"] = json!(true);
+    } else {
+        clnp_payload(&b[h.len..], air, &mut out);
+    }
+    Some(out)
+}
+
+/// Payload of a complete CLNP data PDU (dumpvdl2 `parse_clnp_pdu_payload`):
+/// ES-IS, IDRP, or else concatenated COTP TPDUs.
+fn clnp_payload(payload: &[u8], air: Option<bool>, out: &mut Value) {
+    match payload.first() {
+        None => {}
+        Some(0x82) => out["esis"] = parse_esis(payload),
+        Some(0x85) => out["idrp"] = parse_idrp(payload),
+        Some(0x81) => {}
+        Some(_) => {
+            if let Some(cotp) = parse_cotp_concat(payload, air) {
+                out["cotp"] = cotp;
+            }
+        }
+    }
+}
+
+/// The COTP TPDU of a complete (not segmented) compressed CLNP data PDU.
+pub fn clnp_compressed_cotp_tpdu(b: &[u8]) -> Option<&[u8]> {
+    let first = *b.first()?;
+    if !matches!(first >> 4, 0..=3) {
+        return None;
+    }
+    let h = compressed_header(b)?;
+    let payload = b.get(h.len..)?;
+    match payload.first() {
+        Some(0x81 | 0x82 | 0x85) | None => None,
+        Some(_) => Some(payload),
+    }
+}
+
+/// The payload of a compressed CLNP PDU reassembled from its segments.
+pub fn parse_clnp_compressed_reassembled(
+    first_segment: &[u8],
+    payload: &[u8],
+    air: Option<bool>,
+) -> Option<Value> {
+    let mut out = parse_clnp_compressed(first_segment, air)?;
+    out["reassembled"] = json!(true);
+    out["pdu_total_len"] = json!(payload.len());
+    if let Some(m) = out.as_object_mut() {
+        m.remove("segmented");
+        m.remove("offset");
+        m.remove("more");
+    }
+    clnp_payload(payload, air, &mut out);
+    Some(out)
+}
+
+/// SNDCF error report (ICAO Doc 9705 5.7.6.3.4): error code, the local
+/// reference it concerns and, optionally, the PDU that caused it, which was
+/// sent the other way.
+fn parse_sndcf_error(b: &[u8], air: Option<bool>) -> Value {
+    let mut out = json!({ "protocol": "SNDCF error report" });
+    if b.len() < 3 {
+        out["err"] = json!(true);
+        return out;
+    }
+    out["error_code"] = json!(b[1]);
+    out["local_ref"] = json!(b[2]);
+    let text = match b[1] {
+        0 => Some("Compressed NPDU with unrecognized Local Reference"),
+        1 => Some("Creation of directory entry outside of sender's permitted range"),
+        2 => Some("Directory entry exists"),
+        3 => Some("Local Reference greater than maximum value accepted"),
+        4 => Some("Data Unit Identifier missing when SP=1"),
+        5 => Some("Reserved"),
+        6 => Some("Reserved"),
+        7 => Some("Compressed CLNP PDU with unrecognized type"),
+        8 => Some("Local reference cancellation error"),
+        _ => None,
+    };
+    if let Some(t) = text {
+        out["error_text"] = json!(t);
+    }
+    if b.len() > 3 {
+        if let Some(v) = parse_network_dir(&b[3..], air.map(|a| !a)) {
+            out["errored_pdu"] = v;
+        }
+    }
+    out
+}
+
+/// COTP TPDUs concatenated in one network data unit (X.224 6.4): AK, DC,
+/// EA and RJ may be followed by further TPDUs; the last TPDU carries the
+/// user data. Returns the last TPDU, with the ones before it under
+/// `concatenated`.
+fn parse_cotp_concat(b: &[u8], air: Option<bool>) -> Option<Value> {
+    let mut before = Vec::new();
+    let mut rest = b;
+    loop {
+        let li = *rest.first()? as usize;
+        let code = *rest.get(1)? & 0xF0;
+        let header_only = matches!(code, 0x60 | 0xC0 | 0x20 | 0x50);
+        if header_only && li > 0 && rest.len() > li + 1 {
+            before.push(parse_cotp_dir(&rest[..li + 1], air)?);
+            rest = &rest[li + 1..];
+            continue;
+        }
+        let mut last = parse_cotp_dir(rest, air)?;
+        if !before.is_empty() {
+            last["concatenated"] = json!(before);
+        }
+        return Some(last);
     }
 }
 
@@ -1233,7 +1529,7 @@ fn parse_clnp_options(b: &[u8]) -> Vec<Value> {
 }
 
 /// Full (uncompressed) CLNP header per ISO 8473.
-fn parse_clnp(b: &[u8]) -> Option<Value> {
+fn parse_clnp_dir(b: &[u8], air: Option<bool>) -> Option<Value> {
     if b.len() < 9 || b[0] != 0x81 {
         return None;
     }
@@ -1312,9 +1608,7 @@ fn parse_clnp(b: &[u8]) -> Option<Value> {
     // TPDU would be wrong, so it is left for the reassembler.
     let payload = &b[hdr_len..];
     if !(more_segments || segment_offset != 0) {
-        if let Some(cotp) = parse_cotp(payload) {
-            out["cotp"] = cotp;
-        }
+        clnp_payload(payload, air, &mut out);
     }
     Some(out)
 }
@@ -1524,7 +1818,12 @@ fn parse_cotp_params(b: &[u8]) -> Vec<Value> {
 /// EOT and extended sequence numbers). `b` is the COTP TPDU starting with
 /// the length-indicator (LI) octet; the header occupies `b[0..=li]` and
 /// user data (DT/ED) follows at `b[li + 1..]`.
+#[cfg(test)]
 fn parse_cotp(b: &[u8]) -> Option<Value> {
+    parse_cotp_dir(b, None)
+}
+
+fn parse_cotp_dir(b: &[u8], air: Option<bool>) -> Option<Value> {
     let li = *b.first()? as usize;
     if li == 0 || li == 0xFF || b.len() < 2 + 2 {
         // Need at least LI + code + dst_ref (X.224 minimum header).
@@ -1715,21 +2014,42 @@ fn parse_cotp(b: &[u8]) -> Option<Value> {
                 || out.get("tpdu_seq").and_then(|v| v.as_u64()).unwrap_or(0) != 0);
         if partial {
             out["tsdu_segment"] = json!(true);
-        } else if let Some(app) = parse_cotp_user_app(user) {
-            out["app"] = app;
+        } else {
+            merge_user_app(&mut out, user, air);
+        }
+    } else if matches!(name, "CR" | "CC" | "DR") && b.len() > li + 1 {
+        let user = &b[li + 1..];
+        out["user_data_len"] = json!(user.len());
+        if name == "DR" && user.len() == 1 {
+            // X.225 6.6.4: a one-octet DR user data is the session
+            // disconnect reason.
+            out["session_disconnect_reason"] = json!(match user[0] {
+                0 => "Protocol error, cannot send ABORT SPDU",
+                1 => "OK, transport connection not reused",
+                2 => "OK, transport connection reuse not possible",
+                _ => "unknown",
+            });
+        } else {
+            merge_user_app(&mut out, user, air);
         }
     }
     Some(out)
 }
 
-/// Dispatch a complete COTP TSDU's user data to the ATN-B1 application
-/// decoders (ULCS null encoding): protected-mode CPDLC, then CM. Used both
-/// for single-segment TSDUs inline and for TSDUs reassembled from multiple DT
-/// TPDUs by [`CotpReassembler`].
+/// Decode COTP user data through the ATN upper layers and add the session,
+/// ACSE and application objects to the TPDU.
+pub fn merge_user_app(tpdu: &mut Value, user: &[u8], air: Option<bool>) {
+    if let Some(Value::Object(m)) = crate::ulcs::parse(user, air) {
+        for (k, v) in m {
+            tpdu[k] = v;
+        }
+    }
+}
+
+/// The ATN-B1 application in a complete COTP TSDU's user data, read through
+/// the session, presentation and ACSE layers ([`crate::ulcs`]).
 pub fn parse_cotp_user_app(user: &[u8]) -> Option<Value> {
-    crate::atn_cpdlc::parse_apdu(user)
-        .or_else(|| crate::atn_cpdlc::parse_cm_logon(user))
-        .or_else(|| crate::atn_cpdlc::parse_cm_ground(user))
+    crate::ulcs::parse(user, None)?.get("app").cloned()
 }
 
 #[cfg(test)]
@@ -2075,8 +2395,51 @@ mod tests {
     fn esis_and_compressed_labeled() {
         let v = parse_network(&[0x82, 0, 0]).unwrap();
         assert_eq!(v["protocol"], "ES-IS");
+        // Too short for a compressed CLNP header.
         let v = parse_network(&[0x05, 0, 0]).unwrap();
-        assert_eq!(v["protocol"], "clnp-compressed?");
+        assert_eq!(v["compressed"], true);
+        assert_eq!(v["err"], true);
+    }
+
+    #[test]
+    fn compressed_clnp_header_and_cotp_payload() {
+        // Type 1 (DT, segmentation permitted), priority 11, lifetime 46.5 s,
+        // flags 0xC0, local reference 65, PDU id 2324: the header of a
+        // production uplink as dumpvdl2 printed it. The COTP DT carries a
+        // CPDLC WILCO in Fully-encoded-data.
+        let apdu = crate::atn_cpdlc::build_downlink_wilco_for_test();
+        let user = crate::ulcs::fully_encoded(&apdu, apdu.len() * 8);
+        let mut b = vec![0x1B, 93, 0xC0, 65, 0x09, 0x14];
+        b.extend([0x04, 0xF0, 0x00, 0x1B, 0x80]); // DT, dst_ref 27, EOT, seq 0
+        b.extend(&user);
+        let v = parse_network_dir(&b, Some(true)).unwrap();
+        assert_eq!(v["compressed"], true);
+        assert_eq!(v["local_ref_a"], 65);
+        assert_eq!(v["priority"], 11);
+        assert_eq!(v["lifetime"], 46.5);
+        assert_eq!(v["flags"], 192);
+        assert_eq!(v["pdu_id"], 2324);
+        assert_eq!(v["cotp"]["tpdu"], "DT");
+        assert_eq!(v["cotp"]["app"]["application"], "CPDLC");
+
+        // EXP set: a 15-bit local reference, here 0x0102.
+        let v = parse_network(&[0x2B, 10, 0, 0x81, 0x02, 0x04, 0xF0, 0, 1, 0x80]).unwrap();
+        assert_eq!(v["local_ref_a"], 0x0102);
+        assert!(v.get("pdu_id").is_none());
+    }
+
+    #[test]
+    fn compressed_clnp_concatenated_ak_and_dt() {
+        let apdu = crate::atn_cpdlc::build_downlink_wilco_for_test();
+        let user = crate::ulcs::fully_encoded(&apdu, apdu.len() * 8);
+        let mut b = vec![0x2B, 10, 0, 1];
+        b.extend([0x04, 0x61, 0x00, 0x07, 0x03]); // AK, credit 1, dst_ref 7
+        b.extend([0x04, 0xF0, 0x00, 0x07, 0x80]); // DT, dst_ref 7, EOT
+        b.extend(&user);
+        let v = parse_network_dir(&b, Some(true)).unwrap();
+        assert_eq!(v["cotp"]["tpdu"], "DT");
+        assert_eq!(v["cotp"]["concatenated"][0]["tpdu"], "AK");
+        assert_eq!(v["cotp"]["app"]["pdu"], "send");
     }
 
     // --- COTP (ISO/IEC 8073 / ITU-T X.224) TPDU coverage ---
