@@ -432,7 +432,7 @@ fn parse_mdc(text: &str) -> Option<MaintenanceReport> {
         }
     }
     // A message cut at the block boundary ends mid-line; skip that line.
-    let cut = !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']) && ls.len() - 1 > i;
+    let cut = !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']) && ls.len() > i;
     let end = if cut { ls.len() - 1 } else { ls.len() };
     let mut fault_line = 0;
     let mut in_diag = false;
@@ -792,14 +792,36 @@ fn parse_ual_pneumatic(text: &str) -> Option<MaintenanceReport> {
 
 // --- Delta 239 ---------------------------------------------------------------
 
+// After the five- or six-character tail; both widths are tried.
 re!(
-    DELTA_239,
-    r"^239([A-Z0-9 ]{5,6}?)(\d{4})[\d ]{6}([\d ]{6})[\d ]{3}([- \d]{5})([- \d]{6})([\d ]{3})([- \d]{3})([- \d]{3})([\d ]{3})([\d ]{3})"
+    DELTA_239_FIELDS,
+    r"^(\d{4})[\d ]{6}([\d ]{6})[\d ]{3}([- \d]{5})([- \d]{6})([\d ]{3})([- \d]{3})([- \d]{3})([\d ]{3})([\d ]{3})"
 );
 re!(ROUTE_END, r"([A-Z]{4})([A-Z]{4})\s*$");
 
 fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
-    let c = DELTA_239.captures(text)?;
+    if !text.starts_with("239") {
+        return None;
+    }
+    // A six-character tail ending in a digit (N12345) also reads as a
+    // five-character tail with a shifted flight number. Take the width whose
+    // fields are valid; when both are, the report is ambiguous and not read.
+    match (delta_239_layout(text, 5), delta_239_layout(text, 6)) {
+        (Some(_), Some(_)) => None,
+        (five, six) => five.or(six),
+    }
+}
+
+fn delta_239_layout(text: &str, width: usize) -> Option<MaintenanceReport> {
+    let tail = text.get(3..3 + width)?;
+    if !tail
+        .bytes()
+        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+    {
+        return None;
+    }
+    let fields = &text[3 + width..];
+    let c = DELTA_239_FIELDS.captures(fields)?;
     let int = |s: &str| -> Option<i64> {
         let t = s.trim();
         if t.is_empty()
@@ -812,9 +834,9 @@ fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
         }
         t.parse().ok()
     };
-    let time = c[3].replace(' ', "0");
-    let lat = int(&c[4])? as f64 / 100.0;
-    let lon = int(&c[5])? as f64 / 100.0;
+    let time = c[2].replace(' ', "0");
+    let lat = int(&c[3])? as f64 / 100.0;
+    let lon = int(&c[4])? as f64 / 100.0;
     if lat.abs() > 90.0 || lon.abs() > 180.0 {
         return None;
     }
@@ -824,20 +846,20 @@ fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
     }
     let mut r = MaintenanceReport::new("delta_239", "239");
     r.name = Some("Delta 239 Report".into());
-    r.tail = Some(c[1].trim().to_string());
-    r.flight = Some(c[2].to_string());
+    r.tail = Some(tail.trim().to_string());
+    r.flight = Some(c[1].to_string());
     // The date order differs between fleets: only the time is read.
     r.time = hhmmss(&time);
     r.latitude = Some(lat);
     r.longitude = Some(lon);
-    r.altitude_ft = int(&c[6]).map(|fl| fl * 100);
-    r.param("TAT", int(&c[7]).map(|v| v as f64), Some("C"));
-    r.param("SAT", int(&c[8]).map(|v| v as f64), Some("C"));
-    if let Some(dir) = int(&c[9]).filter(|d| (0..=360).contains(d)) {
+    r.altitude_ft = int(&c[5]).map(|fl| fl * 100);
+    r.param("TAT", int(&c[6]).map(|v| v as f64), Some("C"));
+    r.param("SAT", int(&c[7]).map(|v| v as f64), Some("C"));
+    if let Some(dir) = int(&c[8]).filter(|d| (0..=360).contains(d)) {
         r.param("WIND DIRECTION", Some(dir as f64), Some("DEG"));
-        r.param("WIND SPEED", int(&c[10]).map(|v| v as f64), Some("KT"));
+        r.param("WIND SPEED", int(&c[9]).map(|v| v as f64), Some("KT"));
     }
-    if let Some(route) = ROUTE_END.captures(&text[c.get(0)?.end()..]) {
+    if let Some(route) = ROUTE_END.captures(&fields[c.get(0)?.end()..]) {
         r.departure = Some(route[1].to_string());
         r.arrival = Some(route[2].to_string());
     }
@@ -854,7 +876,7 @@ re!(AIRBUS_TITLE, r"([A-Z][A-Z ]*[A-Z])\s*<(\d{2,3})>");
 re!(AIRBUS_TITLE2, r"^([A-Z]+),REPORT,");
 re!(
     AIRBUS_TABLE,
-    r"(?m)^C1 (\S+) ([A-Z]{3})(\d\d) (\d\d)\.(\d\d)\.(\d\d)(?: +([A-Z]{4}|-{4}) +([A-Z]{4}|-{4}))? +(\d{1,4}|-{1,4})[ \t]*\r?$"
+    r"(?m)^C1 (\S+) ([A-Z]{3})(\d\d) (\d\d)\.(\d\d)\.(\d\d)(?: +([A-Z]{4}|-{4}) +([A-Z]{4}|-{4}))?(?: +(\d{1,4}|-{1,4}))?[ \t]*\r?$"
 );
 re!(TABLE_LINE, r"^(C[2-9]) +(\S.*?)\s*$");
 re!(SPACES2, r"\s{2,}");
@@ -969,9 +991,12 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
     }
     let rest: Vec<&str> = f.get(i..).unwrap_or(&[]).iter().map(|v| v.trim()).collect();
     let is_icao = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_uppercase());
-    if rest.len() >= 2 && is_icao(rest[0]) && is_icao(rest[1]) {
-        r.departure = Some(rest[0].to_string());
-        r.arrival = Some(rest[1].to_string());
+    // Departure and arrival are the first two fields; either may be blank.
+    // Both must be an airport or blank (other blocks start with C1 too).
+    let slot = |s: &str| s.is_empty() || is_icao(s);
+    if rest.len() >= 2 && slot(rest[0]) && slot(rest[1]) {
+        r.departure = Some(rest[0].to_string()).filter(|v| !v.is_empty());
+        r.arrival = Some(rest[1].to_string()).filter(|v| !v.is_empty());
     }
     if rest.len() >= 3 {
         let last = rest[rest.len() - 1];
@@ -1374,6 +1399,30 @@ mod tests {
                 (1, "UTC CLOSED", "230224"),
             ]
         );
+    }
+
+    #[test]
+    fn review_fixes() {
+        let d = parse("239N12345108012 126 33350777 3371-11163329-16-44278 88KLAXKMEM").unwrap();
+        assert_eq!(d.tail.as_deref(), Some("N12345"));
+        assert_eq!(d.flight.as_deref(), Some("1080"));
+        let cc =
+            parse("A320,016940,1,1,TB000000/REP019,00,00,1/CCG-EUYN,NOV30,204904,    ,EHAM,0048/")
+                .unwrap();
+        assert_eq!(cc.departure, None);
+        assert_eq!(cc.arrival.as_deref(), Some("EHAM"));
+        let c1 = parse(
+            "A320,010688,1,1,TB000000/REP229,00,00,1/\r\n          APU START REPORT <229>\r\n\r\n\
+             C1 VH-UVQ DEC01 04.36.23\r\n\r\nC2 ASN   AHRS  ACYC  APU START\r\n    2899 41137 41127 023829\r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (c1.tail.as_deref(), c1.flight.as_deref()),
+            (Some("VH-UVQ"), None)
+        );
+        assert_eq!(c1.apu.and_then(|a| a.hours), Some(41137));
+        let mdc = parse("PAGE 00001\nMDC REPORT: ENGINE TREND\r\nTIME: 21:23\r\nDATE: 30Nov2026\r\nL FUEL FLOW               1").unwrap();
+        assert!(mdc.parameters.is_empty());
     }
 
     #[test]
