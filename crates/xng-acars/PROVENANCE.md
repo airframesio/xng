@@ -24,8 +24,11 @@ Test fixtures: the four real off-air ADS-C messages embedded in libacars'
 independent reimplementation before porting.
 
 Differences from libacars: Rust-native types with serde serialization;
-CPDLC (AT1/CR1/CC1/DR1) payloads are currently carried as verified raw hex
-pending the FANS-1/A ASN.1 PER decoder; MIAM/OHMA not yet ported.
+CPDLC (AT1/CR1/CC1/DR1) payloads are fully decoded from
+`cpdlc/fans_cpdlc_schema.json`, generated from libacars' asn1c output
+(`libacars/asn1/FANS*.c`) and `asn1-format-cpdlc-text.c` (MIT) by
+acars-decoder-typescript `scripts/gen_fans_cpdlc_schema.py` (libacars
+88402846); MIAM/OHMA not yet ported.
 
 ## Reassembly, MIAM, OHMA (2026-06)
 
