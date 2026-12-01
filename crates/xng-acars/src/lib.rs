@@ -14,6 +14,7 @@ pub mod arinc622;
 pub mod cpdlc;
 pub mod block;
 pub mod cfb;
+pub mod fans_text;
 pub mod fpn;
 pub mod gate;
 pub mod loadsheet;
@@ -88,6 +89,10 @@ pub enum AcarsApp {
     /// airline gate, stand and parking messages on 10, 11, 21, 25, 3M, 3T,
     /// 40, 41, 42, 5Z and C1.
     Gate(gate::GateInfo),
+    /// ARINC 622 character application: D-ATIS (TI2), AFN logon (AFN),
+    /// departure (DC1) and oceanic (OC1) clearances, flight system
+    /// messages (FS1).
+    FansText(Box<fans_text::FansText>),
     /// Maintenance or engine monitoring report on H1: MDC pages, PLF faults,
     /// flight deck effects, APM/ACMF/ACMS snapshots, GE engine reports,
     /// Airbus ACMS headers.
@@ -188,10 +193,16 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
 
     out.app = match label {
         "A6" | "AA" | "B6" | "BA" => arinc622::parse(body, downlink),
+        // D-ATIS (A9/B9), AFN (A0/B0), clearances (A1/B1/B2, A3/B4), FSM (A4).
+        // B3 clearance requests stay with the gate report below.
+        "A0" | "B0" | "A1" | "B1" | "A2" | "B2" | "A3" | "A4" | "B4" | "A9" | "B9" => {
+            fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f)))
+        }
         // H1 carries ARINC 622, OHMA, or the #CFB maintenance family; #CFB
         // is recognized from the original text (the `#CFB` preamble is the
         // H1 `CF` sublabel, already stripped from `body`).
         "H1" => arinc622::parse(body, downlink)
+            .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
@@ -267,6 +278,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Military(m) => Some(m.summary()),
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
+        AcarsApp::FansText(f) => Some(f.summary()),
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
