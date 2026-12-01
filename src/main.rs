@@ -971,6 +971,8 @@ fn listen(
     let airband_session = airband.session()?;
     let serial = sdr_args::SdrArgs::parse(sdr).serial;
     let (source, driver) = open_sdr(sdr, rate, center_hz, gain)?;
+    let (source, radio) = xng::radio_stats::tap(source, sdr, driver);
+    let source = xng::radio_stats::meter(source, &radio, mode.as_str());
     runtime::run_session(
         source,
         runtime::SessionConfig {

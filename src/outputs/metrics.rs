@@ -76,6 +76,7 @@ fn render(live: &LiveState, mode: &str) -> String {
         live.samples.load(Ordering::Relaxed)
     ));
     render_airband(&mut out);
+    crate::radio_stats::render_metrics(&mut out);
     out
 }
 

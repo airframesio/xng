@@ -12,6 +12,7 @@ pub mod doppler_locate;
 pub mod engine;
 pub mod freq;
 pub mod outputs;
+pub mod radio_stats;
 pub mod runtime;
 pub mod satmap;
 pub mod shared_capture;
