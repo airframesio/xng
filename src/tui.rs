@@ -404,6 +404,10 @@ fn detail_pretty(m: &Message) -> String {
                 out.push_str(&a.text);
                 out.push('\n');
             }
+            if let Some(lines) = a.app.as_ref().and_then(app_detail) {
+                out.push('\n');
+                out.push_str(&lines);
+            }
         }
         MessageBody::Vdl2 { details, .. }
         | MessageBody::Hfdl { details, .. }
@@ -425,6 +429,21 @@ fn detail_pretty(m: &Message) -> String {
         ));
     }
     out
+}
+
+/// Readable lines for a decoded ACARS application, when xng has wording
+/// for it (ADS-C groups).
+fn app_detail(app: &serde_json::Value) -> Option<String> {
+    let app = xng_acars::structured_app(app);
+    match app.get("app")?.as_str()? {
+        "adsc" => {
+            let m: xng_acars::adsc::AdscMessage = serde_json::from_value(app.clone()).ok()?;
+            let items = m.items();
+            let width = items.iter().map(|(l, _)| l.len()).max()?;
+            Some(items.iter().map(|(l, v)| format!("{l:<width$}  {v}\n")).collect())
+        }
+        _ => None,
+    }
 }
 
 fn walk_json(v: &serde_json::Value, indent: usize, out: &mut String) {
