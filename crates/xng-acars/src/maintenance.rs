@@ -2408,7 +2408,7 @@ mod tests {
         let mdc = parse(
             "239-115 \r\n\nATA/LRU/STATUS/      COMP-ID  DATE/\r\nFAULT MESSAGE/STORAGE  LEG    TIME\r\n---------------------  ----- -----\r\nATA21-31 CABIN PRESSURE CONTROL    \r\n SAFETY VLV1       V07     30Nov2026  \r\n  FAILED/WI",
         );
-        assert_eq!(mdc.map(|m| m.family), Some("mdc".into()));
+        assert_eq!(mdc.map(|m| m.family), Some("mdc"));
 
         // A complete first row counts.
         let m = parse_mdc_continuation(
