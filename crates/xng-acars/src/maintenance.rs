@@ -16,6 +16,10 @@
 //! | United HYD / PNM | `HYDN27246011226KDENCYVR...`, `PNM4G941N15751...KIAHKDFWCRS ...` |
 //! | Delta 239 | `239N391DA108012 126 33350777 3371-11163329-16-44278 88...KLAXKMEM` |
 //! | Airbus ACMS | `A320,016354,1,1,TB000000/REP021,00,00,4/CCN393FR,DEC01,...` |
+//! | Wrapped A330 ACMS | `239025602001010156059` / `R39/A33039,1,1` / body |
+//! | Southwest engine snapshots | `8X201,0240,B737-700,261130,WN2443,KSAN,KLAS,...` |
+//! | Boeing 787 LRU configuration | `CFG422002 1 30NOV26 1535 CZ B-1167 CSN320 YPPH/ZGGG ...` |
+//! | APU start reports | `APU START REPORT` / `472#APU#30-1123:59:52#...` |
 //!
 //! Headers are read everywhere; MDC and PLF faults (with the ATA chapter),
 //! MDC parameters and the APM values are read from the body.
@@ -66,7 +70,7 @@ pub struct Parameter {
 pub struct MaintenanceReport {
     /// `airbus_acms`, `mdc`, `plf`, `fde`, `apm`, `acmf_snapshot`,
     /// `boeing_acms`, `ge_engine`, `ual_hydraulic`, `ual_pneumatic`,
-    /// `delta_239`.
+    /// `delta_239`, `swa_engine`, `lru_config`, `apu_start`.
     pub family: &'static str,
     /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`); empty
     /// on later parts of an Airbus report, which carry no REP block.
@@ -119,6 +123,25 @@ pub struct MaintenanceReport {
     /// APU run (Airbus APU usage and start reports).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub apu: Option<Apu>,
+    /// The unit a configuration report (787 CFG) is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lru: Option<Lru>,
+}
+
+/// One unit and its part numbers, from a Boeing 787 CFG report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Lru {
+    pub name: String,
+    /// ATA reference of the unit as sent (`42-20-02`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ata: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_part_number: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_serial_number: Option<String>,
+    /// Hardware modification level (HWML).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hardware_mod_level: Option<String>,
 }
 
 /// One APU run, from an Airbus APU usage (REP230) or start (REP229) report.
@@ -374,7 +397,14 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
         b'A' if text.starts_with("A3") => parse_airbus(text),
         b'/' if text.starts_with("/ILNGE7X.") => parse_ge(text),
         b'H' if text.starts_with("HYD") => parse_ual_hydraulic(text),
-        b'2' if text.starts_with("239") => parse_delta_239(text),
+        b'2' if text.starts_with("239") => parse_delta_239(text).or_else(|| parse_wrapped(text)),
+        b'C' if text.starts_with("CFG") => parse_cfg(text),
+        b'A' if text.starts_with("APU START REPORT") => parse_apu_start(text),
+        // Wrapped A330 reports, Southwest snapshots (8X201, 7X773) and CRJ
+        // MDC pages numbered `2-115`.
+        b'0'..=b'9' => parse_wrapped(text)
+            .or_else(|| parse_swa(text))
+            .or_else(|| parse_mdc(text)),
         _ => None,
     }
 }
@@ -382,6 +412,8 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
 // --- Bombardier MDC --------------------------------------------------------
 
 re!(MDC_PAGE, r"^PAGE ([0-9]+)\s*$");
+re!(MDC_DASHED_PAGE, r"^([0-9]{1,3})-([0-9]{1,4})\s*$");
+re!(MDC_FAULT_TABLE, r"(?m)^\s*ATA/LRU/STATUS");
 re!(MDC_TITLE, r"^MDC REPORT:\s*(.*?)\s*$");
 re!(
     MDC_KV,
@@ -412,7 +444,17 @@ re!(
 fn parse_mdc(text: &str) -> Option<MaintenanceReport> {
     let ls = lines(text);
     let mut i = 0;
-    let page = MDC_PAGE.captures(ls[0]).and_then(|c| num::<u32>(&c[1]));
+    // Later pages are numbered `PAGE 00002`, or `2-115` on some CRJ
+    // operators' reports, which are only taken with the fault table's column
+    // titles.
+    let dashed = !MDC_PAGE.is_match(ls[0]) && MDC_DASHED_PAGE.is_match(ls[0]);
+    if dashed && !MDC_FAULT_TABLE.is_match(text) {
+        return None;
+    }
+    let page = MDC_PAGE
+        .captures(ls[0])
+        .or_else(|| MDC_DASHED_PAGE.captures(ls[0]))
+        .and_then(|c| num::<u32>(&c[1]));
     if page.is_some() {
         i += 1;
     }
@@ -840,7 +882,7 @@ fn parse_ual_pneumatic(text: &str) -> Option<MaintenanceReport> {
 // After the five- or six-character tail; both widths are tried.
 re!(
     DELTA_239_FIELDS,
-    r"^([0-9]{4})[[0-9] ]{6}([[0-9] ]{6})[[0-9] ]{3}([- [0-9]]{5})([- [0-9]]{6})([[0-9] ]{3})([- [0-9]]{3})([- [0-9]]{3})([[0-9] ]{3})([[0-9] ]{3})"
+    r"^([0-9][[0-9] ]{3})[[0-9] ]{6}([[0-9] ]{6})[[0-9] ]{3}([- [0-9]]{5})([- [0-9]]{6})([[0-9] ]{3})([- [0-9]]{3})([- [0-9]]{3})([[0-9] ]{3})([[0-9] ]{3})"
 );
 re!(ROUTE_END, r"([A-Z]{4})([A-Z]{4})\s*$");
 
@@ -867,8 +909,18 @@ fn delta_239_layout(text: &str, width: usize) -> Option<MaintenanceReport> {
     }
     let fields = &text[3 + width..];
     let c = DELTA_239_FIELDS.captures(fields)?;
+    // A330 reports pad after the sign (`- 9457`).
     let int = |s: &str| -> Option<i64> {
         let t = s.trim();
+        let unsigned = t.strip_prefix('-').map(str::trim_start);
+        let joined;
+        let t = match unsigned {
+            Some(u) => {
+                joined = format!("-{u}");
+                joined.as_str()
+            }
+            None => t,
+        };
         if t.is_empty()
             || !t
                 .trim_start_matches('-')
@@ -892,7 +944,8 @@ fn delta_239_layout(text: &str, width: usize) -> Option<MaintenanceReport> {
     let mut r = MaintenanceReport::new("delta_239", "239");
     r.name = Some("Delta 239 Report".into());
     r.tail = Some(tail.trim().to_string());
-    r.flight = Some(c[1].to_string());
+    // A330 reports pad the flight number with spaces (`386 `).
+    r.flight = Some(c[1].trim().to_string());
     // The date order differs between fleets: only the time is read.
     r.time = hhmmss(&time);
     r.latitude = Some(lat);
@@ -933,6 +986,17 @@ re!(
 );
 re!(AIRBUS_H02, r"/H02,([A-Z]{4}) ([A-Z]{4}),([A-Z0-9]+)\s*,");
 re!(AIRBUS_CC, r"^C[C1]\.?[A-Z0-9-]{2,8},");
+// Wrapped A330 reports send the C1 block comma separated with a full date:
+// `C1,F-UJCS ,26NOV30,15.34.24,EHEH,EHEH,FAF4135   ,7000,379`.
+re!(
+    AIRBUS_COMMA_C1,
+    r"(?m)^C1,([A-Z0-9-]{2,8}) *,([0-9][0-9])([A-Z]{3})([0-9][0-9]),([0-9][0-9])\.([0-9][0-9])\.([0-9][0-9]),([A-Z]{4})?,([A-Z]{4})?,([A-Z0-9]*) *,"
+);
+// A330 reports wrapped in a digit line and an `R39/A33039,1,1` line.
+re!(
+    AIRBUS_WRAPPED,
+    r"^([0-9]{12,30})\r?\n(?:\r?\n)?R([0-9][0-9])/(A3[0-9])([0-9]{3}),([0-9]),([0-9])[ \t]*\r?\n"
+);
 
 fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
     let h = AIRBUS_HEADER.captures(text)?;
@@ -963,6 +1027,29 @@ fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
         (None, None) => format!("Airbus ACMS Report (part {} of {})", &h[3], &h[4]),
     });
     airbus_block(&mut r, body);
+    Some(r)
+}
+
+/// A330 reports wrapped in a digit line and `R<nn>/A33<nnn>,<part>,<parts>`;
+/// the R number is the report number's last two digits. A Delta 239 body is
+/// read as such, with the Airbus report around it.
+fn parse_wrapped(text: &str) -> Option<MaintenanceReport> {
+    let w = AIRBUS_WRAPPED.captures(text)?;
+    let report: u32 = num(&w[4])?;
+    if num::<u32>(&w[2])? != report % 100 {
+        return None;
+    }
+    let body = &text[w.get(0)?.end()..];
+    let mut r = parse_delta_239(body).unwrap_or_default();
+    r.family = "airbus_acms";
+    r.report = format!("REP{}", &w[4]);
+    r.name = Some(format!("Airbus ACMS Report {}", &w[4]));
+    r.aircraft_type = Some(format!("{}0", &w[3]));
+    r.part = num(&w[5]);
+    r.parts = num(&w[6]);
+    if r.tail.is_none() {
+        airbus_block(&mut r, body);
+    }
     Some(r)
 }
 
@@ -998,6 +1085,24 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
         }
         r.apu = apu_from_tables(&parse_airbus_tables(&lines(body)));
         return;
+    }
+    if let Some(c) = AIRBUS_COMMA_C1.captures(body) {
+        if let Some(month) = month_number(&c[3]) {
+            r.tail = Some(c[1].to_string());
+            r.month = Some(month);
+            r.day = num(&c[4]);
+            let n = |i: usize| num::<u32>(&c[i]);
+            r.timestamp = (|| utc_epoch(num(&c[2])?, month, n(4)?, n(5)?, n(6)?, n(7)?))();
+            let some = |i: usize| {
+                c.get(i)
+                    .map(|m| m.as_str().to_string())
+                    .filter(|v| !v.is_empty())
+            };
+            r.departure = some(8);
+            r.arrival = some(9);
+            r.flight = some(10).filter(|f| !f.bytes().all(|b| b == b'0'));
+            return;
+        }
     }
     let Some(section) = body.split('/').find(|s| AIRBUS_CC.is_match(s)) else {
         return;
@@ -1173,6 +1278,240 @@ fn apu_from_tables(cells: &[TableCell]) -> Option<Apu> {
         }
     }
     (a != Apu::default()).then_some(a)
+}
+
+// --- Southwest 737 engine snapshots -------------------------------------------
+//
+//   8X201,0240,B737-700,261130,WN2443,KSAN,KLAS,2833,SW2501
+//   15.25.41,TO,1690,-0008,092.2,.150,025.0,026.3,N3243.8,W11710.8,120640
+//    N1L   N2L   EGT    FF   TLA    VSV    VBV    PS3    T25    T3
+//   086.6,095.9,...
+// Report id, ship number, type, YYMMDD, flight, route; then time, phase (TO
+// takeoff, CR cruise), altitude, CAS, mach, SAT, TAT, position and gross
+// weight (LB); then column titles and one row per engine (cruise rows start
+// with ENG1; takeoff rows are numbered in order). A row shorter than the
+// titles without a trailing comma was cut, so its last value is dropped.
+
+re!(
+    SWA_HEADER,
+    r"^([0-9][A-Z][0-9]{3}),([0-9]{4}),(B7[0-9]7-[0-9]00),([0-9]{2})([0-9]{2})([0-9]{2}),([A-Z]{2,3}[0-9]{1,4}[A-Z]?),([A-Z]{4}),([A-Z]{4}),([0-9]+),([A-Z0-9]+)\r?\n"
+);
+re!(
+    SWA_DATA,
+    r"^([0-9]{2})\.([0-9]{2})\.([0-9]{2}),([A-Z]{2}),([0-9]+),(-?[0-9]+),([0-9]+\.[0-9]),(\.[0-9]+),(-?[0-9]+\.[0-9]),(-?[0-9]+\.[0-9]),([NS])([0-9]{2})([0-9]{2}\.[0-9]),([EW])([0-9]{3})([0-9]{2}\.[0-9]),([0-9]+)[ \t]*(?:\r?\n|$)"
+);
+re!(SWA_ROW, r"^(?:ENG([0-9]),)?((?:[ 0-9.-]*,)*[ 0-9.-]*)$");
+re!(SWA_TITLE, r"^[A-Z][A-Z0-9]*$");
+re!(SWA_VALUE, r"^-?([0-9]+\.?[0-9]*|\.[0-9]+)$");
+
+fn parse_swa(text: &str) -> Option<MaintenanceReport> {
+    let h = SWA_HEADER.captures(text)?;
+    let body = &text[h.get(0)?.end()..];
+    let d = SWA_DATA.captures(body)?;
+    let n = |c: &regex::Captures, i: usize| num::<u32>(&c[i]);
+    let timestamp = utc_epoch(
+        num(&h[4])?,
+        n(&h, 5)?,
+        n(&h, 6)?,
+        n(&d, 1)?,
+        n(&d, 2)?,
+        n(&d, 3)?,
+    )?;
+    let degrees = |sign: &str, deg: &str, min: &str| -> Option<f64> {
+        let v = num::<f64>(deg)? + num::<f64>(min)? / 60.0;
+        let v = (v * 1000.0).round() / 1000.0;
+        Some(if sign == "S" || sign == "W" { -v } else { v })
+    };
+    let phase = d[4].to_string();
+    let mut r = MaintenanceReport::new("swa_engine", &h[1]);
+    r.name = Some(match phase.as_str() {
+        "TO" => "Engine Takeoff Report".to_string(),
+        "CR" => "Engine Cruise Report".to_string(),
+        p => format!("Engine Report {p}"),
+    });
+    r.aircraft_type = Some(h[3].to_string());
+    r.phase = Some(phase);
+    r.flight = Some(h[7].to_string());
+    r.departure = Some(h[8].to_string());
+    r.arrival = Some(h[9].to_string());
+    r.timestamp = Some(timestamp);
+    r.latitude = degrees(&d[11], &d[12], &d[13]);
+    r.longitude = degrees(&d[14], &d[15], &d[16]);
+    r.altitude_ft = num(&d[6]);
+    r.param("CAS", num(&d[7]), Some("KT"));
+    r.param("MACH", num(&d[8]), None);
+    r.param("SAT", num(&d[9]), Some("C"));
+    r.param("TAT", num(&d[10]), Some("C"));
+    r.param("GROSS WEIGHT", num(&d[17]), Some("LB"));
+
+    let rest = &body[d.get(0)?.end()..];
+    let mut ls = rest
+        .split('\n')
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.trim().is_empty());
+    let Some(first) = ls.next() else {
+        return Some(r);
+    };
+    let titles: Vec<&str> = first.split_whitespace().collect();
+    if titles.is_empty() || !titles.iter().all(|t| SWA_TITLE.is_match(t)) {
+        return Some(r);
+    }
+    let mut engines = 0;
+    for line in ls {
+        let Some(row) = SWA_ROW.captures(line) else {
+            continue;
+        };
+        let values = row.get(2).map_or("", |m| m.as_str());
+        let mut cells: Vec<&str> = values.split(',').collect();
+        if cells.len() < titles.len() && !values.ends_with(',') {
+            cells.pop();
+        }
+        let engine = row
+            .get(1)
+            .and_then(|m| num::<u32>(m.as_str()))
+            .unwrap_or(engines + 1);
+        let mut any = false;
+        for (i, c) in cells.iter().enumerate() {
+            let v = c.trim();
+            if i < titles.len() && SWA_VALUE.is_match(v) {
+                r.param(&format!("ENG {engine} {}", titles[i]), num(v), None);
+                any = true;
+            }
+        }
+        if any {
+            engines += 1;
+        }
+    }
+    Some(r)
+}
+
+// --- Boeing 787 LRU configuration ---------------------------------------------
+//
+//   CFG422002 1 30NOV26 1535 CZ B-1167 CSN320 YPPH/ZGGG BCG4F-45LD-0077 C L
+//   LRU Left 5 General Processor Module
+//   HW / HWPN 182513-001 / HWML 14 / HWSN 150903903 / SW / LOC ...
+// or `TXT Hardware Part Number:` / `TXT 822-2023-101` / `TXT Serial Number:`.
+// The unit's ATA reference, page, date and time, airline (IATA), tail,
+// flight and route.
+
+re!(
+    CFG_HEADER,
+    r"^CFG([0-9]{2})([0-9]{2})([0-9]{2}) ([0-9]+) ([0-9]{2})([A-Z]{3})([0-9]{2}) ([0-9]{4}) ([A-Z0-9]{2}) (\S+) (\S+) ([A-Z]{4})/([A-Z]{4})"
+);
+re!(CFG_LRU, r"^LRU (.+?)\s*$");
+re!(CFG_KV, r"^(HWPN|HWML|HWSN)\s+(\S+)$");
+re!(
+    CFG_TXT_TITLE,
+    r"^TXT (Hardware Part Number|Serial Number):\s*$"
+);
+re!(CFG_TXT_VALUE, r"^TXT (\S+)$");
+
+fn parse_cfg(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let h = CFG_HEADER.captures(ls[0])?;
+    let name = CFG_LRU.captures(ls.get(1)?)?[1].to_string();
+    let mut lru = Lru {
+        name,
+        ata: Some(format!("{}-{}-{}", &h[1], &h[2], &h[3])),
+        ..Default::default()
+    };
+    let rest: Vec<&str> = ls[2..].iter().map(|l| l.trim()).collect();
+    // A report cut at the end of a block ends mid-line.
+    let cut = !text.ends_with('\n') && !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']);
+    let end = if cut {
+        rest.len().saturating_sub(1)
+    } else {
+        rest.len()
+    };
+    let mut i = 0;
+    while i < end {
+        let line = rest[i];
+        if let Some(kv) = CFG_KV.captures(line) {
+            let v = Some(kv[2].to_string());
+            match &kv[1] {
+                "HWPN" => lru.hardware_part_number = v,
+                "HWML" => lru.hardware_mod_level = v,
+                _ => lru.hardware_serial_number = v,
+            }
+        } else if let (Some(t), Some(v)) = (
+            CFG_TXT_TITLE.captures(line),
+            rest.get(i + 1)
+                .filter(|_| i + 1 < end)
+                .and_then(|l| CFG_TXT_VALUE.captures(l)),
+        ) {
+            let value = Some(v[1].to_string());
+            if &t[1] == "Serial Number" {
+                lru.hardware_serial_number = value;
+            } else {
+                lru.hardware_part_number = value;
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    let mut r = MaintenanceReport::new("lru_config", "CFG");
+    r.name = Some("LRU Configuration Report".into());
+    r.part = num(&h[4]);
+    r.tail = Some(h[10].to_string());
+    r.flight = Some(h[11].to_string());
+    r.departure = Some(h[12].to_string());
+    r.arrival = Some(h[13].to_string());
+    r.timestamp = (|| {
+        utc_epoch(
+            num(&h[7])?,
+            month_number(&h[6])?,
+            num(&h[5])?,
+            num(&h[8][0..2])?,
+            num(&h[8][2..4])?,
+            0,
+        )
+    })();
+    r.lru = Some(lru);
+    Some(r)
+}
+
+// --- APU start reports ------------------------------------------------------------
+//
+// Alaska: `APU START REPORT` / `472#APU#30-1123:59:52#-031.5#035799#0.782#`
+// (ship, DD-MM and time, a temperature not read yet, altitude, mach; the
+// other rows are not read). Qantas: `DEPT:YBBN DEST:YSSY  SID:W0713 FNO: 701
+// A/C:N37`.
+
+re!(
+    APU_START_ROW,
+    r"^[A-Z0-9]+#APU#([0-9]{2})-([0-9]{2})([0-9]{2}):([0-9]{2}):([0-9]{2})#\s*-?[0-9]+\.[0-9]#([0-9]+)#([0-9]?\.[0-9]+)#\s*$"
+);
+re!(
+    APU_START_PAGE,
+    r"^DEPT:([A-Z]{4}) DEST:([A-Z]{4})\s+SID:\S+ FNO:\s*(\S+) A/C:\S+"
+);
+
+fn parse_apu_start(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let second = ls.get(1)?;
+    let mut r = MaintenanceReport::new("apu_start", "APU START");
+    r.name = Some("APU Start Report".into());
+    if let Some(c) = APU_START_ROW.captures(second) {
+        r.day = num(&c[1]);
+        r.month = num(&c[2]);
+        let clock = format!("{}{}{}", &c[3], &c[4], &c[5]);
+        if is_hhmmss(&clock) {
+            r.time = hhmmss(&clock);
+            r.apu = Some(Apu {
+                start: Some(clock),
+                ..Default::default()
+            });
+        }
+        r.altitude_ft = num(&c[6]);
+        r.param("MACH", num(&c[7]), None);
+    } else if let Some(c) = APU_START_PAGE.captures(second) {
+        r.departure = Some(c[1].to_string());
+        r.arrival = Some(c[2].to_string());
+        r.flight = Some(c[3].to_string());
+    } else {
+        return None;
+    }
+    Some(r)
 }
 
 #[cfg(test)]
@@ -1530,5 +1869,130 @@ mod tests {
         ] {
             assert!(parse(t).is_none(), "{t}");
         }
+    }
+
+    #[test]
+    fn wrapped_a330_delta_239() {
+        let r = parse(
+            "239025602001010156059\r\nR39/A33039,1,1\r\n239N820NW386 120126091421816 3831- 9457390-26-56273 59AG0516 30720 254 524 000 66620030W/XPHNLKDTW  681  693  70837984039",
+        )
+        .unwrap();
+        assert_eq!(r.family, "airbus_acms");
+        assert_eq!(r.report, "REP039");
+        assert_eq!(r.aircraft_type.as_deref(), Some("A330"));
+        assert_eq!(r.tail.as_deref(), Some("N820NW"));
+        assert_eq!(r.flight.as_deref(), Some("386"));
+        assert_eq!((r.latitude, r.longitude), (Some(38.31), Some(-94.57)));
+        assert_eq!(r.time.as_deref(), Some("09:14:21"));
+        // The R number must match the report number.
+        assert!(parse("239025602001010156059\r\nR38/A33039,1,1\r\nX").is_none());
+    }
+
+    #[test]
+    fn wrapped_a330_comma_c1() {
+        let r = parse(
+            "001014800301010734166\r\nR01/A33001,1,1\r\nC1,F-UJCS ,26NOV30,15.34.24,EHEH,EHEH,FAF4135   ,7000,379\r\nC2,009\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.report, "REP001");
+        assert_eq!(r.tail.as_deref(), Some("F-UJCS"));
+        assert_eq!(r.timestamp, Some(1796052864));
+        assert_eq!(r.departure.as_deref(), Some("EHEH"));
+        assert_eq!(r.flight.as_deref(), Some("FAF4135"));
+    }
+
+    #[test]
+    fn southwest_engine_snapshots() {
+        let to = parse(
+            "8X201,0240,B737-700,261130,WN2443,KSAN,KLAS,2833,SW2501\r\n15.25.41,TO,1690,-0008,092.2,.150,025.0,026.3,N3243.8,W11710.8,120640\r\n\r\n N1L   N2L   EGT    FF   TLA    VSV    VBV    PS3    T25    T3\r\n086.6,095.9,",
+        )
+        .unwrap();
+        assert_eq!(to.family, "swa_engine");
+        assert_eq!(to.name.as_deref(), Some("Engine Takeoff Report"));
+        assert_eq!(to.timestamp, Some(1796052341));
+        assert_eq!((to.latitude, to.longitude), (Some(32.73), Some(-117.18)));
+        assert_eq!(to.altitude_ft, Some(-8));
+        let names: Vec<String> = to
+            .parameters
+            .iter()
+            .map(|p| format!("{}={}", p.name, p.value))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "CAS=92.2",
+                "MACH=0.15",
+                "SAT=25",
+                "TAT=26.3",
+                "GROSS WEIGHT=120640",
+                "ENG 1 N1L=86.6",
+                "ENG 1 N2L=95.9"
+            ]
+        );
+        let cr = parse(
+            "7X773,8681,B737-800,261130,WN0845,KMDW,KTPA,2816,SW2501\r\n15.34.42,CR,0735,36986,254.7,.786,-53.3,-26.0,N3832.7,W08700.3,144280\r\n     N1  N1C  N1T  N1I N2  N2C  N2T  LPT\r\nENG1, 85,0.45,1.06,203, 91,0.12,0.07",
+        )
+        .unwrap();
+        let engine: Vec<&str> = cr.parameters[5..].iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            engine,
+            [
+                "ENG 1 N1",
+                "ENG 1 N1C",
+                "ENG 1 N1T",
+                "ENG 1 N1I",
+                "ENG 1 N2",
+                "ENG 1 N2C"
+            ]
+        );
+    }
+
+    #[test]
+    fn lru_configuration() {
+        let r = parse(
+            "CFG422002 1 30NOV26 1535 CZ B-1167 CSN320 YPPH/ZGGG BCG4F-45LD-0077 C L\r\nLRU Left 5 General Processor Module\r\nHW\r\nHWPN 182513-001 \r\nHWML 14                            \r\nHWSN 150903903\r\nSW\r\nLOC LS1876125 CCR",
+        )
+        .unwrap();
+        assert_eq!(r.family, "lru_config");
+        assert_eq!(r.tail.as_deref(), Some("B-1167"));
+        assert_eq!(r.timestamp, utc_epoch(2026, 11, 30, 15, 35, 0));
+        assert_eq!(
+            r.lru,
+            Some(Lru {
+                name: "Left 5 General Processor Module".into(),
+                ata: Some("42-20-02".into()),
+                hardware_part_number: Some("182513-001".into()),
+                hardware_serial_number: Some("150903903".into()),
+                hardware_mod_level: Some("14".into()),
+            })
+        );
+        let txt = parse(
+            "CFG231500 1 01DEC26 0015 JQ VH-VKB JST48 RKSI/YSSY BCG4F-45LD-0077 C L\r\nLRU Left Satellite Receiver Transmitter\r\nTXT Hardware Part Number:\r\nTXT 822-2023-101\r\nTXT Serial Number:\r\nTXT 203108\r\nTXT Software Loc",
+        )
+        .unwrap();
+        let lru = txt.lru.unwrap();
+        assert_eq!(lru.hardware_part_number.as_deref(), Some("822-2023-101"));
+        assert_eq!(lru.hardware_serial_number.as_deref(), Some("203108"));
+    }
+
+    #[test]
+    fn apu_start_and_dashed_mdc_page() {
+        let r = parse(
+            "APU START REPORT\r\n472#APU#30-1123:59:52#-031.5#035799#0.782#\r\n-----#-----.-#-----#-99#\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.family, "apu_start");
+        assert_eq!((r.day, r.month), (Some(30), Some(11)));
+        assert_eq!(r.altitude_ft, Some(35799));
+        assert_eq!(r.apu.unwrap().start.as_deref(), Some("235952"));
+
+        let mdc = parse(
+            "2-115 \r\n\nATA/LRU/STATUS/      COMP-ID  DATE/\r\nFAULT MESSAGE/STORAGE  LEG    TIME\r\n---------------------  ----- -----\r\nATA21-31 CABIN PRESSURE CONTROL    \r\n SAFETY VLV1       V07     30Nov2026  \r\n  FAILED/WI",
+        )
+        .unwrap();
+        assert_eq!(mdc.part, Some(2));
+        assert_eq!(mdc.faults[0].ata.as_deref(), Some("21-31"));
+        assert_eq!(mdc.faults[0].lru.as_deref(), Some("SAFETY VLV1"));
+        assert!(parse("2-115 \r\nSOMETHING\r\n").is_none());
     }
 }
