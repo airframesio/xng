@@ -448,6 +448,8 @@ pub fn build(
             match (&sess.sdr, &sess.file) {
                 (Some(sdr), None) => {
                     let (src, backend) = open_sdr(sdr, rate, center_hz, sess.gain)?;
+                    let (src, radio) = crate::radio_stats::tap(src, sdr, backend);
+                    let src = crate::radio_stats::meter(src, &radio, mode.as_str());
                     let info = xng_types::SdrInfo {
                         id: sdr.trim().to_string(),
                         driver: backend.to_string(),
@@ -547,9 +549,11 @@ pub fn build(
             shared.center_hz as f64 / 1e6
         );
         let (src, backend) = open_sdr(&sdr, shared.sample_rate, shared.center_hz, gain)?;
+        let (src, radio) = crate::radio_stats::tap(src, &sdr, backend);
         let handles = crate::shared_capture::split(src, group.len(), false, sdr.clone());
         for (k, (handle, channels)) in handles.into_iter().zip(shared.channels).enumerate() {
             let i = group[k];
+            let handle = crate::radio_stats::meter(handle, &radio, members[k].mode.as_str());
             let info = xng_types::SdrInfo { id: sdr.clone(), driver: backend.to_string(), serial: None };
             let cfg =
                 make_cfg(&st.sessions[i], &tunes[i], members[k].mode, shared.center_hz, channels, Some(info))?;

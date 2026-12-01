@@ -1653,6 +1653,8 @@ pub async fn run(
                     ("application/json", crate::outputs::airband_web::state_json())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
+                } else if path.starts_with("/api/radios") {
+                    ("application/json", crate::radio_stats::radios_json())
                 } else if path.starts_with("/api/messages") {
                     ("application/json", messages_after(&state.lock().unwrap(), query_u64(path, "after"), query_u64(path, "limit")))
                 } else if path.starts_with("/api/state") {

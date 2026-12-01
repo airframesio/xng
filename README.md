@@ -613,6 +613,17 @@ than `<id>`, oldest first (at most 500), with `last_id`, the per-mode
 again). The Airwaves OS manager uses these to show xng's messages, aircraft
 and vessels.
 
+`GET /api/radios` reports each radio's health: samples delivered against its
+sample rate (`achieved_rate`, `dropped_samples`), USB `overflows`, read
+`timeouts` and `errors` (also over the last 60 s), the CPU each mode's
+decoders use on it (`modes[].cpu_percent`, percent of one core;
+`behind_samples` and, for the last few seconds, `behind_samples_recent` when a mode on a shared radio cannot keep up), and what it
+hears over the last 10 s (`signal`: `noise_floor_dbfs`, `peak_dbfs`,
+`signal_margin_db`, `wide_signals` 50 kHz or wider and 10 dB over the floor,
+`bursts_per_s` of short transmissions such as ADS-B or VDL2, and
+`clipped_percent` of samples at full scale). The same counters are on
+`/metrics` as `xng_radio_*`.
+
 The same data is exportable as geographic files —
 `GET /data/export.geojson` (RFC 7946), `GET /data/export.gpx` (GPX 1.1),
 and `GET /data/export.kml` (OGC KML 2.2) — each carrying the current fix
