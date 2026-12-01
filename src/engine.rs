@@ -104,10 +104,12 @@ impl Engine {
         crate::airband::hub::hub().reset();
         let mut prepared = Vec::with_capacity(sessions.len());
         let mut infos = Vec::with_capacity(sessions.len());
-        for (source, cfg) in sessions {
+        for (source, mut cfg) in sessions {
             let sample_rate = source.sample_rate();
             let capture_center =
                 if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
+            let label = if multi { format!("[{}] ", cfg.mode) } else { String::new() };
+            runtime::drop_out_of_capture(&mut cfg, sample_rate, capture_center, &label)?;
             let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg).map_err(|e| {
                 if multi { anyhow::anyhow!("[{}] {e}", cfg.mode) } else { e }
             })?;
