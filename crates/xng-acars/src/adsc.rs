@@ -5,7 +5,7 @@
 //! with different meanings, so direction matters.
 
 use crate::bits::{sign_extend, BitReader};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 // ── scaling primitives (exact libacars formulas) ────────────────────────
 
@@ -59,7 +59,7 @@ fn temperature_c(v: u32) -> f64 {
 
 // ── decoded structures ───────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReportKind {
     Basic,
@@ -70,7 +70,7 @@ pub enum ReportKind {
     WaypointChange,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BasicReport {
     pub kind: ReportKind,
     pub lat: f64,
@@ -84,7 +84,7 @@ pub struct BasicReport {
     pub tcas_ok: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "tag", rename_all = "snake_case")]
 pub enum AdscTag {
     Ack { contract: u8 },
@@ -116,7 +116,7 @@ pub enum AdscTag {
     ContractRequest { kind: ContractKind, contract: u8, groups: Vec<RequestGroup> },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ContractKind {
     Periodic,
@@ -124,7 +124,7 @@ pub enum ContractKind {
     EmergencyPeriodic,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NoncomplianceGroup {
     pub tag: u8,
     pub unrecognized: bool,
@@ -132,10 +132,12 @@ pub struct NoncomplianceGroup {
     pub params: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum RequestGroup {
     LateralDeviationThreshold { nm: f64 },
+    /// 0 seconds on a periodic contract asks for a single report (a
+    /// demand contract).
     ReportingInterval { seconds: u32 },
     FlightIdModulus { every_n: u8 },
     PredictedRouteModulus { every_n: u8 },
@@ -149,7 +151,7 @@ pub enum RequestGroup {
     AircraftIntent { modulus: u8, projection_time_min: u8 },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AdscMessage {
     pub tags: Vec<AdscTag>,
     /// True when an unparseable tag stopped decoding early.
@@ -157,40 +159,310 @@ pub struct AdscMessage {
 }
 
 impl AdscMessage {
-    /// Most useful one-liner: a position from the first report group.
+    /// One-line summary for console, web and desktop message lists: the
+    /// first report's position with its speed, heading and weather, or the
+    /// first group's readable form (contract, ack, disconnect, ...).
     pub fn summary(&self) -> Option<String> {
-        for t in &self.tags {
-            if let AdscTag::Report(r) = t {
-                return Some(format!(
-                    "ADS-C {:?} {:.4} {:.4} {} ft",
-                    r.kind, r.lat, r.lon, r.alt_ft
-                ));
+        let mut s = self.summary_text()?;
+        if self.err {
+            s.push_str(" (partial)");
+        }
+        Some(s)
+    }
+
+    fn summary_text(&self) -> Option<String> {
+        let first = self.tags.first()?;
+        let Some(at) = self.tags.iter().position(|t| matches!(t, AdscTag::Report(_))) else {
+            let (label, value) = tag_item(first)?;
+            return Some(format!("ADS-C {label}: {value}"));
+        };
+        let AdscTag::Report(r) = &self.tags[at] else { unreachable!() };
+        // The groups that belong to this report: up to the next report.
+        let rest = &self.tags[at + 1..];
+        let own = &rest[..rest.iter().position(|t| matches!(t, AdscTag::Report(_))).unwrap_or(rest.len())];
+        let mut s = format!("ADS-C {}", report_name(r.kind));
+        for t in own {
+            if let AdscTag::FlightId { id } = t {
+                if !id.is_empty() {
+                    s.push_str(&format!(" {id}"));
+                }
             }
         }
-        self.tags.first().map(|t| format!("ADS-C {}", tag_name(t)))
+        s.push_str(&format!(
+            " {} {} ft at {}",
+            coordinate_string(r.lat, r.lon),
+            r.alt_ft,
+            past_hour_short(r.timestamp_s)
+        ));
+        for t in own {
+            match t {
+                AdscTag::EarthRef { true_track_valid, true_track_deg, ground_speed_kt, .. } => {
+                    s.push_str(&format!(" GS {ground_speed_kt} kt"));
+                    if *true_track_valid {
+                        s.push_str(&format!(" TRK {true_track_deg:.0}"));
+                    }
+                }
+                AdscTag::AirRef { mach, .. } => s.push_str(&format!(" M{mach:.3}")),
+                AdscTag::Meteo { wind_speed_kt, wind_dir_valid, wind_dir_deg, temperature_c } => {
+                    if *wind_dir_valid {
+                        s.push_str(&format!(" wind {wind_dir_deg:.0}/{wind_speed_kt:.0}"));
+                    } else {
+                        s.push_str(&format!(" wind {wind_speed_kt:.0} kt"));
+                    }
+                    s.push_str(&format!(" {temperature_c:.0}°C"));
+                }
+                _ => {}
+            }
+        }
+        Some(s)
+    }
+
+    /// Every group as a readable `(label, value)` line, in message order,
+    /// for detail views (TUI detail pane). The wording matches
+    /// acars-decoder-typescript's ADS-C plugin.
+    pub fn items(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self.tags.iter().filter_map(tag_item).collect();
+        if self.err {
+            out.push(("Undecoded".to_owned(), "groups after this point could not be read".to_owned()));
+        }
+        out
     }
 }
 
-fn tag_name(t: &AdscTag) -> &'static str {
+fn report_name(kind: ReportKind) -> &'static str {
+    match kind {
+        ReportKind::Basic => "Periodic Report",
+        ReportKind::Emergency => "Emergency Report",
+        ReportKind::LateralDeviationChange => "Lateral Deviation Event",
+        ReportKind::VerticalRateChange => "Vertical Rate Event",
+        ReportKind::AltitudeRange => "Altitude Range Event",
+        ReportKind::WaypointChange => "Waypoint Change Event",
+    }
+}
+
+fn group_name(tag: u8) -> String {
+    match tag {
+        7 => "basic report",
+        9 => "emergency report",
+        10 => "lateral deviation event",
+        12 => "flight ID",
+        13 => "predicted route",
+        14 => "earth reference",
+        15 => "air reference",
+        16 => "meteo",
+        17 => "airframe ID",
+        18 => "vertical rate event",
+        19 => "altitude range event",
+        20 => "waypoint change event",
+        21 => "aircraft intent",
+        22 => "intermediate projected intent",
+        23 => "fixed projected intent",
+        _ => return format!("group {tag}"),
+    }
+    .to_owned()
+}
+
+/// `28.481 N, 78.053 E`.
+fn coordinate_string(lat: f64, lon: f64) -> String {
+    format!(
+        "{:.3} {}, {:.3} {}",
+        lat.abs(),
+        if lat >= 0.0 { 'N' } else { 'S' },
+        lon.abs(),
+        if lon >= 0.0 { 'E' } else { 'W' }
+    )
+}
+
+/// `mm:ss` (or `mm:ss.sss`); ADS-C time has 0.125 s steps.
+fn past_hour_short(seconds: f64) -> String {
+    let m = (seconds / 60.0).floor();
+    let s = seconds - m * 60.0;
+    let whole = s.floor();
+    let frac = s - whole;
+    let frac = if frac > 0.0 { format!("{frac:.3}")[1..].to_owned() } else { String::new() };
+    format!("{:02}:{:02}{frac}", m as u32, whole as u32)
+}
+
+/// `25:06.875 past the hour`.
+pub fn past_hour(seconds: f64) -> String {
+    format!("{} past the hour", past_hour_short(seconds))
+}
+
+/// `9 min 36 s`, `5 min`, `40 s`.
+fn duration(seconds: u32) -> String {
+    let (m, s) = (seconds / 60, seconds % 60);
+    match (m, s) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s} s"),
+    }
+}
+
+fn noncompliance_text(g: &NoncomplianceGroup) -> String {
+    if g.unrecognized {
+        return "not recognized".to_owned();
+    }
+    if g.group_unavailable {
+        return "unavailable".to_owned();
+    }
+    match g.params.len() {
+        0 => "partly unavailable".to_owned(),
+        n => format!(
+            "parameter{} {} unavailable",
+            if n == 1 { "" } else { "s" },
+            g.params.iter().map(u8::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+fn describe_request(g: &RequestGroup) -> Option<String> {
+    let every = |name: &str, n: u8| match n {
+        0 => None, // a modulus of 0: the group is not requested
+        1 => Some(format!("{name} every report")),
+        n => Some(format!("{name} every {n} reports")),
+    };
+    match g {
+        RequestGroup::ReportingInterval { seconds: 0 } => Some("one report now".to_owned()),
+        RequestGroup::ReportingInterval { seconds } => Some(format!("every {}", duration(*seconds))),
+        RequestGroup::LateralDeviationThreshold { nm } => Some(format!("lateral deviation over {nm} nm")),
+        RequestGroup::VerticalSpeedThreshold { fpm } => Some(format!(
+            "vertical speed {} {} ft/min",
+            if *fpm < 0 { "below" } else { "above" },
+            fpm.abs()
+        )),
+        RequestGroup::AltitudeRange { ceiling_ft, floor_ft } => {
+            Some(format!("altitude outside {floor_ft}-{ceiling_ft} ft"))
+        }
+        RequestGroup::ReportWaypointChanges => Some("waypoint changes".to_owned()),
+        RequestGroup::AircraftIntent { modulus: 0, .. } => None,
+        RequestGroup::AircraftIntent { modulus, projection_time_min } => Some(format!(
+            "aircraft intent every {modulus} reports, {projection_time_min} min ahead"
+        )),
+        RequestGroup::FlightIdModulus { every_n } => every("flight ID", *every_n),
+        RequestGroup::PredictedRouteModulus { every_n } => every("predicted route", *every_n),
+        RequestGroup::EarthRefModulus { every_n } => every("earth reference", *every_n),
+        RequestGroup::AirRefModulus { every_n } => every("air reference", *every_n),
+        RequestGroup::MeteoModulus { every_n } => every("meteo", *every_n),
+        RequestGroup::AirframeIdModulus { every_n } => every("airframe ID", *every_n),
+    }
+}
+
+/// One group as a readable `(label, value)`.
+fn tag_item(t: &AdscTag) -> Option<(String, String)> {
+    let item = |l: &str, v: String| Some((l.to_owned(), v));
     match t {
-        AdscTag::Ack { .. } => "ack",
-        AdscTag::Nack { .. } => "nack",
-        AdscTag::Noncompliance { .. } => "noncompliance",
-        AdscTag::CancelEmergency => "cancel-emergency",
-        AdscTag::Report(_) => "report",
-        AdscTag::FlightId { .. } => "flight-id",
-        AdscTag::PredictedRoute { .. } => "predicted-route",
-        AdscTag::EarthRef { .. } => "earth-ref",
-        AdscTag::AirRef { .. } => "air-ref",
-        AdscTag::Meteo { .. } => "meteo",
-        AdscTag::AirframeId { .. } => "airframe-id",
-        AdscTag::IntermediateProjection { .. } => "intermediate-projection",
-        AdscTag::FixedProjection { .. } => "fixed-projection",
-        AdscTag::DisconnectReason { .. } => "disconnect",
-        AdscTag::CancelAllContracts => "cancel-all-contracts",
-        AdscTag::CancelContract { .. } => "cancel-contract",
-        AdscTag::UplinkCancelEmergency { .. } => "cancel-emergency",
-        AdscTag::ContractRequest { .. } => "contract-request",
+        AdscTag::Report(r) => item(
+            report_name(r.kind),
+            format!(
+                "{}, {} feet at {}, figure of merit {}{}{}",
+                coordinate_string(r.lat, r.lon),
+                r.alt_ft,
+                past_hour(r.timestamp_s),
+                r.accuracy,
+                if r.nav_redundancy_ok { "" } else { ", no nav redundancy" },
+                if r.tcas_ok { "" } else { ", TCAS unavailable" }
+            ),
+        ),
+        AdscTag::FlightId { id } => item("Flight ID", id.clone()),
+        AdscTag::AirframeId { icao } => item("ICAO Address", icao.clone()),
+        AdscTag::EarthRef { true_track_valid, true_track_deg, ground_speed_kt, vert_speed_fpm } => item(
+            "Earth Reference",
+            format!(
+                "{}ground speed {ground_speed_kt} knots, vertical speed {vert_speed_fpm} ft/min",
+                if *true_track_valid { format!("true track {true_track_deg:.1}°, ") } else { String::new() }
+            ),
+        ),
+        AdscTag::AirRef { true_heading_valid, true_heading_deg, mach, vert_speed_fpm } => item(
+            "Air Reference",
+            format!(
+                "{}Mach {mach:.4}, vertical speed {vert_speed_fpm} ft/min",
+                if *true_heading_valid { format!("true heading {true_heading_deg:.1}°, ") } else { String::new() }
+            ),
+        ),
+        AdscTag::Meteo { wind_speed_kt, wind_dir_valid, wind_dir_deg, temperature_c } => item(
+            "Meteo",
+            format!(
+                "wind {}{wind_speed_kt} knots, temperature {temperature_c:.2}°C",
+                if *wind_dir_valid { format!("{wind_dir_deg:.1}° at ") } else { String::new() }
+            ),
+        ),
+        AdscTag::PredictedRoute {
+            next_lat,
+            next_lon,
+            next_alt_ft,
+            next_eta_s,
+            next_next_lat,
+            next_next_lon,
+            next_next_alt_ft,
+        } => item(
+            "Predicted Route",
+            format!(
+                "next {} at {next_alt_ft} feet in {}, then {} at {next_next_alt_ft} feet",
+                coordinate_string(*next_lat, *next_lon),
+                duration(*next_eta_s),
+                coordinate_string(*next_next_lat, *next_next_lon)
+            ),
+        ),
+        AdscTag::IntermediateProjection { distance_nm, true_track_valid, true_track_deg, alt_ft, eta_s } => item(
+            "Intermediate Projected Intent",
+            format!(
+                "{distance_nm} nm{}, {alt_ft} feet in {}",
+                if *true_track_valid { format!(" on track {true_track_deg:.1}") } else { String::new() },
+                duration(*eta_s)
+            ),
+        ),
+        AdscTag::FixedProjection { lat, lon, alt_ft, eta_s } => item(
+            "Fixed Projected Intent",
+            format!("{} at {alt_ft} feet in {}", coordinate_string(*lat, *lon), duration(*eta_s)),
+        ),
+        AdscTag::Ack { contract } => item("Contract Acknowledged", format!("contract {contract}")),
+        AdscTag::Nack { contract, reason_text, ext, .. } => item(
+            "Contract Rejected",
+            format!(
+                "contract {contract}: {reason_text}{}",
+                ext.map(|e| format!(" ({e})")).unwrap_or_default()
+            ),
+        ),
+        AdscTag::Noncompliance { contract, groups } => item(
+            "Contract Noncompliance",
+            format!(
+                "contract {contract}: {}",
+                groups
+                    .iter()
+                    .map(|g| format!("{} {}", group_name(g.tag), noncompliance_text(g)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
+        AdscTag::CancelEmergency => item("Emergency Cancelled", "emergency mode cancelled".to_owned()),
+        AdscTag::DisconnectReason { text, .. } => item("Disconnect", text.clone()),
+        AdscTag::CancelAllContracts => item("Cancel All Contracts", "all contracts".to_owned()),
+        AdscTag::CancelContract { contract } => item("Cancel Contract", format!("contract {contract}")),
+        AdscTag::UplinkCancelEmergency { contract } => {
+            item("Cancel Emergency Contract", format!("contract {contract}"))
+        }
+        AdscTag::ContractRequest { kind, contract, groups } => {
+            let demand = *kind == ContractKind::Periodic
+                && groups.iter().any(|g| matches!(g, RequestGroup::ReportingInterval { seconds: 0 }));
+            let label = if demand {
+                "Demand Contract Request"
+            } else {
+                match kind {
+                    ContractKind::Periodic => "Periodic Contract Request",
+                    ContractKind::Event => "Event Contract Request",
+                    ContractKind::EmergencyPeriodic => "Emergency Periodic Contract Request",
+                }
+            };
+            let requested: Vec<String> = groups.iter().filter_map(describe_request).collect();
+            item(
+                label,
+                if requested.is_empty() {
+                    format!("contract {contract}")
+                } else {
+                    format!("contract {contract}: {}", requested.join(", "))
+                },
+            )
+        }
     }
 }
 

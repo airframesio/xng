@@ -71,6 +71,81 @@ impl SystemTable {
     }
 }
 
+impl SystemTable {
+    /// The HFDL system table as published (version 52, the version the
+    /// ground stations broadcast in December 2026): ground-station positions
+    /// and frequencies by frequency ID. Squitters and frequency data name
+    /// frequencies only by ID, so a receiver needs a table to say which
+    /// frequency a station is on before it has heard the table uplinked.
+    /// Facts from the public ARINC table as distributed with dumphfdl
+    /// (`etc/systable.conf`).
+    pub fn builtin() -> &'static SystemTable {
+        static TABLE: std::sync::OnceLock<SystemTable> = std::sync::OnceLock::new();
+        TABLE.get_or_init(|| SystemTable {
+            version: BUILTIN_VERSION,
+            stations: BUILTIN_STATIONS
+                .iter()
+                .map(|&(gs_id, lat, lon, freqs)| GroundStation {
+                    gs_id,
+                    gs_name: crate::pdu::gs_name(gs_id).map(str::to_string),
+                    utc_sync: true,
+                    lat,
+                    lon,
+                    spdu_version: 0,
+                    frequencies: freqs
+                        .iter()
+                        .map(|&freq_hz| GsFrequency { freq_hz, master_frame_slot: 0 })
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+
+    /// Frequency `freq_id` of ground station `gs_id`, in Hz.
+    pub fn frequency_hz(&self, gs_id: u8, freq_id: usize) -> Option<u32> {
+        self.stations
+            .iter()
+            .find(|s| s.gs_id == gs_id)
+            .and_then(|s| s.frequencies.get(freq_id))
+            .map(|f| f.freq_hz)
+    }
+
+    /// The frequencies set in a 20-bit frequency bitmap (bit i = frequency
+    /// ID i), as dumphfdl's `[{"id": i, "freq": kHz}]` list. IDs this table
+    /// does not know are left out.
+    pub fn frequency_list(&self, gs_id: u8, bitmap: u32) -> Vec<serde_json::Value> {
+        (0..MAX_FREQS)
+            .filter(|i| bitmap >> i & 1 == 1)
+            .filter_map(|i| {
+                self.frequency_hz(gs_id, i).map(|hz| {
+                    serde_json::json!({ "id": i, "freq": hz as f64 / 1000.0 })
+                })
+            })
+            .collect()
+    }
+}
+
+const BUILTIN_VERSION: u16 = 52;
+/// (gs_id, lat, lon, frequencies in Hz by frequency ID)
+const BUILTIN_STATIONS: &[(u8, f64, f64, &[u32])] = &[
+    (1, 38.384587, -121.759647, &[21934000, 17919000, 13276000, 11327000, 10081000, 8927000, 6559000, 5508000]),
+    (2, 21.184428, -157.186846, &[21937000, 17919000, 13324000, 13312000, 13276000, 11348000, 11312000, 10027000, 8936000, 8912000, 6565000, 5514000]),
+    (3, 63.847168, -22.455754, &[17985000, 15025000, 11184000, 8977000, 6712000, 5720000, 3900000]),
+    (4, 40.881922, -72.63762, &[21931000, 17919000, 13276000, 11387000, 8912000, 6661000, 5652000]),
+    (5, -37.015757, 174.809637, &[17916000, 13351000, 10084000, 8921000, 6535000, 5583000]),
+    (6, 6.937536, 100.388451, &[21949000, 17928000, 13270000, 10066000, 8825000, 6535000, 5655000]),
+    (7, 52.744089, -8.926752, &[11384000, 10081000, 8942000, 8843000, 6532000, 5547000, 3455000, 2998000]),
+    (8, -26.129658, 28.206078, &[21949000, 17922000, 13321000, 11321000, 8834000, 5529000, 4681000, 3016000]),
+    (9, 71.25849, -156.577447, &[21937000, 21928000, 17934000, 17919000, 11354000, 10093000, 10027000, 8936000, 8927000, 6646000, 5544000, 5538000, 5529000, 4687000, 4654000, 3497000, 3007000, 2992000, 2944000]),
+    (10, 35.032377, 126.238644, &[21931000, 17958000, 13342000, 10060000, 8939000, 6619000, 5502000, 2941000]),
+    (11, 9.084681, -79.373969, &[17901000, 13264000, 10063000, 8894000, 6589000, 5589000]),
+    (13, -17.671199, -63.157088, &[21997000, 17916000, 13315000, 11318000, 8957000, 6628000, 4660000]),
+    (14, 56.152603, 92.583337, &[21990000, 17912000, 13321000, 10087000, 8886000, 6596000, 5622000]),
+    (15, 26.308529, 50.472318, &[21982000, 17967000, 13312000, 10030000, 8885000, 6646000, 5544000, 2986000]),
+    (16, 13.488833, 144.828233, &[21928000, 17919000, 13312000, 11306000, 8927000, 6652000, 5451000]),
+    (17, 27.960945, -15.405608, &[21955000, 17928000, 13303000, 11348000, 8948000, 6529000]),
+];
+
 /// Free-function form of [`SystemTable::load`] matching the
 /// `load_system_table(path)` API named in the task / CLI follow-up.
 pub fn load_system_table(path: impl AsRef<std::path::Path>) -> std::io::Result<SystemTable> {

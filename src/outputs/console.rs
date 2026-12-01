@@ -20,33 +20,30 @@ pub enum ConsoleFormat {
 fn app_summary(app: &serde_json::Value) -> Option<String> {
     let app = xng_acars::structured_app(app);
     match app.get("app")?.as_str()? {
-        "adsc" => {
-            let tags = app.get("tags")?.as_array()?;
-            for t in tags {
-                if t.get("tag")?.as_str()? == "report" {
-                    return Some(format!(
-                        "ADS-C {:.4} {:.4} {} ft",
-                        t.get("lat")?.as_f64()?,
-                        t.get("lon")?.as_f64()?,
-                        t.get("alt_ft")?.as_i64()?
-                    ));
-                }
-            }
-            Some(format!("ADS-C {}", tags.first()?.get("tag")?.as_str()?))
-        }
+        "adsc" => serde_json::from_value::<xng_acars::adsc::AdscMessage>(app.clone()).ok()?.summary(),
         "cpdlc" => {
             // Decoded element text when available, IMI fallback otherwise.
             if let Some(text) = app.get("text").and_then(|t| t.as_str()) {
-                let more = app
-                    .get("more_elements")
-                    .and_then(|m| m.as_bool())
-                    .unwrap_or(false);
-                Some(format!("CPDLC {text}{}", if more { " (+more)" } else { "" }))
+                let partial = app.get("complete").and_then(|m| m.as_bool()) == Some(false);
+                Some(format!("CPDLC {text}{}", if partial { " (partial)" } else { "" }))
             } else {
                 Some(format!("CPDLC {}", app.get("imi")?.as_str()?))
             }
         }
-        "media_advisory" => Some("MEDIA-ADV".to_owned()),
+        "media_advisory" => {
+            let link = app.get("current_link_name")?.as_str()?;
+            let state = if app.get("established")?.as_bool()? { "established" } else { "lost" };
+            let mut s = format!("MEDIA-ADV {link} {state} at {}", app.get("time")?.as_str()?);
+            if let Some(names) = app.get("available_names").and_then(|v| v.as_array()) {
+                let names: Vec<&str> = names.iter().filter_map(|n| n.as_str()).collect();
+                if names.is_empty() {
+                    s.push_str(", no link available");
+                } else {
+                    s.push_str(&format!(", {} available", names.join(", ")));
+                }
+            }
+            Some(s)
+        }
         "military" => {
             let mut s = format!("MIL {}", app.get("kind")?.as_str()?);
             if let Some(c) = app.get("callsign").and_then(|v| v.as_str()) {
@@ -1036,5 +1033,22 @@ mod tests {
             "departure": "YVR", "departure_gate": "C40", "arrival": "YYC",
         }));
         assert_eq!(s.as_deref(), Some("ARRIVAL GATE YVR->YYC dep gate C40 gate A17"));
+    }
+
+    #[test]
+    fn media_advisory_summary_names_links() {
+        let app = serde_json::to_value(xng_acars::AcarsApp::MediaAdvisory(
+            xng_acars::media_adv::parse("0LS090353V/").unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            app_summary(&app).as_deref(),
+            Some("MEDIA-ADV Default SATCOM lost at 09:03:53, VHF ACARS available")
+        );
+        let s = app_summary(&json!({
+            "app": "media_advisory", "established": true, "current_link": "H",
+            "current_link_name": "HF", "time": "03:36:24", "available": [], "available_names": [],
+        }));
+        assert_eq!(s.as_deref(), Some("MEDIA-ADV HF established at 03:36:24, no link available"));
     }
 }
