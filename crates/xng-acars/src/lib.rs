@@ -29,6 +29,7 @@ pub mod position;
 pub mod qseries;
 pub mod reasm;
 pub mod sublabel;
+pub mod wxobs;
 
 use serde::Serialize;
 
@@ -51,12 +52,15 @@ pub enum AcarsApp {
     },
     /// OHMA aircraft-health JSON (Boeing), inflated and parsed.
     Ohma { message: serde_json::Value },
-    /// CPDLC (FANS-1/A) message in an ARINC 622 envelope: header and the
-    /// first message element identified from the unaligned-PER body
-    /// (element arguments are a planned follow-up).
+    /// CPDLC (FANS-1/A) message in an ARINC 622 envelope, fully decoded:
+    /// header and every message element with its arguments (text and
+    /// typed values, the shared CPDLC structure).
     Cpdlc {
         #[serde(flatten)]
         envelope: arinc622::Envelope,
+        /// `message` (AT1), `connect_request` (CR1), `connect_confirm`
+        /// (CC1) or `disconnect` (DR1).
+        kind: &'static str,
         #[serde(flatten, skip_serializing_if = "Option::is_none")]
         message: Option<cpdlc::CpdlcMessage>,
         payload_hex: String,
@@ -88,6 +92,10 @@ pub enum AcarsApp {
     /// departure (DC1) and oceanic (OC1) clearances, flight system
     /// messages (FS1).
     FansText(Box<fans_text::FansText>),
+    /// Weather observations (position, altitude, temperature, wind) on H1:
+    /// Boeing AMDAR style `ABS`/`SB0`/`EB0`, `A3M`/`D3M` climb and descent
+    /// reports, and `TRP`/`C1TRP` weather track reports.
+    WeatherObs(wxobs::WeatherReport),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -192,6 +200,7 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
+            .or_else(|| wxobs::parse(body).map(AcarsApp::WeatherObs))
             .or_else(|| cfb::classify(text).map(AcarsApp::Cfb))
             .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message })),
         "MA" => miam::parse(body).map(|frame| AcarsApp::Miam { frame }),
@@ -231,9 +240,12 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
 pub fn summary(app: &AcarsApp) -> Option<String> {
     match app {
         AcarsApp::Adsc { message, .. } => message.summary(),
-        AcarsApp::Cpdlc { envelope, .. } => {
-            Some(format!("CPDLC {} ({})", envelope.imi.as_str(), envelope.gs_addr))
-        }
+        AcarsApp::Cpdlc { envelope, message, .. } => Some(match message {
+            Some(m) if !m.text.is_empty() => {
+                format!("CPDLC {} ({}) {}", envelope.imi.as_str(), envelope.gs_addr, m.text)
+            }
+            _ => format!("CPDLC {} ({})", envelope.imi.as_str(), envelope.gs_addr),
+        }),
         AcarsApp::MediaAdvisory(m) => Some(format!(
             "MEDIA-ADV link {} {} at {}",
             m.current_link,
@@ -262,6 +274,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
         AcarsApp::FansText(f) => Some(f.summary()),
+        AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
                 "MIAM v{} {}{}{}",

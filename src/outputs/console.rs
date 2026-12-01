@@ -20,28 +20,12 @@ pub enum ConsoleFormat {
 fn app_summary(app: &serde_json::Value) -> Option<String> {
     let app = xng_acars::structured_app(app);
     match app.get("app")?.as_str()? {
-        "adsc" => {
-            let tags = app.get("tags")?.as_array()?;
-            for t in tags {
-                if t.get("tag")?.as_str()? == "report" {
-                    return Some(format!(
-                        "ADS-C {:.4} {:.4} {} ft",
-                        t.get("lat")?.as_f64()?,
-                        t.get("lon")?.as_f64()?,
-                        t.get("alt_ft")?.as_i64()?
-                    ));
-                }
-            }
-            Some(format!("ADS-C {}", tags.first()?.get("tag")?.as_str()?))
-        }
+        "adsc" => serde_json::from_value::<xng_acars::adsc::AdscMessage>(app.clone()).ok()?.summary(),
         "cpdlc" => {
             // Decoded element text when available, IMI fallback otherwise.
             if let Some(text) = app.get("text").and_then(|t| t.as_str()) {
-                let more = app
-                    .get("more_elements")
-                    .and_then(|m| m.as_bool())
-                    .unwrap_or(false);
-                Some(format!("CPDLC {text}{}", if more { " (+more)" } else { "" }))
+                let partial = app.get("complete").and_then(|m| m.as_bool()) == Some(false);
+                Some(format!("CPDLC {text}{}", if partial { " (partial)" } else { "" }))
             } else {
                 Some(format!("CPDLC {}", app.get("imi")?.as_str()?))
             }
