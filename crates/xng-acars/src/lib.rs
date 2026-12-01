@@ -235,12 +235,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
             }
             _ => format!("CPDLC {} ({})", envelope.imi.as_str(), envelope.gs_addr),
         }),
-        AcarsApp::MediaAdvisory(m) => Some(format!(
-            "MEDIA-ADV link {} {} at {}",
-            m.current_link,
-            if m.established { "established" } else { "lost" },
-            m.time
-        )),
+        AcarsApp::MediaAdvisory(m) => Some(format!("MEDIA-ADV {}", m.describe())),
         AcarsApp::QSeries(q) => Some(format!("{} {}", q.label, q.description)),
         AcarsApp::Cfb(c) => Some(if c.subtype.is_empty() {
             format!("CFB {}", c.description)
