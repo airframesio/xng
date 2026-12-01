@@ -30,7 +30,20 @@ fn app_summary(app: &serde_json::Value) -> Option<String> {
                 Some(format!("CPDLC {}", app.get("imi")?.as_str()?))
             }
         }
-        "media_advisory" => Some("MEDIA-ADV".to_owned()),
+        "media_advisory" => {
+            let link = app.get("current_link_name")?.as_str()?;
+            let state = if app.get("established")?.as_bool()? { "established" } else { "lost" };
+            let mut s = format!("MEDIA-ADV {link} {state} at {}", app.get("time")?.as_str()?);
+            if let Some(names) = app.get("available_names").and_then(|v| v.as_array()) {
+                let names: Vec<&str> = names.iter().filter_map(|n| n.as_str()).collect();
+                if names.is_empty() {
+                    s.push_str(", no link available");
+                } else {
+                    s.push_str(&format!(", {} available", names.join(", ")));
+                }
+            }
+            Some(s)
+        }
         "military" => {
             let mut s = format!("MIL {}", app.get("kind")?.as_str()?);
             if let Some(c) = app.get("callsign").and_then(|v| v.as_str()) {
@@ -1020,5 +1033,22 @@ mod tests {
             "departure": "YVR", "departure_gate": "C40", "arrival": "YYC",
         }));
         assert_eq!(s.as_deref(), Some("ARRIVAL GATE YVR->YYC dep gate C40 gate A17"));
+    }
+
+    #[test]
+    fn media_advisory_summary_names_links() {
+        let app = serde_json::to_value(xng_acars::AcarsApp::MediaAdvisory(
+            xng_acars::media_adv::parse("0LS090353V/").unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            app_summary(&app).as_deref(),
+            Some("MEDIA-ADV Default SATCOM lost at 09:03:53, VHF ACARS available")
+        );
+        let s = app_summary(&json!({
+            "app": "media_advisory", "established": true, "current_link": "H",
+            "current_link_name": "HF", "time": "03:36:24", "available": [], "available_names": [],
+        }));
+        assert_eq!(s.as_deref(), Some("MEDIA-ADV HF established at 03:36:24, no link available"));
     }
 }
