@@ -136,6 +136,8 @@ pub struct NoncomplianceGroup {
 #[serde(tag = "request", rename_all = "snake_case")]
 pub enum RequestGroup {
     LateralDeviationThreshold { nm: f64 },
+    /// 0 seconds on a periodic contract asks for a single report (a
+    /// demand contract).
     ReportingInterval { seconds: u32 },
     FlightIdModulus { every_n: u8 },
     PredictedRouteModulus { every_n: u8 },
