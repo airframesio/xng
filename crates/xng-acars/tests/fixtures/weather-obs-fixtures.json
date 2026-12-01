@@ -1283,5 +1283,287 @@
     }
    ]
   }
+ },
+ {
+  "family": "edge: type before flight",
+  "label": "H1",
+  "text": "ABS026BA_N822NV,B738,261130,UAL123,KSFB,KLCK\r\nN3853.5,W08213.9,301858,22487,-24.0,267,056,DC,00000,0,\r\n",
+  "expect": {
+   "decoder": "label-h1-amdar",
+   "tail": "N822NV",
+   "flight": "UAL123",
+   "departure": "KSFB",
+   "arrival": "KLCK",
+   "observations": [
+    {
+     "latitude": 38.89167,
+     "longitude": -82.23167,
+     "day": 30,
+     "time": 68280,
+     "altitude": 22487,
+     "temperature": -24,
+     "wind_direction": 267,
+     "wind_speed": 56,
+     "phase": "Descent"
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: Airbus type",
+  "label": "H1",
+  "text": "ABS026BA_N822NV,A320,261130,DAL45,KSFB,KLCK\r\nN3853.5,W08213.9,301858,22487,-24.0,267,056,DC,00000,0,\r\n",
+  "expect": {
+   "decoder": "label-h1-amdar",
+   "tail": "N822NV",
+   "flight": "DAL45",
+   "departure": "KSFB",
+   "arrival": "KLCK",
+   "observations": [
+    {
+     "latitude": 38.89167,
+     "longitude": -82.23167,
+     "day": 30,
+     "time": 68280,
+     "altitude": 22487,
+     "temperature": -24,
+     "wind_direction": 267,
+     "wind_speed": 56,
+     "phase": "Descent"
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: hyphenated type",
+  "label": "H1",
+  "text": "ABS026BA_N822NV,B737-800,261130,SWA1,KSFB,KLCK\r\nN3853.5,W08213.9,301858,22487,-24.0,267,056,DC,00000,0,\r\n",
+  "expect": {
+   "decoder": "label-h1-amdar",
+   "tail": "N822NV",
+   "flight": "SWA1",
+   "departure": "KSFB",
+   "arrival": "KLCK",
+   "observations": [
+    {
+     "latitude": 38.89167,
+     "longitude": -82.23167,
+     "day": 30,
+     "time": 68280,
+     "altitude": 22487,
+     "temperature": -24,
+     "wind_direction": 267,
+     "wind_speed": 56,
+     "phase": "Descent"
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: bare CR lines",
+  "label": "H1",
+  "text": "ABS026BA_N822NV,B738,261130,UAL123,KSFB,KLCK\rN3853.5,W08213.9,301858,22487,-24.0,267,056,DC,00000,0,\rN3855.5,W08213.9,301859,21487,-22.0,267,056,DC,00000,0,\r",
+  "expect": {
+   "decoder": "label-h1-amdar",
+   "tail": "N822NV",
+   "flight": "UAL123",
+   "departure": "KSFB",
+   "arrival": "KLCK",
+   "observations": [
+    {
+     "latitude": 38.89167,
+     "longitude": -82.23167,
+     "day": 30,
+     "time": 68280,
+     "altitude": 22487,
+     "temperature": -24,
+     "wind_direction": 267,
+     "wind_speed": 56,
+     "phase": "Descent"
+    },
+    {
+     "latitude": 38.925,
+     "longitude": -82.23167,
+     "day": 30,
+     "time": 68340,
+     "altitude": 21487,
+     "temperature": -22,
+     "wind_direction": 267,
+     "wind_speed": 56,
+     "phase": "Descent"
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: engine report with an observation-like line",
+  "label": "H1",
+  "text": "SB0061EA_B777-300ER 33C-FITW  ACA860  CYVREGLL011226 104955 130DC\r\n 38932 -991121916035000-563248050\r\n",
+  "expect": null
+ },
+ {
+  "family": "edge: A3M wind 999",
+  "label": "H1",
+  "text": "A3M3302219DFW BOS N32465W0964900859P092999027B0009A2011",
+  "expect": {
+   "decoder": "label-h1-a3m-d3m",
+   "departure": "DFW",
+   "arrival": "BOS",
+   "observations": [
+    {
+     "latitude": 32.775,
+     "longitude": -96.81667,
+     "altitude": 8590,
+     "temperature": 9.2
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: A3M bad position",
+  "label": "H1",
+  "text": "A3M3302219DFW BOS N32695W0964900859P092242027B0009A2011",
+  "expect": {
+   "decoder": "label-h1-a3m-d3m",
+   "departure": "DFW",
+   "arrival": "BOS",
+   "observations": [
+    {
+     "altitude": 8590,
+     "temperature": 9.2,
+     "wind_direction": 242,
+     "wind_speed": 27
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: A3M IATA without space",
+  "label": "H1",
+  "text": "A3M3302219DFW BOSN32465W0964900859P092242027B0009A2011",
+  "expect": {
+   "decoder": "label-h1-a3m-d3m",
+   "departure": "DFW",
+   "arrival": "BOS",
+   "observations": [
+    {
+     "latitude": 32.775,
+     "longitude": -96.81667,
+     "altitude": 8590,
+     "temperature": 9.2,
+     "wind_direction": 242,
+     "wind_speed": 27
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: A3M bare CR",
+  "label": "H1",
+  "text": "A3M3302219DFW BOS N32465W0964900859P092242027B0009N32474W096471094\r2P085241030G0009A2011",
+  "expect": {
+   "decoder": "label-h1-a3m-d3m",
+   "departure": "DFW",
+   "arrival": "BOS",
+   "observations": [
+    {
+     "latitude": 32.775,
+     "longitude": -96.81667,
+     "altitude": 8590,
+     "temperature": 9.2,
+     "wind_direction": 242,
+     "wind_speed": 27
+    },
+    {
+     "latitude": 32.79,
+     "longitude": -96.785,
+     "altitude": 9420,
+     "temperature": 8.5,
+     "wind_direction": 241,
+     "wind_speed": 30
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: A3M ICAO tenths",
+  "label": "H1",
+  "text": "D3M701KLAXKPAEN39459W11951700483400M540237080G0009\r\n-0004",
+  "expect": {
+   "decoder": "label-h1-a3m-d3m",
+   "departure": "KLAX",
+   "arrival": "KPAE",
+   "observations": [
+    {
+     "latitude": 39.765,
+     "longitude": -119.86167,
+     "time": 2880,
+     "altitude": 34000,
+     "temperature": -54,
+     "wind_direction": 237,
+     "wind_speed": 80
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: TRP shifted temperature",
+  "label": "H1",
+  "text": "TRP 143051  40.1094  -75.6699 280 161.7 457   4292 0.02713\r\n  82.00  -96.33 0.998  0.886  0.015  0.010 99  0 01 00 303 8    2722\r\n",
+  "expect": null
+ },
+ {
+  "family": "edge: C1TRP southern unpadded",
+  "label": "H1",
+  "text": "A38/A32038,1,1/C1TRP,171742,-338688,1512093,327,01446/C2430,0002211,0021870,0648,27334/C300998,00978,00004,-0009,-50,00,00,01/C4262,8,0002194/",
+  "expect": {
+   "decoder": "label-h1-trp",
+   "observations": [
+    {
+     "latitude": -33.8688,
+     "longitude": 151.2093,
+     "time": 62262,
+     "altitude": 32700,
+     "temperature": -50
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: C1TRP signed groups",
+  "label": "H1",
+  "text": "A39/A32139,1,1/C1TRP,115105,KEWR,KCLT,07,0,80304/C2-338688,-742950,094,01641,286,0705,1/C30007343,0000027,0341,28500,18598,-02/",
+  "expect": {
+   "decoder": "label-h1-trp",
+   "departure": "KEWR",
+   "arrival": "KCLT",
+   "observations": [
+    {
+     "latitude": -33.8688,
+     "longitude": -74.295,
+     "altitude": 9400,
+     "temperature": -2,
+     "true_airspeed": 286
+    }
+   ]
+  }
+ },
+ {
+  "family": "edge: C1TRP empty airspeed",
+  "label": "H1",
+  "text": "A39/A32139,1,1/C1TRP,115105,KEWR,KCLT,07,0,80304/C2407838,-0742950,094,01641,,0705,1/C30007343,0000027,0341,28500,18598,-02/",
+  "expect": {
+   "decoder": "label-h1-trp",
+   "departure": "KEWR",
+   "arrival": "KCLT",
+   "observations": [
+    {
+     "latitude": 40.7838,
+     "longitude": -74.295,
+     "altitude": 9400,
+     "temperature": -2
+    }
+   ]
+  }
  }
 ]

@@ -103,10 +103,15 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
     cell.get_or_init(|| Regex::new(pat).unwrap())
 }
 
+/// Lines split on CRLF, LF or a bare CR (CRLF leaves an empty line, which
+/// every caller skips).
 fn lines(text: &str) -> Vec<&str> {
-    text.split('\n')
-        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-        .collect()
+    text.split(['\r', '\n']).collect()
+}
+
+/// A plausible static air temperature, degrees C.
+fn plausible_temperature(t: f64) -> bool {
+    (-90.0..=60.0).contains(&t)
 }
 
 fn round5(v: f64) -> f64 {
@@ -148,11 +153,14 @@ fn parse_amdar(text: &str) -> Option<WeatherReport> {
         kind: "amdar",
         ..Default::default()
     };
+    // engine reports share these prefixes: without a weather header the
+    // lines are not observations, whatever they look like
     if rest.contains(',') {
-        csv_header(&mut r, rest);
-    } else if let Some(m) =
-        re(&COMPACT_HEADER, r"^(.{8})([A-Z]{4})([A-Z]{4})\s*\d*\s*$").captures(rest)
-    {
+        if !csv_header(&mut r, rest) {
+            return None;
+        }
+    } else {
+        let m = re(&COMPACT_HEADER, r"^(.{8})([A-Z]{4})([A-Z]{4})\s*\d*\s*$").captures(rest)?;
         let tail = m[1].trim();
         if !tail.is_empty() {
             r.tail = Some(tail.to_string());
@@ -171,19 +179,37 @@ fn parse_amdar(text: &str) -> Option<WeatherReport> {
     Some(r)
 }
 
-fn csv_header(r: &mut WeatherReport, rest: &str) {
+/// Reads the comma separated header; false when nothing in it was recognized.
+fn csv_header(r: &mut WeatherReport, rest: &str) -> bool {
     static TAIL: OnceLock<Regex> = OnceLock::new();
     static FLIGHT: OnceLock<Regex> = OnceLock::new();
+    static TYPE: OnceLock<Regex> = OnceLock::new();
+    static DATE: OnceLock<Regex> = OnceLock::new();
+    // Boeing (B738, B77W, B38M, B7378MAX, B737-800, B737N17-5261130 with the
+    // end of the tail, a digit and YYMMDD run on), Airbus (A320, A20N,
+    // A321-200), Embraer (E175). Read before the flight number: type codes
+    // look like flight numbers.
+    let type_re = re(
+        &TYPE,
+        r"^(?:B7\d[0-9A-Z](?:\d?MAX|-\d{1,3}[A-Z]{0,2})?|B3[89]M|A3[0-8][0-9N](?:-\d{3})?|A2[01]N|E1[79]\d)(.*)$",
+    );
+    let date_re = re(&DATE, r"^\d{6}$");
     let tail_re = re(
         &TAIL,
         r"^(N[1-9][0-9A-Z]{1,4}|[A-Z0-9]{1,2}-[A-Z0-9]{3,5})$",
     );
     let flight_re = re(&FLIGHT, r"^(?:[A-Z]{2,3}|[A-Z]\d|\d[A-Z])\d[0-9A-Z]{0,4}$");
     let mut airports = 0;
+    let mut found = 0;
+    let mut aircraft_type = false;
     for f in rest.split(',').map(str::trim) {
         if f.is_empty() {
             continue;
         }
+        let type_rest = (!aircraft_type)
+            .then(|| type_re.captures(f))
+            .flatten()
+            .map(|c| c.get(1).unwrap().as_str());
         if is_icao(f) && airports < 2 {
             if airports == 0 {
                 r.departure = Some(f.to_string());
@@ -191,12 +217,23 @@ fn csv_header(r: &mut WeatherReport, rest: &str) {
                 r.arrival = Some(f.to_string());
             }
             airports += 1;
+            found += 1;
         } else if r.tail.is_none() && tail_re.is_match(f) {
             r.tail = Some(f.to_string());
+            found += 1;
+        } else if type_rest.is_some_and(|t| {
+            t.is_empty() || (t.len() >= 6 && t[t.len() - 6..].bytes().all(|b| b.is_ascii_digit()))
+        }) {
+            aircraft_type = true;
+            found += 1;
+        } else if date_re.is_match(f) {
+            found += 1;
         } else if r.flight.is_none() && flight_re.is_match(f) {
             r.flight = Some(f.to_string());
+            found += 1;
         }
     }
+    found > 0
 }
 
 fn csv_point(line: &str) -> Option<Observation> {
@@ -223,6 +260,9 @@ fn csv_point(line: &str) -> Option<Observation> {
         return None;
     }
     let temp: f64 = m[13].parse().ok()?;
+    if !plausible_temperature(temp) {
+        return None;
+    }
     Some(Observation {
         latitude: Some(round5(lat)),
         longitude: Some(round5(lon)),
@@ -275,6 +315,9 @@ fn compact_point(line: &str) -> Option<Observation> {
     };
     let whole: f64 = temp[1..3].parse().ok()?;
     let temperature = sign * (whole + tenths / 10.0);
+    if !plausible_temperature(temperature) {
+        return None;
+    }
     Some(Observation {
         latitude: Some(latitude),
         longitude: Some(longitude),
@@ -295,15 +338,20 @@ fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
     let text: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
     let h = re(
         &HEADER,
-        r"^([AD])3M(\d)(\d{2})(\d{4})?([A-Z]{3} |[A-Z]{4})([A-Z]{3} |[A-Z]{4})",
+        r"^([AD])3M(\d)(\d{2})(\d{4})?(?:([A-Z]{3}) ([A-Z]{3}) ?|([A-Z]{4})([A-Z]{4}))",
     )
     .captures(&text)?;
-    let icao = is_icao(&h[5]);
+    // IATA codes (the last space sometimes left out) or ICAO codes
+    let icao = h.get(7).is_some();
+    // Tenths of a degree with IATA airports, whole degrees with ICAO ones:
+    // measured on American (IATA, 18.8 units per 1,000 ft of climb) and
+    // Alaska (ICAO, 2.0 per 1,000 ft). Check a new sender's lapse rate first.
     let divisor = if icao { 1.0 } else { 10.0 };
+    let (dep, arr) = if icao { (&h[7], &h[8]) } else { (&h[5], &h[6]) };
     let mut r = WeatherReport {
         kind: if &h[1] == "D" { "descent" } else { "climb" },
-        departure: Some(h[5].trim().to_string()),
-        arrival: Some(h[6].trim().to_string()),
+        departure: Some(dep.to_string()),
+        arrival: Some(arr.to_string()),
         ..Default::default()
     };
     let group = re(
@@ -335,8 +383,14 @@ fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
                 o.time = Some(hh * 3600 + mm * 60);
             }
         }
-        let temp = if &m[9] == "M" { -1.0 } else { 1.0 } * n(10) as f64 / divisor;
-        o.temperature = Some(if temp == 0.0 { 0.0 } else { temp });
+        // the other scale when the expected one is not a plausible temperature
+        let signed = if &m[9] == "M" { -1.0 } else { 1.0 } * n(10) as f64;
+        let other = if divisor == 1.0 { 10.0 } else { 1.0 };
+        o.temperature = [divisor, other]
+            .iter()
+            .map(|d| signed / d)
+            .find(|t| plausible_temperature(*t))
+            .map(|t| if t == 0.0 { 0.0 } else { t });
         if n(11) <= 360 {
             o.wind_direction = Some(n(11) as u16);
             o.wind_speed = Some(n(12) as u16);
@@ -360,9 +414,30 @@ fn hhmmss(s: &str) -> Option<u32> {
     (h <= 23 && m <= 59 && sec <= 59).then_some(h * 3600 + m * 60 + sec)
 }
 
-fn is_temp(s: &str) -> bool {
-    let d = s.strip_prefix('-').unwrap_or(s);
-    (1..=2).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
+/// A static air temperature sent as whole degrees or with tenths, when
+/// plausible (a missing column shifts the others into its place).
+fn temperature(s: &str) -> Option<f64> {
+    static TEMP: OnceLock<Regex> = OnceLock::new();
+    if !re(&TEMP, r"^-?\d{1,2}(?:\.\d)?$").is_match(s) {
+        return None;
+    }
+    let t: f64 = s.parse().ok()?;
+    plausible_temperature(t).then_some(if t == 0.0 { 0.0 } else { t })
+}
+
+/// Latitude and longitude in ten thousandths of a degree, signed, zero
+/// padded or not.
+fn e4_position(lat: &str, lon: &str) -> Option<(f64, f64)> {
+    static E4: OnceLock<Regex> = OnceLock::new();
+    let e4 = re(&E4, r"^-?\d{6,7}$");
+    if !e4.is_match(lat) || !e4.is_match(lon) {
+        return None;
+    }
+    let (lat, lon) = (
+        lat.parse::<f64>().ok()? / 1e4,
+        lon.parse::<f64>().ok()? / 1e4,
+    );
+    valid_pos(lat, lon).then_some((lat, lon))
 }
 
 /// `HHMMSS lat lon FL weight TAS ...` and the next line, whose value at
@@ -377,8 +452,8 @@ fn narrow_point(line: &str, next: Option<&str>, temp_index: usize) -> Option<Obs
     let time = hhmmss(&m[1])?;
     let lat: f64 = m[2].parse().ok()?;
     let lon: f64 = m[3].parse().ok()?;
-    let temp = next?.split_whitespace().nth(temp_index)?;
-    if !valid_pos(lat, lon) || !is_temp(temp) {
+    let temp = temperature(next?.split_whitespace().nth(temp_index)?)?;
+    if !valid_pos(lat, lon) {
         return None;
     }
     Some(Observation {
@@ -386,7 +461,7 @@ fn narrow_point(line: &str, next: Option<&str>, temp_index: usize) -> Option<Obs
         longitude: Some(lon),
         time: Some(time),
         altitude: m[4].parse::<i32>().ok()? * 100,
-        temperature: Some(temp.parse().ok()?),
+        temperature: Some(temp),
         true_airspeed: Some(m[6].parse().ok()?),
         ..Default::default()
     })
@@ -437,12 +512,13 @@ fn parse_trp(text: &str) -> Option<WeatherReport> {
         if let Some(m) = wide.captures(line) {
             let lat: f64 = m[1].parse().unwrap();
             let lon: f64 = m[2].parse().unwrap();
-            if valid_pos(lat, lon) {
+            let temp: f64 = m[7].parse().unwrap();
+            if valid_pos(lat, lon) && plausible_temperature(temp) {
                 r.observations.push(Observation {
                     latitude: Some(lat),
                     longitude: Some(lon),
                     altitude: m[3].parse().unwrap(),
-                    temperature: Some(m[7].parse().unwrap()),
+                    temperature: Some(temp),
                     true_airspeed: Some(m[5].parse().unwrap()),
                     ..Default::default()
                 });
@@ -465,31 +541,21 @@ fn parse_c1trp(text: &str) -> Option<WeatherReport> {
         kind: "track",
         ..Default::default()
     };
-    let six = |s: &str| s.len() == 6 && s.bytes().all(|b| b.is_ascii_digit());
-    let lon7 = |s: &str| {
-        let d = s.strip_prefix('-').unwrap_or(s);
-        d.len() == 7 && d.bytes().all(|b| b.is_ascii_digit())
-    };
     let fl3 = |s: &str| s.len() == 3 && s.bytes().all(|b| b.is_ascii_digit());
     if !(c1.get(2).is_some_and(|s| is_icao(s)) && c1.get(3).is_some_and(|s| is_icao(s))) {
         // United: C1TRP,HHMMSS,lat,lon,FL,... and C3 with the temperature fifth
-        let (lat, lon, fl) = (c1.get(2)?, c1.get(3)?, c1.get(4)?);
-        if !six(lat) || !lon7(lon) || !fl3(fl) {
+        let fl = c1.get(4)?;
+        let Some((lat, lon)) = e4_position(c1.get(2)?, c1.get(3)?).filter(|_| fl3(fl)) else {
             return Some(r);
-        }
-        let (lat, lon) = (
-            lat.parse::<f64>().ok()? / 1e4,
-            lon.parse::<f64>().ok()? / 1e4,
-        );
+        };
         let c3 = groups.iter().find(|g| g.starts_with("C3"))?;
-        let temp = c3[2..].split(',').nth(4)?;
-        if valid_pos(lat, lon) && is_temp(temp) {
+        if let Some(temp) = c3[2..].split(',').nth(4).and_then(temperature) {
             r.observations.push(Observation {
                 latitude: Some(lat),
                 longitude: Some(lon),
                 time: Some(report_time),
                 altitude: fl.parse::<i32>().ok()? * 100,
-                temperature: Some(temp.parse().ok()?),
+                temperature: Some(temp),
                 ..Default::default()
             });
         }
@@ -508,27 +574,26 @@ fn parse_c1trp(text: &str) -> Option<WeatherReport> {
             continue;
         }
         let body: Vec<&str> = g[2..].split(',').collect();
-        if body.len() == 7 && temps.is_empty() && six(body[0]) && lon7(body[1]) && fl3(body[2]) {
-            let (lat, lon) = (
-                body[0].parse::<f64>().unwrap() / 1e4,
-                body[1].parse::<f64>().unwrap() / 1e4,
-            );
-            if valid_pos(lat, lon) {
+        if body.len() == 7 && temps.is_empty() && fl3(body[2]) {
+            if let Some((lat, lon)) = e4_position(body[0], body[1]) {
+                let tas = body[4];
                 positions.push(Observation {
                     latitude: Some(lat),
                     longitude: Some(lon),
                     altitude: body[2].parse::<i32>().unwrap() * 100,
-                    true_airspeed: body[4].parse().ok(),
+                    // an empty slot is not 0 knots
+                    true_airspeed: ((2..=4).contains(&tas.len())
+                        && tas.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| tas.parse().ok())
+                    .flatten(),
                     ..Default::default()
                 });
                 continue;
             }
         }
         if body.len() == 6 {
-            let t = body[5];
-            let d = t.strip_prefix('-').unwrap_or(t);
-            if (1..=3).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()) {
-                temps.push(t.parse().unwrap());
+            if let Some(t) = temperature(body[5]) {
+                temps.push(t);
             }
         }
     }
