@@ -411,7 +411,9 @@ pub fn parse_xid(info: &[u8]) -> Option<Vec<XidParam>> {
             };
             let location = match (group, id) {
                 (XID_GID_PRIVATE, 0x84) if value.len() >= 4 => decode_xid_location(value),
-                (XID_GID_PRIVATE, 0xC8) if value.len() >= 3 => decode_xid_location(value),
+                // dumpvdl2 reads three octets for a ground station; any
+                // further octets are not an altitude.
+                (XID_GID_PRIVATE, 0xC8) if value.len() >= 3 => decode_xid_location(&value[..3]),
                 _ => None,
             };
             // A location is binary; never show it as text.

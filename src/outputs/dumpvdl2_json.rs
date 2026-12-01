@@ -150,6 +150,7 @@ fn xid_key(name: &str) -> String {
         "aircraft-location" => "ac_location",
         "ground-station-location" => "gs_location",
         "ground-station-address-filter" => "gs_addr_filter",
+        "frequency-support-list" => "freq_support_list",
         other => return other.replace('-', "_"),
     }
     .to_string()
@@ -161,46 +162,123 @@ fn hex_octets(hex: &str) -> Vec<u8> {
         .collect()
 }
 
-/// One XID parameter as dumpvdl2 prints it: `{name, value}`.
+/// dumpvdl2 `modulations` bitfield names.
+fn modulations(bits: u8) -> Value {
+    let mut out = Vec::new();
+    if bits & 2 != 0 {
+        out.push("VDL-M2, D8PSK, 31500 bps");
+    }
+    if bits & 4 != 0 {
+        out.push("VDL-M3, D8PSK, 31500 bps");
+    }
+    json!(out)
+}
+
+/// A 2-octet VDL2 frequency as dumpvdl2 prints it: `{freq_mhz,
+/// modulation_support}` (dumpvdl2 `parse_freq`: 4 modulation bits, then the
+/// frequency in 10 kHz steps above 100 MHz, rounded up to 25 kHz).
+fn vdl2_frequency(b: &[u8]) -> Option<Value> {
+    if b.len() < 2 {
+        return None;
+    }
+    let freq = (u16::from_be_bytes([b[0], b[1]]) & 0x0fff) as u32;
+    let mut khz = (freq + 10000) * 10;
+    if !khz.is_multiple_of(25) {
+        khz += 25 - khz % 25;
+    }
+    Some(json!({
+        "freq_mhz": khz as f64 / 1000.0,
+        "modulation_support": modulations(b[0] >> 4),
+    }))
+}
+
+/// One XID parameter as dumpvdl2 prints it: `{name, value}`. The value's
+/// shape follows the parameter (dumpvdl2 `xid.c` formatters); parameters
+/// without a structured form are printed as their octets.
 fn xid_param(p: &Value) -> Option<Value> {
     let name = p.get("name")?.as_str()?;
     let key = xid_key(name);
     let octets = hex_octets(p.get("value_hex").and_then(Value::as_str).unwrap_or(""));
-    let value = if let Some(loc) = p.get("location") {
-        let ll = json!({ "lat": loc.get("lat"), "lon": loc.get("lon") });
-        match loc.get("alt_ft") {
-            Some(alt) => json!({ "loc": ll, "alt": alt }),
-            None => ll,
-        }
-    } else if let Some(mhz) = p.get("freq_mhz").and_then(Value::as_f64) {
-        json!({ "freq": (mhz * 1e6).round() as u64 })
-    } else if let Some(list) = p.get("freq_support").and_then(Value::as_array) {
-        json!(list
+    // dumpvdl2 `replace_nonprintable_chars`: anything outside 32..=126 is '.'.
+    let ascii = || {
+        json!(octets
             .iter()
-            .map(|e| json!({
-                "freq": e.get("freq_mhz").and_then(Value::as_f64).map(|m| (m * 1e6).round() as u64),
-                "gs_addr": e.get("gs_addr"),
-            }))
-            .collect::<Vec<_>>())
-    } else if key == "xid_sequencing" && !octets.is_empty() {
-        json!({ "seq": octets[0] & 0x7, "retry": octets[0] >> 4 })
-    } else if key == "conn_mgmt" && !octets.is_empty() {
-        json!(octets[0])
-    } else if let Some(v) = p.get("value_int") {
-        v.clone()
-    } else if let Some(text) = p.get("text").and_then(Value::as_str) {
-        if matches!(
-            key.as_str(),
-            "alternate_ground_stations" | "replacement_ground_stations" | "gs_addr_filter" | "system_mask"
-        ) {
-            json!(text.split(',').collect::<Vec<_>>())
-        } else {
-            json!(text)
+            .map(|&b| if (32..=126).contains(&b) { b as char } else { '.' })
+            .collect::<String>())
+    };
+    let value = match key.as_str() {
+        "param_set_id" | "dst_airport" | "airport_coverage" | "nearest_airport_id" => ascii(),
+        "ac_location" | "gs_location" => {
+            let Some(loc) = p.get("location") else {
+                return Some(json!({ "name": key, "value": octets }));
+            };
+            let ll = json!({ "lat": loc.get("lat"), "lon": loc.get("lon") });
+            match loc.get("alt_ft") {
+                Some(alt) if key == "ac_location" => json!({ "loc": ll, "alt": alt }),
+                _ => ll,
+            }
         }
-    } else {
-        json!(octets)
+        "autotune_freq" if octets.len() >= 2 => vdl2_frequency(&octets)?,
+        "freq_support_list" => {
+            // xng decoded each 6-octet entry's ground station address; the
+            // frequency comes from the entry's first two octets.
+            let entries = p.get("freq_support").and_then(Value::as_array).cloned().unwrap_or_default();
+            if entries.is_empty() || octets.len() != entries.len() * 6 {
+                return Some(json!({ "name": key, "value": octets }));
+            }
+            json!(entries
+                .iter()
+                .zip(octets.chunks_exact(6))
+                .map(|(e, c)| json!({ "gs_addr": e.get("gs_addr"), "gs_freq": vdl2_frequency(c) }))
+                .collect::<Vec<_>>())
+        }
+        "xid_sequencing" if !octets.is_empty() => {
+            json!({ "seq": octets[0] & 0x7, "retry": octets[0] >> 4 })
+        }
+        "conn_mgmt" if (1..=4).contains(&octets.len()) => {
+            json!(octets.iter().fold(0u32, |v, &b| (v << 8) | b as u32))
+        }
+        "modulation_support" if octets.len() == 1 => modulations(octets[0]),
+        "lcr_cause" if octets.len() >= 3 => {
+            let mut c = json!({
+                "cause_code": octets[0],
+                "delay": u16::from_be_bytes([octets[1], octets[2]]),
+            });
+            if let Some(d) = lcr_cause_descr(octets[0]) {
+                c["cause_descr"] = json!(d);
+            }
+            if octets.len() > 3 {
+                c["additional_data"] = json!(octets[3..]);
+            }
+            c
+        }
+        "alternate_ground_stations" | "replacement_ground_stations" | "gs_addr_filter"
+        | "system_mask" => match p.get("text").and_then(Value::as_str) {
+            Some(text) => json!(text.split(',').collect::<Vec<_>>()),
+            None => json!(octets),
+        },
+        _ => json!(octets),
     };
     Some(json!({ "name": key, "value": value }))
+}
+
+/// dumpvdl2 `lcr_causes`.
+fn lcr_cause_descr(code: u8) -> Option<&'static str> {
+    Some(match code {
+        0x00 => "Bad local parameter",
+        0x01 => "Out of link layer resources",
+        0x02 => "Out of packet layer resources",
+        0x03 => "Terrestrial network not available",
+        0x04 => "Terrestrial network congestion",
+        0x05 => "Cannot support autotune",
+        0x06 => "Station cannot support initiating handoff",
+        0x7f => "Other unspecified local reason",
+        0x80 => "Bad global parameter",
+        0x81 => "Protocol violation",
+        0x82 => "Ground system out of resources",
+        0xff => "Other unspecified system reason",
+        _ => return None,
+    })
 }
 
 /// The dumpvdl2 `avlc` object of an xng XID frame (`MessageBody::Vdl2`
@@ -435,6 +513,59 @@ mod tests {
         assert!(params.contains(&json!({ "name": "airport_coverage", "value": "LEVC" })));
         assert!(params.contains(&json!({ "name": "gs_location", "value": { "lat": 39.5, "lon": -0.5 } })));
         assert_eq!(v["vdl2"]["avlc"]["src"]["status"], "On ground");
+    }
+
+    #[test]
+    fn xid_values_follow_dumpvdl2_formatters() {
+        let private: &[(u8, &[u8])] = &[
+            (0x00, b"V"),
+            (0x06, &[0x00, 0x00, 0x64]),
+            (0x40, &[0x2e, 0x71]),
+            (0x46, &[0x01, 0x2c]),
+            (0x81, &[0x02]),
+            (0xC0, &[0x2e, 0x71, 0x55, 0x14, 0x30, 0xA6]),
+            (0xC8, &[0x18, 0xBF, 0xFB, 0x00]),
+        ];
+        let mut vdl = Vec::new();
+        for (id, v) in private {
+            vdl.push(*id);
+            vdl.push(v.len() as u8);
+            vdl.extend_from_slice(v);
+        }
+        let public: &[u8] = &[0x01, 0x02, 0x88, 0x85, 0x02, 0x02, 0x20, 0x21];
+        let mut info = vec![0x82, 0x80, 0x00, public.len() as u8];
+        info.extend_from_slice(public);
+        info.extend_from_slice(&[0xF0, 0x00, vdl.len() as u8]);
+        info.extend_from_slice(&vdl);
+        let msg = xid_message(
+            json!({ "kind": "ground_icao", "addr": "10926A", "status_bit": false }),
+            json!({ "kind": "all_stations", "addr": "FFFFFF", "status_bit": true }),
+            false,
+            &info,
+        );
+        let v = format_dumpvdl2(&msg, None).unwrap();
+        let xid = &v["vdl2"]["avlc"]["xid"];
+        let find = |group: &str, n: &str| {
+            xid[group].as_array().unwrap().iter().find(|p| p["name"] == n).map(|p| p["value"].clone())
+        };
+        let m2 = json!(["VDL-M2, D8PSK, 31500 bps"]);
+        assert_eq!(find("pub_params", "param_set_id"), Some(json!("..")));
+        assert_eq!(find("pub_params", "procedure_classes"), Some(json!([32, 33])));
+        assert_eq!(find("vdl_params", "param_set_id"), Some(json!("V")));
+        assert_eq!(
+            find("vdl_params", "lcr_cause"),
+            Some(json!({ "cause_code": 0, "cause_descr": "Bad local parameter", "delay": 100 }))
+        );
+        assert_eq!(
+            find("vdl_params", "autotune_freq"),
+            Some(json!({ "freq_mhz": 136.975, "modulation_support": m2 }))
+        );
+        assert_eq!(find("vdl_params", "timer_tg5"), Some(json!([1, 44])));
+        assert_eq!(find("vdl_params", "modulation_support"), Some(m2.clone()));
+        let fs = find("vdl_params", "freq_support_list").unwrap();
+        assert_eq!(fs[0]["gs_freq"], json!({ "freq_mhz": 136.975, "modulation_support": m2 }));
+        assert!(fs[0]["gs_addr"].is_string());
+        assert_eq!(find("vdl_params", "gs_location"), Some(json!({ "lat": 39.5, "lon": -0.5 })));
     }
 
     #[test]
