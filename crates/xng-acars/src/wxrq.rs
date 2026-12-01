@@ -46,6 +46,10 @@ static CSV: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^P,[A-Z],(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Z]{3}\d{2}) \d{2}:\d{2}:\d{2},\d*,(METAR|TAF|WINDS),([A-Z0-9]*)\s*,").unwrap()
 });
 
+/// Report kinds seen in a day of production messages (2026-12-01); others
+/// stay undecoded until they are understood.
+const KINDS: &[&str] = &["SA", "SP", "FT", "FC", "FS", "AT"];
+
 fn words(s: &str) -> Vec<String> {
     s.split_whitespace().map(str::to_owned).collect()
 }
@@ -55,7 +59,10 @@ pub fn parse(label: &str, text: &str) -> Option<WeatherRequest> {
     let text = text.trim();
     match label {
         "5U" => {
-            if let Some(c) = WXRQ.captures(text) {
+            if let Some(c) = WXRQ
+                .captures(text)
+                .filter(|c| (1..=31).contains(&c[2].parse::<u8>().unwrap_or(0)))
+            {
                 return Some(WeatherRequest {
                     kind: format!("TYP {}", &c[6]),
                     stations: c[7]
@@ -71,14 +78,14 @@ pub fn parse(label: &str, text: &str) -> Option<WeatherRequest> {
                     tail: Some(c[5].to_owned()),
                 });
             }
-            if let Some(c) = TRAILING.captures(text) {
+            if let Some(c) = TRAILING.captures(text).filter(|c| KINDS.contains(&&c[2])) {
                 return Some(WeatherRequest {
                     kind: c[2].to_owned(),
                     stations: words(&c[1]),
                     ..Default::default()
                 });
             }
-            let c = LEADING.captures(text)?;
+            let c = LEADING.captures(text).filter(|c| KINDS.contains(&&c[1]))?;
             Some(WeatherRequest {
                 kind: c[1].to_owned(),
                 stations: words(&c[2]),
@@ -143,6 +150,13 @@ mod tests {
         assert_eq!(r.kind, "SA");
         assert_eq!(r.stations, vec!["ESGG", "EKCH", "ESKN", "ESGJ"]);
         assert!(parse("5U", "OS KCLT /FTM").is_none());
+        assert!(parse("5U", "XX/KJFK").is_none());
+        assert!(parse("5U", "KJFK KLGA-ZZ").is_none());
+        assert!(parse(
+            "5U",
+            "  01 WXRQ   1015/99 KTTN/KPIE .N827NV\r\n/TYP 1/STA KPIE"
+        )
+        .is_none());
     }
 
     #[test]

@@ -251,12 +251,14 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         data_len: 0,
     };
     // v1 Ack PDU: pdu_len (3), aircraft id (7), acknowledged msg_num (7
-    // bits) and result (4 bits across octets 11-12), then the acknowledged
-    // message's CRC-32 (octets 16-19).
+    // bits of octet 11), result (high nibble of octet 12: 0 ack, 1 nack,
+    // 2 time expiry, 3 peer abort, 4 local abort; libacars
+    // la_miam_core_v1_ack_parse), then the acknowledged message's CRC-32
+    // (octets 16-19).
     if pdu_type_v == 1 && version == 1 && hdr.len() >= 20 {
         pdu.aircraft_id = Some(String::from_utf8_lossy(&hdr[4..11]).trim().to_owned());
         pdu.msg_num = Some((hdr[11] >> 1) & 0x7F);
-        pdu.ack_result = Some(((hdr[11] & 1) << 3) | ((hdr[12] >> 5) & 0x7));
+        pdu.ack_result = Some((hdr[12] >> 4) & 0xF);
         pdu.acked_crc = Some(u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]));
         return Some(pdu);
     }
@@ -407,6 +409,16 @@ mod tests {
         assert_eq!(pdu.aircraft_id.as_deref(), Some(".JA06XJ"));
         assert_eq!(pdu.msg_num, Some(86));
         assert_eq!(pdu.ack_result, Some(0));
+
+        // A nack (octet 12 = 0x10), and the spare low bit of octet 11.
+        let MiamFrame::SingleTransfer(pdu) = parse("T.0&HDeF/kSD`2HWSQ&-)\\1[N>qp|").unwrap() else {
+            panic!("expected single transfer");
+        };
+        assert_eq!(pdu.ack_result, Some(1));
+        let MiamFrame::SingleTransfer(pdu) = parse("T.0&HDeF/kSD`2HWSRz[N>qp|").unwrap() else {
+            panic!("expected single transfer");
+        };
+        assert_eq!((pdu.msg_num, pdu.ack_result), (Some(86), Some(0)));
     }
 }
 

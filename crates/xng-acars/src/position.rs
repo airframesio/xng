@@ -247,7 +247,7 @@ macro_rules! re {
 
 re!(
     STAR_POS,
-    r"^\*POS(?:\r?\n)?\d{8}(?:([NS])(\d{2})(\d{2})([EW])(\d{3})(\d{2})|([NS])(\d{2})(\d{3})([EW])(\d{3})(\d{3}))(\d{5})\S{15}\s*$"
+    r"^\*POS(?:\r\n|\n|\r)?\d{8}(?:([NS])(\d{2})(\d{2})([EW])(\d{3})(\d{2})|([NS])(\d{2})(\d{3})([EW])(\d{3})(\d{3}))(\d{5})\S{15}\s*$"
 );
 re!(
     L16_DMS,
@@ -273,6 +273,8 @@ re!(
     CSV_POS,
     r"^([NS])\s*(\d{1,2}\.\d+)\s+([EW])\s*(\d{1,3}\.\d+)$"
 );
+re!(CSV_LAT, r"^\s*([NS])\s*(\d{1,2}\.\d+)\s*$");
+re!(CSV_LON, r"^\s*([EW])\s*(\d{1,3}\.\d+)\s*$");
 re!(
     CSV_TIME,
     r"^(?:\d{4}-\d{2}-\d{2}|\d{2}[A-Z]{3}\d{2}) \d{2}:\d{2}:\d{2}$"
@@ -322,6 +324,15 @@ pub fn report(label: &str, text: &str) -> Option<Report> {
 fn report_star_pos(text: &str) -> Option<Report> {
     let c = STAR_POS.captures(text)?;
     let num = |i: usize| c.get(i).map(|m| m.as_str().parse::<f64>().unwrap_or(0.0));
+    // Minutes 0-59, tenths of a minute 0-599.
+    let minutes_ok = if c.get(1).is_some() {
+        num(3)? < 60.0 && num(6)? < 60.0
+    } else {
+        num(9)? < 600.0 && num(12)? < 600.0
+    };
+    if !minutes_ok {
+        return None;
+    }
     let position = if let Some(lat_dir) = c.get(1) {
         Position {
             latitude: sign(lat_dir.as_str()) * (num(2)? + num(3)? / 60.0),
@@ -400,13 +411,15 @@ fn report_16(text: &str) -> Option<Report> {
     // senders put a comma between latitude and longitude, others lead with
     // `<flight>/30NOV26 15:32:30`.
     let mut fields: Vec<String> = text.split(',').map(str::to_owned).collect();
-    if fields.len() == 6
-        && fields[4].trim_start().starts_with(['N', 'S'])
-        && fields[5].trim_start().starts_with(['E', 'W'])
-    {
-        let lon = fields.pop()?;
-        let lat = fields.pop()?;
-        fields.push(format!("{} {}", lat.trim(), lon.trim()));
+    // The comma form is decimal degrees (`N 28.363,W 82.087`, also without
+    // the spaces); join it as four tokens so it is never read as degrees
+    // and decimal minutes.
+    if fields.len() == 6 {
+        if let (Some(lat), Some(lon)) = (CSV_LAT.captures(&fields[4]), CSV_LON.captures(&fields[5])) {
+            let joined = format!("{} {} {} {}", &lat[1], &lat[2], &lon[1], &lon[2]);
+            fields.truncate(4);
+            fields.push(joined);
+        }
     }
     if let Some(c) = L16_TOD_LEAD.captures(&fields[0]) {
         fields[0] = format!("{}{}{}", &c[1], &c[2], &c[3]);
@@ -425,7 +438,8 @@ fn report_16(text: &str) -> Option<Report> {
             let dm = |s: &str| -> Option<f64> {
                 let v: f64 = s.get(1..)?.parse().ok()?;
                 let deg = (v / 100.0).trunc();
-                Some(deg + (v - deg * 100.0) / 60.0)
+                let min = v - deg * 100.0;
+                (min < 60.0).then_some(deg + min / 60.0)
             };
             Position {
                 latitude: sign(lat.get(..1)?) * dm(lat)?,
@@ -602,6 +616,11 @@ mod tests {
             assert_eq!(decode("16", text), Some(r.position));
         }
         assert!(report("16", "110122,,1206, 92,N . MMMM.MMM").is_none());
+        // The comma form without spaces is decimal degrees too.
+        let r = report("16", "152936,37988,1738, 157,N28.363,W82.087").unwrap();
+        assert_eq!(r.position, Position { latitude: 28.363, longitude: -82.087 });
+        // Out of range minutes, seconds or degrees are not published.
+        assert!(report("16", "1655,34983,6880,N 456000,W 1810000").is_none());
         assert!(report("16", "N Bogus message").is_none());
         assert!(report("16", "/N bogus/").is_none());
         assert!(report("16", "MIROT ,bogus").is_none());
@@ -687,6 +706,10 @@ mod tests {
         let p = decode("H1", "*POS\r\n12010855N38066W086248183249036647M1520770").unwrap();
         assert!(close(p.latitude, 38.11) && close(p.longitude, -86.41333));
         assert!(decode("H1", "*POS Bogus message").is_none());
+        // 60.0 minutes would roll into the next degree.
+        assert!(decode("H1", "*POS\r\n12010855N38600W086600183249036647M1520770").is_none());
+        // CR-only break.
+        assert!(decode("H1", "*POS\r12010855N38066W086248183249036647M1520770").is_some());
     }
 
     // Reference strings + expected lat/lon are the real documented examples
