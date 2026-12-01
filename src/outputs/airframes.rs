@@ -740,9 +740,22 @@ mod tests {
         perf[16] = 2; // flight leg
         perf[17] = 7; // ground station
         let perf = pdu::build_mpdu_downlink(7, 0xC7, &[pdu::build_lpdu_hfnpdu(&perf)]);
+        // A squitter from Shannon, and frequency data inside a logon resume.
+        let squitter = pdu::build_spdu(7, 1069, 52);
+        let rev = |x: u8| x.reverse_bits();
+        let mut resume = vec![0x4F, rev(0x89), rev(0x64), rev(0x06), 0xFF, 0xD5];
+        resume.extend_from_slice(b"ETD75F");
+        resume.extend_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x00]); // a position
+        resume.extend_from_slice(&((9u16 * 3600 + 34 * 60 + 42) / 2).to_le_bytes());
+        resume.extend_from_slice(&[3, 0b100, 0, 0b0101 << 4, 0, 0]);
+        let fcs = xng_dsp::checksum::HDLC_FCS.checksum(&resume);
+        resume.extend(fcs.to_le_bytes());
+        let resume = pdu::build_mpdu_downlink(3, 0xFF, &[resume]);
         let mut events = parser.parse(&logon, 1800);
         events.extend(parser.parse(&acars, 1800));
         events.extend(parser.parse(&perf, 1800));
+        events.extend(parser.parse(&squitter, 300));
+        events.extend(parser.parse(&resume, 300));
         for e in &events {
             let m = xng_mode_hfdl::to_message(e, 8_927_000, -23.0, prov());
             if let Some(b) = serialize(&m, Mode::Hfdl, "XX-TEST-HFDL", None) {
@@ -826,7 +839,11 @@ mod tests {
         let count = |feed: &str| samples.iter().filter(|(f, _)| *f == feed).count();
         assert_eq!(count("dumpvdl2"), 1, "{samples:#?}");
         assert_eq!(count("jaero"), 1, "{samples:#?}");
-        assert_eq!(count("dumphfdl"), 2, "ACARS + performance data: {samples:#?}");
+        assert_eq!(
+            count("dumphfdl"),
+            5,
+            "logon confirm, ACARS, performance data, squitter, frequency data: {samples:#?}"
+        );
         assert_eq!(count("iridium-toolkit"), 1);
         assert_eq!(count("aiscatcher"), 1);
         assert_eq!(count("sonde"), 1);
@@ -836,7 +853,13 @@ mod tests {
                 "dumpvdl2" => assert_eq!(v["vdl2"]["station"], "XX-TEST-VDL2"),
                 "dumphfdl" => {
                     assert_eq!(v["hfdl"]["station"], "XX-TEST-HFDL");
-                    assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "A1B2C3", "{v}");
+                    if v["hfdl"].get("spdu").is_some() {
+                        assert_eq!(v["hfdl"]["spdu"]["src"]["id"], 7, "{v}");
+                    } else if v["hfdl"]["lpdu"]["hfnpdu"]["type"]["id"] == 213 {
+                        assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "896406", "{v}");
+                    } else {
+                        assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "A1B2C3", "{v}");
+                    }
                 }
                 "jaero" => {
                     assert_eq!(v["station"], "XX-TEST-IMSL");
