@@ -327,11 +327,18 @@ fn aklcdya_real_cpdlc_contact_with_unit_and_frequency() {
     };
     assert!(envelope.crc_ok, "real off-air message must pass CRC");
     let m = message.expect("CPDLC body decodes");
-    assert_eq!(m.msg_id, 2);
+    assert_eq!(m.min, Some(2));
     assert_eq!(m.timestamp.as_deref(), Some("22:54:22"));
-    assert_eq!(m.element, "uM118PositionICAOunitnameFrequency");
-    assert_eq!(m.args, vec!["LUNBI", "AUCKLAND control", "123.900 MHz"]);
-    assert_eq!(m.text, "AT LUNBI CONTACT AUCKLAND control 123.900 MHz");
+    assert_eq!(m.elements[0].tag, "uM118PositionICAOunitnameFrequency");
+    assert_eq!(
+        serde_json::Value::Object(m.elements[0].values.clone()),
+        serde_json::json!({
+            "position": {"fix": "LUNBI"},
+            "unit_name": {"facility": "AUCKLAND", "function": "control"},
+            "frequency": {"mhz": 123.9},
+        })
+    );
+    assert_eq!(m.text, "AT LUNBI CONTACT AUCKLAND CONTROL 123.900 MHz");
 }
 
 
