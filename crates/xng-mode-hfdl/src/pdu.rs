@@ -82,7 +82,7 @@ fn hfnpdu_type_name(t: u8) -> Option<&'static str> {
 
 /// LPDU type byte → description (dumphfdl lpdu.c
 /// `lpdu_type_descriptions`, facts only).
-fn lpdu_type_name(t: u8) -> Option<&'static str> {
+pub fn lpdu_type_name(t: u8) -> Option<&'static str> {
     Some(match t {
         0x0D => "Unnumbered data",
         0x1D => "Unnumbered ack'ed data",
@@ -199,6 +199,9 @@ pub struct HfdlEvent {
 pub struct PduParser {
     systable: crate::systable::SystableAssembler,
     ac_cache: crate::ac_cache::AcCache,
+    /// The newest complete system table heard on the air, when it is newer
+    /// than the built-in one.
+    learned: Option<crate::systable::SystemTable>,
 }
 
 impl PduParser {
@@ -206,6 +209,7 @@ impl PduParser {
         Self {
             systable: crate::systable::SystableAssembler::new(),
             ac_cache: crate::ac_cache::AcCache::new(),
+            learned: None,
         }
     }
 
@@ -215,6 +219,21 @@ impl PduParser {
         Self {
             systable: crate::systable::SystableAssembler::new(),
             ac_cache: crate::ac_cache::AcCache::with_ttl(ttl),
+            learned: None,
+        }
+    }
+
+    /// The system table used to name frequencies: the newest one heard on
+    /// the air, else the built-in table.
+    pub fn system_table(&self) -> &crate::systable::SystemTable {
+        self.learned
+            .as_ref()
+            .unwrap_or_else(|| crate::systable::SystemTable::builtin())
+    }
+
+    fn learn(&mut self, table: &crate::systable::SystemTable) {
+        if crate::systable::version_is_newer(table.version, self.system_table().version) {
+            self.learned = Some(table.clone());
         }
     }
 
@@ -246,6 +265,33 @@ impl PduParser {
             // 20 bits starting at a's high nibble, LSB-first fields.
             (a >> 4) as u32 | (b as u32) << 4 | (c as u32) << 12
         };
+        let gs_entries = [
+            (p[1] & 0x7F, p[1] & 0x80 != 0, freq_bitmap(p[54], p[55], p[56])),
+            (
+                p[57] & 0x7F,
+                p[57] & 0x80 != 0,
+                p[58] as u32 | (p[59] as u32) << 8 | (p[60] as u32 & 0x0F) << 16,
+            ),
+            (
+                (p[60] >> 4) | (p[61] & 0x07) << 4,
+                p[61] & 0x08 != 0,
+                freq_bitmap(p[61], p[62], p[63]),
+            ),
+        ];
+        let table = self.system_table();
+        let gs_status: Vec<serde_json::Value> = gs_entries
+            .iter()
+            .filter(|(id, _, _)| *id != 0)
+            .map(|&(id, utc_sync, bitmap)| {
+                json!({
+                    "gs_id": id,
+                    "gs_name": gs_name(id),
+                    "utc_sync": utc_sync,
+                    "freqs_bitmap": bitmap,
+                    "freqs": table.frequency_list(id, bitmap),
+                })
+            })
+            .collect();
         out.push(HfdlEvent {
             kind: "squitter".into(),
             details: json!({
@@ -271,8 +317,10 @@ impl PduParser {
                 "min_priority": p[52] & 0x0F,
                 "systable_version": (p[53] as u16) | ((p[54] as u16 & 0x0F) << 8),
                 "freqs_in_use": freq_bitmap(p[54], p[55], p[56]),
-                "neighbor2": { "gs_id": p[57] & 0x7F, "freqs": freq_bitmap(p[58] << 4 | p[58] >> 4, p[59], p[60]) },
-                "neighbor3_gs_id": (p[60] >> 4) as u16 | ((p[61] as u16 & 0x7) << 4),
+                // The sending station and two others, each with the
+                // frequencies it has in use (dumphfdl spdu.c gs_data[0..3],
+                // facts only); `freqs` named from the system table.
+                "gs_status": gs_status,
             }),
             acars: None,
             fec_corrected: None,
@@ -280,7 +328,10 @@ impl PduParser {
             snr_db: None,
             raw: p[..66].to_vec(),
         });
-        let _ = bps;
+        // Squitters are always sent at 300 bps; record what the demod saw.
+        if let Some(last) = out.last_mut() {
+            last.details["bps"] = json!(bps);
+        }
     }
 
     fn parse_mpdu(&mut self, p: &[u8], bps: u32, out: &mut Vec<HfdlEvent>) {
@@ -293,7 +344,7 @@ impl PduParser {
                 return;
             }
             let sizes = (0..n).map(|i| p[6 + i] as usize + 1).collect();
-            (hdr, sizes, json!({ "dir": "downlink", "gs_id": p[1] & 0x7F, "gs_name": gs_name(p[1] & 0x7F), "aircraft_id": p[2] }))
+            (hdr, sizes, json!({ "dir": "downlink", "gs_id": p[1] & 0x7F, "gs_name": gs_name(p[1] & 0x7F), "aircraft_id": p[2], "bps": bps }))
         } else {
             let n_ac = ((p[0] >> 4) & 0x7) as usize + 1;
             let mut sizes = Vec::new();
@@ -315,7 +366,7 @@ impl PduParser {
                 idx += count;
                 acs.push(json!({ "aircraft_id": ac_id, "lpdus": count }));
             }
-            (idx, sizes, json!({ "dir": "uplink", "gs_id": p[1] & 0x7F, "gs_name": gs_name(p[1] & 0x7F), "aircraft": acs }))
+            (idx, sizes, json!({ "dir": "uplink", "gs_id": p[1] & 0x7F, "gs_name": gs_name(p[1] & 0x7F), "aircraft": acs, "bps": bps }))
         };
         if p.len() < hdr_len + 2 || !fcs_ok(&p[..hdr_len], &p[hdr_len..]) {
             return;
@@ -357,29 +408,44 @@ impl PduParser {
             }
             who.clone()
         };
+        // Logon, logon-confirm, logoff and logon-denied LPDUs have a fixed
+        // part (type + ICAO [+ ID or reason]) that may be followed by an
+        // HFNPDU, like unnumbered data (dumphfdl lpdu_parse: anything past
+        // the consumed length goes to hfnpdu_parse). Frequency data is sent
+        // this way, inside "Logon resume" and "Logon request (DLS)" LPDUs.
+        // `trailing` is (consumed length, ICAO) when the LPDU had one.
+        let mut trailing: Option<(usize, String)> = None;
         match body[0] {
             0x0D | 0x1D => {
                 let who = resolved(self, who);
                 self.parse_hfnpdu(&body[1..], &who, bps, out);
             }
-            0x8F | 0xBF if body.len() >= 4 => out.push(HfdlEvent {
-                kind: "logon-request".into(),
-                details: json!({ "icao": icao(&body[1..4]), "who": who }),
-                acars: None,
-                fec_corrected: None,
-                freq_skew_hz: None,
-                snr_db: None,
-                raw: l.to_vec(),
-            }),
-            0x4F if body.len() >= 4 => out.push(HfdlEvent {
-                kind: "logon-resume".into(),
-                details: json!({ "icao": icao(&body[1..4]), "who": who }),
-                acars: None,
-                fec_corrected: None,
-                freq_skew_hz: None,
-                snr_db: None,
-                raw: l.to_vec(),
-            }),
+            0x8F | 0xBF if body.len() >= 4 => {
+                let icao_str = icao(&body[1..4]);
+                out.push(HfdlEvent {
+                    kind: "logon-request".into(),
+                    details: json!({ "icao": icao_str, "lpdu_type": body[0], "who": who }),
+                    acars: None,
+                    fec_corrected: None,
+                    freq_skew_hz: None,
+                    snr_db: None,
+                    raw: l.to_vec(),
+                });
+                trailing = Some((4, icao_str));
+            }
+            0x4F if body.len() >= 4 => {
+                let icao_str = icao(&body[1..4]);
+                out.push(HfdlEvent {
+                    kind: "logon-resume".into(),
+                    details: json!({ "icao": icao_str, "who": who }),
+                    acars: None,
+                    fec_corrected: None,
+                    freq_skew_hz: None,
+                    snr_db: None,
+                    raw: l.to_vec(),
+                });
+                trailing = Some((4, icao_str));
+            }
             0x9F | 0x5F if body.len() >= 5 => {
                 // Logon (resume) confirm: bind the assigned channel-local
                 // aircraft ID to this ICAO in the cache (HFDL-3).
@@ -394,6 +460,7 @@ impl PduParser {
                     snr_db: None,
                     raw: l.to_vec(),
                 });
+                trailing = Some((5, icao_str));
             }
             0x3F if body.len() >= 5 => {
                 // Logoff: the aircraft has left this channel — drop its
@@ -414,6 +481,7 @@ impl PduParser {
                     snr_db: None,
                     raw: l.to_vec(),
                 });
+                trailing = Some((5, icao_str));
             }
             0x2F if body.len() >= 5 => {
                 // Logon denied: ICAO + reason, same layout as logoff
@@ -435,6 +503,7 @@ impl PduParser {
                     snr_db: None,
                     raw: l.to_vec(),
                 });
+                trailing = Some((5, icao_str));
             }
             t => out.push(HfdlEvent {
                 kind: "lpdu".into(),
@@ -445,6 +514,22 @@ impl PduParser {
                 snr_db: None,
                 raw: l.to_vec(),
             }),
+        }
+        if let Some((consumed, icao_str)) = trailing {
+            if body.len() > consumed {
+                // Outputs that write one record per LPDU (dumphfdl JSON) send
+                // the HFNPDU's record, which names the LPDU, instead.
+                if let Some(last) = out.last_mut() {
+                    last.details["hfnpdu_follows"] = json!(true);
+                }
+                // The HFNPDU belongs to the aircraft the LPDU names; keep the
+                // LPDU type so outputs can say which LPDU carried it.
+                let mut w = who.clone();
+                w["icao"] = json!(icao_str);
+                w["lpdu_type"] = json!(body[0]);
+                w["lpdu_type_name"] = json!(lpdu_type_name(body[0]));
+                self.parse_hfnpdu(&body[consumed..], &w, bps, out);
+            }
         }
     }
 
@@ -576,11 +661,18 @@ impl PduParser {
                     let tuned_freqs = (h[pos + 3] as u32 >> 4)
                         | (h[pos + 4] as u32) << 4
                         | (h[pos + 5] as u32) << 12;
+                    let gs_id = h[pos] & 0x7F;
+                    let table = self.system_table();
                     freq_data.push(json!({
-                        "gs_id": h[pos] & 0x7F,
-                        "gs_name": gs_name(h[pos] & 0x7F),
+                        "gs_id": gs_id,
+                        "gs_name": gs_name(gs_id),
                         "prop_freqs": prop_freqs,
                         "tuned_freqs": tuned_freqs,
+                        // dumphfdl names: the frequencies the aircraft is
+                        // listening on (tuned) and heard the station on
+                        // (propagating).
+                        "listening_on_freqs": table.frequency_list(gs_id, tuned_freqs),
+                        "heard_on_freqs": table.frequency_list(gs_id, prop_freqs),
                     }));
                 }
                 let mut details = json!({
@@ -619,6 +711,7 @@ impl PduParser {
                     raw: h.to_vec(),
                 });
                 if let Some(table) = self.systable.store(version, seq, total, &h[5..]) {
+                    self.learn(&table);
                     out.push(HfdlEvent {
                         kind: "systable-complete".into(),
                         details: serde_json::to_value(&table).unwrap_or_default(),
@@ -1099,6 +1192,83 @@ mod tests {
         let ev = parse_hfnpdu_body(&h);
         let e = ev.iter().find(|e| e.kind == "frequency-data").expect("freq-data");
         assert_eq!(e.details["freq_data"].as_array().unwrap().len(), 0);
+    }
+
+    // Frequency data is sent inside logon LPDUs, after the ICAO (dumphfdl
+    // lpdu_parse hands anything past the fixed part to hfnpdu_parse). In
+    // production every frequency data report arrives this way, in "Logon
+    // resume" (0x4F) or "Logon request (DLS)" (0xBF) LPDUs.
+    #[test]
+    fn frequency_data_inside_logon_resume() {
+        let rev = |x: u8| x.reverse_bits();
+        let mut hfnpdu = vec![0xFF, 0xD5];
+        hfnpdu.extend_from_slice(b"ETD75F");
+        hfnpdu.extend_from_slice(&[0u8; 7]);
+        // Reykjavik (3): listening on IDs 0 and 2, heard on ID 2.
+        let (gs, prop, tuned) = (3u8, 0b100u32, 0b101u32);
+        hfnpdu.push(gs);
+        hfnpdu.push((prop & 0xFF) as u8);
+        hfnpdu.push(((prop >> 8) & 0xFF) as u8);
+        hfnpdu.push(((prop >> 16) & 0x0F) as u8 | (((tuned & 0x0F) as u8) << 4));
+        hfnpdu.push(((tuned >> 4) & 0xFF) as u8);
+        hfnpdu.push(((tuned >> 12) & 0xFF) as u8);
+        let mut body = vec![0x4F, rev(0x89), rev(0x64), rev(0x06)];
+        body.extend_from_slice(&hfnpdu);
+        let mpdu = build_mpdu_downlink(3, 0xFF, &[with_fcs(body)]);
+        let ev = PduParser::new().parse(&mpdu, 300);
+
+        let logon = ev.iter().find(|e| e.kind == "logon-resume").expect("logon-resume");
+        assert_eq!(logon.details["icao"], "896406");
+        let fd = ev.iter().find(|e| e.kind == "frequency-data").expect("frequency data after the ICAO");
+        assert_eq!(fd.details["flight"], "ETD75F");
+        assert_eq!(fd.details["who"]["icao"], "896406", "aircraft named by the logon");
+        assert_eq!(fd.details["who"]["lpdu_type"], 0x4F);
+        let gs = &fd.details["freq_data"][0];
+        assert_eq!(gs["listening_on_freqs"], json!([{ "id": 0, "freq": 17985.0 }, { "id": 2, "freq": 11184.0 }]));
+        assert_eq!(gs["heard_on_freqs"], json!([{ "id": 2, "freq": 11184.0 }]));
+    }
+
+    #[test]
+    fn logon_without_trailing_hfnpdu_emits_only_the_logon() {
+        let rev = |x: u8| x.reverse_bits();
+        let body = vec![0xBF, rev(0x76), rev(0xCD), rev(0x43)];
+        let mpdu = build_mpdu_downlink(7, 0xFF, &[with_fcs(body)]);
+        let ev = PduParser::new().parse(&mpdu, 300);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "logon-request");
+    }
+
+    #[test]
+    fn squitter_names_three_stations_and_their_frequencies() {
+        let mut p = build_spdu(7, 1069, 52);
+        p[1] &= 0x7F; // Shannon not synchronised
+        // Shannon (7) in use on ID 2 (8942 kHz).
+        p[54] = (p[54] & 0x0F) | (0b0100 << 4);
+        p[55] = 0;
+        p[56] = 0;
+        // Canarias (17), utc sync, IDs 0 and 2 (21955, 13303 kHz).
+        p[57] = 0x80 | 17;
+        p[58] = 0b101;
+        p[59] = 0;
+        p[60] = 0;
+        // San Francisco (1), IDs 1 and 2 (17919, 13276 kHz).
+        p[60] |= 1 << 4;
+        p[61] = 0x08 | (0b0110 << 4);
+        p[62] = 0;
+        p[63] = 0;
+        let p = with_fcs(p[..64].to_vec());
+        let ev = PduParser::new().parse(&p, 300);
+        let s = &ev.iter().find(|e| e.kind == "squitter").expect("squitter").details;
+        let st = s["gs_status"].as_array().unwrap();
+        assert_eq!(st.len(), 3);
+        assert_eq!(st[0]["gs_id"], 7);
+        assert_eq!(st[0]["freqs"], json!([{ "id": 2, "freq": 8942.0 }]));
+        assert_eq!(st[1]["gs_id"], 17);
+        assert_eq!(st[1]["utc_sync"], true);
+        assert_eq!(st[1]["freqs"], json!([{ "id": 0, "freq": 21955.0 }, { "id": 2, "freq": 13303.0 }]));
+        assert_eq!(st[2]["gs_id"], 1);
+        assert_eq!(st[2]["utc_sync"], true);
+        assert_eq!(st[2]["freqs"], json!([{ "id": 1, "freq": 17919.0 }, { "id": 2, "freq": 13276.0 }]));
     }
 
     // ── HFDL-1.3 naming: 0xD2 / 0xDE / 0x2F ─────────────────────────────
