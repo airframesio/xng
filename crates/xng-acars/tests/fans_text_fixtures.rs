@@ -10,10 +10,15 @@ fn fixtures() -> Vec<Value> {
     serde_json::from_str(include_str!("fixtures/fans-text-fixtures.json")).unwrap()
 }
 
-/// Compare JSON numerically, so 56 (JS) equals 56.0 (f64 in Rust).
+/// Compare JSON numerically, so 56 (JS) equals 56.0 (f64 in Rust). serde_json
+/// without `float_roundtrip` can read the fixture's last digit one ulp off, so
+/// allow that much.
 fn same(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Number(x), Value::Number(y)) => x.as_f64() == y.as_f64(),
+        (Value::Number(x), Value::Number(y)) => match (x.as_f64(), y.as_f64()) {
+            (Some(x), Some(y)) => (x - y).abs() <= 1e-12 * x.abs().max(1.0),
+            _ => false,
+        },
         (Value::Object(x), Value::Object(y)) => {
             x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same(v, w)))
         }

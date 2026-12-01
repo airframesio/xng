@@ -26,11 +26,29 @@ macro_rules! re {
     };
 }
 
+/// A clock time `hhmm` (00:00 to 23:59), for `concat!` into patterns.
+macro_rules! hhmm {
+    () => {
+        r"(?:[01]\d|2[0-3])[0-5]\d"
+    };
+}
+
+/// A NAT track: a letter, or the word some centers send (`FOXTROT`).
+macro_rules! nat_track {
+    () => {
+        r"[A-Z]|ALPHA|BRAVO|CHARLIE|DELTA|ECHO|FOXTROT|GOLF|HOTEL|INDIA|JULIETT|KILO|LIMA|MIKE|NOVEMBER|OSCAR|PAPA|QUEBEC|ROMEO|SIERRA|TANGO|UNIFORM|VICTOR|WHISKEY|XRAY|YANKEE|ZULU"
+    };
+}
+
+// H1 sublabel: `#M1B` on downlinks, `- #M1` / `- #M1B` on uplinks.
 re!(
     ENVELOPE,
-    r"^((?:- ?#[A-Z0-9]{2}B?)?)/?([A-Z0-9]{7}|[A-Z0-9]{4})\.(AFN|TI2|DC1|OC1|FS1)/"
+    r"^((?:- ?#[A-Z0-9]{2}B?|#[A-Z0-9]{2}B)?)/?([A-Z0-9]{7}|[A-Z0-9]{4})\.(AFN|TI2|DC1|OC1|FS1)/"
 );
-re!(TEXT_CRC, r"([0-9A-F]{4})\s*$");
+re!(TEXT_CRC, r"([0-9A-Fa-f]{4})\s*$");
+re!(HHMM, concat!("^", hhmm!(), "$"));
+re!(HHMMSS, concat!("^", hhmm!(), r"[0-5]\d$"));
+re!(ICAO_HEX, r"^[0-9A-F]{6}$");
 re!(LINE_BREAK, r"\r\n|\n\t|\r|\n");
 re!(JAERO_BREAK, r"\r?\n\t");
 re!(SPACES, r"\s+");
@@ -78,7 +96,9 @@ pub struct TextEnvelope {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub crc: Option<u16>,
     pub crc_ok: bool,
-    /// Text after `<IMI>/`, without the CRC.
+    /// Text after `<IMI>/`, without the CRC when it checks (JAERO's `\n`
+    /// line ends turned back into `\r\n` when that is what matched). When the
+    /// CRC fails, the last four characters stay in the text and `crc` holds them.
     pub text: String,
 }
 
@@ -99,13 +119,16 @@ pub fn parse_envelope(text: &str) -> Option<TextEnvelope> {
         Some(c) => {
             let crc = u16::from_str_radix(&c[1], 16).unwrap();
             let body = &signed[..c.get(0).unwrap().start()];
-            if crc_matches(body, crc)
-                || (body.contains("\n\t")
-                    && crc_matches(&JAERO_BREAK.replace_all(body, "\r\n"), crc))
-            {
+            // JAERO "\n\t": the text is given back as the "\r\n" the CRC
+            // covered. A mismatch keeps the digits in the text and reports
+            // them as the candidate.
+            let normalized = JAERO_BREAK.replace_all(body, "\r\n");
+            if crc_matches(body, crc) {
                 (body.to_owned(), Some(crc), true)
+            } else if body.contains("\n\t") && crc_matches(&normalized, crc) {
+                (normalized.into_owned(), Some(crc), true)
             } else {
-                (signed.trim_end().to_owned(), None, false)
+                (signed.trim_end().to_owned(), Some(crc), false)
             }
         }
     };
@@ -135,15 +158,25 @@ pub fn fans_joined(text: &str) -> String {
         .into_owned()
 }
 
-/// `hhmm` + `yymmdd` to ISO 8601 UTC.
+/// `hhmm` + `yymmdd` to ISO 8601 UTC, when it is a real time (not
+/// 31 February).
 pub fn fans_timestamp(hhmm: &str, yymmdd: &str) -> Option<String> {
-    let s = format!("{yymmdd}{hhmm}");
-    if s.len() != 10 || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if !HHMM.is_match(hhmm) || yymmdd.len() != 6 || !yymmdd.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    let s = format!("{yymmdd}{hhmm}");
     let n = |i: usize| s[i..i + 2].parse::<u32>().unwrap();
-    let (mo, dd, hh, mi) = (n(2), n(4), n(6), n(8));
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&dd) || hh > 23 || mi > 59 {
+    let (yy, mo, dd) = (n(0), n(2), n(4));
+    let year = 2000 + yy;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=days).contains(&dd) {
         return None;
     }
     Some(format!(
@@ -174,7 +207,8 @@ pub enum AtisMessage {
         /// `hhmm` UTC.
         #[serde(skip_serializing_if = "Option::is_none")]
         time: Option<String>,
-        /// False for "information not available" and contract terminations.
+        /// False when the opening lines say "information not available" or
+        /// "contract terminated".
         available: bool,
         text: String,
     },
@@ -194,8 +228,8 @@ fn atis_type(s: &str) -> Option<String> {
         match s {
             "ARR" | "A" => "arrival",
             "DEP" | "D" => "departure",
-            "ENR" => "enroute",
-            "COM" => "combined",
+            "ENR" | "E" => "enroute",
+            "COM" | "C" => "combined",
             _ => return None,
         }
         .to_owned(),
@@ -208,12 +242,15 @@ re!(
     ATIS_HEADER,
     r"^([A-Z]{3,4})\s+(?:(ARR|DEP|ENR|COM)\s+)?(?:D-)?ATIS(?:\s+(ARR|DEP))?(?:\s+INFO(?:RMATION)?)?(?:\s+([A-Z])(?:[\s.]|$))?"
 );
-re!(ATIS_TIME_AFTER, r"^\s+(\d{4})Z");
+re!(ATIS_TIME_AFTER, concat!(r"^\s+(", hhmm!(), ")Z"));
 re!(
     ATIS_HEADER_AIRPORT_AFTER,
     r"^ATIS\s+([A-Z]{4})(?:\s+([A-Z])(?:\s|$))?"
 );
-re!(ATIS_DDHHMM_AFTER, r"^\s+\d\d(\d{4})(?:\s|$)");
+re!(
+    ATIS_DDHHMM_AFTER,
+    concat!(r"^\s+\d\d(", hhmm!(), r")(?:\s|$)")
+);
 re!(ATIS_REQUEST, r"^(\d{3})([A-Z]{4}|[A-Z]{3} )([A-Z])$");
 re!(ATIS_ZULU, r"\b([01]\d|2[0-3])([0-5]\d)Z\b");
 re!(
@@ -237,10 +274,8 @@ pub fn parse_atis(text: &str) -> AtisMessage {
     let (airport, typ, letter, mut time, end);
     if let Some(h) = ATIS_HEADER.captures(first) {
         airport = Some(h[1].to_owned());
-        typ = h
-            .get(2)
-            .or(h.get(3))
-            .map_or(Some("combined".to_owned()), |t| atis_type(t.as_str()));
+        // No ARR/DEP/ENR/COM: the header does not say, which is not COM.
+        typ = h.get(2).or(h.get(3)).and_then(|t| atis_type(t.as_str()));
         letter = h.get(4).map(|m| m.as_str().to_owned());
         let after = h.get(4).map_or(h.get(0).unwrap().end(), |m| m.end());
         match ATIS_TIME_AFTER.captures(&first[after..]) {
@@ -255,7 +290,7 @@ pub fn parse_atis(text: &str) -> AtisMessage {
         }
     } else if let Some(h) = ATIS_HEADER_AIRPORT_AFTER.captures(first) {
         airport = Some(h[1].to_owned());
-        typ = Some("combined".to_owned());
+        typ = None;
         letter = h.get(2).map(|m| m.as_str().to_owned());
         let after = h.get(2).map_or(h.get(1).unwrap().end(), |m| m.end());
         match ATIS_DDHHMM_AFTER.captures(&first[after..]) {
@@ -288,7 +323,7 @@ pub fn parse_atis(text: &str) -> AtisMessage {
             .map(|t| format!("{}{}", &t[1], &t[2]));
     }
     let opening: String = joined.chars().take(80).collect();
-    let available = letter.is_some() && !ATIS_UNAVAILABLE.is_match(&opening);
+    let available = !ATIS_UNAVAILABLE.is_match(&opening);
     AtisMessage::Report {
         airport,
         atis_type: typ,
@@ -355,19 +390,28 @@ re!(
     r"^([NS])(\d{2})(\d{2})(\d)([EW])(\d{3})(\d{2})(\d)$"
 );
 
-/// JavaScript `Math.round(x * 1e4) / 1e4`.
-fn round4(x: f64) -> f64 {
-    (x * 1e4 + 0.5).floor() / 1e4
-}
-
+/// Degrees, minutes and tenths within the ARINC 623 Table 1-3A ranges;
+/// anything outside them is not a position.
 fn afn_position(s: &str) -> Option<AfnPosition> {
     let m = AFN_POSITION.captures(s)?;
     let f = |i: usize| m[i].parse::<f64>().unwrap();
-    let lat = f(2) + (f(3) + f(4) / 10.0) / 60.0;
-    let lon = f(6) + (f(7) + f(8) / 10.0) / 60.0;
+    let lat_min = f(3) + f(4) / 10.0;
+    let lon_min = f(7) + f(8) / 10.0;
+    if f(3) > 59.0 || f(7) > 59.0 {
+        return None;
+    }
+    if f(2) > 90.0
+        || (f(2) == 90.0 && lat_min > 0.0)
+        || f(6) > 180.0
+        || (f(6) == 180.0 && lon_min > 0.0)
+    {
+        return None;
+    }
+    let lat = f(2) + lat_min / 60.0;
+    let lon = f(6) + lon_min / 60.0;
     Some(AfnPosition {
-        latitude: round4(if &m[1] == "S" { -lat } else { lat }),
-        longitude: round4(if &m[5] == "W" { -lon } else { lon }),
+        latitude: if &m[1] == "S" { -lat } else { lat },
+        longitude: if &m[5] == "W" { -lon } else { lon },
     })
 }
 
@@ -389,13 +433,30 @@ pub fn parse_afn(text: &str) -> Option<AfnMessage> {
                 msg.flight = some(f.first()).map(|s| s.trim().to_owned());
                 msg.registration =
                     some(f.get(1)).map(|s| s.trim_start_matches('.').trim().to_owned());
-                msg.icao_address = some(f.get(2));
-                msg.time = some(f.get(3));
+                if let Some(v) = some(f.get(2)) {
+                    if ICAO_HEX.is_match(&v) {
+                        msg.icao_address = Some(v);
+                    } else {
+                        msg.unknown.push(v);
+                    }
+                }
+                if let Some(v) = some(f.get(3)) {
+                    if HHMMSS.is_match(&v) {
+                        msg.time = Some(v);
+                    } else {
+                        msg.unknown.push(v);
+                    }
+                }
             }
             "FPO" => {
                 msg.message_type = "contact".into();
                 match afn_position(f[0]) {
-                    Some(p) => msg.position = Some(p),
+                    Some(p) => {
+                        msg.position = Some(p);
+                        // The value after the position (`,0` on every logon
+                        // seen) is not documented: kept as unknown until it is.
+                        msg.unknown.extend(f[1..].iter().map(|v| v.to_string()));
+                    }
                     None => msg.unknown.push(g.to_owned()),
                 }
             }
@@ -481,8 +542,17 @@ pub struct Clearance {
     pub track: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
+    /// RCL / FSM free text, or the `ATC/` instructions of an oceanic
+    /// clearance.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remarks: Option<String>,
+    /// Oceanic reclearance number (`RECLEARANCE 1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reclearance: Option<String>,
+    /// CLX / CLA: the `END OF MESSAGE` trailer is there. Without it the
+    /// uplink lost data and the clearance must be ignored.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_of_message: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -492,7 +562,11 @@ pub struct Clearance {
 
 re!(
     RCL,
-    r"^RCL\s+(\d{3})\s+([A-Z0-9]{2,8})-([A-Z0-9]{2,11})/(\d{4})\s+M(\d{3})F(\d{3})(?:\s+-RMK/(.*))?$"
+    concat!(
+        r"^RCL\s+(\d{3})\s+([A-Z0-9]{2,8})-([A-Z0-9]{2,11})/(",
+        hhmm!(),
+        r")\s+M(\d{3})F(\d{3})(?:\s+-RMK/(.*))?$"
+    )
 );
 re!(
     CLEARANCE_HEADER,
@@ -506,14 +580,15 @@ re!(
 re!(CLRD, r"\b([A-Z0-9]{2,8}) CLRD TO ([A-Z]{4})\b");
 re!(RUNWAY, r"\bOFF (\d{2}[LRC]?)\b");
 re!(VIA, r"\bVIA ([A-Z0-9]{2,})\b");
-re!(SQUAWK, r"\bSQUAWK (\d{4})\b");
+// Squawk digits are octal.
+re!(SQUAWK, r"\bSQUAWK ([0-7]{4})\b");
 re!(
     FREQ,
     r"\b(?:NEXT|AIRBORNE|DEP(?:ARTURE)?) FREQ (\d{3}\.\d{1,3})\b"
 );
 re!(ATIS_LETTER, r"\bATIS ([A-Z])\b");
-re!(CTOT, r"\bCTOT (\d{4})\b");
-re!(TSAT, r"\bTSAT (\d{4})\b");
+re!(CTOT, concat!(r"\bCTOT (", hhmm!(), r")\b"));
+re!(TSAT, concat!(r"\bTSAT (", hhmm!(), r")\b"));
 re!(ALT_MNTN, r"\bMNTN (F\d{3})\b");
 re!(ALT_CLRD, r"\bCLRD (FL\d{3})\b");
 re!(
@@ -523,19 +598,35 @@ re!(
 re!(ALT_CLIMB, r"\bCLIMB TO (FL\d{3}|\d{3,5} ?(?:FT|FEET))\b");
 re!(ALT_ALT, r"\bALT (\d{3,5} ?(?:FT|FEET))\b");
 re!(ALT_OFF, r"\bOFF \d{2}[LRC]? (\d{3,5} FT)\b");
-re!(FM, r"\bFM ([A-Z0-9]+)/(\d{4}) MNTN F(\d{3}) M(\d{3})\b");
-re!(NAT, r"\bNAT ([A-Z])\b");
+re!(
+    FM,
+    concat!(
+        r"\bFM ([A-Z0-9]+)/(",
+        hhmm!(),
+        r") MNTN F(\d{3}) M(\d{3})\b"
+    )
+);
+re!(NAT, concat!(r"\bNAT (", nat_track!(), r")\b"));
 re!(
     ROUTE,
-    r"\bVIA [A-Z0-9]+ (?:RANDOM ROUTE|NAT [A-Z]) (.*?) FM [A-Z0-9]+/"
+    concat!(
+        r"\bVIA [A-Z0-9]+ (?:RANDOM ROUTE|NAT (?:",
+        nat_track!(),
+        r")) (.*?) FM [A-Z0-9]+/"
+    )
 );
+re!(ATC, r"\bATC/");
+re!(ATC_END, r" RECLEARANCE \d| END OF MESSAGE");
+re!(RECLEARANCE, r"\bRECLEARANCE (\d+)\b");
+re!(END_OF_MESSAGE, r"\bEND OF MESSAGE\b");
 
 fn first(re: &Regex, s: &str) -> Option<String> {
     re.captures(s).map(|c| c[1].to_owned())
 }
 
+/// Oceanic Mach is sent in hundredths: `080` is 0.80, `100` is 1.00.
 fn mach(digits: &str) -> String {
-    format!("0.{}", digits.strip_prefix('0').unwrap_or(digits))
+    format!("{:.2}", digits.parse::<u32>().unwrap_or(0) as f64 / 100.0)
 }
 
 pub fn parse_clearance(text: &str) -> Option<Clearance> {
@@ -616,6 +707,14 @@ pub fn parse_clearance(text: &str) -> Option<Clearance> {
         }
         c.track = first(&NAT, &body);
         c.route = ROUTE.captures(&body).map(|r| r[1].trim().to_owned());
+        // `ATC/LEVEL CHANGE NOT BEFORE 1426 AT 53N015W`
+        if let Some(a) = ATC.find(&body) {
+            let rest = &body[a.end()..];
+            let rest = ATC_END.find(rest).map_or(rest, |e| &rest[..e.start()]);
+            c.remarks = Some(rest.trim().to_owned());
+        }
+        c.reclearance = first(&RECLEARANCE, &body);
+        c.end_of_message = Some(END_OF_MESSAGE.is_match(&body));
     }
     Some(c)
 }
@@ -662,24 +761,18 @@ impl FansText {
                 time,
                 ..
             }) => {
-                format!(
-                    "D-ATIS {} {} {}{}{crc}",
-                    airport.as_deref().unwrap_or("?"),
-                    atis_type.as_deref().unwrap_or(""),
-                    letter.as_deref().unwrap_or("n/a"),
-                    time.as_deref()
-                        .map(|t| format!(" {t}Z"))
-                        .unwrap_or_default()
-                )
+                let mut parts = vec![airport.as_deref().unwrap_or("?").to_string()];
+                parts.extend(atis_type.clone());
+                parts.push(letter.as_deref().unwrap_or("n/a").to_string());
+                parts.extend(time.as_deref().map(|t| format!("{t}Z")));
+                format!("D-ATIS {}{crc}", parts.join(" "))
             }
             FansMessage::Atis(AtisMessage::Request {
                 airport, atis_type, ..
-            }) => {
-                format!(
-                    "D-ATIS request {airport} {}",
-                    atis_type.as_deref().unwrap_or("")
-                )
-            }
+            }) => match atis_type {
+                Some(t) => format!("D-ATIS request {airport} {t}"),
+                None => format!("D-ATIS request {airport}"),
+            },
             FansMessage::Atis(AtisMessage::Other { .. }) => format!("D-ATIS report{crc}"),
             FansMessage::Afn(a) => {
                 let who = a.flight.as_deref().unwrap_or("?");
