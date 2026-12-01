@@ -1555,7 +1555,8 @@ fn parse_apu_start(text: &str) -> Option<MaintenanceReport> {
         let c = APU_START_PAGE.captures(second)?;
         r.departure = Some(c[1].to_string());
         r.arrival = Some(c[2].to_string());
-        r.flight = Some(c[3].to_string());
+        // FNO (c[3]) is not the flight number (701 and 929 were sent on
+        // QF519 and QF654).
     }
     Some(r)
 }
