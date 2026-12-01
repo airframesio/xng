@@ -315,6 +315,9 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 /// UTC epoch seconds; `None` when a part is out of range. Two-digit years
 /// are 20xx.
 pub fn utc_epoch(year: i64, month: u32, day: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
+    if year < 0 {
+        return None;
+    }
     let year = if year < 100 { year + 2000 } else { year };
     // Reports carry four-digit years at most; larger ones would overflow.
     if !(0..=9999).contains(&year)
@@ -418,7 +421,9 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
         b'/' if text.starts_with("/ILNGE7X.") => parse_ge(text),
         b'/' => parse_downlink(text),
         b'H' if text.starts_with("HYD") => parse_ual_hydraulic(text),
-        b'2' if text.starts_with("239") => parse_delta_239(text).or_else(|| parse_wrapped(text)),
+        b'2' if text.starts_with("239") => parse_delta_239(text)
+            .or_else(|| parse_wrapped(text))
+            .or_else(|| parse_mdc(text)),
         b'C' if text.starts_with("CFG") => parse_cfg(text),
         b'A' if text.starts_with("APU START REPORT") => parse_apu_start(text),
         // Wrapped A330 reports, Southwest snapshots (8X201, 7X773) and CRJ
@@ -603,6 +608,9 @@ fn parse_plf(text: &str) -> Option<MaintenanceReport> {
     r.arrival = Some(h[11].to_string());
     r.timestamp = month_number(&h[3])
         .and_then(|m| utc_epoch(num(&h[4])?, m, num(&h[2])?, num(&h[5])?, num(&h[6])?, 0));
+    // The fault a `DB` (LRU) line belongs to: the entry just before it, and
+    // none after an FDE/MSG line that did not read.
+    let mut db_target: Option<usize> = None;
     for line in &ls[1..] {
         let t = line.trim();
         if let Some(c) = PLF_ENTRY.captures(t) {
@@ -622,12 +630,15 @@ fn parse_plf(text: &str) -> Option<MaintenanceReport> {
                 date: Some(c[5].to_string()),
                 ..Default::default()
             });
+            db_target = Some(r.faults.len() - 1);
         } else if let Some(db) = t.strip_prefix("DB ") {
-            if let Some(f) = r.faults.last_mut() {
+            if let Some(f) = db_target.and_then(|i| r.faults.get_mut(i)) {
                 if !db.trim().is_empty() {
                     f.lru = Some(db.trim().to_string());
                 }
             }
+        } else if t.starts_with("FDE") || t.starts_with("MSG") {
+            db_target = None;
         }
     }
     Some(r)
@@ -1047,7 +1058,15 @@ re!(
 
 fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
     let h = AIRBUS_HEADER.captures(text)?;
-    let rep = h.get(6).map(|m| m.as_str().to_string());
+    let mut rep = h.get(6).map(|m| m.as_str().to_string());
+    let mut body = &text[h.get(0)?.end()..];
+    // A bare `REPnnn/` block before the data: its number is the report's.
+    if body.len() > 7 && body.starts_with("REP") && body.as_bytes()[6] == b'/' {
+        if rep.is_none() && body.as_bytes()[3..6].iter().all(u8::is_ascii_digit) {
+            rep = Some(body[3..6].to_string());
+        }
+        body = &body[7..];
+    }
     let mut r = MaintenanceReport::new(
         "airbus_acms",
         rep.as_ref().map(|n| format!("REP{n}")).unwrap_or_default(),
@@ -1056,10 +1075,6 @@ fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
     r.aircraft_type = Some(h[1].to_string());
     r.part = num(&h[3]);
     r.parts = num(&h[4]);
-    let mut body = &text[h.get(0)?.end()..];
-    if body.len() > 7 && body.starts_with("REP") && body.as_bytes()[6] == b'/' {
-        body = &body[7..];
-    }
     let title = AIRBUS_TITLE
         .captures(body)
         .map(|c| c[1].to_string())
@@ -1365,7 +1380,16 @@ fn parse_swa(text: &str) -> Option<MaintenanceReport> {
         n(&d, 3)?,
     )?;
     let degrees = |sign: &str, deg: &str, min: &str| -> Option<f64> {
-        let v = num::<f64>(deg)? + num::<f64>(min)? / 60.0;
+        let (deg, min) = (num::<f64>(deg)?, num::<f64>(min)?);
+        let limit = if sign == "N" || sign == "S" {
+            90.0
+        } else {
+            180.0
+        };
+        let v = deg + min / 60.0;
+        if !(0.0..60.0).contains(&min) || v > limit {
+            return None;
+        }
         let v = (v * 1000.0).round() / 1000.0;
         Some(if sign == "S" || sign == "W" { -v } else { v })
     };
@@ -1573,8 +1597,8 @@ re!(
 
 fn parse_airbus_slashed(text: &str) -> Option<MaintenanceReport> {
     let s = AIRBUS_SLASHED.captures(text)?;
-    let body = &text[s.get(0)?.end()..];
-    let b = body.trim_start_matches(['\r', '\n']).as_bytes();
+    let body = text[s.get(0)?.end()..].trim_start_matches(['\r', '\n']);
+    let b = body.as_bytes();
     if s[1] != s[3] || &s[1] == "02" || body.starts_with("C1TRP") || b.len() < 3 {
         return None;
     }
@@ -1700,7 +1724,10 @@ fn parse_downlink(text: &str) -> Option<MaintenanceReport> {
     r.part = num(&title[2]);
     r.day = num(&sent[2]);
     r.month = Some(month);
-    r.time = Some(format!("{}:{}:00", &sent[4], &sent[5]));
+    if num::<u32>(&sent[4]).is_some_and(|h| h < 24) && num::<u32>(&sent[5]).is_some_and(|m| m < 60)
+    {
+        r.time = Some(format!("{}:{}:00", &sent[4], &sent[5]));
+    }
     let mut entry: Option<(String, String, String)> = None;
     for line in &ls[first + 2..] {
         let l = line.trim();
@@ -1749,7 +1776,10 @@ re!(
 /// numeric with a unit, and at least 80% of the lines in that layout.
 pub fn parse_mdc_continuation(text: &str) -> Option<MaintenanceReport> {
     let ls = lines(text);
-    let start = usize::from(!MDC_PARAM.is_match(ls.first()?));
+    // The first line is usually the cut end of the previous block's last
+    // row; a complete row counts like the others.
+    let first = ls.first()?;
+    let start = usize::from(!MDC_PARAM.is_match(first) && !COLUMN_LINE.is_match(first));
     let cut = !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']);
     let end = if cut { ls.len() - 1 } else { ls.len() };
     let mut r = MaintenanceReport::new("mdc", "");
@@ -2097,11 +2127,16 @@ mod tests {
         assert!(parse("ACMF230_CRUISE_20261201102500S.CSV\nACMF SNAPSHOT REPORTING\n").is_none());
         // APM readings must be decimal numbers.
         let apm = parse(
-            "APM     N47569          UAL1385 KIADKLAX011226070620,737789,,NaN,,,,,,,,inf,\r\n",
+            "APM     N47569          UAL1385 KIADKLAX011226070620,737789,,NaN,,,,,,,,,inf,\r\n",
         )
         .unwrap();
         assert!(apm.parameters.iter().all(|p| p.name != "MACH"));
         assert_eq!(apm.altitude_ft, None);
+        let finite = parse(
+            "APM     N47569          UAL1385 KIADKLAX011226070620,737789,,NaN,,,,,,,,,33989,\r\n",
+        )
+        .unwrap();
+        assert_eq!(finite.altitude_ft, Some(33989));
         // Airbus clocks out of range.
         let c1 = parse("A320,010688,1,1,TB000000/REP229,00,00,1/\r\nC1 VH-UVQ DEC01 24.00.00 YSSY YBBN 0418\r\n").unwrap();
         assert_eq!((c1.time, c1.departure.as_deref()), (None, Some("YSSY")));
@@ -2328,5 +2363,58 @@ mod tests {
             "MACH             0804\r\nCAS              2730\r\nTAT              -210\r\nALT              35012\r\nGS FMC           4899\r\n"
         )
         .is_none());
+    }
+
+    #[test]
+    fn coderabbit_round2_fixes() {
+        assert_eq!(utc_epoch(-1, 1, 1, 0, 0, 0), None);
+        assert!(utc_epoch(26, 1, 1, 0, 0, 0).is_some());
+
+        // A DB line after an entry that did not read belongs to no fault.
+        let plf = parse(
+            "PLF 1 01DEC26 1151 QR A7-BIA QTR51F OTHH/EGPH\r\nMSG 3420113 A 0901 01DEC26\r\n\
+             FDE 12345 A 1010 01DEC26\r\nDB LEFT AHRU SENSOR\r\n",
+        )
+        .unwrap();
+        assert_eq!(plf.faults.len(), 1);
+        assert_eq!(plf.faults[0].lru, None);
+
+        // Southwest coordinates out of range are left unset.
+        let to = parse(
+            "8X201,0240,B737-700,261130,WN2443,KSAN,KLAS,2833,SW2501\r\n15.25.41,TO,1690,-0008,092.2,.150,025.0,026.3,N9100.0,W11760.0,120640\r\n",
+        )
+        .unwrap();
+        assert_eq!((to.latitude, to.longitude), (None, None));
+        assert_eq!(to.altitude_ft, Some(-8));
+
+        // Bare REPnnn/ block keeps its number.
+        let rep =
+            parse("A320,016940,1,1,TB000000/REP019/CCG-EUYN,NOV30,204904,EGLL,EHAM,0048/").unwrap();
+        assert_eq!(rep.report, "REP019");
+
+        // Fault list clock out of range.
+        let f = parse(
+            "/BLVBOCR.\r\nACARS FAULT LIST (CURRENT LIST) PG 1 \r\n717   30NOV 2460 2968\r\n\r\nCFDIU//30NOV//1449//6395//252//ATC-1\r\n",
+        )
+        .unwrap();
+        assert_eq!((f.time, f.faults.len()), (None, 1));
+
+        // Slashed Airbus body after a line break.
+        let a = parse("A01/A31901,1,1/\r\nCCN712US,NOV30,151054,KCLT,KROC,2218/C106,00438,5000/")
+            .unwrap();
+        assert_eq!(a.tail.as_deref(), Some("N712US"));
+
+        // A dashed MDC page numbered 239.
+        let mdc = parse(
+            "239-115 \r\n\nATA/LRU/STATUS/      COMP-ID  DATE/\r\nFAULT MESSAGE/STORAGE  LEG    TIME\r\n---------------------  ----- -----\r\nATA21-31 CABIN PRESSURE CONTROL    \r\n SAFETY VLV1       V07     30Nov2026  \r\n  FAILED/WI",
+        );
+        assert_eq!(mdc.map(|m| m.family), Some("mdc".into()));
+
+        // A complete first row counts.
+        let m = parse_mdc_continuation(
+            "R OB L/E TEMP             -0.5 C  \r\nL OB WHEEL SPEED           0.0 KTS\r\nL SELECTED T2             2.75 C  \r\nAPU TOTAL OPER HOURS   ------- HRS\r\nLOB SLAT DIS PROX SFEC1      NEAR \r\n",
+        )
+        .unwrap();
+        assert_eq!(m.parameters[0].name, "R OB L/E TEMP");
     }
 }
