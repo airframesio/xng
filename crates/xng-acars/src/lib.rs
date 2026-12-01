@@ -197,7 +197,11 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| wxobs::parse(body).map(AcarsApp::WeatherObs))
             .or_else(|| cfb::classify(text).map(AcarsApp::Cfb))
-            .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message })),
+            .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message }))
+            .or_else(|| {
+                maintenance::parse_mdc_continuation(body)
+                    .map(|m| AcarsApp::Maintenance(Box::new(m)))
+            }),
         "MA" => miam::parse(body).map(|frame| AcarsApp::Miam { frame }),
         "SA" => media_adv::parse(body).map(AcarsApp::MediaAdvisory),
         "5Z" => airline5z::parse(body).map(AcarsApp::Airline5z),
