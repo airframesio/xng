@@ -36,6 +36,12 @@ pub struct CorePdu {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_id: Option<String>,
     pub msg_num: Option<u8>,
+    /// Ack PDUs (v1): result code (0 = accepted) and the CRC-32 of the
+    /// acknowledged message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ack_result: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acked_crc: Option<u32>,
     pub compressed: bool,
     /// Inner content when it decodes as text (often an embedded ACARS
     /// message or XML document).
@@ -238,10 +244,22 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         aircraft_id: None,
         app_id: None,
         msg_num: None,
+        ack_result: None,
+        acked_crc: None,
         compressed: false,
         text: None,
         data_len: 0,
     };
+    // v1 Ack PDU: pdu_len (3), aircraft id (7), acknowledged msg_num (7
+    // bits) and result (4 bits across octets 11-12), then the acknowledged
+    // message's CRC-32 (octets 16-19).
+    if pdu_type_v == 1 && version == 1 && hdr.len() >= 20 {
+        pdu.aircraft_id = Some(String::from_utf8_lossy(&hdr[4..11]).trim().to_owned());
+        pdu.msg_num = Some((hdr[11] >> 1) & 0x7F);
+        pdu.ack_result = Some(((hdr[11] & 1) << 3) | ((hdr[12] >> 5) & 0x7));
+        pdu.acked_crc = Some(u32::from_be_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]));
+        return Some(pdu);
+    }
     if pdu_type_v != 0 || !(version == 1 || version == 2) {
         return Some(pdu); // non-DATA PDUs: type identification only
     }
@@ -375,6 +393,20 @@ mod tests {
         assert_eq!(pdu.msg_num, Some(42));
         assert!(pdu.compressed);
         assert_eq!(pdu.text.as_deref(), Some(std::str::from_utf8(inner).unwrap()));
+    }
+
+    #[test]
+    fn v1_ack_pdu_names_aircraft_and_message() {
+        // Real label MA ack (acars-decoder-typescript Label_MA.test.ts).
+        let MiamFrame::SingleTransfer(pdu) = parse("T.0&HDeF/kSD`2HWSQz[N>qp|").expect("miam")
+        else {
+            panic!("expected single transfer");
+        };
+        assert_eq!(pdu.version, 1);
+        assert_eq!(pdu.pdu_type, "ack");
+        assert_eq!(pdu.aircraft_id.as_deref(), Some(".JA06XJ"));
+        assert_eq!(pdu.msg_num, Some(86));
+        assert_eq!(pdu.ack_result, Some(0));
     }
 }
 
