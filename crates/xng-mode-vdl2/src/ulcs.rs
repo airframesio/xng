@@ -1,7 +1,8 @@
 //! ATN upper layers (ULCS, ICAO Doc 9705 SV IV / Doc 9880 Part IV) between
 //! COTP and the ATN-B1 applications.
 //!
-//! The layering follows dumpvdl2's `icao_apdu_parse` (icao.c):
+//! The layering is the one in ICAO Doc 9880 Part IV and ISO 8327-1/8823-1
+//! Amd 1 (short-form session and presentation):
 //!
 //! * COTP user data whose first octet has bit 8 set is an X.225 short-form
 //!   SPDU (Short Connect, Accept, Accept Continue, Refuse, Refuse Continue),
@@ -12,35 +13,49 @@
 //!   ACSE-apdu, 3 the application PDU itself. When that does not decode, the
 //!   data is read as a bare ACSE-apdu (CPDLC aborts in COTP DR TPDUs).
 //! * The ACSE user-information is an EXTERNAL whose `arbitrary` BIT STRING is
-//!   the application PDU: CPDLC (ProtectedAircraft/GroundPDUs), then CM. An
-//!   AARQ's calling AE-qualifier names the application (22 CPDLC, 1 CM,
-//!   0 ADS); other APDUs try each in turn. CPDLC aborts are only accepted in
-//!   an ABRT.
+//!   the application PDU. An AARQ's calling AE-qualifier names the
+//!   application (22 CPDLC, 1 CM, 0 ADS-C); otherwise each is tried in turn,
+//!   in the direction the frame was sent: CPDLC (Protected*PDUs, then the
+//!   ATC message inside start/send), CM, then ADS-C v2 (ADS*PDUs, then the
+//!   ADS message inside reports, acknowledgements and contract requests).
+//!   CPDLC aborts are only accepted in an ABRT.
 //!
-//! The structures are from docs/asn1/atn-ulcs.asn (ULCS and ACSE-1), encoded
-//! with unaligned PER (ITU-T X.691). Like dumpvdl2's `uper_decode_complete`,
-//! a Fully-encoded-data or ACSE-apdu must use the whole buffer (up to seven
-//! padding bits), which keeps CPDLC data from being read as one of them.
-//!
-//! ADS-C v2 (ADSAircraftPDUs/ADSGroundPDUs) is recognised by its AE-qualifier
-//! but not decoded.
+//! Every structure is decoded with the table-driven unaligned PER decoder
+//! ([`crate::asn1per`]), and must use the whole buffer (up to seven padding
+//! bits), which is what keeps one application's PDU from being read as
+//! another's. The decoded trees are kept (`acse_asn1`, `app_asn1`) for the
+//! dumpvdl2-shaped feed; `acse` and `app` are short summaries.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
-use crate::atn_cpdlc::{Per, parse_cm_ground, parse_cm_logon, parse_pdus};
+use crate::asn1per::{choice, decode_complete, value_bytes};
+use crate::atn_cpdlc::{parse_cm_ground, parse_cm_logon, parse_pdus};
 
-/// ICAO application types (AE-qualifier form 2, dumpvdl2 icao.h).
+/// ICAO application types (AE-qualifier form 2).
 const APP_ADS: i64 = 0;
 const APP_CM: i64 = 1;
 const APP_CPDLC: i64 = 22;
+
+/// Keys [`parse`] may set on a COTP node.
+pub const KEYS: &[&str] = &[
+    "session",
+    "acse",
+    "acse_asn1",
+    "presentation_context",
+    "app",
+    "app_asn1",
+    "app_undecoded_len",
+    "app_undecoded",
+    "acse_undecoded_len",
+];
 
 /// Decode COTP user data through session, presentation and ACSE.
 ///
 /// `air` is true when the aircraft sent the frame, false when a ground
 /// station did, and `None` when unknown (both directions are tried).
-/// Returns an object holding any of `session`, `acse`,
-/// `presentation_context` and `app` (the CPDLC or CM PDU), or `None` when
-/// the data is none of these.
+/// Returns an object holding any of `session`, `acse`/`acse_asn1`,
+/// `presentation_context` and `app`/`app_asn1`, or `None` when the data is
+/// none of these.
 pub fn parse(user: &[u8], air: Option<bool>) -> Option<Value> {
     let first = *user.first()?;
     if first & 0x80 != 0 {
@@ -93,7 +108,10 @@ fn parse_spdu(b: &[u8], air: Option<bool>) -> Option<Value> {
                     out[k] = v;
                 }
             }
-            _ => out["acse_undecoded_len"] = json!(b.len() - 2),
+            _ => {
+                out["acse_undecoded_len"] = json!(b.len() - 2);
+                out["app_undecoded"] = json!(hex(&b[2..]));
+            }
         }
     }
     Some(out)
@@ -101,331 +119,342 @@ fn parse_spdu(b: &[u8], air: Option<bool>) -> Option<Value> {
 
 /// X.226 Fully-encoded-data (null session and presentation encoding).
 fn parse_fully_encoded_data(b: &[u8], air: Option<bool>) -> Option<Value> {
-    let mut store = Vec::new();
-    let mut p = Per::new(b, &mut store);
-    // SEQUENCE SIZE (1, ..., 2..MAX) OF PDV-list: one list unless extended.
-    let count = if p.bit()? == 0 { 1 } else { p.length()? };
-    if count != 1 {
+    let fed = decode_complete("Fully-encoded-data", b)?;
+    let pdv = &fed["data"];
+    let (alt, bits) = choice(&pdv["presentation-data-values"])?;
+    if alt != "arbitrary" {
         return None;
     }
-    // PDV-list: transfer-syntax-name OPTIONAL (not used in the ATN).
-    if p.bit()? != 0 {
-        return None;
-    }
-    // Presentation-context-identifier INTEGER (1..127, ...).
-    if p.bit()? != 0 {
-        return None;
-    }
-    let pci = p.constrained(1, 127)?;
-    // presentation-data-values CHOICE: only `arbitrary` (index 2) is used.
-    if p.uint(2)? != 2 {
-        return None;
-    }
-    let nbits = p.length()?;
-    let data = p.remaining_bytes(nbits)?;
-    if !complete(&p, b.len()) {
-        return None;
-    }
-    match pci {
+    let data = value_bytes(bits)?;
+    match pdv["presentation-context-identifier"].as_i64()? {
         1 => {
             let mut v = parse_acse(&data, air)?;
             v["presentation_context"] = json!(1);
             Some(v)
         }
         3 => {
+            // An application PDU that does not decode leaves the data to the
+            // bare ACSE-apdu attempt, then to the caller as undecoded.
             let mut v = json!({ "presentation_context": 3 });
-            match application(&data, air, None, None) {
-                Some(app) => v["app"] = app,
-                None => v["app_undecoded_len"] = json!(data.len()),
-            }
-            Some(v)
+            put_app(&mut v, &data, air, None, None);
+            v.get("app").is_some().then_some(v)
         }
         _ => None,
     }
 }
 
-/// True when the reader used the whole buffer, bar the final octet's padding.
-fn complete(p: &Per, len: usize) -> bool {
-    p.pos.div_ceil(8) == len
-}
-
 /// ACSE-apdu (ACSE-1, ULCS profile) and the application PDU in its
 /// user-information.
 fn parse_acse(b: &[u8], air: Option<bool>) -> Option<Value> {
-    let mut store = Vec::new();
-    let mut p = Per::new(b, &mut store);
-    // Extensible CHOICE of five root alternatives.
-    if p.bit()? != 0 {
-        return None;
-    }
-    let kind = match p.uint(3)? {
-        0 => "aarq",
-        1 => "aare",
-        2 => "rlrq",
-        3 => "rlre",
-        4 => "abrt",
-        _ => return None,
+    let tree = decode_complete("ACSE-apdu", b)?;
+    let (kind, apdu) = choice(&tree)?;
+    let mut out = json!({ "acse": acse_summary(kind, apdu), "acse_asn1": tree.clone() });
+    let ae_qualifier = (kind == "aarq")
+        .then(|| {
+            apdu.get("calling-AE-qualifier")?
+                .get("ae-qualifier-form2")?
+                .as_i64()
+        })
+        .flatten();
+    let Some(info) = apdu.get("user-information") else {
+        return Some(out);
     };
-    let mut acse = json!({ "pdu": kind });
-    // Each APDU is a SEQUENCE with an extension marker pair: one extension
-    // bit, then a presence bit per root OPTIONAL/DEFAULT component, in order.
-    let _extended = p.bit()?;
-    let mut ae_qualifier = None;
-    let user_info = match kind {
-        "aarq" => {
-            let present = presence(&mut p, 15)?;
-            if present[0] {
-                bit_string(&mut p)?; // protocol-version
-            }
-            acse["application_context_name"] = json!(oid(&mut p)?);
-            if present[1] {
-                acse["called_ap_title"] = ap_title(&mut p)?;
-            }
-            if present[2] {
-                acse["called_ae_qualifier"] = json!(ae_qualifier_value(&mut p)?);
-            }
-            if present[3] {
-                integer(&mut p)?;
-            }
-            if present[4] {
-                integer(&mut p)?;
-            }
-            if present[5] {
-                acse["calling_ap_title"] = ap_title(&mut p)?;
-            }
-            if present[6] {
-                let q = ae_qualifier_value(&mut p)?;
-                acse["calling_ae_qualifier"] = json!(q);
-                ae_qualifier = Some(q);
-            }
-            if present[7] {
-                integer(&mut p)?;
-            }
-            if present[8] {
-                integer(&mut p)?;
-            }
-            if present[9] {
-                bit_string(&mut p)?; // sender-acse-requirements
-            }
-            if present[10] {
-                oid(&mut p)?; // mechanism-name
-            }
-            // calling-authentication-value and application-context-name-list
-            // are not used in the ATN (Doc 9705 ed 1/2).
-            if present[11] || present[12] {
-                return None;
-            }
-            if present[13] {
-                octets(&mut p)?; // implementation-information
-            }
-            present[14]
-        }
-        "aare" => {
-            let present = presence(&mut p, 11)?;
-            if present[0] {
-                bit_string(&mut p)?;
-            }
-            acse["application_context_name"] = json!(oid(&mut p)?);
-            // Associate-result INTEGER (0..2, ...).
-            if p.bit()? != 0 {
-                return None;
-            }
-            let result = p.constrained(0, 2)?;
-            acse["result"] = json!(result);
-            acse["result_text"] = json!(match result {
-                0 => "accept",
-                1 => "reject (permanent)",
-                _ => "reject (transient)",
-            });
-            // Associate-source-diagnostic CHOICE { acse-service-user
-            // INTEGER (0..14, ...), acse-service-provider INTEGER (0..2, ...) }.
-            let provider = p.bit()? == 1;
-            if p.bit()? != 0 {
-                return None;
-            }
-            let diag = p.constrained(0, if provider { 2 } else { 14 })?;
-            acse["source_diagnostic"] = json!({
-                "source": if provider { "acse-service-provider" } else { "acse-service-user" },
-                "value": diag,
-                "text": source_diagnostic(provider, diag),
-            });
-            if present[1] {
-                acse["responding_ap_title"] = ap_title(&mut p)?;
-            }
-            if present[2] {
-                acse["responding_ae_qualifier"] = json!(ae_qualifier_value(&mut p)?);
-            }
-            if present[3] {
-                integer(&mut p)?;
-            }
-            if present[4] {
-                integer(&mut p)?;
-            }
-            if present[5] {
-                bit_string(&mut p)?;
-            }
-            if present[6] {
-                oid(&mut p)?;
-            }
-            if present[7] || present[8] {
-                return None;
-            }
-            if present[9] {
-                octets(&mut p)?;
-            }
-            present[10]
-        }
-        "rlrq" | "rlre" => {
-            let present = presence(&mut p, 2)?;
-            if present[0] {
-                // Release-request/response-reason (0 | 1 | 30, ...): five
-                // bits per the ULCS encoding guidance (2.5.10).
-                if p.bit()? != 0 {
-                    return None;
-                }
-                let r = p.uint(5)?;
-                acse["reason"] = json!(r);
-                let text = match (kind, r) {
-                    (_, 0) => Some("normal"),
-                    ("rlrq", 1) => Some("urgent"),
-                    ("rlre", 1) => Some("not-finished"),
-                    (_, 30) => Some("user-defined"),
-                    _ => None,
-                };
-                if let Some(t) = text {
-                    acse["reason_text"] = json!(t);
-                }
-            }
-            present[1]
-        }
-        _ => {
-            // ABRT: abort-diagnostic OPTIONAL, user-information OPTIONAL.
-            let present = presence(&mut p, 2)?;
-            // ABRT-source INTEGER (0..1, ...).
-            if p.bit()? != 0 {
-                return None;
-            }
-            acse["abort_source"] = json!(if p.bit()? == 0 {
-                "acse-service-user"
-            } else {
-                "acse-service-provider"
-            });
-            if present[0] {
-                // ABRT-diagnostic ENUMERATED (1..6, ...).
-                if p.bit()? != 0 {
-                    return None;
-                }
-                const D: [&str; 6] = [
-                    "no-reason-given",
-                    "protocol-error",
-                    "authentication-mechanism-name-not-recognized",
-                    "authentication-mechanism-name-required",
-                    "authentication-failure",
-                    "authentication-required",
-                ];
-                let d = p.uint(3)? as usize;
-                acse["abort_diagnostic"] = json!(*D.get(d)?);
-            }
-            present[1]
-        }
+    let Some(("arbitrary", bits)) = choice(&info["data"]["encoding"]) else {
+        return Some(out);
     };
-    let payload = if user_info {
-        Some(external(&mut p)?)
-    } else {
-        None
-    };
-    if !complete(&p, b.len()) {
-        return None;
-    }
-    let mut out = json!({ "acse": acse });
-    if let Some(data) = payload {
-        match application(&data, air, ae_qualifier, Some(kind)) {
-            Some(app) => out["app"] = app,
-            None => out["app_undecoded_len"] = json!(data.len()),
-        }
+    if let Some(data) = value_bytes(bits) {
+        put_app(&mut out, &data, air, ae_qualifier, Some(kind));
     }
     Some(out)
 }
 
-/// The application PDU in an `arbitrary` BIT STRING: CPDLC, then CM.
-fn application(
+/// Decode an application PDU into `out`: `app_asn1` and `app` when it is
+/// one, else the undecoded octets.
+fn put_app(
+    out: &mut Value,
     data: &[u8],
     air: Option<bool>,
     ae_qualifier: Option<i64>,
     acse: Option<&str>,
-) -> Option<Value> {
-    let wants = |app: i64| ae_qualifier.is_none_or(|q| q == app);
+) {
     let directions: &[bool] = match air {
         Some(true) => &[true],
         Some(false) => &[false],
         None => &[true, false],
     };
     for &downlink in directions {
-        if wants(APP_CPDLC) {
-            if let Some(v) = parse_pdus(data, downlink) {
-                let abort = v["pdu"].as_str().is_some_and(|k| k.starts_with("abort"));
-                // Aborts appear in ABRT APDUs only; elsewhere the bits are
-                // more likely another application (dumpvdl2 does the same).
-                if !abort || acse.is_none_or(|k| k == "abrt") {
-                    return Some(v);
-                }
-            }
+        if let Some((key, ty, value)) = application(data, downlink, ae_qualifier, acse) {
+            out["app"] = summary(key, &ty, value.as_ref(), data, downlink);
+            out["app_asn1"] = json!({ "key": key, "type": ty, "value": value });
+            return;
         }
-        if wants(APP_CM) {
+    }
+    out["app_undecoded_len"] = json!(data.len());
+    out["app_undecoded"] = json!(hex(data));
+}
+
+/// The application PDU in an `arbitrary` BIT STRING, as (feed key, decoded
+/// type, value). The value is `None` for a CPDLC start/send without a
+/// message.
+fn application(
+    data: &[u8],
+    downlink: bool,
+    ae_qualifier: Option<i64>,
+    acse: Option<&str>,
+) -> Option<(&'static str, String, Option<Value>)> {
+    let wants = |app: i64| ae_qualifier.is_none_or(|q| q == app);
+    if wants(APP_CPDLC) {
+        if let Some((ty, v)) = cpdlc(data, downlink, acse) {
+            return Some(("cpdlc", ty, v));
+        }
+    }
+    if wants(APP_CM) {
+        let ty = if downlink {
+            "CMAircraftMessage"
+        } else {
+            "CMGroundMessage"
+        };
+        if let Some(v) = decode_complete(ty, data) {
+            return Some(("context_mgmt", ty.into(), Some(v)));
+        }
+    }
+    if wants(APP_ADS) {
+        if let Some((ty, v)) = adsc(data, downlink) {
+            return Some(("adsc_v2", ty, Some(v)));
+        }
+    }
+    None
+}
+
+/// CPDLC (ProtectedAircraftPDUs / ProtectedGroundPDUs, Doc 9880 Part I).
+fn cpdlc(data: &[u8], downlink: bool, acse: Option<&str>) -> Option<(String, Option<Value>)> {
+    let (outer, inner) = if downlink {
+        ("ProtectedAircraftPDUs", "ATCDownlinkMessage")
+    } else {
+        ("ProtectedGroundPDUs", "ATCUplinkMessage")
+    };
+    let pdus = decode_complete(outer, data)?;
+    let (alt, v) = choice(&pdus)?;
+    let msg = match (alt, downlink) {
+        ("startdown", true) => &v["startDownlinkMessage"],
+        ("send", _) | ("startup", false) => v,
+        ("abortUser" | "abortProvider", _) => {
+            // Aborts appear in ABRT APDUs only; elsewhere the bits are more
+            // likely another application (a CM contact response, say).
+            return acse
+                .is_none_or(|k| k == "abrt")
+                .then(|| (outer.to_string(), Some(pdus.clone())));
+        }
+        _ => return None,
+    };
+    match msg.get("protectedMessage") {
+        None => Some((inner.into(), None)),
+        Some(bits) => {
+            let m = decode_complete(inner, &value_bytes(bits)?)?;
+            Some((inner.into(), Some(m)))
+        }
+    }
+}
+
+/// ADS-C v2 (ADSAircraftPDUs / ADSGroundPDUs, Doc 9880 Part I). Reports,
+/// acknowledgements and contract requests carry the ADS message as a BIT
+/// STRING, decoded in a second pass; the other PDUs are returned whole.
+fn adsc(data: &[u8], downlink: bool) -> Option<(String, Value)> {
+    let outer = if downlink {
+        "ADSAircraftPDUs"
+    } else {
+        "ADSGroundPDUs"
+    };
+    let pdus = decode_complete(outer, data)?;
+    let pdu = if downlink {
+        &pdus["adsAircraftPdu"]
+    } else {
+        &pdus["adsGroundPdu"]
+    };
+    let (alt, v) = choice(pdu)?;
+    let (inner, msg) = match alt {
+        "aDS-report-PDU" => ("ADSReport", &v["ic-report"]["aDSMessage"]),
+        "aDS-accepted-PDU" => ("ADSAccept", &v["ic-report"]["aDSMessage"]),
+        "aDS-rejected-PDU" => ("ADSReject", &v["ic-reject"]["aDSMessage"]),
+        "aDS-ncn-PDU" => ("ADSNonCompliance", &v["ic-ncn"]["aDSMessage"]),
+        "aDS-positive-acknowledgement-PDU" => (
+            "ADSPositiveAcknowledgement",
+            &v["ic-positive-ack"]["aDSPositiveAck"],
+        ),
+        "aDS-contract-PDU" => (
+            "ADSRequestContract",
+            &v["ic-contract-request"]["aDSMessage"],
+        ),
+        "aDS-cancel-positive-acknowledgement-PDU"
+        | "aDS-cancel-negative-acknowledgement-PDU"
+        | "aDS-cancel-all-contracts-PDU"
+        | "aDS-cancel-contract-PDU"
+        | "aDS-provider-abort-PDU"
+        | "aDS-user-abort-PDU" => return Some((outer.into(), pdus.clone())),
+        _ => return None,
+    };
+    let m = decode_complete(inner, &value_bytes(msg)?)?;
+    Some((inner.into(), m))
+}
+
+/// A short summary of the application PDU (`app`). CPDLC and CM use the
+/// field decoders in [`crate::atn_cpdlc`]; ADS-C is read from the tree.
+fn summary(key: &str, ty: &str, value: Option<&Value>, data: &[u8], downlink: bool) -> Value {
+    let fallback = || json!({ "application": key, "type": ty });
+    match key {
+        "cpdlc" => parse_pdus(data, downlink)
+            .unwrap_or_else(|| json!({ "application": "CPDLC", "type": ty })),
+        "context_mgmt" => {
             let cm = if downlink {
                 parse_cm_logon(data)
             } else {
                 parse_cm_ground(data)
             };
-            if cm.is_some() {
-                return cm;
+            cm.unwrap_or_else(|| json!({ "application": "CM", "type": ty }))
+        }
+        "adsc_v2" => value.map(|v| adsc_summary(ty, v)).unwrap_or_else(fallback),
+        _ => fallback(),
+    }
+}
+
+/// ADS-C v2 summary: the PDU kind, the contract and the position of a report.
+fn adsc_summary(ty: &str, v: &Value) -> Value {
+    let mut out = json!({ "application": "ADS-C", "version": "ATN-B1", "type": ty });
+    let report = match ty {
+        "ADSReport" => {
+            let (kind, r) = choice(v).unwrap_or(("", &Value::Null));
+            out["pdu"] = json!(kind);
+            if let Some(e) = r.get("event-type") {
+                out["event"] = e.clone();
             }
+            r.get("report").unwrap_or(r)
+        }
+        "ADSAccept"
+        | "ADSReject"
+        | "ADSNonCompliance"
+        | "ADSPositiveAcknowledgement"
+        | "ADSRequestContract" => {
+            out["pdu"] = json!(ty.trim_start_matches("ADS"));
+            if let Some((kind, _)) = choice(v) {
+                out["contract"] = json!(kind);
+            }
+            return out;
+        }
+        _ => {
+            let pdu = v.get("adsAircraftPdu").or_else(|| v.get("adsGroundPdu"));
+            if let Some((kind, _)) = pdu.and_then(choice) {
+                out["pdu"] = json!(kind);
+            }
+            return out;
+        }
+    };
+    if let Some(n) = report.get("contract-number") {
+        out["contract_number"] = n.clone();
+    }
+    if let Some(p) = report.get("position") {
+        let deg = |c: &Value, neg: &str| -> Option<f64> {
+            let d = c.get("degrees")?.as_f64()?
+                + c.get("minutes")?.as_f64()? / 60.0
+                + c.get("seconds")?.as_f64()? / 36000.0;
+            Some(if c.get("direction")?.as_str()? == neg {
+                -d
+            } else {
+                d
+            })
+        };
+        if let (Some(lat), Some(lon)) = (deg(&p["latitude"], "south"), deg(&p["longitude"], "west"))
+        {
+            out["lat"] = json!((lat * 1e5).round() / 1e5);
+            out["lon"] = json!((lon * 1e5).round() / 1e5);
+        }
+        // ADS-C v2 Level: units of 10 ft.
+        if let Some(l) = p.get("level").and_then(Value::as_i64) {
+            out["alt_ft"] = json!(l * 10);
         }
     }
-    if ae_qualifier == Some(APP_ADS) {
-        return Some(json!({
-            "application": "ADS-C",
-            "version": "ATN-B1",
-            "note": "ADS-C v2 PDU, not decoded",
-            "len": data.len(),
-        }));
+    if let Some(t) = report.get("time") {
+        out["time"] = t.clone();
     }
-    None
+    out
 }
 
-/// `n` presence bits of a SEQUENCE preamble.
-fn presence(p: &mut Per, n: usize) -> Option<Vec<bool>> {
-    (0..n).map(|_| p.bit().map(|b| b == 1)).collect()
-}
-
-/// Unconstrained BIT STRING: a length in bits, then the bits.
-fn bit_string(p: &mut Per) -> Option<Vec<u8>> {
-    let n = p.length()?;
-    p.remaining_bytes(n)
-}
-
-/// Unconstrained OCTET STRING.
-fn octets(p: &mut Per) -> Option<Vec<u8>> {
-    let n = p.length()?;
-    p.remaining_bytes(n * 8)
-}
-
-/// Unconstrained INTEGER: a length in octets, then two's complement.
-fn integer(p: &mut Per) -> Option<i64> {
-    let bytes = octets(p)?;
-    if bytes.is_empty() || bytes.len() > 8 {
-        return None;
+/// Fields of the ACSE-apdu summary (`acse`).
+fn acse_summary(kind: &str, a: &Value) -> Value {
+    let mut s = json!({ "pdu": kind });
+    let oid = |v: &Value| value_bytes(v).and_then(|b| oid_arcs(&b)).map(Value::from);
+    let title = |v: &Value| {
+        choice(v)
+            .filter(|(k, _)| *k == "ap-title-form2")
+            .and_then(|(_, o)| oid(o))
+    };
+    let qualifier = |v: &Value| v.get("ae-qualifier-form2").cloned();
+    let mut set = |k: &str, v: Option<Value>| {
+        if let Some(v) = v {
+            s[k] = v;
+        }
+    };
+    if let Some(v) = a.get("application-context-name") {
+        set("application_context_name", oid(v));
     }
-    let mut v: i64 = if bytes[0] & 0x80 != 0 { -1 } else { 0 };
-    for b in bytes {
-        v = (v << 8) | b as i64;
+    for (src, dst, is_title) in [
+        ("called-AP-title", "called_ap_title", true),
+        ("called-AE-qualifier", "called_ae_qualifier", false),
+        ("calling-AP-title", "calling_ap_title", true),
+        ("calling-AE-qualifier", "calling_ae_qualifier", false),
+        ("responding-AP-title", "responding_ap_title", true),
+        ("responding-AE-qualifier", "responding_ae_qualifier", false),
+    ] {
+        if let Some(v) = a.get(src) {
+            set(dst, if is_title { title(v) } else { qualifier(v) });
+        }
     }
-    Some(v)
+    if let Some(r) = a.get("result").and_then(Value::as_i64) {
+        set("result", Some(json!(r)));
+        set(
+            "result_text",
+            Some(json!(match r {
+                0 => "accept",
+                1 => "reject (permanent)",
+                2 => "reject (transient)",
+                _ => "unknown",
+            })),
+        );
+    }
+    if let Some((src, d)) = a.get("result-source-diagnostic").and_then(choice) {
+        let provider = src == "acse-service-provider";
+        let d = d.as_i64().unwrap_or(-1);
+        set(
+            "source_diagnostic",
+            Some(json!({ "source": src, "value": d, "text": source_diagnostic(provider, d) })),
+        );
+    }
+    if let Some(r) = a.get("reason").and_then(Value::as_i64) {
+        set("reason", Some(json!(r)));
+        let text = match (kind, r) {
+            (_, 0) => Some("normal"),
+            ("rlrq", 1) => Some("urgent"),
+            ("rlre", 1) => Some("not-finished"),
+            (_, 30) => Some("user-defined"),
+            _ => None,
+        };
+        set("reason_text", text.map(Value::from));
+    }
+    if let Some(src) = a.get("abort-source").and_then(Value::as_i64) {
+        set(
+            "abort_source",
+            Some(json!(if src == 0 {
+                "acse-service-user"
+            } else {
+                "acse-service-provider"
+            })),
+        );
+    }
+    set("abort_diagnostic", a.get("abort-diagnostic").cloned());
+    s
 }
 
-/// OBJECT IDENTIFIER: a length in octets, then the BER contents, as arcs.
-fn oid(p: &mut Per) -> Option<Vec<u64>> {
-    let bytes = octets(p)?;
+/// OBJECT IDENTIFIER contents (BER) as arcs.
+fn oid_arcs(bytes: &[u8]) -> Option<Vec<u64>> {
     let mut arcs = Vec::new();
     let mut v: u64 = 0;
     for (i, b) in bytes.iter().enumerate() {
@@ -446,45 +475,8 @@ fn oid(p: &mut Per) -> Option<Vec<u64>> {
     Some(arcs)
 }
 
-/// AP-title CHOICE (extensible): only the OBJECT IDENTIFIER form is used.
-fn ap_title(p: &mut Per) -> Option<Value> {
-    if p.bit()? != 0 || p.bit()? != 0 {
-        return None;
-    }
-    Some(json!(oid(p)?))
-}
-
-/// AE-qualifier CHOICE (extensible): only the INTEGER form is used.
-fn ae_qualifier_value(p: &mut Per) -> Option<i64> {
-    if p.bit()? != 0 || p.bit()? != 0 {
-        return None;
-    }
-    integer(p)
-}
-
-/// Association-information: one EXTERNAL whose encoding is `arbitrary`.
-fn external(p: &mut Per) -> Option<Vec<u8>> {
-    // SEQUENCE SIZE (1, ..., 0 | 2..MAX) OF EXTERNALt.
-    let count = if p.bit()? == 0 { 1 } else { p.length()? };
-    if count != 1 {
-        return None;
-    }
-    // EXTERNAL: direct-reference, indirect-reference, data-value-descriptor
-    // OPTIONAL, then the encoding CHOICE.
-    let present = presence(p, 3)?;
-    if present[0] {
-        oid(p)?;
-    }
-    if present[1] {
-        integer(p)?;
-    }
-    if present[2] {
-        octets(p)?;
-    }
-    match p.uint(2)? {
-        2 => bit_string(p),
-        _ => None,
-    }
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 fn source_diagnostic(provider: bool, v: i64) -> &'static str {
@@ -604,7 +596,7 @@ mod tests {
         let mut b = Bits::new();
         b.push(0, 1).push(0, 3); // ACSE-apdu: aarq
         b.push(0, 1); // no extension additions
-        // presence: calling-AP-title, calling-AE-qualifier, user-information
+                      // presence: calling-AP-title, calling-AE-qualifier, user-information
         b.push(0b000001100000001, 15);
         // application-context-name 1.3.27.3.1
         b.push(0, 1).push(4, 7).bytes(&[0x2B, 27, 3, 1]);

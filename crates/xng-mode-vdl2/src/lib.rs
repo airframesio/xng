@@ -11,6 +11,7 @@
 
 pub mod atn;
 pub mod atn_cpdlc;
+pub mod asn1per;
 pub mod ulcs;
 pub mod avlc;
 pub mod demod;
@@ -45,6 +46,56 @@ pub struct Vdl2Frame {
     pub freq_skew_hz: f32,
     /// EVM-derived per-burst SNR (dB) from the symbol decision residuals (VDL2-8).
     pub snr_db: f32,
+}
+
+/// Decodes the content of AVLC frames (ACARS, ATN) and keeps the X.25,
+/// CLNP and COTP reassembly state of one channel.
+pub struct AvlcDecoder {
+    x25: atn::X25Reassembler,
+    clnp: atn::ClnpReassembler,
+    cotp: atn::CotpReassembler,
+}
+
+impl Default for AvlcDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AvlcDecoder {
+    pub fn new() -> Self {
+        Self {
+            x25: atn::X25Reassembler::new(),
+            clnp: atn::ClnpReassembler::new(),
+            cotp: atn::CotpReassembler::new(),
+        }
+    }
+
+    /// Decode one frame from its octets (addresses through FCS), the form
+    /// dumpvdl2's raw frame files store. `now` (seconds) drives the
+    /// reassembly timeouts. `None` when the FCS is wrong.
+    pub fn decode_octets(&mut self, octets: &[u8], now: f64) -> Option<Vdl2Frame> {
+        avlc::parse_octets(octets.to_vec()).map(|f| self.decode_frame(f, now))
+    }
+
+    fn decode_frame(&mut self, frame: avlc::AvlcFrame, now: f64) -> Vdl2Frame {
+        let acars = match frame.payload {
+            avlc::Payload::Acars => {
+                let start = frame.info.iter().position(|&b| b != 0xFF).unwrap_or(0);
+                xng_acars::block::parse(&frame.info[start..])
+            }
+            _ => None,
+        };
+        // ATN transport rides in I-frame info fields: an ISO 8208
+        // packet (most links) or bare CLNP/ES-IS/IDRP.
+        let atn = if acars.is_none() && matches!(frame.control, avlc::Control::Info { .. }) {
+            let link = AtnLink::of(&frame);
+            decode_atn(&frame.info, &link, &mut self.x25, &mut self.clnp, &mut self.cotp, now)
+        } else {
+            None
+        };
+        Vdl2Frame { avlc: frame, acars, atn, rs_corrected: 0, freq_skew_hz: 0.0, snr_db: 0.0 }
+    }
 }
 
 /// Preferred channel rate (an exact 10 samples/symbol), used when the capture
@@ -98,9 +149,7 @@ struct ChannelBack {
     select_buf: Vec<Complex<f32>>,
     demod: demod::Vdl2Demod,
     rs: ReedSolomon,
-    x25: atn::X25Reassembler,
-    clnp: atn::ClnpReassembler,
-    cotp: atn::CotpReassembler,
+    frames: AvlcDecoder,
 }
 
 impl ChannelBack {
@@ -124,9 +173,7 @@ impl ChannelBack {
             select_buf: Vec::new(),
             demod: demod::Vdl2Demod::new(channel_rate),
             rs: interleave::vdl2_rs(),
-            x25: atn::X25Reassembler::new(),
-            clnp: atn::ClnpReassembler::new(),
-            cotp: atn::CotpReassembler::new(),
+            frames: AvlcDecoder::new(),
         }
     }
 
@@ -144,31 +191,11 @@ impl ChannelBack {
         let mut out = Vec::new();
         for burst in self.demod.process(selected, &self.rs) {
             for frame in burst.frames {
-                let acars = match frame.payload {
-                    avlc::Payload::Acars => {
-                        let start = frame.info.iter().position(|&b| b != 0xFF).unwrap_or(0);
-                        xng_acars::block::parse(&frame.info[start..])
-                    }
-                    _ => None,
-                };
-                // ATN transport rides in I-frame info fields: an ISO 8208
-                // packet (most links) or bare CLNP/ES-IS/IDRP.
-                let atn = if acars.is_none()
-                    && matches!(frame.control, avlc::Control::Info { .. })
-                {
-                    let link = AtnLink::of(&frame);
-                    decode_atn(&frame.info, &link, &mut self.x25, &mut self.clnp, &mut self.cotp, now)
-                } else {
-                    None
-                };
-                out.push(Vdl2Frame {
-                    avlc: frame,
-                    acars,
-                    atn,
-                    rs_corrected: burst.rs_corrected,
-                    freq_skew_hz: burst.freq_skew_hz,
-                    snr_db: burst.snr_db,
-                });
+                let mut f = self.frames.decode_frame(frame, now);
+                f.rs_corrected = burst.rs_corrected;
+                f.freq_skew_hz = burst.freq_skew_hz;
+                f.snr_db = burst.snr_db;
+                out.push(f);
             }
         }
         out
@@ -473,6 +500,9 @@ fn decode_atn(
         v["layer"] = serde_json::json!("x25");
         if pkt.kind == "data" {
             if let Some(full) = x25.push(&pkt, now) {
+                if full.len() != pkt.payload.len() {
+                    v["x25_reassembled"] = serde_json::json!(true);
+                }
                 if let Some(net) = decode_network(&full, link, clnp, cotp, now) {
                     v["network"] = net;
                 }
@@ -512,7 +542,7 @@ fn decode_network(
             Some(full) => {
                 let mut v = atn::parse_network_dir(&full, air)?;
                 if let Some(tpdu) = atn::clnp_cotp_tpdu(&full) {
-                    cotp_reassemble(tpdu, &mut v, cotp, air, now);
+                    cotp_reassemble(tpdu, &mut v, cotp, link, now);
                 }
                 Some(v)
             }
@@ -528,7 +558,7 @@ fn decode_network(
         match clnp.push_compressed(b, (&link.src, &link.dst), now) {
             Some((first, payload)) => {
                 let mut v = atn::parse_clnp_compressed_reassembled(&first, &payload, air)?;
-                cotp_reassemble(&payload, &mut v, cotp, air, now);
+                cotp_reassemble(&payload, &mut v, cotp, link, now);
                 Some(v)
             }
             None => {
@@ -540,7 +570,7 @@ fn decode_network(
     } else {
         let mut v = atn::parse_network_dir(b, air)?;
         if let Some(tpdu) = atn::clnp_compressed_cotp_tpdu(b) {
-            cotp_reassemble(tpdu, &mut v, cotp, air, now);
+            cotp_reassemble(tpdu, &mut v, cotp, link, now);
         }
         Some(v)
     }
@@ -556,29 +586,31 @@ fn cotp_reassemble(
     tpdu: &[u8],
     v: &mut serde_json::Value,
     cotp: &mut atn::CotpReassembler,
-    air: Option<bool>,
+    link: &AtnLink,
     now: f64,
 ) {
-    // Only DT TPDUs carry a segmentable TSDU.
-    let Some((_, eot, seq, _)) = atn::cotp_dt_segment(tpdu) else { return };
-    // A lone complete TSDU (seq 0, EOT) is handled inline already.
-    let multi_segment = !(seq == 0 && eot);
-    if !multi_segment {
-        return;
-    }
-    match cotp.push(tpdu, now) {
-        Some(tsdu) => {
+    match cotp.push((&link.src, &link.dst), tpdu, now) {
+        Some(atn::CotpPush::Reassembled(tsdu)) => {
             if let Some(c) = v.get_mut("cotp") {
-                atn::merge_user_app(c, &tsdu, air);
+                c.as_object_mut().map(|m| m.remove("tsdu_segment"));
+                atn::merge_user_app(c, &tsdu, link.air);
                 c["tsdu_reassembled"] = serde_json::json!(true);
+                c["reasm_status"] = serde_json::json!("complete");
                 c["tsdu_len"] = serde_json::json!(tsdu.len());
             }
         }
-        None => {
+        Some(atn::CotpPush::Pending) => {
             if let Some(c) = v.get_mut("cotp") {
                 c["tsdu_reassembling"] = serde_json::json!(true);
+                c["reasm_status"] = serde_json::json!("in progress");
             }
         }
+        Some(atn::CotpPush::Whole) => {
+            if let Some(c) = v.get_mut("cotp") {
+                c["reasm_status"] = serde_json::json!("skipped");
+            }
+        }
+        None => {}
     }
 }
 

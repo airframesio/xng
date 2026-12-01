@@ -19,3 +19,13 @@ Regenerate with:
 ffmpeg -i "VDL2 IQ.wav" -f f32le -ac 2 -ar 50000 vdl2_50k.f32
 python3 -c "import numpy as np; d=np.fromfile('vdl2_50k.f32',dtype=np.float32).reshape(-1,2); d[:,1]*=-1; np.clip(d[20*50000:26*50000]*32767,-32768,32767).astype('<i2').tofile('vdl2_offair_6s.i16')"
 ```
+
+`atn_frames.hex` and `atn_frames_dumpvdl2.jsonl` — 146 AVLC I-frames
+carrying ATN traffic (CPDLC, CM, ADS-C v2 and ACSE over COTP, with full and
+compressed CLNP headers, air and ground), one per line as
+`<A|G> <label> <AVLC octets with FCS>`, and dumpvdl2 2.6.0's
+`decoded:json` output for each (`--raw-frames-file`, same order). The
+application values are random valid encodings made with the ASN.1 types of
+ICAO Doc 9880 (no real flight data). The xng feed test
+(`src/outputs/dumpvdl2_json.rs`, `atn_frames_match_dumpvdl2`) requires the
+feed's `avlc` object to equal dumpvdl2's.

@@ -1571,6 +1571,10 @@ fn parse_clnp_dir(b: &[u8], air: Option<bool>) -> Option<Value> {
         "seg_len": seg_len,
         "dst_nsap": dst,
         "src_nsap": src,
+        "pdu_type": pdu_type,
+        "sp": flags & 0x80 != 0,
+        "ms": flags & 0x40 != 0,
+        "er": flags & 0x20 != 0,
     });
     // Flags (ISO/IEC 8473 §6.6): bit 8 SP (segmentation permitted),
     // bit 7 MS (more segments), bit 6 E/R (error report). When SP is set a
@@ -1647,15 +1651,27 @@ pub fn cotp_dt_segment(b: &[u8]) -> Option<(u16, bool, u32, Vec<u8>)> {
 /// on the final DT. Fragments accumulate in TPDU-sequence order until EOT,
 /// when the complete TSDU is returned for upper-layer (ULCS/CPDLC) decoding.
 pub struct CotpReassembler {
-    /// Keyed by destination reference: accumulated user data, the next
-    /// expected sequence number, and the last-seen timestamp.
-    pending: HashMap<u16, CotpPending>,
+    /// Keyed like dumpvdl2: AVLC source, AVLC destination and COTP
+    /// destination reference. Holds the user data so far, the next expected
+    /// sequence number and the last-seen timestamp.
+    pending: HashMap<(String, String, u16), CotpPending>,
 }
 
 struct CotpPending {
     data: Vec<u8>,
     next_seq: u32,
     last: f64,
+}
+
+/// What [`CotpReassembler::push`] did with one DT TPDU.
+#[derive(Debug, PartialEq)]
+pub enum CotpPush {
+    /// EOT set and nothing pending: the DT holds a whole TSDU.
+    Whole,
+    /// A fragment was stored; the TSDU is not complete yet.
+    Pending,
+    /// The EOT fragment completed a TSDU from several DTs.
+    Reassembled(Vec<u8>),
 }
 
 const COTP_TIMEOUT_SECS: f64 = 60.0;
@@ -1665,38 +1681,42 @@ impl CotpReassembler {
         Self { pending: HashMap::new() }
     }
 
-    /// Push one raw COTP TPDU. For a single-segment TSDU (the first DT has EOT
-    /// set) the user data passes straight through. For a multi-segment TSDU
-    /// the fragments are buffered until the EOT DT arrives, when the complete
-    /// TSDU is returned. Non-DT TPDUs and out-of-sequence DTs return `None`.
-    pub fn push(&mut self, tpdu: &[u8], now: f64) -> Option<Vec<u8>> {
+    /// Push one raw COTP TPDU sent from `src` to `dst` (AVLC addresses).
+    /// Sequence numbers run on across TSDUs, so a DT with EOT set and nothing
+    /// pending is a whole TSDU whatever its number (dumpvdl2 marks it
+    /// "skipped"). A fragment starts a TSDU at any number; later fragments
+    /// must follow in sequence, else the TSDU starts again from this one.
+    /// `None` for TPDUs other than DT.
+    pub fn push(&mut self, link: (&str, &str), tpdu: &[u8], now: f64) -> Option<CotpPush> {
         let (dst_ref, eot, seq, user) = cotp_dt_segment(tpdu)?;
+        let extended = tpdu.first().is_some_and(|li| li & 1 == 1);
         self.pending.retain(|_, p| now - p.last < COTP_TIMEOUT_SECS);
-
-        // A lone complete TSDU (seq 0, EOT) with nothing pending needs no work.
-        if seq == 0 && eot && !self.pending.contains_key(&dst_ref) {
-            return Some(user);
-        }
-        // Begin or continue a multi-segment TSDU. A fresh seq-0 fragment
-        // (re)starts the buffer; otherwise the seq must match what is expected.
-        if seq == 0 {
-            self.pending.insert(
-                dst_ref,
-                CotpPending { data: user.clone(), next_seq: 1, last: now },
-            );
-        } else {
-            let entry = self.pending.get_mut(&dst_ref)?;
-            if seq != entry.next_seq {
-                return None; // gap or duplicate: cannot reassemble safely
+        let key = (link.0.to_string(), link.1.to_string(), dst_ref);
+        let next = |seq: u32, extended: bool| {
+            if extended { seq.wrapping_add(1) & 0x7FFF_FFFF } else { (seq + 1) & 0x7F }
+        };
+        match self.pending.get_mut(&key) {
+            Some(p) if p.next_seq == seq => {
+                p.data.extend_from_slice(&user);
+                p.next_seq = next(seq, extended);
+                p.last = now;
+                if eot {
+                    return self.pending.remove(&key).map(|p| CotpPush::Reassembled(p.data));
+                }
+                Some(CotpPush::Pending)
             }
-            entry.data.extend_from_slice(&user);
-            entry.next_seq = entry.next_seq.wrapping_add(1);
-            entry.last = now;
+            _ => {
+                self.pending.remove(&key);
+                if eot {
+                    return Some(CotpPush::Whole);
+                }
+                self.pending.insert(
+                    key,
+                    CotpPending { data: user, next_seq: next(seq, extended), last: now },
+                );
+                Some(CotpPush::Pending)
+            }
         }
-        if eot {
-            return self.pending.remove(&dst_ref).map(|p| p.data);
-        }
-        None
     }
 }
 
@@ -2004,16 +2024,16 @@ fn parse_cotp_dir(b: &[u8], air: Option<bool>) -> Option<Value> {
     if matches!(name, "DT" | "ED") && b.len() > li + 1 {
         let user = &b[li + 1..];
         out["user_data_len"] = json!(user.len());
-        // ATN-B1 applications ride here (via the ULCS null encoding). A
-        // single-segment TSDU (DT with EOT set, seq 0, or any ED) decodes
-        // directly; a partial DT (EOT clear or seq > 0) carries only a TSDU
-        // fragment and must be reassembled (CotpReassembler) before decode, so
-        // it is flagged rather than mis-parsed.
-        let partial = name == "DT"
-            && (out.get("eot") == Some(&json!(false))
-                || out.get("tpdu_seq").and_then(|v| v.as_u64()).unwrap_or(0) != 0);
+        // ATN-B1 applications ride here (via the ULCS null encoding). A DT
+        // with EOT set (sequence numbers run on across TSDUs) or any ED
+        // decodes directly; a DT with EOT clear carries only a TSDU fragment
+        // and must be reassembled (CotpReassembler) before decode, so it is
+        // flagged rather than mis-parsed. When the EOT DT ends a reassembled
+        // TSDU, the caller replaces this decode with the whole TSDU's.
+        let partial = name == "DT" && out.get("eot") == Some(&json!(false));
         if partial {
             out["tsdu_segment"] = json!(true);
+            out["user_data_hex"] = json!(hex_string(user));
         } else {
             merge_user_app(&mut out, user, air);
         }
@@ -2039,11 +2059,24 @@ fn parse_cotp_dir(b: &[u8], air: Option<bool>) -> Option<Value> {
 /// Decode COTP user data through the ATN upper layers and add the session,
 /// ACSE and application objects to the TPDU.
 pub fn merge_user_app(tpdu: &mut Value, user: &[u8], air: Option<bool>) {
-    if let Some(Value::Object(m)) = crate::ulcs::parse(user, air) {
-        for (k, v) in m {
-            tpdu[k] = v;
+    if let Some(m) = tpdu.as_object_mut() {
+        for k in crate::ulcs::KEYS {
+            m.remove(*k);
         }
+        m.remove("user_data_hex");
     }
+    match crate::ulcs::parse(user, air) {
+        Some(Value::Object(m)) => {
+            for (k, v) in m {
+                tpdu[k] = v;
+            }
+        }
+        _ => tpdu["user_data_hex"] = json!(hex_string(user)),
+    }
+}
+
+fn hex_string(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
 /// The ATN-B1 application in a complete COTP TSDU's user data, read through
@@ -2851,7 +2884,10 @@ mod tests {
         // A lone DT with EOT set (seq 0) is a complete TSDU.
         let dt = cotp_dt(0x0009, true, 0, &[1, 2, 3]);
         let mut r = CotpReassembler::new();
-        assert_eq!(r.push(&dt, 0.0), Some(vec![1, 2, 3]));
+        assert_eq!(r.push(("A", "B"), &dt, 0.0), Some(CotpPush::Whole));
+        // Numbers run on across TSDUs: a later lone EOT DT is whole too.
+        let dt = cotp_dt(0x0009, true, 57, &[4]);
+        assert_eq!(r.push(("A", "B"), &dt, 1.0), Some(CotpPush::Whole));
     }
 
     #[test]
@@ -2861,19 +2897,30 @@ mod tests {
         let s1 = cotp_dt(0x0042, false, 1, &[0xCC]);
         let s2 = cotp_dt(0x0042, true, 2, &[0xDD, 0xEE]);
         let mut r = CotpReassembler::new();
-        assert_eq!(r.push(&s0, 0.0), None);
-        assert_eq!(r.push(&s1, 1.0), None);
-        assert_eq!(r.push(&s2, 2.0), Some(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE]));
+        assert_eq!(r.push(("A", "B"), &s0, 0.0), Some(CotpPush::Pending));
+        // Another link's fragments with the same reference stay apart.
+        assert_eq!(r.push(("C", "B"), &s1, 0.5), Some(CotpPush::Pending));
+        assert_eq!(r.push(("A", "B"), &s1, 1.0), Some(CotpPush::Pending));
+        assert_eq!(
+            r.push(("A", "B"), &s2, 2.0),
+            Some(CotpPush::Reassembled(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE]))
+        );
     }
 
     #[test]
     fn cotp_out_of_sequence_dt_rejected() {
-        // A gap in the sequence (seq 2 after seq 0) cannot reassemble safely.
+        // A gap in the sequence (seq 2 after seq 0) cannot reassemble safely:
+        // the EOT DT is taken on its own and the fragment is dropped.
         let s0 = cotp_dt(0x0001, false, 0, &[0x11]);
         let s2 = cotp_dt(0x0001, true, 2, &[0x22]);
         let mut r = CotpReassembler::new();
-        assert_eq!(r.push(&s0, 0.0), None);
-        assert_eq!(r.push(&s2, 1.0), None);
+        assert_eq!(r.push(("A", "B"), &s0, 0.0), Some(CotpPush::Pending));
+        assert_eq!(r.push(("A", "B"), &s2, 1.0), Some(CotpPush::Whole));
+        // A TSDU may start at any number and wraps at 127.
+        let a = cotp_dt(0x0001, false, 127, &[1]);
+        let b = cotp_dt(0x0001, true, 0, &[2]);
+        assert_eq!(r.push(("A", "B"), &a, 2.0), Some(CotpPush::Pending));
+        assert_eq!(r.push(("A", "B"), &b, 3.0), Some(CotpPush::Reassembled(vec![1, 2])));
     }
 
     #[test]
