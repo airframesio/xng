@@ -282,7 +282,12 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 /// are 20xx.
 pub fn utc_epoch(year: i64, month: u32, day: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
     let year = if year < 100 { year + 2000 } else { year };
-    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+    // Reports carry four-digit years at most; larger ones would overflow.
+    if !(0..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || day < 1
+        || day > days_in_month(year, month)
+    {
         return None;
     }
     if h > 23 || mi > 59 || s > 59 {
@@ -342,6 +347,19 @@ macro_rules! re {
 }
 
 /// Decodes an H1 maintenance report (the text after any sublabel prefix).
+/// H1 decoding calls this for every H1 body; call it directly only on text
+/// whose `- #M1B`-style prefix is already removed. Fields the report does not
+/// carry are `None`.
+///
+/// ```
+/// let r = xng_acars::maintenance::parse(
+///     "PLF 2 01DEC26 1151 QR A7-BIA QTR51F OTHH/EGPH\r\nFDE 34211500 A 1010 01DEC26\r\nEOR",
+/// )
+/// .unwrap();
+/// assert_eq!(r.tail.as_deref(), Some("A7-BIA"));
+/// assert_eq!(r.faults[0].ata_chapter.as_deref(), Some("34"));
+/// assert_eq!(r.engine, None);
+/// ```
 pub fn parse(text: &str) -> Option<MaintenanceReport> {
     let b = text.as_bytes();
     match b.first()? {
@@ -363,7 +381,7 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
 
 // --- Bombardier MDC --------------------------------------------------------
 
-re!(MDC_PAGE, r"^PAGE (\d+)\s*$");
+re!(MDC_PAGE, r"^PAGE ([0-9]+)\s*$");
 re!(MDC_TITLE, r"^MDC REPORT:\s*(.*?)\s*$");
 re!(
     MDC_KV,
@@ -371,18 +389,21 @@ re!(
 );
 re!(
     MDC_PARAM,
-    r"^\s*([A-Z][A-Z0-9 /().+,-]*?[A-Z0-9)])\s{2,}(-?\d+(?:\.\d+)?)(?:\s+(%|[A-Z][A-Z/]*))?\s*$"
+    r"^\s*([A-Z][A-Z0-9 /().+,-]*?[A-Z0-9)])\s{2,}(-?[0-9]+(?:\.[0-9]+)?)(?:\s+(%|[A-Z][A-Z/]*))?\s*$"
 );
-re!(MDC_ATA, r"^\s*ATA\s?(\d\d)-(\d\d)\s+(\S.*?)\s*$");
+re!(
+    MDC_ATA,
+    r"^\s*ATA\s?([0-9][0-9])-([0-9][0-9])\s+(\S.*?)\s*$"
+);
 re!(
     MDC_LRU,
-    r"^\s+(\S.*?)(?:\s{2,}([A-Z0-9-]+))?(?:\s+(\d\d[A-Za-z]{3}\d{4}))?\s*$"
+    r"^\s+(\S.*?)(?:\s{2,}([A-Z0-9-]+))?(?:\s+([0-9][0-9][A-Za-z]{3}[0-9]{4}))?\s*$"
 );
 re!(
     MDC_STATUS,
-    r"^\s+(\S.*?)(?:\s{2,}(\d{4,5})\s+(\d\d:\d\d))?\s*$"
+    r"^\s+(\S.*?)(?:\s{2,}([0-9]{4,5})\s+([0-9][0-9]:[0-9][0-9]))?\s*$"
 );
-re!(MDC_DATE, r"^(\d\d)([A-Za-z]{3})(\d{4})$");
+re!(MDC_DATE, r"^([0-9][0-9])([A-Za-z]{3})([0-9]{4})$");
 re!(
     MDC_SKIP,
     r"^[-\s]+$|^\s*(ATA/LRU|FAULT MESSAGE/|PARAMETER\s)"
@@ -425,8 +446,10 @@ fn parse_mdc(text: &str) -> Option<MaintenanceReport> {
         i += 1;
     }
     if let (Some(d), Some(t)) = (date.as_deref().and_then(|d| MDC_DATE.captures(d)), time) {
-        let tp: Vec<u32> = t.split(':').filter_map(num).collect();
-        if tp.len() == 2 {
+        // Exactly HH:MM; a malformed clock (21::23) leaves the time unset.
+        let parts: Vec<&str> = t.split(':').collect();
+        let tp: Vec<u32> = parts.iter().filter_map(|p| num(p)).collect();
+        if parts.len() == 2 && tp.len() == 2 {
             r.timestamp = month_number(&d[2])
                 .and_then(|m| utc_epoch(num(&d[3])?, m, num(&d[1])?, tp[0], tp[1], 0));
         }
@@ -498,11 +521,11 @@ fn parse_mdc(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     PLF_HEADER,
-    r"^PLF (\d+) (\d\d)([A-Z]{3})(\d\d) (\d\d)(\d\d) (?:([A-Z0-9]{2}) )?(\S+) (\S+) ([A-Z0-9]{4})/([A-Z0-9]{4})\b"
+    r"^PLF ([0-9]+) ([0-9][0-9])([A-Z]{3})([0-9][0-9]) ([0-9][0-9])([0-9][0-9]) (?:([A-Z0-9]{2}) )?(\S+) (\S+) ([A-Z0-9]{4})/([A-Z0-9]{4})\b"
 );
 re!(
     PLF_ENTRY,
-    r"^(FDE|MSG) (\d{5,10}) ([A-Z]) (\d{4}) (\d\d[A-Z]{3}\d\d)"
+    r"^(?:FDE ([0-9]{6,10})|MSG ([0-9]{5,8})) ([A-Z]) ([0-9]{4}) ([0-9]{2}[A-Z]{3}[0-9]{2})"
 );
 
 fn parse_plf(text: &str) -> Option<MaintenanceReport> {
@@ -520,10 +543,15 @@ fn parse_plf(text: &str) -> Option<MaintenanceReport> {
     for line in &ls[1..] {
         let t = line.trim();
         if let Some(c) = PLF_ENTRY.captures(t) {
-            let chapter = c[2][..2].to_string();
+            let (kind, code) = match (c.get(1), c.get(2)) {
+                (Some(fde), _) => ("fde", fde.as_str()),
+                (_, Some(msg)) => ("message", msg.as_str()),
+                _ => continue,
+            };
+            let chapter = code[..2].to_string();
             r.faults.push(Fault {
-                kind: if &c[1] == "FDE" { "fde" } else { "message" },
-                code: Some(c[2].to_string()),
+                kind,
+                code: Some(code.to_string()),
                 system: ata_system(&chapter).map(str::to_string),
                 ata_chapter: Some(chapter),
                 status: Some(c[3].to_string()),
@@ -544,8 +572,14 @@ fn parse_plf(text: &str) -> Option<MaintenanceReport> {
 
 // --- Flight deck effect lists ----------------------------------------------
 
-re!(FDE_HEADER, r"^FDE(\d{6})(\d\d)(\d\d)(\S*)\s*$");
-re!(FDE_ENTRY, r"^(\d{6})(\d{4,5})\s+(\d+)\s+(\d+)\s*$");
+re!(
+    FDE_HEADER,
+    r"^FDE([0-9]{6})([0-9][0-9])([0-9][0-9])(\S*)\s*$"
+);
+re!(
+    FDE_ENTRY,
+    r"^([0-9]{6})([0-9]{4,5})\s+([0-9]+)\s+([0-9]+)\s*$"
+);
 
 fn parse_fde(text: &str) -> Option<MaintenanceReport> {
     let ls = lines(text);
@@ -577,8 +611,10 @@ fn parse_fde(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     APM_HEADER,
-    r"^(?:B03A\s*(?:\r\n|\n))?APM\s+(\d*)\s+(\S+)\s+(\S+)\s+([A-Z]{4})([A-Z]{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d),"
+    r"^(?:B03A\s*(?:\r\n|\n))?APM\s+([0-9]*)\s+(\S+)\s+(\S+)\s+([A-Z]{4})([A-Z]{4})([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9]),"
 );
+
+re!(APM_NUMBER, r"^-?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)$");
 
 fn parse_apm(text: &str) -> Option<MaintenanceReport> {
     let h = APM_HEADER.captures(text)?;
@@ -602,7 +638,15 @@ fn parse_apm(text: &str) -> Option<MaintenanceReport> {
         .filter(|c| *c != '\r' && *c != '\n')
         .collect();
     let f: Vec<&str> = body.split(',').collect();
-    let n = |i: usize| f.get(i).and_then(|v| num::<f64>(v));
+    // Decimal fields only (`.776`, `-27.25`, `33989`): `NaN` or `inf` are not
+    // readings.
+    let n = |i: usize| {
+        f.get(i)
+            .map(|v| v.trim())
+            .filter(|v| APM_NUMBER.is_match(v))
+            .and_then(num::<f64>)
+            .filter(|v| v.is_finite())
+    };
     if let Some(model) = f.first().map(|m| m.trim()).filter(|m| !m.is_empty()) {
         r.aircraft_type = Some(model.to_string());
     }
@@ -631,16 +675,17 @@ fn parse_apm(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     ACMF_FILE,
-    r"^([A-Z0-9_]+?)_(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)S\.CSV\s*$"
+    r"^([A-Z0-9_]+?)_([0-9]{4})([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9])S\.CSV\s*$"
 );
-re!(ACMF_NAMED, r"^(ACMF\d+)_([A-Z_]+)$");
+re!(ACMF_NAMED, r"^(ACMF[0-9]+)_([A-Z_]+)$");
 
 fn parse_acmf(text: &str) -> Option<MaintenanceReport> {
     let ls = lines(text);
     let f = ACMF_FILE.captures(ls[0])?;
     if !ls
         .get(1)
-        .is_some_and(|l| l.starts_with("ACMF SNAPSHOT REPORT"))
+        .and_then(|l| l.strip_prefix("ACMF SNAPSHOT REPORT"))
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
     {
         return None;
     }
@@ -674,7 +719,7 @@ fn parse_acmf(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     BOEING_ACMS,
-    r"^ACM(\d\d)ACM(\d{3})([A-Z])S(.+?)\s*([A-Z]{3}\d{1,4}[A-Z]{0,2})\s+([A-Z]{4})([A-Z]{4})(\d\d)(\d\d)(\d\d)\s*(\d+)([A-Z]{2})(\d\d)(\d\d)(\d\d)"
+    r"^ACM([0-9][0-9])ACM([0-9]{3})([A-Z])S(.+?)\s*([A-Z]{3}[0-9]{1,4}[A-Z]{0,2})\s+([A-Z]{4})([A-Z]{4})([0-9][0-9])([0-9][0-9])([0-9][0-9])\s*([0-9]+)([A-Z]{2})([0-9][0-9])([0-9][0-9])([0-9][0-9])"
 );
 
 fn parse_boeing_acms(text: &str) -> Option<MaintenanceReport> {
@@ -708,14 +753,14 @@ fn parse_boeing_acms(text: &str) -> Option<MaintenanceReport> {
 
 // --- GE engine reports --------------------------------------------------------
 
-re!(GE_ENV, r"^/([A-Z0-9]{7})\.([A-Z0-9]{3})(\d{3})");
+re!(GE_ENV, r"^/([A-Z0-9]{7})\.([A-Z0-9]{3})([0-9]{3})");
 re!(
     GE_TAIL_FIRST,
-    r"^(.{7})([A-Z0-9]{2})(\d)(\S+)\s*(\d{12})([A-Z0-9]{4})([A-Z0-9]{4})"
+    r"^(.{7})([A-Z0-9]{2})([0-9])(\S+)\s*([0-9]{12})([A-Z0-9]{4})([A-Z0-9]{4})"
 );
 re!(
     GE_AIRLINE_FIRST,
-    r"^([A-Z0-9]{2})(.{7})(\d)(\S+)\s*(\d{12})([A-Z0-9]{4})([A-Z0-9]{4})"
+    r"^([A-Z0-9]{2})(.{7})([0-9])(\S+)\s*([0-9]{12})([A-Z0-9]{4})([A-Z0-9]{4})"
 );
 
 fn parse_ge(text: &str) -> Option<MaintenanceReport> {
@@ -758,11 +803,11 @@ fn parse_ge(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     UAL_HYD,
-    r"^HYD(N[0-9A-Z]{5})(\d\d)(\d\d)(\d\d)([A-Z]{4})([A-Z]{4})"
+    r"^HYD(N[0-9A-Z]{5})([0-9][0-9])([0-9][0-9])([0-9][0-9])([A-Z]{4})([A-Z]{4})"
 );
 re!(
     UAL_PNM,
-    r"^PNM([0-9][A-Z0-9]{4})?(N[0-9A-Z]{5})([\d ]+?)([A-Z]{4})([A-Z]{4})([A-Z][A-Z0-9 ]{3})"
+    r"^PNM([0-9][A-Z0-9]{4})?(N[0-9A-Z]{5})([[0-9] ]+?)([A-Z]{4})([A-Z]{4})([A-Z][A-Z0-9 ]{3})"
 );
 
 fn parse_ual_hydraulic(text: &str) -> Option<MaintenanceReport> {
@@ -795,7 +840,7 @@ fn parse_ual_pneumatic(text: &str) -> Option<MaintenanceReport> {
 // After the five- or six-character tail; both widths are tried.
 re!(
     DELTA_239_FIELDS,
-    r"^(\d{4})[\d ]{6}([\d ]{6})[\d ]{3}([- \d]{5})([- \d]{6})([\d ]{3})([- \d]{3})([- \d]{3})([\d ]{3})([\d ]{3})"
+    r"^([0-9]{4})[[0-9] ]{6}([[0-9] ]{6})[[0-9] ]{3}([- [0-9]]{5})([- [0-9]]{6})([[0-9] ]{3})([- [0-9]]{3})([- [0-9]]{3})([[0-9] ]{3})([[0-9] ]{3})"
 );
 re!(ROUTE_END, r"([A-Z]{4})([A-Z]{4})\s*$");
 
@@ -870,21 +915,21 @@ fn delta_239_layout(text: &str, width: usize) -> Option<MaintenanceReport> {
 
 re!(
     AIRBUS_HEADER,
-    r"^(A3[0-9A-Z]{2}),(\d{6}),(\d),(\d),([A-Z0-9]{8})/(?:REP(\d{3}),(\d\d),(\d\d)(?:,(\d)/|;))?"
+    r"^(A3[0-9A-Z]{2}),([0-9]{6}),([0-9]),([0-9]),([A-Z0-9]{8})/(?:REP([0-9]{3}),([0-9][0-9]),([0-9][0-9])(?:,([0-9])/|;))?"
 );
-re!(AIRBUS_TITLE, r"([A-Z][A-Z ]*[A-Z])\s*<(\d{2,3})>");
+re!(AIRBUS_TITLE, r"([A-Z][A-Z ]*[A-Z])\s*<([0-9]{2,3})>");
 re!(AIRBUS_TITLE2, r"^([A-Z]+),REPORT,");
 re!(
     AIRBUS_TABLE,
-    r"(?m)^C1 (\S+) ([A-Z]{3})(\d\d) (\d\d)\.(\d\d)\.(\d\d)(?: +([A-Z]{4}|-{4}) +([A-Z]{4}|-{4}))?(?: +(\d{1,4}|-{1,4}))?[ \t]*\r?$"
+    r"(?m)^C1 (\S+) ([A-Z]{3})([0-9][0-9]) ([0-9][0-9])\.([0-9][0-9])\.([0-9][0-9])(?: +([A-Z]{4}|-{4}) +([A-Z]{4}|-{4}))?(?: +([0-9]{1,4}|-{1,4}))?[ \t]*\r?$"
 );
 re!(TABLE_LINE, r"^(C[2-9]) +(\S.*?)\s*$");
 re!(SPACES2, r"\s{2,}");
 re!(TABLE_UNIT, r"(?i)^(kg|lbs?|min|hrs?|sec|deg|psi|%)$");
-re!(TABLE_NUMBER, r"^-?\d+(\.\d+)?$");
+re!(TABLE_NUMBER, r"^-?[0-9]+(\.[0-9]+)?$");
 re!(
     AIRBUS_H01,
-    r"^H01,\d{3},\d\d,\d\d,\d+,\d+,\.?([A-Z0-9-]{2,8}),\d+,\d+,(\d\d),(\d\d),(\d\d),(\d\d),(\d\d),(\d\d),"
+    r"^H01,[0-9]{3},[0-9][0-9],[0-9][0-9],[0-9]+,[0-9]+,\.?([A-Z0-9-]{2,8}),[0-9]+,[0-9]+,([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),"
 );
 re!(AIRBUS_H02, r"/H02,([A-Z]{4}) ([A-Z]{4}),([A-Z0-9]+)\s*,");
 re!(AIRBUS_CC, r"^C[C1]\.?[A-Z0-9-]{2,8},");
@@ -942,7 +987,8 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
         r.tail = Some(c[1].to_string());
         r.month = month_number(&c[2]);
         r.day = num(&c[3]);
-        r.time = Some(format!("{}:{}:{}", &c[4], &c[5], &c[6]));
+        let clock = format!("{}{}{}", &c[4], &c[5], &c[6]);
+        r.time = is_hhmmss(&clock).then(|| hhmmss(&clock)).flatten();
         // Airports and flight are dashes or blank when not entered.
         let entered = |i: usize| c.get(i).map(|m| m.as_str()).filter(|v| !v.starts_with('-'));
         r.departure = entered(7).map(str::to_string);
@@ -986,7 +1032,11 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
         r.day = Some(d);
     }
     if get(i).len() == 6 && get(i).bytes().all(|b| b.is_ascii_digit()) {
-        r.time = hhmmss(get(i));
+        // A clock-shaped field is consumed even when out of range, so the
+        // route and flight that follow stay in place.
+        if is_hhmmss(get(i)) {
+            r.time = hhmmss(get(i));
+        }
         i += 1;
     }
     let rest: Vec<&str> = f.get(i..).unwrap_or(&[]).iter().map(|v| v.trim()).collect();
@@ -1423,6 +1473,42 @@ mod tests {
         assert_eq!(c1.apu.and_then(|a| a.hours), Some(41137));
         let mdc = parse("PAGE 00001\nMDC REPORT: ENGINE TREND\r\nTIME: 21:23\r\nDATE: 30Nov2026\r\nL FUEL FLOW               1").unwrap();
         assert!(mdc.parameters.is_empty());
+    }
+
+    #[test]
+    fn rejects_malformed_fields() {
+        // Non-ASCII digits never reach the byte slicing.
+        assert!(parse("FDE１722401130ABZ\n").is_none());
+        assert!(parse("239N391DA１08012 126 33350777 3371-11163329-16-44278 88KLAXKMEM").is_none());
+        // PLF code widths by entry kind.
+        let plf = parse(
+            "PLF 1 01DEC26 1151 QR A7-BIA QTR51F OTHH/EGPH\r\nFDE 12345 A 1010 01DEC26\r\n\
+             MSG 123456789 A 1010 01DEC26\r\nMSG 3420113 A 0901 01DEC26\r\nEOR",
+        )
+        .unwrap();
+        assert_eq!(plf.faults.len(), 1);
+        // MDC clock with an empty field.
+        let mdc =
+            parse("PAGE 00001\nMDC REPORT: ENGINE TREND\r\nTIME: 21::23\r\nDATE: 30Nov2026\r\n")
+                .unwrap();
+        assert_eq!(mdc.timestamp, None);
+        // ACMF marker needs a word boundary.
+        assert!(parse("ACMF230_CRUISE_20261201102500S.CSV\nACMF SNAPSHOT REPORTING\n").is_none());
+        // APM readings must be decimal numbers.
+        let apm = parse(
+            "APM     N47569          UAL1385 KIADKLAX011226070620,737789,,NaN,,,,,,,,inf,\r\n",
+        )
+        .unwrap();
+        assert!(apm.parameters.iter().all(|p| p.name != "MACH"));
+        assert_eq!(apm.altitude_ft, None);
+        // Airbus clocks out of range.
+        let c1 = parse("A320,010688,1,1,TB000000/REP229,00,00,1/\r\nC1 VH-UVQ DEC01 24.00.00 YSSY YBBN 0418\r\n").unwrap();
+        assert_eq!((c1.time, c1.departure.as_deref()), (None, Some("YSSY")));
+        let cc =
+            parse("A320,016940,1,1,TB000000/REP019,00,00,1/CCG-EUYN,NOV30,240000,EGLL,EHAM,0048/")
+                .unwrap();
+        assert_eq!((cc.time, cc.departure.as_deref()), (None, Some("EGLL")));
+        assert_eq!(utc_epoch(1_000_000_000_000, 3, 1, 0, 0, 0), None);
     }
 
     #[test]
