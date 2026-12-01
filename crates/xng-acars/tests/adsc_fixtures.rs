@@ -118,6 +118,11 @@ fn adsc_display_text() {
     let dis = adsc("B6", "/YULE2YA.DIS.N858NW80E659", true);
     assert_eq!(dis.summary().unwrap(), "ADS-C Disconnect: normal disconnect");
 
+    // An ack, then an unknown tag: the summary says it is partial.
+    let partial = adsc("B6", "/BNECAYA.ADS.VH-QPK036CEE01020000", true);
+    assert!(partial.err);
+    assert_eq!(partial.summary().unwrap(), "ADS-C Contract Acknowledged: contract 108 (partial)");
+
     assert_eq!(xng_acars::adsc::past_hour(1506.875), "25:06.875 past the hour");
     assert_eq!(xng_acars::adsc::past_hour(2669.0), "44:29 past the hour");
 }
@@ -134,4 +139,28 @@ fn adsc_json_round_trip() {
         assert!(m.summary().is_some());
         assert!(!m.items().is_empty());
     }
+}
+
+/// A report's summary uses only the groups that follow it, up to the next
+/// report.
+#[test]
+fn adsc_summary_stays_within_its_report() {
+    use xng_acars::adsc::{AdscMessage, AdscTag, BasicReport, ReportKind};
+    let report = |lat| {
+        AdscTag::Report(BasicReport {
+            kind: ReportKind::Basic,
+            lat,
+            lon: 0.0,
+            alt_ft: 30000,
+            timestamp_s: 60.0,
+            accuracy: 7,
+            nav_redundancy_ok: true,
+            tcas_ok: true,
+        })
+    };
+    let earth = |gs| AdscTag::EarthRef { true_track_valid: false, true_track_deg: 0.0, ground_speed_kt: gs, vert_speed_fpm: 0 };
+    let m = AdscMessage { tags: vec![report(1.0), earth(100.0), report(2.0), earth(200.0)], err: false };
+    let s = m.summary().unwrap();
+    assert!(s.ends_with("GS 100 kt"), "{s}");
+    assert_eq!(m.items().len(), 4);
 }

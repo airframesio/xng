@@ -163,16 +163,25 @@ impl AdscMessage {
     /// first report's position with its speed, heading and weather, or the
     /// first group's readable form (contract, ack, disconnect, ...).
     pub fn summary(&self) -> Option<String> {
+        let mut s = self.summary_text()?;
+        if self.err {
+            s.push_str(" (partial)");
+        }
+        Some(s)
+    }
+
+    fn summary_text(&self) -> Option<String> {
         let first = self.tags.first()?;
-        let Some(r) = self.tags.iter().find_map(|t| match t {
-            AdscTag::Report(r) => Some(r),
-            _ => None,
-        }) else {
+        let Some(at) = self.tags.iter().position(|t| matches!(t, AdscTag::Report(_))) else {
             let (label, value) = tag_item(first)?;
             return Some(format!("ADS-C {label}: {value}"));
         };
+        let AdscTag::Report(r) = &self.tags[at] else { unreachable!() };
+        // The groups that belong to this report: up to the next report.
+        let rest = &self.tags[at + 1..];
+        let own = &rest[..rest.iter().position(|t| matches!(t, AdscTag::Report(_))).unwrap_or(rest.len())];
         let mut s = format!("ADS-C {}", report_name(r.kind));
-        for t in &self.tags {
+        for t in own {
             if let AdscTag::FlightId { id } = t {
                 if !id.is_empty() {
                     s.push_str(&format!(" {id}"));
@@ -185,7 +194,7 @@ impl AdscMessage {
             r.alt_ft,
             past_hour_short(r.timestamp_s)
         ));
-        for t in &self.tags {
+        for t in own {
             match t {
                 AdscTag::EarthRef { true_track_valid, true_track_deg, ground_speed_kt, .. } => {
                     s.push_str(&format!(" GS {ground_speed_kt} kt"));
@@ -204,9 +213,6 @@ impl AdscMessage {
                 }
                 _ => {}
             }
-        }
-        if self.err {
-            s.push_str(" (partial)");
         }
         Some(s)
     }
