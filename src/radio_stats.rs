@@ -76,6 +76,8 @@ struct LoadWindow {
     samples: u64,
     cpu_percent: Option<f64>,
     behind_samples: u64,
+    /// Shortfall over the last window alone.
+    behind_recent: u64,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -150,6 +152,7 @@ pub fn meter(source: Box<dyn IqSource>, radio: &Arc<RadioStats>, mode: &str) -> 
             samples: 0,
             cpu_percent: None,
             behind_samples: 0,
+            behind_recent: 0,
         }),
     });
     radio.inner.lock().unwrap().modes.push(load.clone());
@@ -308,10 +311,12 @@ impl ModeLoad {
             // radio one that falls behind misses chunks.
             let expected = rate * elapsed;
             let got = (samples - w.samples) as f64;
+            w.behind_recent = 0;
             if now.duration_since(self.started) > Duration::from_secs(5)
                 && expected - got > expected * 0.05
             {
-                w.behind_samples += (expected - got) as u64;
+                w.behind_recent = (expected - got) as u64;
+                w.behind_samples += w.behind_recent;
             }
             w.at = now;
             w.busy_ns = busy;
@@ -323,6 +328,7 @@ impl ModeLoad {
             "busy_seconds": round1(busy as f64 / 1e9),
             "samples": samples,
             "behind_samples": w.behind_samples,
+            "behind_samples_recent": w.behind_recent,
         })
     }
 }

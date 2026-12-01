@@ -617,7 +617,7 @@ and vessels.
 sample rate (`achieved_rate`, `dropped_samples`), USB `overflows`, read
 `timeouts` and `errors` (also over the last 60 s), the CPU each mode's
 decoders use on it (`modes[].cpu_percent`, percent of one core;
-`behind_samples` when a mode on a shared radio cannot keep up), and what it
+`behind_samples` and, for the last few seconds, `behind_samples_recent` when a mode on a shared radio cannot keep up), and what it
 hears over the last 10 s (`signal`: `noise_floor_dbfs`, `peak_dbfs`,
 `signal_margin_db`, `wide_signals` 50 kHz or wider and 10 dB over the floor,
 `bursts_per_s` of short transmissions such as ADS-B or VDL2, and
