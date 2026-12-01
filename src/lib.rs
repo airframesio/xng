@@ -14,6 +14,7 @@ pub mod freq;
 pub mod outputs;
 pub mod runtime;
 pub mod satmap;
+pub mod shared_capture;
 pub mod sdr_args;
 pub mod sdr_open;
 pub mod tui;

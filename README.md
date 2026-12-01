@@ -43,7 +43,7 @@ xng listen --sdr driver=rtlsdr -r 2400000 -c 131.500M \
 | | Existing tools | xng |
 |---|---|---|
 | **Decoders** | One binary per mode (acarsdec, dumpvdl2, dumphfdl, JAERO, …), each with its own CLI, output format, and quirks | One binary, one CLI, every mode |
-| **SDR usage** | One SDR per decoder | Many channels of one mode from a single capture; one dongle can watch 12 ACARS channels |
+| **SDR usage** | One SDR per decoder | Many channels from a single capture; one dongle can watch 12 ACARS channels, and modes that fit one capture (ACARS + VDL2 on an Airspy) share a radio |
 | **Validation** | Varies | Every decode core is validated against **real off-air recordings** or the reference implementation's own test vectors, with the captures vendored into CI so conventions can never silently regress |
 | **Application layer** | libacars bolted on, or nothing | Built-in ARINC 622 (ADS-C positions, **CPDLC rendered as readable text** — `REQUEST CLIMB TO FL360`), media advisory, H1 sublabels — shared by every ACARS carrier (VHF, VDL2, HFDL, Aero, Iridium SBD) |
 | **Outputs** | Per-tool formats | Pretty console, JSON/JSONL, acarsdec-compatible UDP, Airframes feeding, Prometheus metrics, and the multiplexed gRPC/QUIC **asf-2.0** protocol — identical across all modes |
@@ -424,6 +424,28 @@ channels = ["130.025", "131.550", "131.725"]
 [[session]]
 sdr = "driver=airspy"   # rate/center/channels derive from the plan
 mode = "vdl2"
+```
+
+**Several modes on one SDR.** Sessions that name the same `sdr` share it:
+xng opens the radio once, at a rate and center that hold every session's
+channels, and hands each decoder the same samples. ACARS and VDL2 fit one
+Airspy R2 (10 MS/s holds 131.5 to 137 MHz); AIS and VDES, or ADS-L and
+Meshtastic in Europe, fit one RTL-SDR. Sessions without `channels` take the
+mode plan's channels nearest the others, and xng stops with a clear message
+when they don't fit the radio (an RTL-SDR is held to 2.4 MS/s, where it stops
+dropping samples). ADS-B and UAT decode the whole capture and can't share.
+The sessions use one gain. A session that can't keep up misses samples
+without holding the others back.
+
+```toml
+[[session]]
+sdr = "driver=airspy"
+mode = "acars"
+channels = ["131.525", "131.725", "131.825"]
+
+[[session]]
+sdr = "driver=airspy"   # the same radio: one 10 MS/s capture
+mode = "vdl2"           # plan channels that fit beside ACARS
 ```
 
 A full example config and a hardened systemd unit live in
