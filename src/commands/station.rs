@@ -449,7 +449,7 @@ pub fn build(
                 (Some(sdr), None) => {
                     let (src, backend) = open_sdr(sdr, rate, center_hz, sess.gain)?;
                     let info = xng_types::SdrInfo {
-                        id: sdr.clone(),
+                        id: sdr.trim().to_string(),
                         driver: backend.to_string(),
                         serial: None,
                     };
@@ -482,7 +482,7 @@ pub fn build(
     let mut groups: Vec<&Vec<usize>> = by_sdr.values().filter(|g| g.len() > 1).collect();
     groups.sort();
     for group in groups {
-        let sdr = st.sessions[group[0]].sdr.clone().expect("sdr session");
+        let sdr = st.sessions[group[0]].sdr.as_deref().expect("sdr session").trim().to_string();
         let names: Vec<String> = group.iter().map(|&i| format!("{} ({})", i + 1, st.sessions[i].mode)).collect();
         let label = format!("sessions {} on {sdr}", names.join(", "));
         let mut members = Vec::with_capacity(group.len());
@@ -507,14 +507,39 @@ pub fn build(
         let rtl = crate::sdr_args::SdrArgs::parse(&sdr)
             .driver
             .is_some_and(|d| d.eq_ignore_ascii_case("rtlsdr"));
-        let explicit_rate = group.iter().filter_map(|&i| st.sessions[i].sample_rate).reduce(f64::max);
+        // A `sample-rate` or `center` set on any of the sessions is the
+        // radio's: the ones that are set must agree.
+        let rates: Vec<f64> = group.iter().filter_map(|&i| st.sessions[i].sample_rate).collect();
+        anyhow::ensure!(
+            rates.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-6),
+            "{label}: sessions sharing a radio must use the same sample-rate"
+        );
+        let explicit_rate = rates.first().copied();
+        if let Some(r) = explicit_rate {
+            anyhow::ensure!(
+                !rtl || r <= crate::shared_capture::RTL_MAX_RATE + 1e-6,
+                "{label}: sample-rate {:.2} MS/s is above the {:.1} MS/s an RTL-SDR captures reliably",
+                r / 1e6,
+                crate::shared_capture::RTL_MAX_RATE / 1e6
+            );
+        }
+        let centers = group
+            .iter()
+            .filter_map(|&i| st.sessions[i].center.as_deref())
+            .map(|c| crate::freq::parse_hz(c).map_err(|e| anyhow::anyhow!("{label}: center: {e}")))
+            .collect::<anyhow::Result<Vec<u64>>>()?;
+        anyhow::ensure!(
+            centers.windows(2).all(|w| w[0] == w[1]),
+            "{label}: sessions sharing a radio must use the same center"
+        );
         let cap = explicit_rate
             .or_else(|| crate::shared_capture::max_rate(&caps, rtl))
             .unwrap_or_else(|| {
                 members.iter().map(|m| crate::commands::scan::plan(m.mode).0).fold(0.0, f64::max)
             });
         let budget = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 4;
-        let shared = crate::shared_capture::plan(&members, &caps, cap, budget)
+        let fixed = crate::shared_capture::Fixed { rate: explicit_rate, center: centers.first().copied() };
+        let shared = crate::shared_capture::plan(&members, &caps, cap, budget, fixed)
             .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
         tracing::info!(
             "{label}: one capture at {:.0} S/s centered {:.3} MHz",
@@ -608,7 +633,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
         }
         // A session is one SDR (or a file); messages carry this id in their
         // provenance, letting the router target it precisely.
-        let sdr_id = sess.sdr.clone().unwrap_or_else(|| "file".to_string());
+        let sdr_id = sess.sdr.as_deref().map_or_else(|| "file".to_string(), |s| s.trim().to_string());
         // The station and its UUID slot: where its name is set, so renaming
         // it keeps the UUID (see `outputs::station_uuid`).
         // AeroL and AeroC share one `[outputs.airframes.aero]` block and one

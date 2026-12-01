@@ -62,10 +62,31 @@ fn span(chans: &[u64]) -> u64 {
     }
 }
 
+/// How far the center may be moved off a channel that sits on DC
+/// ([`crate::tuning::centroid_off_dc`]).
+const DC_NUDGE: u64 = 25_000;
+
+/// What the station file fixed for the whole radio.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Fixed {
+    /// `sample-rate`: the capture runs at exactly this rate.
+    pub rate: Option<f64>,
+    /// `center`: the capture is tuned here.
+    pub center: Option<u64>,
+}
+
+/// Width the channels take around the center: twice the farthest one.
+fn width_around(all: &[u64], center: u64) -> f64 {
+    2.0 * all
+        .iter()
+        .map(|&f| (f as i64 - center as i64).unsigned_abs())
+        .max()
+        .unwrap_or(0) as f64
+}
+
 /// Rate a set of channels needs: their spread inside the usable part of the
 /// capture, with room for the widest channel at each edge.
-fn rate_needed(all: &[u64], members: &[Member]) -> f64 {
-    let s = span(all) as f64;
+fn rate_needed(width: f64, members: &[Member]) -> f64 {
     let edge = members
         .iter()
         .map(|m| scan::passband(m.mode))
@@ -74,7 +95,7 @@ fn rate_needed(all: &[u64], members: &[Member]) -> f64 {
         .iter()
         .map(|m| scan::channel_rate(m.mode))
         .fold(0.0, f64::max);
-    (s / USABLE).max(s + 2.0 * edge).max(ch)
+    (width / USABLE).max(width + 2.0 * edge).max(ch)
 }
 
 /// Smallest rate at or above `need` the radio offers, preferring one every
@@ -83,17 +104,30 @@ fn pick_rate(caps: &RateCaps, members: &[Member], need: f64, cap: f64) -> Option
     let mut rates: Vec<f64> = match caps {
         RateCaps::Discrete(r) => r.iter().map(|&x| x as f64).collect(),
         RateCaps::Ranges(ranges) => {
-            // Steps of 24 kHz cover every DDC mode's channel rate multiple
-            // that matters here; the range ends are kept too.
             let mut out = Vec::new();
-            for &(lo, hi, _) in ranges {
-                let mut r = (lo / 24_000.0).ceil() * 24_000.0;
-                while r <= hi + 1e-6 && out.len() < 100_000 {
-                    out.push(r);
-                    r += 24_000.0;
+            for &(lo, hi, step) in ranges {
+                if step > 0.0 {
+                    // Only the rates the radio steps through.
+                    let mut r = lo;
+                    while r <= hi + 1e-6 && out.len() < 100_000 {
+                        out.push(r);
+                        r += step;
+                    }
+                } else {
+                    // Continuous: steps of 24 kHz cover every DDC mode's
+                    // channel rate multiple that matters here; the range
+                    // ends and the rate needed itself are kept too.
+                    let mut r = (lo / 24_000.0).ceil() * 24_000.0;
+                    while r <= hi + 1e-6 && out.len() < 100_000 {
+                        out.push(r);
+                        r += 24_000.0;
+                    }
+                    out.push(lo);
+                    out.push(hi);
+                    if (lo..=hi).contains(&need) {
+                        out.push(need);
+                    }
                 }
-                out.push(lo);
-                out.push(hi);
             }
             out
         }
@@ -127,12 +161,14 @@ fn pick_rate(caps: &RateCaps, members: &[Member], need: f64, cap: f64) -> Option
 }
 
 /// Work out the shared capture for `members` on a radio whose rates are
-/// `caps` (capped at `cap`). `budget` limits channels picked from a plan.
+/// `caps` (capped at `cap`). `budget` limits channels picked from a plan;
+/// `fixed` is the rate and center the station file set, if any.
 pub fn plan(
     members: &[Member],
     caps: &RateCaps,
     cap: f64,
     budget: usize,
+    fixed: Fixed,
 ) -> anyhow::Result<SharedPlan> {
     anyhow::ensure!(
         members.len() > 1,
@@ -147,86 +183,126 @@ pub fn plan(
             m.mode
         );
     }
-    let usable = cap * USABLE;
-    let mut chosen: Vec<Option<Vec<u64>>> = members
+    let rate_cap = fixed.rate.unwrap_or(cap);
+    let usable = rate_cap * USABLE;
+    // Whether a set of channels stays inside the usable window wherever the
+    // center ends up (the DC nudge included).
+    let fits = |all: &[u64]| match fixed.center {
+        Some(c) => width_around(all, c) <= usable,
+        None => (span(all) + 2 * DC_NUDGE) as f64 <= usable,
+    };
+    let mut chosen: Vec<Vec<u64>> = members
         .iter()
-        .map(|m| (!m.auto).then(|| m.channels.clone()))
+        .map(|m| if m.auto { Vec::new() } else { m.channels.clone() })
         .collect();
+    let anchor = |chosen: &[Vec<u64>]| -> Option<u64> {
+        let all: Vec<u64> = chosen.iter().flatten().copied().collect();
+        fixed.center.or_else(|| {
+            (!all.is_empty())
+                .then(|| (*all.iter().min().unwrap() + *all.iter().max().unwrap()) / 2)
+        })
+    };
 
-    // Plan channels for the automatic members, narrowest plan first, each
-    // as close as possible to what is already chosen.
+    // Automatic members, narrowest plan first. Each first gets the one
+    // channel nearest what is already chosen, so no member's extra channels
+    // can crowd out another member; then each adds more up to `budget`.
     let mut order: Vec<usize> = (0..members.len()).filter(|&i| members[i].auto).collect();
     order.sort_by_key(|&i| span(&scan::plan(members[i].mode).1));
-    for i in order {
-        let mode = members[i].mode;
-        let fixed: Vec<u64> = chosen.iter().flatten().flatten().copied().collect();
-        let picked = if fixed.is_empty() {
-            let own = scan::plan(mode).0.min(cap);
+    let near = |mode: Mode, at: Option<u64>| -> Vec<u64> {
+        let mut ch = scan::plan(mode).1;
+        let at = at.unwrap_or_else(|| {
+            // Nothing to be near: the middle of the mode's own best window.
+            let own = scan::plan(mode).0.min(rate_cap);
             scan::auto_window(mode, own, budget)
-                .map(|(_, c)| c)
-                .unwrap_or_default()
-        } else {
-            let mid = (*fixed.iter().min().unwrap() + *fixed.iter().max().unwrap()) / 2;
-            let mut plan_ch = scan::plan(mode).1;
-            plan_ch.sort_by_key(|f| (*f as i64 - mid as i64).unsigned_abs());
-            let mut all = fixed.clone();
-            let mut got = Vec::new();
-            for f in plan_ch {
-                if got.len() >= budget {
-                    break;
-                }
-                all.push(f);
-                if (span(&all) as f64) <= usable {
-                    got.push(f);
-                } else {
-                    all.pop();
-                }
-            }
-            got.sort_unstable();
-            got
+                .map(|(_, c)| (c[0] + c[c.len() - 1]) / 2)
+                .unwrap_or_else(|| ch.first().copied().unwrap_or(0))
+        });
+        ch.sort_by_key(|f| (*f as i64 - at as i64).unsigned_abs());
+        ch
+    };
+    for &i in &order {
+        let mode = members[i].mode;
+        let others: Vec<u64> = chosen.iter().flatten().copied().collect();
+        let first = near(mode, anchor(&chosen)).into_iter().find(|&f| {
+            let mut all = others.clone();
+            all.push(f);
+            fits(&all)
+        });
+        let Some(f) = first else {
+            anyhow::bail!(
+                "no {mode} channels fit in one capture with the other modes on this radio ({:.1} MHz wide); list {mode} channels near them or give {mode} its own radio",
+                usable / 1e6
+            );
         };
-        anyhow::ensure!(
-            !picked.is_empty(),
-            "no {mode} channels fit in one capture with the other modes on this radio ({:.1} MHz wide); list {mode} channels near them or give {mode} its own radio",
-            usable / 1e6
-        );
-        chosen[i] = Some(picked);
+        chosen[i].push(f);
+    }
+    for &i in &order {
+        let mode = members[i].mode;
+        for f in near(mode, anchor(&chosen)) {
+            if chosen[i].len() >= budget {
+                break;
+            }
+            if chosen[i].contains(&f) {
+                continue;
+            }
+            let mut all: Vec<u64> = chosen.iter().flatten().copied().collect();
+            all.push(f);
+            if fits(&all) {
+                chosen[i].push(f);
+            }
+        }
+        chosen[i].sort_unstable();
     }
 
-    let channels: Vec<Vec<u64>> = chosen.into_iter().map(Option::unwrap_or_default).collect();
-    for (m, c) in members.iter().zip(&channels) {
+    for (m, c) in members.iter().zip(&chosen) {
         anyhow::ensure!(
             !c.is_empty(),
             "{} has no channels; list them for this session",
             m.mode
         );
     }
-    let all: Vec<u64> = channels.iter().flatten().copied().collect();
-    // Never narrower than any member would capture on its own radio, so
-    // each decoder sees the rate it is tuned and tested at.
-    let own = members
+    let all: Vec<u64> = chosen.iter().flatten().copied().collect();
+    let center_hz = fixed
+        .center
+        .unwrap_or_else(|| crate::tuning::centroid_off_dc(&all, true));
+    let lo = *all.iter().min().unwrap() as f64 / 1e6;
+    let hi = *all.iter().max().unwrap() as f64 / 1e6;
+    let names = members
         .iter()
-        .map(|m| scan::plan(m.mode).0)
-        .fold(0.0, f64::max)
-        .min(cap);
-    let need = rate_needed(&all, members).max(own);
-    let sample_rate = pick_rate(caps, members, need, cap).ok_or_else(|| {
-        let lo = *all.iter().min().unwrap() as f64 / 1e6;
-        let hi = *all.iter().max().unwrap() as f64 / 1e6;
-        anyhow::anyhow!(
-            "{} need {:.3} to {:.3} MHz in one capture ({:.2} MS/s); this radio offers up to {:.2} MS/s",
-            members.iter().map(|m| m.mode.to_string()).collect::<Vec<_>>().join(" + "),
-            lo,
-            hi,
+        .map(|m| m.mode.to_string())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    let need = rate_needed(width_around(&all, center_hz), members);
+    let sample_rate = if let Some(rate) = fixed.rate {
+        anyhow::ensure!(
+            need <= rate + 1e-6,
+            "{names} need {lo:.3} to {hi:.3} MHz in one capture centered {:.3} MHz ({:.2} MS/s); sample-rate is {:.2} MS/s",
+            center_hz as f64 / 1e6,
             need / 1e6,
-            cap / 1e6
-        )
-    })?;
-    let center_hz = crate::tuning::centroid_off_dc(&all, true);
+            rate / 1e6
+        );
+        rate
+    } else {
+        // Never narrower than any member would capture on its own radio,
+        // so each decoder sees the rate it is tuned and tested at.
+        let own = members
+            .iter()
+            .map(|m| scan::plan(m.mode).0)
+            .fold(0.0, f64::max)
+            .min(cap);
+        let need = need.max(own);
+        pick_rate(caps, members, need, cap).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{names} need {lo:.3} to {hi:.3} MHz in one capture ({:.2} MS/s); this radio offers up to {:.2} MS/s",
+                need / 1e6,
+                cap / 1e6
+            )
+        })?
+    };
     Ok(SharedPlan {
         sample_rate,
         center_hz,
-        channels,
+        channels: chosen,
     })
 }
 
@@ -386,6 +462,7 @@ mod tests {
             &caps,
             10e6,
             16,
+            Fixed::default(),
         )
         .unwrap();
         assert_eq!(p.sample_rate, 10e6);
@@ -409,6 +486,7 @@ mod tests {
             &caps,
             RTL_MAX_RATE,
             16,
+            Fixed::default(),
         )
         .unwrap_err()
         .to_string();
@@ -429,6 +507,7 @@ mod tests {
             &caps,
             RTL_MAX_RATE,
             16,
+            Fixed::default(),
         )
         .unwrap();
         assert!(p.sample_rate <= RTL_MAX_RATE);
@@ -439,7 +518,7 @@ mod tests {
     #[test]
     fn whole_capture_modes_never_share() {
         let caps = RateCaps::Discrete(vec![10_000_000]);
-        assert!(plan(&[m(Mode::Adsb, &[]), m(Mode::Uat, &[])], &caps, 10e6, 16).is_err());
+        assert!(plan(&[m(Mode::Adsb, &[]), m(Mode::Uat, &[])], &caps, 10e6, 16, Fixed::default()).is_err());
     }
 
     #[test]
@@ -453,10 +532,105 @@ mod tests {
             &caps,
             6e6,
             16,
+            Fixed::default(),
         )
         .unwrap_err()
         .to_string();
         assert!(err.contains("offers up to 6.00 MS/s"), "{err}");
+    }
+
+    #[test]
+    fn every_auto_session_gets_a_channel_before_extras() {
+        // VDL2's plan alone would fill the window up to 136.975 MHz and
+        // leave ACARS nothing; one channel each first keeps both.
+        let caps = RateCaps::Ranges(vec![(1_000_000.0, 6_250_000.0, 0.0)]);
+        let p = plan(
+            &[
+                m(Mode::Airband, &[136_600_000]),
+                m(Mode::Vdl2, &[]),
+                m(Mode::AcarsPoa, &[]),
+            ],
+            &caps,
+            6.25e6,
+            16,
+            Fixed::default(),
+        )
+        .unwrap();
+        assert!(p.channels[1].contains(&136_650_000), "{p:?}");
+        assert!(p.channels[2].contains(&131_850_000), "{p:?}");
+        assert!(p.sample_rate <= 6.25e6);
+    }
+
+    #[test]
+    fn an_explicit_sample_rate_is_used_as_is() {
+        let caps = RateCaps::Discrete(vec![2_400_000, 3_200_000]);
+        let both = [m(Mode::Ais, &[]), m(Mode::Vdes, &[])];
+        let fixed = Fixed {
+            rate: Some(3.2e6),
+            center: None,
+        };
+        assert_eq!(plan(&both, &caps, 3.2e6, 16, fixed).unwrap().sample_rate, 3.2e6);
+        let narrow = Fixed {
+            rate: Some(300_000.0),
+            center: None,
+        };
+        let err = plan(
+            &[m(Mode::Ais, &[161_975_000]), m(Mode::Vdes, &[157_200_000])],
+            &caps,
+            3.2e6,
+            16,
+            narrow,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sample-rate is 0.30 MS/s"), "{err}");
+    }
+
+    #[test]
+    fn an_explicit_center_steers_the_channels() {
+        let caps = RateCaps::Ranges(vec![(900_001.0, 10_000_000.0, 0.0)]);
+        let members = [m(Mode::Vdes, &[157_000_000]), m(Mode::Ais, &[])];
+        let at = |center| Fixed { rate: None, center };
+        // On its own the planner tunes between the channels...
+        let auto = plan(&members, &caps, 10e6, 1, at(None)).unwrap();
+        assert_eq!(auto.channels[1], vec![156_825_000]);
+        // ...with a center it keeps it and picks AIS nearest to it.
+        let p = plan(&members, &caps, 10e6, 1, at(Some(160_000_000))).unwrap();
+        assert_eq!(p.center_hz, 160_000_000);
+        assert_eq!(p.channels[1], vec![161_975_000]);
+        // A center too far from the explicit channels is refused.
+        assert!(plan(&members, &caps, 10e6, 1, at(Some(165_000_000))).is_err());
+    }
+
+    #[test]
+    fn the_dc_nudge_is_counted_in_the_window() {
+        // 157.2 to 166.8 MHz is exactly 80% of 12 MS/s, but the channel on
+        // the midpoint moves the center 25 kHz, so the low edge would fall
+        // outside the usable part.
+        let caps = RateCaps::Discrete(vec![12_000_000]);
+        let err = plan(
+            &[
+                m(Mode::Ais, &[162_000_000]),
+                m(Mode::Vdes, &[157_200_000, 166_800_000]),
+            ],
+            &caps,
+            12e6,
+            16,
+            Fixed::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("offers up to 12.00 MS/s"), "{err}");
+    }
+
+    #[test]
+    fn stepped_ranges_offer_only_their_steps() {
+        let caps = RateCaps::Ranges(vec![(2_000_000.0, 10_000_000.0, 2_000_000.0)]);
+        let members = [m(Mode::AcarsPoa, &[]), m(Mode::Vdl2, &[])];
+        let r = pick_rate(&caps, &members, 5_100_000.0, 10e6).unwrap();
+        assert_eq!(r, 6_000_000.0);
+        let cont = RateCaps::Ranges(vec![(5_000_000.0, 5_010_000.0, 0.0)]);
+        assert_eq!(pick_rate(&cont, &members, 5_001_000.0, 5_005_000.0), Some(5_001_000.0));
     }
 
     struct Ramp {
