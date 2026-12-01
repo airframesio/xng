@@ -43,6 +43,14 @@ fn decodes_real_squitter() {
     assert_eq!(s["frame_offset"], 1);
     assert_eq!(s["systable_version"], 52);
     assert_eq!(s["utc_sync"], true);
+    // The squitter was received on Riverhead's 21 931 kHz (frequency ID 0),
+    // so Riverhead's own entry lists it, named from the built-in table.
+    let own = &s["gs_status"][0];
+    assert_eq!(own["gs_id"], 4);
+    assert!(
+        own["freqs"].as_array().unwrap().iter().any(|f| f["freq"] == 21931.0),
+        "Riverhead in use on 21931 kHz: {own}"
+    );
     // HFDL-6 first-octet squitter flags, decoded from this real capture's
     // own first octet (byte0 = 0x10): rls/iso clear, version 0, change_note
     // 0 — the bit math matches dumphfdl spdu.c spdu_parse() on the same air.
