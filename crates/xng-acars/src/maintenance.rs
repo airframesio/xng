@@ -1416,41 +1416,48 @@ fn parse_swa(text: &str) -> Option<MaintenanceReport> {
     r.param("GROSS WEIGHT", num(&d[17]), Some("LB"));
 
     let rest = &body[d.get(0)?.end()..];
-    let mut ls = rest
+    // A block that ends without a line break was cut inside its last row.
+    let cut = !rest.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']);
+    let rows: Vec<&str> = rest
         .split('\n')
         .map(|l| l.trim_end_matches('\r'))
-        .filter(|l| !l.trim().is_empty());
-    let Some(first) = ls.next() else {
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let last_row = rows.len().saturating_sub(1);
+    let mut ls = rows
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| (i == last_row, l));
+    let Some((_, first)) = ls.next() else {
         return Some(r);
     };
     let titles: Vec<&str> = first.split_whitespace().collect();
     if titles.is_empty() || !titles.iter().all(|t| SWA_TITLE.is_match(t)) {
         return Some(r);
     }
-    let mut engines = 0;
-    for line in ls {
+    // Engines are numbered by row, also when a row has no values.
+    let mut row_number = 0;
+    for (is_last, line) in ls {
         let Some(row) = SWA_ROW.captures(line) else {
             continue;
         };
+        row_number += 1;
         let values = row.get(2).map_or("", |m| m.as_str());
         let mut cells: Vec<&str> = values.split(',').collect();
-        if cells.len() < titles.len() && !values.ends_with(',') {
+        // The last row of a cut block: its last value may be cut too,
+        // unless a comma closes it.
+        if cut && is_last && !values.ends_with(',') {
             cells.pop();
         }
         let engine = row
             .get(1)
             .and_then(|m| num::<u32>(m.as_str()))
-            .unwrap_or(engines + 1);
-        let mut any = false;
+            .unwrap_or(row_number);
         for (i, c) in cells.iter().enumerate() {
             let v = c.trim();
             if i < titles.len() && SWA_VALUE.is_match(v) {
                 r.param(&format!("ENG {engine} {}", titles[i]), num(v), None);
-                any = true;
             }
-        }
-        if any {
-            engines += 1;
         }
     }
     Some(r)
@@ -1563,8 +1570,12 @@ fn parse_apu_start(text: &str) -> Option<MaintenanceReport> {
     let mut r = MaintenanceReport::new("apu_start", "APU START");
     r.name = Some("APU Start Report".into());
     if let Some(c) = APU_START_ROW.captures(second) {
-        r.day = num(&c[1]);
-        r.month = num(&c[2]);
+        // DD-MM without a year: February 29 is allowed (2000 is a leap year).
+        let (day, month) = (num::<u32>(&c[1])?, num::<u32>(&c[2])?);
+        if (1..=12).contains(&month) && day >= 1 && day <= days_in_month(2000, month) {
+            r.day = Some(day);
+            r.month = Some(month);
+        }
         let clock = format!("{}{}{}", &c[3], &c[4], &c[5]);
         if is_hhmmss(&clock) {
             r.time = hhmmss(&clock);
@@ -1735,8 +1746,9 @@ fn parse_downlink(text: &str) -> Option<MaintenanceReport> {
             entry = None;
             continue;
         }
+        // Nothing after the end marker is a fault.
         if l == "END OF RPT" {
-            continue;
+            break;
         }
         let rest = if let Some(e) = FAULT_LIST_ENTRY.captures(l) {
             entry = Some((e[1].to_string(), e[2].to_string(), e[3].to_string()));
@@ -2363,6 +2375,25 @@ mod tests {
             "MACH             0804\r\nCAS              2730\r\nTAT              -210\r\nALT              35012\r\nGS FMC           4899\r\n"
         )
         .is_none());
+    }
+
+    #[test]
+    fn decoder_review_fixes() {
+        let swa = parse(
+            "8X201,0240,B737-700,261130,WN2443,KSAN,KLAS,2833,SW2501\r\n15.25.41,TO,1690,-0008,092.2,.150,025.0,026.3,N3243.8,W11710.8,120640\r\n N1L   N2L\r\n-,-\r\n86.6,9",
+        )
+        .unwrap();
+        let names: Vec<&str> = swa.parameters.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.contains(&"ENG 2 N1L"));
+        assert!(!names.contains(&"ENG 2 N2L"));
+        let f = parse(
+            "/BLVBOCR.\r\nACARS FAULT LIST (CURRENT LIST) PG 1 \r\n717   30NOV 1542 2968\r\n\r\nVIA-1//30NOV//1450//9451//250//DU-1 LOW BRIGHTNESS..\r\nEND OF RPT\r\nTRAILER\r\n",
+        )
+        .unwrap();
+        assert_eq!(f.faults.len(), 1);
+        let apu =
+            parse("APU START REPORT\r\n472#APU#31-1123:59:52#-031.5#035799#0.782#\r\n").unwrap();
+        assert_eq!((apu.day, apu.month), (None, None));
     }
 
     #[test]
