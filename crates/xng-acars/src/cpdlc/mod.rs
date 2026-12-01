@@ -525,10 +525,138 @@ fn merge(into: &mut Map<String, Value>, v: Value) {
     }
 }
 
+fn trimmed(v: &Value) -> Value {
+    json!(v.as_str().unwrap_or("").trim())
+}
+
+/// A fix (with its coordinates when sent) and a bearing.
+fn place_bearing(v: &Value) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("fix".into(), trimmed(&v["fixName"]));
+    if let Some(ll) = v.get("latitudeLongitude") {
+        merge(&mut out, lat_lon(ll));
+    }
+    merge(&mut out, value_of("FANSDegrees", &v["degrees"]));
+    out
+}
+
+/// `31L` style: the direction and L/R/C.
+fn runway(v: &Value) -> Value {
+    let config = match v["runwayConfiguration"].as_str() {
+        Some("left") => "L",
+        Some("right") => "R",
+        Some("center") => "C",
+        _ => "",
+    };
+    json!(format!("{:02}{}", i(v, "runwayDirection"), config))
+}
+
+fn procedure(v: &Value) -> Value {
+    let mut out = Map::new();
+    out.insert("name".into(), trimmed(&v["procedure"]));
+    if let Some(t) = v.get("procedureTransition") {
+        out.insert("transition".into(), trimmed(t));
+    }
+    Value::Object(out)
+}
+
+/// One element of a route: `{fix}` (plus lat/lon when sent), `{lat, lon}`,
+/// `{fix, deg, nm}`, `{place_bearings: [{fix, deg}, {fix, deg}]}`,
+/// `{airway}` or `{track, points: [{lat, lon}]}`.
+fn route_item(v: &Value) -> Value {
+    let (alt, x) = choice_parts(v);
+    match alt {
+        "publishedIdentifier" => {
+            let mut out = Map::new();
+            out.insert("fix".into(), trimmed(&x["fixName"]));
+            if let Some(ll) = x.get("latitudeLongitude") {
+                merge(&mut out, lat_lon(ll));
+            }
+            Value::Object(out)
+        }
+        "latitudeLongitude" => lat_lon(x),
+        "placeBearingPlaceBearing" => json!({
+            "place_bearings": x
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|pb| Value::Object(place_bearing(pb)))
+                .collect::<Vec<_>>(),
+        }),
+        "placeBearingDistance" => {
+            let mut out = place_bearing(x);
+            merge(&mut out, value_of("FANSDistance", &x["distance"]));
+            Value::Object(out)
+        }
+        "airwayIdentifier" => json!({"airway": trimmed(x)}),
+        "trackDetail" => json!({
+            "track": trimmed(&x["trackName"]),
+            "points": x["latitudeLongitude-seqOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(lat_lon)
+                .collect::<Vec<_>>(),
+        }),
+        _ => {
+            let (_, ty) = resolve("FANSRouteInformation");
+            json!({ snake(alt): value_of(alt_type(ty, alt), x) })
+        }
+    }
+}
+
+/// The route-plans shape of a `[routeclearance]`: airports, runways,
+/// procedures, airway intercept, the route items and the clearance as text.
+/// Absent parts are left out.
+fn route_clearance(v: &Value) -> Value {
+    let mut out = Map::new();
+    for (key, as_) in [
+        ("airportDeparture", "departure_airport"),
+        ("airportDestination", "destination_airport"),
+        ("airwayIntercept", "airway_intercept"),
+    ] {
+        if let Some(x) = v.get(key) {
+            out.insert(as_.into(), trimmed(x));
+        }
+    }
+    for (key, as_) in [
+        ("runwayDeparture", "departure_runway"),
+        ("runwayArrival", "arrival_runway"),
+    ] {
+        if let Some(x) = v.get(key) {
+            out.insert(as_.into(), runway(x));
+        }
+    }
+    for (key, as_) in [
+        ("procedureDeparture", "departure_procedure"),
+        ("procedureApproach", "approach_procedure"),
+        ("procedureArrival", "arrival_procedure"),
+    ] {
+        if let Some(x) = v.get(key) {
+            out.insert(as_.into(), procedure(x));
+        }
+    }
+    if let Some(items) = v.get("routeinformation-seqOf").and_then(Value::as_array) {
+        out.insert(
+            "route".into(),
+            Value::Array(items.iter().map(route_item).collect()),
+        );
+    }
+    if let Some(x) = v.get("routeInformationAdditional") {
+        out.insert(
+            "additional".into(),
+            value_of("FANSRouteInformationAdditional", x),
+        );
+    }
+    out.insert("text".into(), json!(text_of("FANSRouteClearance", v)));
+    Value::Object(out)
+}
+
 /// Structured value of an argument (see the shared CPDLC structure).
 fn value_of(name: &str, v: &Value) -> Value {
     let (rname, ty) = resolve(name);
     match rname {
+        "FANSRouteClearance" => return route_clearance(v),
         "FANSAltitude" => {
             let (alt, x) = choice_parts(v);
             let n = x.as_i64().unwrap_or(0);
@@ -826,6 +954,65 @@ mod tests {
         assert_eq!(
             schema().labels["uM20Altitude"],
             "CLIMB TO AND MAINTAIN [altitude]"
+        );
+    }
+
+    #[test]
+    fn route_clearances_use_the_route_plans_shape() {
+        // Encoded from the schema; acars-decoder-typescript and
+        // event-digger decode the same vectors to the same values.
+        let m = decode(
+            &hex("263822543EA972A34B8B1E64C78DE5C59D3A2C4B2D6428B52A45691214E9CC6085090A2D4A91639CC593336400250965A4D8B4A4D416403C22830A1C585122C64AEB3A0D48206CC0047800DA0008A001"),
+            false,
+        )
+        .unwrap();
+        assert!(m.complete);
+        assert_eq!(m.elements[0].id, "UM80");
+        let mut rc = m.elements[0].values["route_clearance"].clone();
+        rc.as_object_mut().unwrap().remove("text");
+        assert_eq!(
+            rc,
+            json!({
+                "departure_airport": "KJFK",
+                "destination_airport": "EGLL",
+                "departure_runway": "31L",
+                "departure_procedure": {"name": "KENNEDY5", "transition": "BETTE"},
+                "arrival_runway": "27R",
+                "arrival_procedure": {"name": "BNN1A"},
+                "route": [
+                    {"fix": "BETTE"},
+                    {"airway": "N123"},
+                    {"lat": 50.0, "lon": -40.5},
+                    {"fix": "MERIT", "deg": 90, "nm": 12},
+                    {"place_bearings": [
+                        {"fix": "ABC", "deg": 45, "true": true},
+                        {"fix": "DEF", "deg": 300},
+                    ]},
+                    {"track": "NATA", "points": [
+                        {"lat": 51.0, "lon": -30.0},
+                        {"lat": 52.0, "lon": -20.0},
+                    ]},
+                ],
+            })
+        );
+
+        let m = decode(
+            &hex("06A789327CDA72406545CB9023294FA732CD48F6A300D8A53772"),
+            false,
+        )
+        .unwrap();
+        let text = "Airway intercept Q99, Route ROSLY 41\u{b0}12.3'N 70\u{b0}0.6'W J79";
+        assert_eq!(m.text, format!("CLEARED TO LOMSI VIA {text}"));
+        assert_eq!(
+            Value::Object(m.elements[0].values.clone()),
+            json!({
+                "position": {"fix": "LOMSI"},
+                "route_clearance": {
+                    "airway_intercept": "Q99",
+                    "route": [{"fix": "ROSLY", "lat": 41.205, "lon": -70.01}, {"airway": "J79"}],
+                    "text": text,
+                },
+            })
         );
     }
 
