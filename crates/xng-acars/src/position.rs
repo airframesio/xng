@@ -308,8 +308,9 @@ fn deg_decimal_minutes(field: &str, lat: bool) -> Option<f64> {
 /// Southwest H1 `72740` snapshot: the second line is
 /// `hh.mm.ss,phase,?,alt,CAS,Mach,SAT,TAT,N4128.0,W07416.0,gross weight`.
 fn decode_swa_snapshot(text: &str) -> Option<Position> {
-    let line = text.lines().nth(1)?;
-    let f: Vec<&str> = line.trim_end_matches('\r').split(',').collect();
+    // Lines end in CRLF, LF or a bare CR.
+    let line = text.split(['\r', '\n']).filter(|l| !l.is_empty()).nth(1)?;
+    let f: Vec<&str> = line.split(',').collect();
     if f.len() != 11 {
         return None;
     }
@@ -468,6 +469,9 @@ mod tests {
     fn swa_snapshot_position() {
         let t = "72740,0944,B737-700,261130,WN4801,KPIT,KDAL,2919,SW2501\r\n15.33.46,CR,1498,35983,263.2,.794,-53.5,-25.8,N4014.7,W08215.7,139760\r\n   0.67,FHP,AIR";
         let p = decode("H1", t).unwrap();
+        assert!(close(p.latitude, 40.245) && close(p.longitude, -82.2617));
+        let bare_cr = t.replace("\r\n", "\r");
+        let p = decode("H1", &bare_cr).unwrap();
         assert!(close(p.latitude, 40.245) && close(p.longitude, -82.2617));
     }
 
