@@ -30,6 +30,9 @@
 //! mode = "vdl2"          # rate/center/channels from the mode's plan
 //! feed = false           # decode locally but don't feed this decoder
 //! ```
+//!
+//! Sessions naming the same `sdr` share the radio: it is opened once, at a
+//! rate and center that hold all their channels (see `shared_capture`).
 
 use crate::outputs::airframes::{
     auto_suffix, default_endpoint, has_serializer, AirframesRouter, AirframesTarget, Route,
@@ -351,7 +354,50 @@ pub fn build(
             Err(e) => tracing::warn!("APRS satellite correlation disabled: {e}"),
         }
     }
-    let mut sessions = Vec::new();
+    // Sessions naming the same SDR share one capture (see shared_capture).
+    let mut by_sdr: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, sess) in st.sessions.iter().enumerate() {
+        if let Some(sdr) = &sess.sdr {
+            by_sdr.entry(sdr.trim()).or_default().push(i);
+        }
+    }
+    let shared_group = |i: usize| -> Option<&Vec<usize>> {
+        st.sessions[i].sdr.as_deref().and_then(|s| by_sdr.get(s.trim())).filter(|g| g.len() > 1)
+    };
+
+    let make_cfg = |sess: &SessionToml,
+                    tune: &crate::tuning::Tune,
+                    mode: xng_types::Mode,
+                    center_hz: u64,
+                    channels: Vec<u64>,
+                    sdr_info: Option<xng_types::SdrInfo>|
+     -> anyhow::Result<crate::runtime::SessionConfig> {
+        Ok(crate::runtime::SessionConfig {
+            mode,
+            center_hz,
+            channels_hz: channels,
+            station_ident: st.station_id.clone(),
+            sdr: sdr_info,
+            outputs: outputs.clone(),
+            receiver_pos: parse_receiver_pos(&sess.receiver_pos)?,
+            label_filter: Default::default(),
+            ais_filter: crate::runtime::AisFilter {
+                include_types: sess.ais_include_types.clone(),
+                exclude_types: sess.ais_exclude_types.clone(),
+                include_mmsi: sess.ais_include_mmsi.clone(),
+                exclude_mmsi: sess.ais_exclude_mmsi.clone(),
+                min_interval_s: sess.ais_min_interval,
+                dedup_window_s: sess.ais_dedup_window,
+            },
+            demod_effort: tune.demod_effort.unwrap_or(crate::runtime::DemodEffort::Live),
+            max_ppm: tune.max_ppm,
+            airband: sess.airband.clone(),
+        })
+    };
+
+    let mut slots: Vec<Option<(Box<dyn xng_sdr::IqSource>, crate::runtime::SessionConfig)>> =
+        (0..st.sessions.len()).map(|_| None).collect();
+    let mut tunes = Vec::with_capacity(st.sessions.len());
     for (i, sess) in st.sessions.iter().enumerate() {
         let label = format!("session {} ({})", i + 1, sess.mode);
         sess.airband.validate().map_err(|e| anyhow::anyhow!("{label} [session.airband]: {e}"))?;
@@ -363,7 +409,7 @@ pub fn build(
         }
         // Tuning: explicit values, or the mode plan via the same
         // derivation the TUI uses.
-        let tune = crate::tuning::Tune {
+        tunes.push(crate::tuning::Tune {
             mode: sess.mode.clone(),
             sample_rate: sess.sample_rate,
             center_freq: sess.center.clone(),
@@ -378,14 +424,22 @@ pub fn build(
                 .transpose()
                 .map_err(|e: String| anyhow::anyhow!("{label}: {e}"))?,
             max_ppm: sess.max_ppm,
-        };
+        });
+    }
+
+    for (i, sess) in st.sessions.iter().enumerate() {
+        if shared_group(i).is_some() {
+            continue;
+        }
+        let label = format!("session {} ({})", i + 1, sess.mode);
+        let tune = &tunes[i];
         let (mode, rate, center_hz, channels) = if tune.sample_rate.is_some()
             && tune.center_freq.is_some()
             && !tune.channels.is_empty()
         {
-            parse_tune(&tune)?
+            parse_tune(tune)?
         } else if let Some(sdr) = &sess.sdr {
-            resolve_tune_auto(&tune, sdr)?
+            resolve_tune_auto(tune, sdr)?
         } else {
             anyhow::bail!("{label}: file sessions need sample-rate, center, and channels");
         };
@@ -395,7 +449,7 @@ pub fn build(
                 (Some(sdr), None) => {
                     let (src, backend) = open_sdr(sdr, rate, center_hz, sess.gain)?;
                     let info = xng_types::SdrInfo {
-                        id: sdr.clone(),
+                        id: sdr.trim().to_string(),
                         driver: backend.to_string(),
                         serial: None,
                     };
@@ -421,32 +475,88 @@ pub fn build(
                 }
                 _ => unreachable!("validated in station::load"),
             };
-
-        sessions.push((
-            source,
-            crate::runtime::SessionConfig {
-                mode,
-                center_hz,
-                channels_hz: channels,
-                station_ident: st.station_id.clone(),
-                sdr: sdr_info,
-                outputs: outputs.clone(),
-                receiver_pos: parse_receiver_pos(&sess.receiver_pos)?,
-                label_filter: Default::default(),
-                ais_filter: crate::runtime::AisFilter {
-                    include_types: sess.ais_include_types.clone(),
-                    exclude_types: sess.ais_exclude_types.clone(),
-                    include_mmsi: sess.ais_include_mmsi.clone(),
-                    exclude_mmsi: sess.ais_exclude_mmsi.clone(),
-                    min_interval_s: sess.ais_min_interval,
-                    dedup_window_s: sess.ais_dedup_window,
-                },
-                demod_effort: tune.demod_effort.unwrap_or(crate::runtime::DemodEffort::Live),
-                max_ppm: tune.max_ppm,
-                airband: sess.airband.clone(),
-            },
-        ));
+        slots[i] = Some((source, make_cfg(sess, tune, mode, center_hz, channels, sdr_info)?));
     }
+
+    // Shared radios: one capture that holds every session's channels.
+    let mut groups: Vec<&Vec<usize>> = by_sdr.values().filter(|g| g.len() > 1).collect();
+    groups.sort();
+    for group in groups {
+        let sdr = st.sessions[group[0]].sdr.as_deref().expect("sdr session").trim().to_string();
+        let names: Vec<String> = group.iter().map(|&i| format!("{} ({})", i + 1, st.sessions[i].mode)).collect();
+        let label = format!("sessions {} on {sdr}", names.join(", "));
+        let mut members = Vec::with_capacity(group.len());
+        for &i in group {
+            let mode: xng_types::Mode =
+                tunes[i].mode.parse().map_err(|e: String| anyhow::anyhow!("{label}: {e}"))?;
+            let channels = tunes[i]
+                .channels
+                .iter()
+                .map(|c| crate::freq::parse_hz(c))
+                .collect::<anyhow::Result<Vec<u64>>>()?;
+            members.push(crate::shared_capture::Member { mode, auto: channels.is_empty(), channels });
+        }
+        // One gain for the radio.
+        let gains: Vec<f64> = group.iter().filter_map(|&i| st.sessions[i].gain).collect();
+        anyhow::ensure!(
+            gains.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9),
+            "{label}: sessions sharing a radio must use the same gain"
+        );
+        let gain = gains.first().copied();
+        let caps = crate::sdr_open::probe_rate_caps(&sdr);
+        let rtl = crate::sdr_args::SdrArgs::parse(&sdr)
+            .driver
+            .is_some_and(|d| d.eq_ignore_ascii_case("rtlsdr"));
+        // A `sample-rate` or `center` set on any of the sessions is the
+        // radio's: the ones that are set must agree.
+        let rates: Vec<f64> = group.iter().filter_map(|&i| st.sessions[i].sample_rate).collect();
+        anyhow::ensure!(
+            rates.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-6),
+            "{label}: sessions sharing a radio must use the same sample-rate"
+        );
+        let explicit_rate = rates.first().copied();
+        if let Some(r) = explicit_rate {
+            anyhow::ensure!(
+                !rtl || r <= crate::shared_capture::RTL_MAX_RATE + 1e-6,
+                "{label}: sample-rate {:.2} MS/s is above the {:.1} MS/s an RTL-SDR captures reliably",
+                r / 1e6,
+                crate::shared_capture::RTL_MAX_RATE / 1e6
+            );
+        }
+        let centers = group
+            .iter()
+            .filter_map(|&i| st.sessions[i].center.as_deref())
+            .map(|c| crate::freq::parse_hz(c).map_err(|e| anyhow::anyhow!("{label}: center: {e}")))
+            .collect::<anyhow::Result<Vec<u64>>>()?;
+        anyhow::ensure!(
+            centers.windows(2).all(|w| w[0] == w[1]),
+            "{label}: sessions sharing a radio must use the same center"
+        );
+        let cap = explicit_rate
+            .or_else(|| crate::shared_capture::max_rate(&caps, rtl))
+            .unwrap_or_else(|| {
+                members.iter().map(|m| crate::commands::scan::plan(m.mode).0).fold(0.0, f64::max)
+            });
+        let budget = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 4;
+        let fixed = crate::shared_capture::Fixed { rate: explicit_rate, center: centers.first().copied() };
+        let shared = crate::shared_capture::plan(&members, &caps, cap, budget, fixed)
+            .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+        tracing::info!(
+            "{label}: one capture at {:.0} S/s centered {:.3} MHz",
+            shared.sample_rate,
+            shared.center_hz as f64 / 1e6
+        );
+        let (src, backend) = open_sdr(&sdr, shared.sample_rate, shared.center_hz, gain)?;
+        let handles = crate::shared_capture::split(src, group.len(), false, sdr.clone());
+        for (k, (handle, channels)) in handles.into_iter().zip(shared.channels).enumerate() {
+            let i = group[k];
+            let info = xng_types::SdrInfo { id: sdr.clone(), driver: backend.to_string(), serial: None };
+            let cfg =
+                make_cfg(&st.sessions[i], &tunes[i], members[k].mode, shared.center_hz, channels, Some(info))?;
+            slots[i] = Some((handle, cfg));
+        }
+    }
+    let sessions: Vec<_> = slots.into_iter().map(|s| s.expect("every session resolved")).collect();
     // Airband streams are named by frequency, so a frequency may be heard by
     // one session only.
     let mut seen = std::collections::HashSet::new();
@@ -523,7 +633,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
         }
         // A session is one SDR (or a file); messages carry this id in their
         // provenance, letting the router target it precisely.
-        let sdr_id = sess.sdr.clone().unwrap_or_else(|| "file".to_string());
+        let sdr_id = sess.sdr.as_deref().map_or_else(|| "file".to_string(), |s| s.trim().to_string());
         // The station and its UUID slot: where its name is set, so renaming
         // it keeps the UUID (see `outputs::station_uuid`).
         // AeroL and AeroC share one `[outputs.airframes.aero]` block and one
