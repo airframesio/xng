@@ -9,7 +9,7 @@ pub struct MediaAdvisory {
     pub established: bool,
     /// Link that changed state.
     pub current_link: char,
-    /// Its name (libacars wording), e.g. "VHF ACARS", "Default SATCOM".
+    /// Its name (see [`link_name`]), e.g. "VHF ACARS", "Default SATCOM".
     pub current_link_name: &'static str,
     /// HH:MM:SS UTC.
     pub time: String,
@@ -27,8 +27,10 @@ fn is_valid_link(c: char) -> bool {
     "VSHGC2XI".contains(c)
 }
 
-/// libacars name of a link code (acars-decoder-typescript `Label_SA` uses
-/// the same names).
+/// Name of a link code. Follows libacars except G, C and I, which use the
+/// brand spelling and SATCOM like S ("Global Star Satcom", "ICO Satcom",
+/// "Iridium Satcom" in libacars); acars-decoder-typescript `Label_SA` uses
+/// the same names.
 pub fn link_name(c: char) -> &'static str {
     match c {
         'V' => "VHF ACARS",
