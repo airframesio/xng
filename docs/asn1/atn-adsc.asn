@@ -1,0 +1,1111 @@
+-- File: atn-adsc.asn
+-- ATN Baseline 1 ADS-C (ICAO Doc 9880 Part I / Doc 10037): the protected-mode
+-- ADS-C APDUs and the ADS-C version 2 message set, written out for xng from
+-- the type structure of the standard. It holds the PER-visible parts (types,
+-- members, constraints, extension markers, defaults) that a decoder needs.
+--
+-- Shared types come from the CM module (Date, Timehours, Timeminutes) and the
+-- CPDLC modules (TimeSeconds, AlgorithmIdentifier).
+
+PMADSAPDUsVersion1 DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+IMPORTS
+    Date, Timehours, Timeminutes
+        FROM CMMessageSetVersion1
+    TimeSeconds
+        FROM PMCPDLCMessageSetVersion1
+    AlgorithmIdentifier
+        FROM PMCPDLCAPDUsVersion1;
+
+ADSAircraftPDUs ::= SEQUENCE
+{
+    timestamp       PMADSCDateTimeGroup,
+    adsAircraftPdu  ADSAircraftPDU
+}
+
+ADSAircraftPDU ::= CHOICE
+{
+    aDS-report-PDU                           Report,
+    aDS-accepted-PDU                         Report,
+    aDS-rejected-PDU                         Reject,
+    aDS-ncn-PDU                              NonCompliance,
+    aDS-positive-acknowledgement-PDU         PositiveAcknowledgement,
+    aDS-cancel-positive-acknowledgement-PDU  CancelPositiveAcknowledgement,
+    aDS-cancel-negative-acknowledgement-PDU  CancelRejectReason,
+    aDS-provider-abort-PDU                   ProviderAbortReason,
+    aDS-user-abort-PDU                       UserAbortReason,
+    ...
+}
+
+ADSGroundPDUs ::= SEQUENCE
+{
+    timestamp     PMADSCDateTimeGroup,
+    adsGroundPdu  ADSGroundPDU
+}
+
+ADSGroundPDU ::= CHOICE
+{
+    aDS-cancel-all-contracts-PDU  CancelAllContracts,
+    aDS-cancel-contract-PDU       CancelContract,
+    aDS-contract-PDU              ContractRequest,
+    aDS-provider-abort-PDU        ProviderAbortReason,
+    aDS-user-abort-PDU            UserAbortReason,
+    ...
+}
+
+PMADSCDateTimeGroup ::= SEQUENCE
+{
+    date  Date,
+    time  PMADSCTime
+}
+
+PMADSCTime ::= SEQUENCE
+{
+    timeHours    Timehours,
+    timeMinutes  Timeminutes,
+    timeSeconds  TimeSeconds OPTIONAL
+}
+
+ContractType ::= ENUMERATED
+{
+    event-contract     (0),
+    periodic-contract  (1),
+    demand-contract    (2)
+}
+
+-- The ADS-C message inside each integrity-checked container is a
+-- PER-encoded value of the version 2 message set below.
+ADSMessage ::= BIT STRING
+
+Report ::= SEQUENCE
+{
+    contract-type  ContractType,
+    ic-report      ICReport
+}
+
+ICReport ::= SEQUENCE
+{
+    algorithmIdentifier  AlgorithmIdentifier OPTIONAL,
+    aDSMessage           ADSMessage,
+    integrityCheck       BIT STRING,
+    ...
+}
+
+Reject ::= SEQUENCE
+{
+    contract-type  ContractType OPTIONAL,
+    ic-reject      ICReject
+}
+
+ICReject ::= SEQUENCE
+{
+    algorithmIdentifier  AlgorithmIdentifier OPTIONAL,
+    aDSMessage           ADSMessage,
+    integrityCheck       BIT STRING,
+    ...
+}
+
+NonCompliance ::= SEQUENCE
+{
+    contract-type  ContractType,
+    ic-ncn         ICNonCompliance
+}
+
+ICNonCompliance ::= SEQUENCE
+{
+    algorithmIdentifier  AlgorithmIdentifier OPTIONAL,
+    aDSMessage           ADSMessage,
+    integrityCheck       BIT STRING,
+    ...
+}
+
+PositiveAcknowledgement ::= SEQUENCE
+{
+    contract-type    ContractType,
+    ic-positive-ack  ICPositiveAck
+}
+
+ICPositiveAck ::= SEQUENCE
+{
+    algorithmIdentifier  AlgorithmIdentifier OPTIONAL,
+    aDSPositiveAck       ADSMessage,
+    integrityCheck       BIT STRING,
+    ...
+}
+
+CancelPositiveAcknowledgement ::= ENUMERATED
+{
+    cancel-event-contract     (0),
+    cancel-periodic-contract  (1),
+    cancel-all-contracts      (2),
+    ...
+}
+
+CancelRejectReason ::= SEQUENCE
+{
+    requestType   RequestType,
+    rejectReason  RejectReason,
+    ...
+}
+
+RequestType ::= ENUMERATED
+{
+    cancel-event-contract     (0),
+    cancel-periodic-contract  (1),
+    cancel-all-contracts      (2),
+    ...
+}
+
+RejectReason ::= ENUMERATED
+{
+    no-such-contract  (0),
+    ...
+}
+
+ProviderAbortReason ::= ENUMERATED
+{
+    communications-service-failure  (0),
+    unrecoverable-system-error      (1),
+    invalid-PDU                     (2),
+    sequence-error                  (3),
+    timer-expiry                    (4),
+    cannot-establish-contact        (5),
+    undefined-error                 (6),
+    dialogue-end-not-accepted       (7),
+    unexpected-PDU                  (8),
+    decoding-error                  (9),
+    invalid-qos-parameter           (10),
+    ...
+}
+
+UserAbortReason ::= ENUMERATED
+{
+    undefined                 (0),
+    unknown-integrity-check   (1),
+    validation-failure        (2),
+    unable-to-decode-message  (3),
+    ...
+}
+
+CancelAllContracts ::= NULL
+
+CancelContract ::= ENUMERATED
+{
+    event-contract     (0),
+    periodic-contract  (1),
+    ...
+}
+
+ContractRequest ::= SEQUENCE
+{
+    contract-type        ContractType,
+    ic-contract-request  ICContractRequest
+}
+
+ICContractRequest ::= SEQUENCE
+{
+    algorithmIdentifier  AlgorithmIdentifier OPTIONAL,
+    aDSMessage           ADSMessage,
+    integrityCheck       BIT STRING,
+    ...
+}
+
+END
+
+
+ADSMessageSetVersion2 DEFINITIONS AUTOMATIC TAGS ::=
+BEGIN
+
+IMPORTS
+    Date, Timehours, Timeminutes
+        FROM CMMessageSetVersion1
+    TimeSeconds
+        FROM PMCPDLCMessageSetVersion1;
+
+-- Top-level messages (the contents of ADSMessage above)
+
+ADSReport ::= CHOICE
+{
+    demand-report    DemandReport,
+    event-report     EventReport,
+    periodic-report  PeriodicReport
+}
+
+ADSAccept ::= CHOICE
+{
+    demand-report    DemandReport,
+    event-report     EventReport,
+    periodic-report  PeriodicReport
+}
+
+ADSReject ::= SEQUENCE
+{
+    contractNumber     ContractNumber OPTIONAL,
+    connectedATSUList  ConnectedATSUList,
+    emergencyUrgency   ADSEmergencyUrgencyStatus OPTIONAL,
+    rejectDetails      RejectDetails
+}
+
+ADSNonCompliance ::= SEQUENCE
+{
+    contractNumber                ContractNumber,
+    connectedATSUList             ConnectedATSUList,
+    emergencyUrgency              ADSEmergencyUrgencyStatus OPTIONAL,
+    eppLimitations                EPPLimitations OPTIONAL,
+    contractDetailsNotSupporting  ContractDetailsNotSupporting OPTIONAL,
+    ...
+}
+
+ADSPositiveAcknowledgement ::= SEQUENCE
+{
+    contractNumber     ContractNumber,
+    requestType        ADSv2RequestType,
+    connectedATSUList  ConnectedATSUList,
+    emergencyUrgency   ADSEmergencyUrgencyStatus OPTIONAL,
+    ...
+}
+
+ADSRequestContract ::= CHOICE
+{
+    demand-contract    DemandContractRequest,
+    event-contract     EventContractRequest,
+    periodic-contract  PeriodicContractRequest
+}
+
+-- Reports
+
+DemandReport ::= SEQUENCE
+{
+    report  ADSDataReport
+}
+
+EventReport ::= SEQUENCE
+{
+    event-type  EventTypeReported,
+    report      ADSDataReport
+}
+
+PeriodicReport ::= SEQUENCE
+{
+    report  ADSDataReport
+}
+
+ADSDataReport ::= SEQUENCE
+{
+    position                    ThreeDPosition,
+    time                        ADSv2DateTimeGroup,
+    fom                         FigureOfMerit,
+    contract-number             ContractNumber,
+    projected-profile           ProjectedProfile OPTIONAL,
+    ground-vector               GroundVector OPTIONAL,
+    air-vector                  AirVector OPTIONAL,
+    met-info                    MetInfo OPTIONAL,
+    extended-projected-profile  ExtendedProjectedProfile OPTIONAL,
+    speed-schedule-profile      SpeedScheduleProfile OPTIONAL,
+    emergency-urgency-status    ADSEmergencyUrgencyStatus OPTIONAL,
+    toa-range                   TOARange OPTIONAL,
+    rta-status-data             RTAStatusData OPTIONAL,
+    ...,
+    rnp-profile                 RNPProfile OPTIONAL,
+    planned-final-approach-speed  Ias OPTIONAL
+}
+
+EventTypeReported ::= ENUMERATED
+{
+    lateral-deviation                  (0),
+    vertical-rate-deviation            (1),
+    level-range-deviation              (2),
+    way-point-change                   (3),
+    air-speed-change                   (4),
+    ground-speed-change                (5),
+    epp-flight-plan-change             (6),
+    epp-next-waypoint-in-horizon       (7),
+    epp-tolerance-event                (8),
+    rta-status-change                  (9),
+    fom-change                         (10),
+    level-change                       (11),
+    vertical-clearance-deviation       (12),
+    airspeed-range-deviation           (13),
+    turbulence-deviation               (14),
+    baseline                           (15),
+    ability-to-detect-events-impaired  (16),
+    emergency-urgency-change           (17),
+    ...,
+    rnp-not-met                        (18),
+    planned-final-approach-speed-change  (19)
+}
+
+-- Position and time
+
+ThreeDPosition ::= SEQUENCE
+{
+    latitude   ADSv2Latitude,
+    longitude  ADSv2Longitude,
+    level      ADSv2Level OPTIONAL
+}
+
+ADSv2Latitude ::= SEQUENCE
+{
+    direction  LatitudeDirection,
+    degrees    INTEGER (0..90),
+    minutes    INTEGER (0..59),
+    seconds    INTEGER (0..599)   -- tenths of a second
+}
+
+LatitudeDirection ::= ENUMERATED
+{
+    north  (0),
+    south  (1)
+}
+
+ADSv2Longitude ::= SEQUENCE
+{
+    direction  LongitudeDirection,
+    degrees    INTEGER (0..180),
+    minutes    INTEGER (0..59),
+    seconds    INTEGER (0..599)   -- tenths of a second
+}
+
+LongitudeDirection ::= ENUMERATED
+{
+    east  (0),
+    west  (1)
+}
+
+ADSv2LatitudeLongitude ::= SEQUENCE
+{
+    latitude   ADSv2Latitude,
+    longitude  ADSv2Longitude
+}
+
+ADSv2Level ::= INTEGER (-75..10000)   -- 10 ft
+
+ADSv2DateTimeGroup ::= SEQUENCE
+{
+    date  Date,
+    time  Timesec
+}
+
+Timesec ::= SEQUENCE
+{
+    hours    Timehours,
+    minutes  Timeminutes,
+    seconds  TimeSeconds
+}
+
+ETA ::= SEQUENCE
+{
+    hours    Timehours,
+    minutes  Timeminutes,
+    seconds  TimeSeconds
+}
+
+ContractNumber ::= INTEGER (0..255)
+
+FigureOfMerit ::= SEQUENCE
+{
+    estimated-position-uncertainty         EstimatedPositionUncertainty,
+    multiple-navigational-units-operating  MultipleNavigationalUnitsOperating,
+    aais-availability                      AAISAvailability,
+    ...
+}
+
+EstimatedPositionUncertainty ::= INTEGER (1..9900)   -- 0.01 NM
+MultipleNavigationalUnitsOperating ::= BOOLEAN
+AAISAvailability ::= BOOLEAN
+
+-- Projected profiles
+
+ProjectedProfile ::= SEQUENCE
+{
+    computation-time    ADSv2DateTimeGroup,
+    way-point-sequence  WayPointSequence
+}
+
+WayPointSequence ::= SEQUENCE SIZE (1..2) OF WayPointSequenceElement
+
+WayPointSequenceElement ::= SEQUENCE
+{
+    position        ThreeDPosition,
+    name            WaypointName OPTIONAL,
+    estimated-time  ETA OPTIONAL,
+    ...
+}
+
+WaypointName ::= IA5String (SIZE (1..5))
+
+ExtendedProjectedProfile ::= SEQUENCE
+{
+    computation-time          ADSv2DateTimeGroup,
+    way-point-sequence        ExtendedWayPointSequence,
+    current-gross-mass        GrossMass OPTIONAL,
+    trajectory-intent-status  TrajectoryIntentStatus OPTIONAL,
+    ...
+}
+
+ExtendedWayPointSequence ::= SEQUENCE SIZE (1..128) OF ExtendedWayPointSequenceElement
+
+ExtendedWayPointSequenceElement ::= SEQUENCE
+{
+    latitude          ADSv2Latitude,
+    longitude         ADSv2Longitude,
+    level             EPPLevel OPTIONAL,
+    name              WaypointName OPTIONAL,
+    estimated-time    ETA OPTIONAL,
+    estimated-speed   SpeedIASMach OPTIONAL,
+    vertical-type     VerticalType OPTIONAL,
+    lateral-type      LateralType OPTIONAL,
+    level-constraint  LevelConstraint OPTIONAL,
+    speed-contraint   SpeedConstraint OPTIONAL,
+    time-constraint   RTA OPTIONAL,
+    ...
+}
+
+EPPLevel ::= CHOICE
+{
+    qNEAltitude  QNEAltitude,
+    qNHAltitude  QNHAltitude,
+    mSLAltitude  MSLAltitude
+}
+
+QNEAltitude ::= INTEGER (-75..10000)
+MSLAltitude ::= INTEGER (-75..10000)
+
+QNHAltitude ::= SEQUENCE
+{
+    altitude  ADSv2Level,
+    qNH       Altimeter
+}
+
+Altimeter ::= CHOICE
+{
+    altimeterEnglish  AltimeterEnglish,
+    altimeterMetric   AltimeterMetric
+}
+
+AltimeterEnglish ::= INTEGER (2200..3200)   -- 0.01 inHg
+AltimeterMetric ::= INTEGER (7500..12500)   -- 0.1 hPa
+
+SpeedIASMach ::= CHOICE
+{
+    mach  SpeedMach,
+    ias   Ias
+}
+
+SpeedMach ::= INTEGER (500..4000)   -- 0.001 Mach
+Ias ::= INTEGER (0..1100)   -- knots
+
+VerticalType ::= BIT STRING (SIZE (9, ...))
+
+LateralType ::= SEQUENCE
+{
+    flyby                         LateralTypeFlyby OPTIONAL,
+    fixedRadiusTransition         LateralTypeFixedRadiusTransition OPTIONAL,
+    offsetStart                   LateralTypeOffsetStart OPTIONAL,
+    offsetReached                 LateralTypeOffsetReached OPTIONAL,
+    returnToParentPathInitiation  LateralTypeReturnToParentPathInitiation OPTIONAL,
+    offsetEnd                     LateralTypeOffsetEnd OPTIONAL,
+    offset                        LateralTypeOffset OPTIONAL,
+    overfly                       LateralTypeOverfly OPTIONAL,
+    flightPlanWayPoint            LateralTypeFlightPlanWayPoint OPTIONAL,
+    followedByDisco               LateralTypeFollowedByDisco OPTIONAL
+}
+
+LateralTypeFlyby ::= CHOICE
+{
+    turnRadiusNotAvailable  TurnRadiusNotAvailable,
+    turnRadius              TurnRadius
+}
+
+LateralTypeFixedRadiusTransition ::= CHOICE
+{
+    turnRadiusNotAvailable  TurnRadiusNotAvailable,
+    turnRadius              TurnRadius
+}
+
+TurnRadiusNotAvailable ::= NULL
+TurnRadius ::= INTEGER (0..500)   -- 0.1 NM
+LateralTypeOffsetStart ::= NULL
+LateralTypeOffsetReached ::= NULL
+LateralTypeReturnToParentPathInitiation ::= NULL
+LateralTypeOffsetEnd ::= NULL
+LateralTypeOffset ::= NULL
+LateralTypeOverfly ::= NULL
+LateralTypeFlightPlanWayPoint ::= NULL
+LateralTypeFollowedByDisco ::= NULL
+
+LevelConstraint ::= CHOICE
+{
+    single-level  SingleLevelSequence,
+    block-level   SEQUENCE SIZE (2) OF ADSv2Level
+}
+
+SingleLevelSequence ::= SEQUENCE SIZE (1..2) OF SingleLevel
+
+SingleLevel ::= SEQUENCE
+{
+    constraintQualifier  LevelConstraintQualifier,
+    level                ADSv2Level
+}
+
+LevelConstraintQualifier ::= ENUMERATED
+{
+    atOrAbove  (0),
+    atOrBelow  (1),
+    at         (2)
+}
+
+SpeedConstraint ::= SEQUENCE
+{
+    speedQualifier  SpeedQualifier,
+    airspeed        Airspeed
+}
+
+SpeedQualifier ::= ENUMERATED
+{
+    at             (0),
+    at-or-less     (1),
+    at-or-greater  (2)
+}
+
+RTA ::= SEQUENCE
+{
+    rtaType       RTAType,
+    rta           Timesec,
+    rtaTolerance  RTASecTolerance OPTIONAL,
+    rtaStatus     RTAStatus OPTIONAL,
+    ...
+}
+
+RTAType ::= ENUMERATED
+{
+    at           (0),
+    at-or-before (1),
+    at-or-after  (2)
+}
+
+RTASecTolerance ::= INTEGER (1..540)   -- seconds
+
+RTAStatus ::= ENUMERATED
+{
+    achievable      (0),
+    not-achievable  (1),
+    ...
+}
+
+GrossMass ::= INTEGER (0..100000)   -- 10 kg
+
+TrajectoryIntentStatus ::= SEQUENCE
+{
+    lateralFlightManaged   LateralFlightManaged,
+    verticalFlightManaged  VerticalFlightManaged,
+    speedManaged           SpeedManaged,
+    timeManaged            TimeManaged,
+    ...
+}
+
+LateralFlightManaged ::= BOOLEAN
+VerticalFlightManaged ::= BOOLEAN
+SpeedManaged ::= BOOLEAN
+TimeManaged ::= BOOLEAN
+
+-- Vectors and meteorological data
+
+GroundVector ::= SEQUENCE
+{
+    ground-track   GroundTrack,
+    ground-speed   GroundSpeed,
+    vertical-rate  ADSv2VerticalRate
+}
+
+GroundTrack ::= INTEGER (1..7200)   -- 0.05 degree
+GroundSpeed ::= INTEGER (-100..4400)   -- 0.5 knot
+ADSv2VerticalRate ::= INTEGER (-3000..3000)   -- 10 ft/min
+
+AirVector ::= SEQUENCE
+{
+    heading        Heading,
+    airspeed       Airspeed,
+    vertical-rate  ADSv2VerticalRate
+}
+
+Heading ::= INTEGER (1..7200)   -- 0.05 degree
+
+Airspeed ::= CHOICE
+{
+    mach          SpeedMach,
+    ias           Ias,
+    mach-and-ias  MachAndIas
+}
+
+MachAndIas ::= SEQUENCE
+{
+    mach  SpeedMach,
+    ias   Ias
+}
+
+MetInfo ::= SEQUENCE
+{
+    wind-speed         ADSv2WindSpeed,
+    wind-direction     WindDirection,
+    wind-quality-flag  WindQualityFlag OPTIONAL,
+    temperature        ADSv2Temperature OPTIONAL,
+    turbulence         ADSv2Turbulence OPTIONAL,
+    humidity           Humidity OPTIONAL,
+    ...
+}
+
+ADSv2WindSpeed ::= CHOICE
+{
+    kt   ADSv2WindSpeedKts,
+    kmh  ADSv2WindSpeedKmh
+}
+
+ADSv2WindSpeedKts ::= INTEGER (0..300)
+ADSv2WindSpeedKmh ::= INTEGER (0..250)   -- 2 km/h
+WindDirection ::= INTEGER (1..360)
+
+WindQualityFlag ::= ENUMERATED
+{
+    rollAngleLessThan5Deg  (0),
+    rollAngle5DegOrMore    (1),
+    ...
+}
+
+ADSv2Temperature ::= INTEGER (-400..400)   -- 0.25 degree C
+
+ADSv2Turbulence ::= SEQUENCE
+{
+    average  TurbulenceEDRAverage,
+    peak     TurbulenceEDRPeak
+}
+
+TurbulenceEDRAverage ::= INTEGER (0..200)   -- 0.01 m^(2/3)/s
+
+TurbulenceEDRPeak ::= SEQUENCE
+{
+    value            TurbulenceEDRValue,
+    minutes-in-past  TurbulenceMinutesInPast
+}
+
+TurbulenceEDRValue ::= INTEGER (0..200)
+TurbulenceMinutesInPast ::= INTEGER (0..30)
+Humidity ::= INTEGER (0..100)   -- percent
+
+-- Speed schedule
+
+SpeedScheduleProfile ::= SEQUENCE
+{
+    predicted-gross-mass-at-tod  PredictedGrossMassAtToD OPTIONAL,
+    climbSpeed                   ClimbSpeed OPTIONAL,
+    initialCruiseSpeedAtTOC      InitialCruiseSpeedAtToC OPTIONAL,
+    finalCruiseSpeedAtToD        FinalCruiseSpeedAtToD OPTIONAL,
+    descentSpeed                 DescentSpeed
+}
+
+PredictedGrossMassAtToD ::= INTEGER (0..100000)
+
+ClimbSpeed ::= SEQUENCE SIZE (1..2) OF SpeedScheduleSingle
+DescentSpeed ::= SEQUENCE SIZE (1..2) OF SpeedScheduleSingle
+
+SpeedScheduleSingle ::= SEQUENCE
+{
+    nominalSpeed  NominalSpeed,
+    minMaxSpeed   MinMaxSpeed OPTIONAL
+}
+
+InitialCruiseSpeedAtToC ::= SEQUENCE
+{
+    nominalSpeed  NominalSpeed,
+    minMaxSpeed   MinMaxSpeed OPTIONAL
+}
+
+FinalCruiseSpeedAtToD ::= SEQUENCE
+{
+    nominalSpeed  NominalSpeed,
+    minMaxSpeed   MinMaxSpeed OPTIONAL
+}
+
+NominalSpeed ::= CHOICE
+{
+    mach  SpeedMach,
+    ias   Ias
+}
+
+MinMaxSpeed ::= SEQUENCE SIZE (2) OF SpeedIASMach
+
+ADSEmergencyUrgencyStatus ::= BIT STRING (SIZE (6, ...))
+
+-- Times of arrival and RNP
+
+TOARange ::= SEQUENCE
+{
+    computation-time    TOAComputationTime,
+    eta                 ETA,
+    latitudeLongitude   ADSv2LatitudeLongitude,
+    name                WaypointName OPTIONAL,
+    windErrorModelUsed  WindErrorModelUsed,
+    earliest            TOARangeEarliestETA OPTIONAL,
+    latest              TOARangeLatestETA OPTIONAL
+}
+
+TOAComputationTime ::= SEQUENCE
+{
+    hours    Timehours,
+    minutes  Timeminutes,
+    seconds  TimeSeconds
+}
+
+WindErrorModelUsed ::= ENUMERATED
+{
+    used     (0),
+    notUsed  (1)
+}
+
+TOARangeEarliestETA ::= SEQUENCE
+{
+    hours    Timehours,
+    minutes  Timeminutes,
+    seconds  TimeSeconds
+}
+
+TOARangeLatestETA ::= SEQUENCE
+{
+    hours    Timehours,
+    minutes  Timeminutes,
+    seconds  TimeSeconds
+}
+
+RTAStatusData ::= SEQUENCE
+{
+    tOARange   TOARange,
+    rTAStatus  RTAStatus
+}
+
+RNPProfile ::= SEQUENCE SIZE (1..32) OF RNPSegment
+
+RNPSegment ::= SEQUENCE
+{
+    startRNPSegment  RNPSegmentStartPoint,
+    endRNPSegment    RNPSegmentEndPoint,
+    value            RNPValue
+}
+
+RNPSegmentStartPoint ::= SEQUENCE
+{
+    latitude   ADSv2Latitude,
+    longitude  ADSv2Longitude,
+    name       WaypointName OPTIONAL
+}
+
+RNPSegmentEndPoint ::= SEQUENCE
+{
+    latitude   ADSv2Latitude,
+    longitude  ADSv2Longitude,
+    name       WaypointName OPTIONAL
+}
+
+RNPValue ::= INTEGER (3..40)   -- 0.1 NM
+
+-- Reject, non-compliance and acknowledgement details
+
+ConnectedATSUList ::= SEQUENCE
+{
+    highPriority    ATSUListHiPrio OPTIONAL,
+    mediumPriority  ATSUListMedPrio OPTIONAL,
+    lowPriority     ATSUListLoPrio OPTIONAL
+}
+
+ATSUListHiPrio ::= IA5String (SIZE (4..8))
+ATSUListMedPrio ::= IA5String (SIZE (4..8))
+ATSUListLoPrio ::= SEQUENCE SIZE (1..4) OF FacilityDesignation
+FacilityDesignation ::= IA5String (SIZE (4..8))
+
+RejectDetails ::= CHOICE
+{
+    aDS-service-unavailable               NULL,
+    undefined-reason                      NULL,
+    maximum-capacity-exceeded             NULL,
+    reserved                              NULL,
+    waypoint-in-request-not-on-the-route  NULL,
+    aDS-contract-not-supported            NULL,
+    noneOfReportTypesSupported            NULL,
+    noneOfEventTypesSupported             NULL,
+    ...
+}
+
+EPPLimitations ::= BIT STRING (SIZE (4, ...))
+
+ContractDetailsNotSupporting ::= CHOICE
+{
+    demand-ncn    ReportTypeNotSupported,
+    event-ncn     EventTypeNotSupported,
+    periodic-ncn  ReportTypeAndPeriodNotSupported,
+    ...
+}
+
+ReportTypeNotSupported ::= BIT STRING (SIZE (7, ...))
+EventTypeNotSupported ::= BIT STRING (SIZE (15, ...))
+
+ReportTypeAndPeriodNotSupported ::= SEQUENCE
+{
+    notsupportedReportType  ReportTypeNotSupported OPTIONAL,
+    supportedReportingRate  ReportingRate OPTIONAL,
+    ...
+}
+
+ReportingRate ::= CHOICE
+{
+    reporting-time-seconds-scale  INTEGER (1..59),
+    reporting-time-minutes-scale  INTEGER (1..120)
+}
+
+ADSv2RequestType ::= ENUMERATED
+{
+    event-contract     (0),
+    periodic-contract  (1),
+    demand-contract    (2),
+    ...
+}
+
+-- Contract requests
+
+DemandContractRequest ::= SEQUENCE
+{
+    contract-number             ContractNumber,
+    projected-profile           DCRProjectedProfile OPTIONAL,
+    ground-vector               DCRGroundVector OPTIONAL,
+    air-vector                  DCRAirVector OPTIONAL,
+    met-info                    MetInfoRequest OPTIONAL,
+    extended-projected-profile  EPPRequest OPTIONAL,
+    toa-range                   TOARangeRequest OPTIONAL,
+    speed-schedule-profile      DCRSpeedScheduleProfile OPTIONAL,
+    ...,
+    rnp-profile                 DCRRNPProfile OPTIONAL,
+    planned-final-approach-speed  DCRPlannedFinalApproachSpeed OPTIONAL
+}
+
+DCRProjectedProfile ::= NULL
+DCRGroundVector ::= NULL
+DCRAirVector ::= NULL
+DCRSpeedScheduleProfile ::= NULL
+DCRRNPProfile ::= NULL
+DCRPlannedFinalApproachSpeed ::= NULL
+
+MetInfoRequest ::= SEQUENCE
+{
+    observation-window  TurbulenceObservationWindow DEFAULT 15,
+    ...
+}
+
+TurbulenceObservationWindow ::= INTEGER (0..15)   -- minutes
+
+EPPRequest ::= CHOICE
+{
+    time-interval         EPPTimeInterval,
+    number-of-way-points  EPPNumWaypoints
+}
+
+EPPTimeInterval ::= INTEGER (15..1200)   -- minutes
+EPPNumWaypoints ::= INTEGER (1..128)
+
+TOARangeRequest ::= SEQUENCE
+{
+    latitudeLongitude  ADSv2LatitudeLongitude,
+    name               WaypointName OPTIONAL,
+    ...
+}
+
+EventContractRequest ::= SEQUENCE
+{
+    contract-number               ContractNumber,
+    lateral-deviation             LateralDeviationChange OPTIONAL,
+    vertical-rate-deviation       VerticalRateDeviation OPTIONAL,
+    level-range-deviation         LevelRangeDeviation OPTIONAL,
+    way-point-change              ECRWaypointChange OPTIONAL,
+    airspeed-change               AirspeedChange OPTIONAL,
+    ground-speed-change           GroundSpeedChange OPTIONAL,
+    epp-change                    EPPEventChange OPTIONAL,
+    rta-status-change             ECRRTAStatusChange OPTIONAL,
+    fom-change                    EPUChangeTolerance OPTIONAL,
+    level-change                  LevelChange OPTIONAL,
+    vertical-clearance-deviation  VerticalClearanceDeviation OPTIONAL,
+    airspeed-range-deviation      AirspeedRangeChange OPTIONAL,
+    turbulence-deviation          TurbulenceDeviation OPTIONAL,
+    ...,
+    rnp-not-met                   ECRRNPNotMet OPTIONAL,
+    planned-final-approach-speed-change  FinalApproachSpeedChange OPTIONAL
+}
+
+LateralDeviationChange ::= SEQUENCE
+{
+    leftThreshold   LateralDeviationThresholdLeft,
+    rightThreshold  LateralDeviationThresholdRight,
+    offsetTag       LateralDeviationOffsetTag OPTIONAL
+}
+
+LateralDeviationThresholdLeft ::= INTEGER (0..1500)   -- 0.01 NM
+LateralDeviationThresholdRight ::= INTEGER (0..1500)
+LateralDeviationOffsetTag ::= NULL
+
+VerticalRateDeviation ::= SEQUENCE
+{
+    high  VerticalRateDeviationUpper,
+    low   VerticalRateDeviationLower
+}
+
+VerticalRateDeviationUpper ::= INTEGER (-3000..3000)
+VerticalRateDeviationLower ::= INTEGER (-3000..3000)
+
+LevelRangeDeviation ::= CHOICE
+{
+    ceiling  LevelRangeDeviationCeiling,
+    floor    LevelRangeDeviationFloor,
+    both     LevelRangeDeviationBoth
+}
+
+LevelRangeDeviationCeiling ::= INTEGER (-75..10000)
+LevelRangeDeviationFloor ::= INTEGER (-75..10000)
+
+LevelRangeDeviationBoth ::= SEQUENCE
+{
+    ceiling  LevelRangeDeviationCeiling,
+    floor    LevelRangeDeviationFloor
+}
+
+ECRWaypointChange ::= NULL
+
+AirspeedChange ::= SEQUENCE
+{
+    mach-number-change  MachNumberChange OPTIONAL,
+    ias-change          IasChange OPTIONAL
+}
+
+MachNumberChange ::= INTEGER (1..1000)
+IasChange ::= INTEGER (1..100)
+GroundSpeedChange ::= INTEGER (1..100)
+
+EPPEventChange ::= SEQUENCE
+{
+    epp-event-window              EPPWindow,
+    epp-flight-plan-change        EPPFlightPlanChangeRequest OPTIONAL,
+    epp-next-waypoint-in-horizon  EPPNextWptInHorizonRequest OPTIONAL,
+    epp-tolerance                 EPPToleranceChange OPTIONAL
+}
+
+EPPWindow ::= CHOICE
+{
+    time-interval         EPPTimeInterval,
+    number-of-way-points  EPPNumWaypoints
+}
+
+EPPFlightPlanChangeRequest ::= NULL
+EPPNextWptInHorizonRequest ::= NULL
+
+EPPToleranceChange ::= SEQUENCE
+{
+    waypoint            Waypoint,
+    eppToleranceValues  EPPTolerancesValues
+}
+
+Waypoint ::= SEQUENCE
+{
+    name               WaypointName OPTIONAL,
+    latitudeLongitude  ADSv2LatitudeLongitude,
+    vertical-type      VerticalType OPTIONAL
+}
+
+EPPTolerancesValues ::= SEQUENCE
+{
+    greatdistancecircle  EPPTolGCDistance OPTIONAL,
+    level                EPPTolLevel OPTIONAL,
+    eta                  EPPTolETA OPTIONAL,
+    air-speed            AirspeedChangeTolerance OPTIONAL,
+    ...
+}
+
+EPPTolGCDistance ::= INTEGER (1..5900)
+EPPTolLevel ::= INTEGER (10..100)
+EPPTolETA ::= INTEGER (1..300)
+
+AirspeedChangeTolerance ::= SEQUENCE
+{
+    ias          IasTolerance OPTIONAL,
+    mach-number  MachNumberTolerance OPTIONAL
+}
+
+IasTolerance ::= INTEGER (5..100)
+MachNumberTolerance ::= INTEGER (1..100)
+
+ECRRTAStatusChange ::= NULL
+EPUChangeTolerance ::= INTEGER (1..3000)
+LevelChange ::= INTEGER (10..500)
+VerticalClearanceDeviation ::= INTEGER (10..500)
+
+AirspeedRangeChange ::= SEQUENCE
+{
+    minMaxIAS   MinMaxIAS OPTIONAL,
+    minMaxMach  MinMaxMach OPTIONAL
+}
+
+MinMaxIAS ::= SEQUENCE SIZE (2) OF Ias
+MinMaxMach ::= SEQUENCE SIZE (2) OF SpeedMach
+
+TurbulenceDeviation ::= SEQUENCE
+{
+    observation-window  TurbulenceObservationWindow DEFAULT 15,
+    peak-threshold      TurbulencePeakThreshold DEFAULT 40
+}
+
+TurbulencePeakThreshold ::= INTEGER (0..200)
+
+ECRRNPNotMet ::= NULL
+FinalApproachSpeedChange ::= INTEGER (0..25)
+
+PeriodicContractRequest ::= SEQUENCE
+{
+    contract-number                     ContractNumber,
+    reporting-rate                      ReportingRate,
+    projected-profile-modulus           ProjectedProfileModulus OPTIONAL,
+    ground-vector-modulus               GroundVectorModulus OPTIONAL,
+    air-vector-modulus                  AirVectorModulus OPTIONAL,
+    met-info-modulus                    MetInfoModulus OPTIONAL,
+    extended-projected-profile-modulus  ExtendedProjectedProfileModulus OPTIONAL,
+    toa-range-modulus                   TOARangeRequestModulus OPTIONAL,
+    speed-schedule-profile-modulus      SpeedScheduleProfileModulus OPTIONAL,
+    ...,
+    rnp-profile-modulus                 RNPProfileModulus OPTIONAL,
+    planned-final-approach-speed-modulus  PlannedFinalAppSpeedModulus OPTIONAL
+}
+
+ProjectedProfileModulus ::= INTEGER (1..255)
+GroundVectorModulus ::= INTEGER (1..255)
+AirVectorModulus ::= INTEGER (1..255)
+
+MetInfoModulus ::= SEQUENCE
+{
+    modulus             Modulus,
+    observation-window  TurbulenceObservationWindow DEFAULT 15,
+    ...
+}
+
+Modulus ::= INTEGER (1..255)
+
+ExtendedProjectedProfileModulus ::= SEQUENCE
+{
+    modulus     Modulus,
+    epp-window  EPPWindow
+}
+
+TOARangeRequestModulus ::= SEQUENCE
+{
+    modulus          Modulus,
+    tOARangeRequest  TOARangeRequest
+}
+
+SpeedScheduleProfileModulus ::= INTEGER (1..255)
+RNPProfileModulus ::= INTEGER (1..255)
+PlannedFinalAppSpeedModulus ::= INTEGER (1..255)
+
+END

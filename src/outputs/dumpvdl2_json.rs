@@ -10,10 +10,12 @@
 //!
 //! Non-ACARS frames: XID frames (handoffs with the aircraft's location and
 //! destination, link establishment, ground station information) are
-//! emitted in dumpvdl2's `avlc.xid` shape. Link acknowledgements and ATN
-//! traffic are not emitted.
+//! emitted in dumpvdl2's `avlc.xid` shape. ATN frames carrying COTP keep
+//! dumpvdl2's `x25.clnp.cotp` layering, and carry xng's own decode of the
+//! session, ACSE and application (CPDLC, CM, ADS-C v2) under `cotp.atn`
+//! (see `atn_layers`); link acknowledgements are not emitted.
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use xng_types::{AcarsCore, Message, MessageBody};
 
 /// dumpvdl2 address-type label for an xng `AddressType` (serde snake_case).
@@ -28,8 +30,8 @@ fn addr_type(kind: &str) -> &'static str {
 
 /// Render a VDL2 message as dumpvdl2 `decoded:json`, stamping `station` as
 /// `vdl2.station` (the field the Airframes ingest reads as the station ident;
-/// dumpvdl2 `--station-id`). Only ACARS-over-AVLC frames (the
-/// Airframes-valuable content) are emitted today; `None` otherwise.
+/// dumpvdl2 `--station-id`). ACARS over AVLC, XID frames and ATN frames
+/// carrying COTP are emitted; `None` otherwise.
 pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     if msg.mode != xng_types::Mode::Vdl2 {
         return None;
@@ -40,6 +42,13 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
             let avlc = xid_avlc(details)?;
             return Some(envelope(msg, avlc, station));
         }
+        // X.25 packets (most ATN traffic) are kind "avlc-i"; bare CLNP,
+        // ES-IS and IDRP frames are kind "atn". Both carry the decode in
+        // `details.atn`.
+        MessageBody::Vdl2 { kind, details } if kind == "atn" || kind == "avlc-i" => {
+            let avlc = atn_avlc(details)?;
+            return Some(envelope(msg, avlc, station));
+        }
         _ => return None,
     };
     let link = core.link.as_ref()?;
@@ -47,8 +56,14 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
 
     // AVLC addresses. dumpvdl2 puts the A/G status (from the dst octet-1 bit)
     // on the transmitter (src); the C/R bit (src octet-5) gives Command/Response.
-    let ag_on_ground = dst.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
-    let cr_response = src.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
+    let ag_on_ground = dst
+        .get("status_bit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cr_response = src
+        .get("status_bit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut src_obj = json!({
         "addr": src.get("addr"),
         "type": addr_type(src.get("kind").and_then(Value::as_str).unwrap_or("")),
@@ -62,7 +77,10 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
 
     // Control field → frame type + sequence numbers.
     let ctype = control.get("type").and_then(Value::as_str).unwrap_or("");
-    let poll = control.get("poll").and_then(Value::as_bool).unwrap_or(false);
+    let poll = control
+        .get("poll")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let mut avlc = json!({
         "src": src_obj,
         "dst": dst_obj,
@@ -73,12 +91,23 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     match ctype {
         "info" => {
             a.insert("frame_type".into(), json!("I"));
-            a.insert("rseq".into(), control.get("nr").cloned().unwrap_or(json!(0)));
-            a.insert("sseq".into(), control.get("ns").cloned().unwrap_or(json!(0)));
+            // dumpvdl2 2.6.0 prints an I-frame's N(S) as `rseq` and N(R) as
+            // `sseq` (checked on off-air frames).
+            a.insert(
+                "rseq".into(),
+                control.get("ns").cloned().unwrap_or(json!(0)),
+            );
+            a.insert(
+                "sseq".into(),
+                control.get("nr").cloned().unwrap_or(json!(0)),
+            );
         }
         "supervisory" => {
             a.insert("frame_type".into(), json!("S"));
-            a.insert("rseq".into(), control.get("nr").cloned().unwrap_or(json!(0)));
+            a.insert(
+                "rseq".into(),
+                control.get("nr").cloned().unwrap_or(json!(0)),
+            );
         }
         _ => {
             a.insert("frame_type".into(), json!("U"));
@@ -86,7 +115,9 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     }
 
     let acars = libacars_object(msg, core);
-    avlc.as_object_mut().unwrap().insert("acars".into(), Value::Object(acars));
+    avlc.as_object_mut()
+        .unwrap()
+        .insert("acars".into(), Value::Object(acars));
 
     Some(envelope(msg, avlc, station))
 }
@@ -203,7 +234,11 @@ fn xid_param(p: &Value) -> Option<Value> {
     let ascii = || {
         json!(octets
             .iter()
-            .map(|&b| if (32..=126).contains(&b) { b as char } else { '.' })
+            .map(|&b| if (32..=126).contains(&b) {
+                b as char
+            } else {
+                '.'
+            })
             .collect::<String>())
     };
     let value = match key.as_str() {
@@ -222,7 +257,11 @@ fn xid_param(p: &Value) -> Option<Value> {
         "freq_support_list" => {
             // xng decoded each 6-octet entry's ground station address; the
             // frequency comes from the entry's first two octets.
-            let entries = p.get("freq_support").and_then(Value::as_array).cloned().unwrap_or_default();
+            let entries = p
+                .get("freq_support")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
             if entries.is_empty() || octets.len() != entries.len() * 6 {
                 return Some(json!({ "name": key, "value": octets }));
             }
@@ -252,7 +291,9 @@ fn xid_param(p: &Value) -> Option<Value> {
             }
             c
         }
-        "alternate_ground_stations" | "replacement_ground_stations" | "gs_addr_filter"
+        "alternate_ground_stations"
+        | "replacement_ground_stations"
+        | "gs_addr_filter"
         | "system_mask" => match p.get("text").and_then(Value::as_str) {
             Some(text) => json!(text.split(',').collect::<Vec<_>>()),
             None => json!(octets),
@@ -289,9 +330,18 @@ fn xid_avlc(details: &Value) -> Option<Value> {
     let control = details.get("control")?;
     let params = details.get("params")?.as_array()?;
     let kind = |e: &Value| addr_type(e.get("kind").and_then(Value::as_str).unwrap_or(""));
-    let ag_on_ground = dst.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
-    let cr_response = src.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
-    let poll = control.get("poll").and_then(Value::as_bool).unwrap_or(false);
+    let ag_on_ground = dst
+        .get("status_bit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cr_response = src
+        .get("status_bit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let poll = control
+        .get("poll")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let mut pub_params = Vec::new();
     let mut vdl_params = Vec::new();
@@ -311,7 +361,8 @@ fn xid_avlc(details: &Value) -> Option<Value> {
         return None; // dumpvdl2: vdl_params are mandatory
     }
     let (h, r) = conn_mgmt.map(|c| (c & 1, (c >> 1) & 1)).unwrap_or((1, 1));
-    let idx = ((cr_response as usize) << 3) | ((poll as usize) << 2) | ((h as usize) << 1) | r as usize;
+    let idx =
+        ((cr_response as usize) << 3) | ((poll as usize) << 2) | ((h as usize) << 1) | r as usize;
     let (type_name, type_descr) = XID_NAMES[idx];
     let mut xid = json!({ "err": false, "vdl_params": vdl_params });
     if !pub_params.is_empty() {
@@ -390,7 +441,13 @@ pub(crate) fn libacars_object(msg: &Message, core: &AcarsCore) -> serde_json::Ma
         acars.insert("blk_id".into(), json!(b.to_string()));
     }
     // dumpvdl2 emits the ack char, or the literal "!" for a NAK.
-    acars.insert("ack".into(), json!(core.ack.map(|c| c.to_string()).unwrap_or_else(|| "!".into())));
+    acars.insert(
+        "ack".into(),
+        json!(core
+            .ack
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "!".into())),
+    );
     if let Some(f) = &core.flight {
         acars.insert("flight".into(), json!(f));
     }
@@ -400,10 +457,299 @@ pub(crate) fn libacars_object(msg: &Message, core: &AcarsCore) -> serde_json::Ma
     if let Some(s) = msg_num_seq {
         acars.insert("msg_num_seq".into(), json!(s));
     }
-    if !core.text.is_empty() {
-        acars.insert("msg_text".into(), json!(core.text));
+    // libacars always prints msg_text, empty for label _d acknowledgements.
+    acars.insert("msg_text".into(), json!(core.text));
+    acars.insert("reassembly".into(), json!(reassembly_status(core)));
+    if let Some((key, value)) = core.app.as_ref().and_then(acars_application) {
+        acars.insert(key.into(), value);
     }
     acars
+}
+
+/// Multi-block reassembly state of an ACARS message: `complete` when xng
+/// joined several blocks, `skipped` for a single-block message, else the
+/// reassembler's own status (`in progress`, `duplicate`, ...).
+fn reassembly_status(core: &AcarsCore) -> String {
+    if core.reassembled {
+        return "complete".into();
+    }
+    match core.assstat.as_deref() {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ => "skipped".into(),
+    }
+}
+
+/// The ACARS applications Airframes recognizes, from xng's decode
+/// (`AcarsCore::app`): ARINC 622 envelopes (`arinc622` with the ground
+/// address, the IMI and xng's ADS-C or CPDLC decode), media advisories
+/// (`media-adv`), MIAM and OHMA. Other xng decodes stay out of the feed:
+/// Airframes decodes the text itself.
+fn acars_application(app: &Value) -> Option<(&'static str, Value)> {
+    let kind = app.get("app")?.as_str()?;
+    let mut body = app.as_object()?.clone();
+    body.remove("app");
+    match kind {
+        "adsc" | "cpdlc" => {
+            let mut env = Map::new();
+            for (from, to) in [
+                ("imi", "msg_type"),
+                ("crc_ok", "crc_ok"),
+                ("gs_addr", "gs_addr"),
+                ("air_reg", "air_addr"),
+            ] {
+                if let Some(v) = body.remove(from) {
+                    let v = match (from, v) {
+                        ("imi", Value::String(s)) => json!(s.to_uppercase()),
+                        (_, v) => v,
+                    };
+                    env.insert(to.into(), v);
+                }
+            }
+            env.insert(kind.into(), Value::Object(body));
+            Some(("arinc622", Value::Object(env)))
+        }
+        "media_advisory" => Some(("media-adv", Value::Object(body))),
+        "miam" => Some(("miam", Value::Object(body))),
+        "ohma" => Some(("ohma", body.remove("message").unwrap_or(Value::Null))),
+        _ => None,
+    }
+}
+
+/// An ATN I-frame in dumpvdl2's layering (`x25.clnp.cotp`), with xng's
+/// decode of the upper layers under `cotp.atn`. `None` for ATN frames
+/// without COTP (link management, IDRP, ES-IS, X.25 call setup).
+///
+/// The X.25, CLNP and COTP fields use dumpvdl2's names so Airframes reads
+/// them like dumpvdl2's frames; CLNP options (`clnp.options`) and COTP
+/// variable-part parameters (`pdu_list[].params`) are xng's own decode.
+fn atn_avlc(details: &Value) -> Option<Value> {
+    let atn = details.get("atn")?;
+    if atn.get("layer").and_then(Value::as_str) != Some("x25")
+        || atn.get("kind")?.as_str()? != "data"
+    {
+        return None;
+    }
+    let net = atn.get("network")?;
+    let cotp = net.get("cotp")?;
+    let src = details.get("src")?;
+    let dst = details.get("dst")?;
+    let control = details.get("control")?;
+
+    let mut cotp_out = json!({ "pdu_list": tpdu_list(cotp) });
+    let atn_out = atn_layers(cotp);
+    if !atn_out.is_empty() {
+        cotp_out["atn"] = Value::Object(atn_out);
+    }
+
+    let mut clnp = json!({ "err": false });
+    let compressed = net
+        .get("compressed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    clnp["compressed"] = json!(compressed);
+    if compressed {
+        for k in [
+            "local_ref_a",
+            "priority",
+            "lifetime",
+            "flags",
+            "pdu_id",
+            "offset",
+            "pdu_total_len",
+            "more",
+        ] {
+            if let Some(v) = net.get(k) {
+                clnp[k] = v.clone();
+            }
+        }
+        if net.get("reassembled").is_some() {
+            clnp["reasm_status"] = json!("complete");
+        }
+    } else {
+        let nsap = |k: &str| json!(hex_octets(net.get(k).and_then(Value::as_str).unwrap_or("")));
+        let pdu_type = net.get("pdu_type").and_then(Value::as_u64).unwrap_or(0x1C);
+        clnp["pdu_type"] = json!(pdu_type);
+        clnp["pdu_type_name"] = json!(match pdu_type {
+            0x1C => "Data",
+            0x1D => "Multicast Data",
+            0x1E => "Echo Request",
+            0x1F => "Echo Reply",
+            0x01 => "Error Report",
+            _ => "unknown",
+        });
+        clnp["src_nsap"] = nsap("src_nsap");
+        clnp["dst_nsap"] = nsap("dst_nsap");
+        let lifetime = net
+            .get("lifetime_500ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        clnp["lifetime"] = json!(lifetime / 2.0);
+        let flag = |k: &str| net.get(k).and_then(Value::as_bool).unwrap_or(false);
+        let sp = flag("sp");
+        clnp["flags"] = json!({ "SP": sp, "MS": flag("ms"), "ER": flag("er") });
+        if sp {
+            clnp["segmentation"] = json!({
+                "pdu_id": net.get("pdu_id"),
+                "segment_offset": net.get("segment_offset"),
+                "pdu_total_len": net.get("total_len"),
+            });
+        }
+        clnp["reasm_status"] = json!(if net.get("reassembled").is_some() {
+            "complete"
+        } else if sp {
+            "skipped"
+        } else {
+            "unknown"
+        });
+    }
+    if let Some(opts) = net.get("options") {
+        clnp["options"] = opts.clone();
+    }
+    clnp["cotp"] = cotp_out;
+
+    let lcn = atn.get("lcn").and_then(Value::as_u64).unwrap_or(0);
+    let more = atn.get("more").and_then(Value::as_bool).unwrap_or(false);
+    let x25 = json!({
+        "err": false,
+        "pkt_type": 0,
+        "pkt_type_name": "Data",
+        "chan_group": lcn >> 8,
+        "chan_num": lcn & 0xFF,
+        "sseq": atn.get("ps").cloned().unwrap_or(json!(0)),
+        "rseq": atn.get("pr").cloned().unwrap_or(json!(0)),
+        "more": more,
+        "reasm_status": if atn.get("x25_reassembled").is_some() { "complete" } else { "skipped" },
+        "clnp": clnp,
+    });
+
+    let ag_on_ground = dst
+        .get("status_bit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let cr_response = src
+        .get("status_bit")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let kind = |e: &Value| addr_type(e.get("kind").and_then(Value::as_str).unwrap_or(""));
+    Some(json!({
+        "src": {
+            "addr": src.get("addr"),
+            "type": kind(src),
+            "status": if ag_on_ground { "On ground" } else { "Airborne" },
+        },
+        "dst": { "addr": dst.get("addr"), "type": kind(dst) },
+        "cr": if cr_response { "Response" } else { "Command" },
+        "frame_type": "I",
+        // dumpvdl2 2.6.0 prints an I-frame's N(S) as `rseq` and N(R) as
+        // `sseq`; the feed keeps its field values.
+        "rseq": control.get("ns").cloned().unwrap_or(json!(0)),
+        "sseq": control.get("nr").cloned().unwrap_or(json!(0)),
+        "poll": control.get("poll").and_then(Value::as_bool).unwrap_or(false),
+        "x25": x25,
+    }))
+}
+
+/// xng's decode of what the transport carries: the session protocol
+/// (`session`), presentation context, ACSE (`acse` summary and the full
+/// `acse_asn1` value), the application summary (`app`: CPDLC message
+/// elements with their text, CM logon flight and airports, ADS-C position
+/// and contract) and its full ASN.1 value (`app_asn1`), named after the
+/// ICAO ASN.1 definitions. User data that does not decode is kept as hex
+/// (`app_undecoded`, `user_data_hex`).
+fn atn_layers(cotp: &Value) -> Map<String, Value> {
+    const KEYS: [&str; 10] = [
+        "session",
+        "presentation_context",
+        "acse",
+        "acse_asn1",
+        "acse_undecoded_len",
+        "app",
+        "app_asn1",
+        "app_undecoded_len",
+        "app_undecoded",
+        "user_data_hex",
+    ];
+    KEYS.iter()
+        .filter_map(|&k| cotp.get(k).map(|v| (k.to_string(), v.clone())))
+        .collect()
+}
+
+/// The COTP TPDUs of a network data unit, in order, as dumpvdl2 lists them.
+fn tpdu_list(cotp: &Value) -> Vec<Value> {
+    let summary = |t: &Value| {
+        let name = t.get("tpdu").and_then(Value::as_str).unwrap_or("");
+        let (code, descr) = match name {
+            "CR" => (0xE0, "Connect Request"),
+            "CC" => (0xD0, "Connect Confirm"),
+            "DR" => (0x80, "Disconnect Request"),
+            "DC" => (0xC0, "Disconnect Confirm"),
+            "DT" => (0xF0, "Data"),
+            "ED" => (0x10, "Expedited Data"),
+            "AK" => (0x60, "Data Ack"),
+            "EA" => (0x20, "Expedited Data Ack"),
+            "RJ" => (0x50, "Reject"),
+            _ => (0x70, "Error"),
+        };
+        let get = |k: &str| t.get(k).cloned();
+        let int = |k: &str| {
+            t.get(k)
+                .and_then(|v| v.as_i64().or_else(|| v.as_bool().map(i64::from)))
+        };
+        let mut v = json!({
+            "err": false,
+            "tpdu_code": code,
+            "tpdu_code_descr": descr,
+            "extended": t.get("extended").and_then(Value::as_bool).unwrap_or(false),
+        });
+        if matches!(name, "CR" | "CC" | "DR" | "DC") {
+            v["src_ref"] = get("src_ref").unwrap_or(json!(0));
+        }
+        v["dst_ref"] = get("dst_ref").unwrap_or(json!(0));
+        match name {
+            "CR" | "CC" => {
+                v["credit"] = get("credit").unwrap_or(json!(0));
+                let class = int("class").unwrap_or(0);
+                let options = int("options").unwrap_or(0);
+                v["proto_class"] = json!(class);
+                v["options"] = json!(options);
+                v["use_extended_pdu_formats"] = json!(options & 2 != 0);
+            }
+            "AK" | "RJ" => {
+                v["credit"] = get("credit").unwrap_or(json!(0));
+                v["rseq"] = get("tpdu_seq").unwrap_or(json!(0));
+            }
+            "EA" => v["rseq"] = get("tpdu_seq").unwrap_or(json!(0)),
+            "DT" | "ED" => {
+                v["sseq"] = get("tpdu_seq").unwrap_or(json!(0));
+                v["req_of_ack"] = json!(int("roa").unwrap_or(0));
+                v["eot"] = json!(int("eot").unwrap_or(0));
+                v["reasm_status"] = json!(t
+                    .get("reasm_status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown"));
+            }
+            "DR" => {
+                if let Some(r) = int("reason") {
+                    v["disc_reason_code"] = json!(r);
+                    if let Some(text) = t.get("reason_text") {
+                        v["disc_reason"] = text.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(params) = t.get("params") {
+            v["params"] = params.clone();
+        }
+        v
+    };
+    let mut out: Vec<Value> = cotp
+        .get("concatenated")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().map(summary).collect())
+        .unwrap_or_default();
+    out.push(summary(cotp));
+    out
 }
 
 #[cfg(test)]
@@ -447,7 +793,10 @@ mod tests {
 
     fn xid_message(src: Value, dst: Value, poll: bool, info: &[u8]) -> Message {
         let params = xng_mode_vdl2::avlc::parse_xid(info).expect("valid XID");
-        let mut msg = vdl2_message(MessageBody::Vdl2 { kind: String::new(), details: Value::Null });
+        let mut msg = vdl2_message(MessageBody::Vdl2 {
+            kind: String::new(),
+            details: Value::Null,
+        });
         msg.body = MessageBody::Vdl2 {
             kind: "xid".into(),
             details: json!({
@@ -485,7 +834,12 @@ mod tests {
         assert_eq!(xid["type"], "XID_CMD_HO");
         assert_eq!(xid["type_descr"], "Handoff Initiation");
         let params = xid["vdl_params"].as_array().unwrap();
-        let find = |n: &str| params.iter().find(|p| p["name"] == n).map(|p| p["value"].clone());
+        let find = |n: &str| {
+            params
+                .iter()
+                .find(|p| p["name"] == n)
+                .map(|p| p["value"].clone())
+        };
         assert_eq!(find("dst_airport"), Some(json!("EGJJ")));
         assert_eq!(find("conn_mgmt"), Some(json!(1)));
         assert_eq!(
@@ -511,7 +865,8 @@ mod tests {
         assert_eq!(xid["type"], "GSIF");
         let params = xid["vdl_params"].as_array().unwrap();
         assert!(params.contains(&json!({ "name": "airport_coverage", "value": "LEVC" })));
-        assert!(params.contains(&json!({ "name": "gs_location", "value": { "lat": 39.5, "lon": -0.5 } })));
+        assert!(params
+            .contains(&json!({ "name": "gs_location", "value": { "lat": 39.5, "lon": -0.5 } })));
         assert_eq!(v["vdl2"]["avlc"]["src"]["status"], "On ground");
     }
 
@@ -546,11 +901,19 @@ mod tests {
         let v = format_dumpvdl2(&msg, None).unwrap();
         let xid = &v["vdl2"]["avlc"]["xid"];
         let find = |group: &str, n: &str| {
-            xid[group].as_array().unwrap().iter().find(|p| p["name"] == n).map(|p| p["value"].clone())
+            xid[group]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["name"] == n)
+                .map(|p| p["value"].clone())
         };
         let m2 = json!(["VDL-M2, D8PSK, 31500 bps"]);
         assert_eq!(find("pub_params", "param_set_id"), Some(json!("..")));
-        assert_eq!(find("pub_params", "procedure_classes"), Some(json!([32, 33])));
+        assert_eq!(
+            find("pub_params", "procedure_classes"),
+            Some(json!([32, 33]))
+        );
         assert_eq!(find("vdl_params", "param_set_id"), Some(json!("V")));
         assert_eq!(
             find("vdl_params", "lcr_cause"),
@@ -563,17 +926,183 @@ mod tests {
         assert_eq!(find("vdl_params", "timer_tg5"), Some(json!([1, 44])));
         assert_eq!(find("vdl_params", "modulation_support"), Some(m2.clone()));
         let fs = find("vdl_params", "freq_support_list").unwrap();
-        assert_eq!(fs[0]["gs_freq"], json!({ "freq_mhz": 136.975, "modulation_support": m2 }));
+        assert_eq!(
+            fs[0]["gs_freq"],
+            json!({ "freq_mhz": 136.975, "modulation_support": m2 })
+        );
         assert!(fs[0]["gs_addr"].is_string());
-        assert_eq!(find("vdl_params", "gs_location"), Some(json!({ "lat": 39.5, "lon": -0.5 })));
+        assert_eq!(
+            find("vdl_params", "gs_location"),
+            Some(json!({ "lat": 39.5, "lon": -0.5 }))
+        );
     }
 
     #[test]
-    fn link_acks_and_atn_are_not_fed() {
-        let mut msg = vdl2_message(MessageBody::Vdl2 { kind: "avlc-rr".into(), details: json!({}) });
+    fn link_acks_and_atn_without_applications_are_not_fed() {
+        let mut msg = vdl2_message(MessageBody::Vdl2 {
+            kind: "avlc-rr".into(),
+            details: json!({}),
+        });
         assert!(format_dumpvdl2(&msg, None).is_none());
-        msg.body = MessageBody::Vdl2 { kind: "atn".into(), details: json!({}) };
+        msg.body = MessageBody::Vdl2 {
+            kind: "atn".into(),
+            details: json!({}),
+        };
         assert!(format_dumpvdl2(&msg, None).is_none());
+    }
+
+    /// `a` and `b` are the same JSON, numbers compared to 1e-6.
+    fn same_json(a: &Value, b: &Value, path: &str, diffs: &mut Vec<String>) {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for k in x.keys().chain(y.keys()) {
+                    match (x.get(k), y.get(k)) {
+                        (Some(p), Some(q)) => same_json(p, q, &format!("{path}/{k}"), diffs),
+                        _ => diffs.push(format!("{path}/{k} missing on one side")),
+                    }
+                }
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                for (i, (p, q)) in x.iter().zip(y).enumerate() {
+                    same_json(p, q, &format!("{path}[{i}]"), diffs);
+                }
+            }
+            (Value::Number(x), Value::Number(y)) => {
+                if (x.as_f64().unwrap() - y.as_f64().unwrap()).abs() > 1e-6 {
+                    diffs.push(format!("{path}: {x} != {y}"));
+                }
+            }
+            _ if a == b => {}
+            _ => diffs.push(format!("{path}: {a} != {b}")),
+        }
+    }
+
+    /// dumpvdl2's position as decimal degrees (`{deg, min, sec, dir}`).
+    fn dumpvdl2_degrees(v: &Value) -> Option<f64> {
+        let d = v["deg"].as_f64()? + v["min"].as_f64()? / 60.0 + v["sec"].as_f64()? / 3600.0;
+        Some(if matches!(v["dir"].as_str(), Some("south" | "west")) {
+            -d
+        } else {
+            d
+        })
+    }
+
+    /// The first object under `v` with key `key`, depth first.
+    fn find_key<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(m) => m
+                .get(key)
+                .or_else(|| m.values().find_map(|x| find_key(x, key))),
+            Value::Array(a) => a.iter().find_map(|x| find_key(x, key)),
+            _ => None,
+        }
+    }
+
+    // ATN frames (CPDLC, CM, ADS-C v2 and ACSE over COTP, full and
+    // compressed CLNP, both directions) made from random valid values and
+    // decoded by dumpvdl2 2.6.0 as a reference. The X.25, CLNP and COTP
+    // fields must match dumpvdl2's; the upper layers are xng's own decode,
+    // so they are compared by meaning: the application, the ACSE PDU, CPDLC
+    // message ids and elements, and ADS-C positions.
+    #[test]
+    fn atn_frames_agree_with_dumpvdl2() {
+        let dir = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/xng-mode-vdl2/tests/data/"
+        );
+        let frames = std::fs::read_to_string(format!("{dir}atn_frames.hex")).unwrap();
+        let reference = std::fs::read_to_string(format!("{dir}atn_frames_dumpvdl2.jsonl")).unwrap();
+        let prov = xng_types::Provenance {
+            station: xng_types::StationIdentity::new("XX-TEST"),
+            app: xng_types::AppInfo::xng(),
+            sdr: None,
+            channel: None,
+        };
+        let mut dec = xng_mode_vdl2::AvlcDecoder::new();
+        let (mut checked, mut positions, mut elements) = (0, 0, 0);
+        for (i, (line, want)) in frames.lines().zip(reference.lines()).enumerate() {
+            let hex = line.split_whitespace().last().unwrap();
+            let mut want: Value = serde_json::from_str(want).unwrap();
+            let f = dec
+                .decode_octets(&hex_octets(hex), i as f64)
+                .expect("AVLC frame");
+            let msg = xng_mode_vdl2::to_message(&f, 136_975_000, -20.0, prov.clone());
+            let mut got = format_dumpvdl2(&msg, None)
+                .unwrap_or_else(|| panic!("frame {i} ({line:.30}) not fed"));
+            let want_cotp = want["vdl2"]["avlc"]["x25"]["clnp"]["cotp"].take();
+            let got_cotp = got["vdl2"]["avlc"]["x25"]["clnp"]["cotp"].take();
+
+            // Link, X.25, CLNP and the TPDU list: the same fields.
+            let mut diffs = Vec::new();
+            same_json(&want["vdl2"]["avlc"], &got["vdl2"]["avlc"], "", &mut diffs);
+            let mut got_list = got_cotp["pdu_list"].clone();
+            for t in got_list.as_array_mut().unwrap() {
+                t.as_object_mut().unwrap().remove("params");
+            }
+            same_json(&want_cotp["pdu_list"], &got_list, "/pdu_list", &mut diffs);
+            assert!(diffs.is_empty(), "frame {i} ({line:.30}): {diffs:?}");
+
+            // Upper layers: the same meaning.
+            let atn = &got_cotp["atn"];
+            let app = &atn["app"];
+            let application = app["application"].as_str();
+            if let Some(acse) = find_key(&want_cotp, "acse_apdu") {
+                assert_eq!(atn["acse"]["pdu"], acse["choice"], "frame {i}: ACSE PDU");
+            }
+            if let Some(cpdlc) = find_key(&want_cotp, "cpdlc") {
+                assert_eq!(application, Some("CPDLC"), "frame {i}");
+                for key in ["atc_uplink_message", "atc_downlink_message"] {
+                    let Some(m) = find_key(cpdlc, key) else {
+                        continue;
+                    };
+                    assert_eq!(
+                        app["message"]["msg_id"], m["header"]["msg_id"],
+                        "frame {i}: msg id"
+                    );
+                    let want_ids: Vec<&str> = m["msg_data"]["msg_elements"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|e| e["msg_element"]["choice"].as_str())
+                        .collect();
+                    let got_ids: Vec<&str> = app["message"]["elements"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|e| e["element"].as_str())
+                        .collect();
+                    assert_eq!(want_ids, got_ids, "frame {i}: elements");
+                    elements += got_ids.len();
+                }
+            } else if find_key(&want_cotp, "context_mgmt").is_some() {
+                assert_eq!(application, Some("CM"), "frame {i}");
+            } else if let Some(adsc) = find_key(&want_cotp, "adsc_v2") {
+                assert_eq!(application, Some("ADS-C"), "frame {i}");
+                if let Some(pos) = find_key(adsc, "position").filter(|p| p.get("lat").is_some()) {
+                    let lat = dumpvdl2_degrees(&pos["lat"]).unwrap();
+                    let lon = dumpvdl2_degrees(&pos["lon"]).unwrap();
+                    assert!(
+                        (app["lat"].as_f64().unwrap_or(f64::NAN) - lat).abs() < 1e-4,
+                        "frame {i}: lat {pos} vs {app}"
+                    );
+                    assert!(
+                        (app["lon"].as_f64().unwrap() - lon).abs() < 1e-4,
+                        "frame {i}: lon"
+                    );
+                    positions += 1;
+                }
+            } else if find_key(&want_cotp, "unknown_proto").is_some() {
+                assert!(
+                    app.is_null(),
+                    "frame {i}: dumpvdl2 could not decode it, xng says {app}"
+                );
+            }
+            checked += 1;
+        }
+        assert!(
+            checked > 100 && positions > 5 && elements > 5,
+            "{checked} {positions} {elements}"
+        );
     }
 
     // FEED-2.1: decode the vendored VDL2 off-air fixture and assert the
@@ -648,4 +1177,3 @@ mod tests {
         assert_eq!(acars["msg_text"], "/EHAM.TI2/040EHAMACFFA");
     }
 }
-

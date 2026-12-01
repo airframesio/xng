@@ -16,3 +16,4 @@ bench/data/vdl2_opflasher_105k.cs16
 
 # direnv
 .direnv/
+__pycache__/

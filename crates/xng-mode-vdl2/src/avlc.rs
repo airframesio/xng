@@ -435,6 +435,38 @@ pub fn parse_xid(info: &[u8]) -> Option<Vec<XidParam>> {
     if params.is_empty() { None } else { Some(params) }
 }
 
+/// Parse one AVLC frame from its octets (addresses through FCS, flags and
+/// bit stuffing removed), as dumpvdl2's `--raw-frames-file` stores them.
+/// Returns `None` when the length is out of range or the FCS is wrong.
+pub fn parse_octets(octets: Vec<u8>) -> Option<AvlcFrame> {
+    if octets.len() < MIN_FRAME_OCTETS || octets.len() > MAX_FRAME_OCTETS {
+        return None;
+    }
+    // FCS: HDLC/X.25 transmits the 16-bit FCS low octet first
+    // (little-endian on the wire) — ISO/IEC 13239 §4.4, the same
+    // order dumpvdl2's GOOD_FCS residue check implies and the order
+    // build() emits. Pinning this single order drops a false-accept
+    // path (the byte-swapped variant accepted ~1 in 65536 bad frames).
+    let n = octets.len();
+    let fcs = HDLC_FCS.checksum(&octets[..n - 2]);
+    let le = u16::from_le_bytes([octets[n - 2], octets[n - 1]]);
+    if fcs != le {
+        return None;
+    }
+    let dst = parse_address(&octets[0..4]);
+    let src = parse_address(&octets[4..8]);
+    let control = parse_control(octets[8]);
+    let info = octets[9..n - 2].to_vec();
+    let payload = match (&control, info.first()) {
+        (Control::Unnumbered { kind: "XID", .. }, _) => Payload::Xid,
+        (_, Some(0xFF)) => Payload::Acars,
+        (_, Some(&ipi @ (0x81 | 0x82 | 0x83))) => Payload::Atn { ipi },
+        (_, Some(&first)) => Payload::Other { first },
+        (_, None) => Payload::Empty,
+    };
+    Some(AvlcFrame { dst, src, control, payload, info, raw: octets })
+}
+
 /// Scan a descrambled, RS-corrected bit stream for AVLC frames.
 pub fn scan(bits: &[u8]) -> Vec<AvlcFrame> {
     let mut frames = Vec::new();
@@ -451,32 +483,9 @@ pub fn scan(bits: &[u8]) -> Vec<AvlcFrame> {
             .chunks_exact(8)
             .map(|c| c.iter().enumerate().fold(0u8, |b, (i, &v)| b | (v << i)))
             .collect();
-        if octets.len() > MAX_FRAME_OCTETS {
-            return;
+        if let Some(frame) = parse_octets(octets) {
+            frames.push(frame);
         }
-        // FCS: HDLC/X.25 transmits the 16-bit FCS low octet first
-        // (little-endian on the wire) — ISO/IEC 13239 §4.4, the same
-        // order dumpvdl2's GOOD_FCS residue check implies and the order
-        // build() emits. Pinning this single order drops a false-accept
-        // path (the byte-swapped variant accepted ~1 in 65536 bad frames).
-        let n = octets.len();
-        let fcs = HDLC_FCS.checksum(&octets[..n - 2]);
-        let le = u16::from_le_bytes([octets[n - 2], octets[n - 1]]);
-        if fcs != le {
-            return;
-        }
-        let dst = parse_address(&octets[0..4]);
-        let src = parse_address(&octets[4..8]);
-        let control = parse_control(octets[8]);
-        let info = octets[9..n - 2].to_vec();
-        let payload = match (&control, info.first()) {
-            (Control::Unnumbered { kind: "XID", .. }, _) => Payload::Xid,
-            (_, Some(0xFF)) => Payload::Acars,
-            (_, Some(&ipi @ (0x81 | 0x82 | 0x83))) => Payload::Atn { ipi },
-            (_, Some(&first)) => Payload::Other { first },
-            (_, None) => Payload::Empty,
-        };
-        frames.push(AvlcFrame { dst, src, control, payload, info, raw: octets });
     };
 
     for &bit in bits {
