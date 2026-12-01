@@ -894,9 +894,35 @@ fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
     // five-character tail with a shifted flight number. Take the width whose
     // fields are valid; when both are, the report is ambiguous and not read.
     match (delta_239_layout(text, 5), delta_239_layout(text, 6)) {
-        (Some(_), Some(_)) => None,
+        // The date (MMDDYY or DDMMYY, spaces read as zeros) settles it when
+        // only one width gives a real date.
+        (Some(five), Some(six)) => {
+            match (delta_239_real_date(text, 5), delta_239_real_date(text, 6)) {
+                (true, false) => Some(five),
+                (false, true) => Some(six),
+                _ => None,
+            }
+        }
         (five, six) => five.or(six),
     }
+}
+
+fn delta_239_real_date(text: &str, width: usize) -> bool {
+    let Some(d) = text.get(3 + width + 4..3 + width + 10) else {
+        return false;
+    };
+    if !d.is_ascii() {
+        return false;
+    }
+    let d = d.replace(' ', "0");
+    let (Some(a), Some(b), Some(y)) = (
+        num::<u32>(&d[0..2]),
+        num::<u32>(&d[2..4]),
+        num::<i64>(&d[4..6]),
+    ) else {
+        return false;
+    };
+    utc_epoch(y, a, b, 0, 0, 0).is_some() || utc_epoch(y, b, a, 0, 0, 0).is_some()
 }
 
 fn delta_239_layout(text: &str, width: usize) -> Option<MaintenanceReport> {
@@ -1885,6 +1911,14 @@ mod tests {
         assert_eq!(r.time.as_deref(), Some("09:14:21"));
         // The R number must match the report number.
         assert!(parse("239025602001010156059\r\nR38/A33039,1,1\r\nX").is_none());
+    }
+
+    #[test]
+    fn delta_239_width_by_date() {
+        let r = parse("239N12345100201000110110112000000001011102121212102112011000011201KLAXKMEM")
+            .unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N1234"));
+        assert_eq!(r.flight.as_deref(), Some("5100"));
     }
 
     #[test]
