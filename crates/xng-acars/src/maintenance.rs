@@ -1504,12 +1504,11 @@ fn parse_apu_start(text: &str) -> Option<MaintenanceReport> {
         }
         r.altitude_ft = num(&c[6]);
         r.param("MACH", num(&c[7]), None);
-    } else if let Some(c) = APU_START_PAGE.captures(second) {
+    } else {
+        let c = APU_START_PAGE.captures(second)?;
         r.departure = Some(c[1].to_string());
         r.arrival = Some(c[2].to_string());
         r.flight = Some(c[3].to_string());
-    } else {
-        return None;
     }
     Some(r)
 }
