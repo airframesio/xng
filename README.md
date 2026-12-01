@@ -430,11 +430,14 @@ mode = "vdl2"
 xng opens the radio once, at a rate and center that hold every session's
 channels, and hands each decoder the same samples. ACARS and VDL2 fit one
 Airspy R2 (10 MS/s holds 131.5 to 137 MHz); AIS and VDES, or ADS-L and
-Meshtastic in Europe, fit one RTL-SDR. Sessions without `channels` take the
-mode plan's channels nearest the others, and xng stops with a clear message
-when they don't fit the radio (an RTL-SDR is held to 2.4 MS/s, where it stops
-dropping samples). ADS-B and UAT decode the whole capture and can't share.
-The sessions use one gain. A session that can't keep up misses samples
+Meshtastic in Europe, fit one RTL-SDR (Meshtastic needs its European
+channel listed, `channels = ["869.525M"]` for EU_868 LongFast, since its
+default is the US one). Sessions without `channels` take the mode plan's
+channels nearest the others, and xng stops with a clear message when they
+don't fit the radio (an RTL-SDR is held to 2.4 MS/s, where it stops dropping
+samples). ADS-B and UAT decode the whole capture and can't share. The
+sessions use one gain, and a `sample-rate` or `center` set on any of them is
+the radio's (sessions that set one must agree). A session that can't keep up misses samples
 without holding the others back.
 
 ```toml
