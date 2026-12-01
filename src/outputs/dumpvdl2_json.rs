@@ -6,8 +6,12 @@
 //! captured on the vendored off-air fixture (see the golden in tests). The
 //! AVLC link wrapper rides on the `#[serde(skip)]` transient `core.link`
 //! field (stashed by `xng_mode_vdl2::to_message`), so it never leaks into the
-//! public outputs and survives multi-block reassembly. Non-ACARS AVLC/XID
-//! frames are not yet emitted.
+//! public outputs and survives multi-block reassembly.
+//!
+//! Non-ACARS frames: XID frames (handoffs with the aircraft's location and
+//! destination, link establishment, ground station information) are
+//! emitted in dumpvdl2's `avlc.xid` shape. Link acknowledgements and ATN
+//! traffic are not emitted.
 
 use serde_json::{json, Value};
 use xng_types::{AcarsCore, Message, MessageBody};
@@ -27,12 +31,17 @@ fn addr_type(kind: &str) -> &'static str {
 /// dumpvdl2 `--station-id`). Only ACARS-over-AVLC frames (the
 /// Airframes-valuable content) are emitted today; `None` otherwise.
 pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
-    let MessageBody::Acars(core) = &msg.body else {
-        return None;
-    };
     if msg.mode != xng_types::Mode::Vdl2 {
         return None;
     }
+    let core = match &msg.body {
+        MessageBody::Acars(core) => core,
+        MessageBody::Vdl2 { kind, details } if kind == "xid" => {
+            let avlc = xid_avlc(details)?;
+            return Some(envelope(msg, avlc, station));
+        }
+        _ => return None,
+    };
     let link = core.link.as_ref()?;
     let (src, dst, control) = (link.get("src")?, link.get("dst")?, link.get("control")?);
 
@@ -79,6 +88,11 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     let acars = libacars_object(msg, core);
     avlc.as_object_mut().unwrap().insert("acars".into(), Value::Object(acars));
 
+    Some(envelope(msg, avlc, station))
+}
+
+/// The `{vdl2: {...}}` envelope around an `avlc` object.
+fn envelope(msg: &Message, avlc: Value, station: Option<&str>) -> Value {
     // Envelope. app name/ver are hardcoded to the dumpvdl2 wire identity (not
     // xng's) so the ingest recognizes the producer. Gap fields dumpvdl2 emits
     // but xng doesn't track (burst_len_octets / hdr_bits_fixed / idx) are
@@ -100,7 +114,148 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     if let Some(st) = station {
         vdl2["station"] = json!(st);
     }
-    Some(json!({ "vdl2": vdl2 }))
+    json!({ "vdl2": vdl2 })
+}
+
+/// dumpvdl2 XID names, indexed by C/R << 3 | P/F << 2 | h << 1 | r, where h
+/// and r are the connection-management bits (both 1 when the parameter is
+/// absent). ICAO Doc 9776 Table 5.12; dumpvdl2 `xid_names`.
+const XID_NAMES: [(&str, &str); 16] = [
+    ("", ""),
+    ("XID_CMD_LCR", "Link Connection Refused"),
+    ("XID_CMD_HO", "Handoff Request / Broadcast Handoff"),
+    ("GSIF", "Ground Station Information Frame"),
+    ("XID_CMD_LE", "Link Establishment"),
+    ("", ""),
+    ("XID_CMD_HO", "Handoff Initiation"),
+    ("XID_CMD_LPM", "Link Parameter Modification"),
+    ("", ""),
+    ("", ""),
+    ("", ""),
+    ("", ""),
+    ("XID_RSP_LE", "Link Establishment Response"),
+    ("XID_RSP_LCR", "Link Connection Refused Response"),
+    ("XID_RSP_HO", "Handoff Response"),
+    ("XID_RSP_LPM", "Link Parameter Modification Response"),
+];
+
+/// dumpvdl2's JSON key for an xng XID parameter name.
+fn xid_key(name: &str) -> String {
+    match name {
+        "parameter-set-id" => "param_set_id",
+        "connection-management" => "conn_mgmt",
+        "signal-quality" => "sqp",
+        "autotune-frequency" => "autotune_freq",
+        "destination-airport" => "dst_airport",
+        "aircraft-location" => "ac_location",
+        "ground-station-location" => "gs_location",
+        "ground-station-address-filter" => "gs_addr_filter",
+        other => return other.replace('-', "_"),
+    }
+    .to_string()
+}
+
+fn hex_octets(hex: &str) -> Vec<u8> {
+    (0..hex.len() / 2)
+        .filter_map(|i| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok())
+        .collect()
+}
+
+/// One XID parameter as dumpvdl2 prints it: `{name, value}`.
+fn xid_param(p: &Value) -> Option<Value> {
+    let name = p.get("name")?.as_str()?;
+    let key = xid_key(name);
+    let octets = hex_octets(p.get("value_hex").and_then(Value::as_str).unwrap_or(""));
+    let value = if let Some(loc) = p.get("location") {
+        let ll = json!({ "lat": loc.get("lat"), "lon": loc.get("lon") });
+        match loc.get("alt_ft") {
+            Some(alt) => json!({ "loc": ll, "alt": alt }),
+            None => ll,
+        }
+    } else if let Some(mhz) = p.get("freq_mhz").and_then(Value::as_f64) {
+        json!({ "freq": (mhz * 1e6).round() as u64 })
+    } else if let Some(list) = p.get("freq_support").and_then(Value::as_array) {
+        json!(list
+            .iter()
+            .map(|e| json!({
+                "freq": e.get("freq_mhz").and_then(Value::as_f64).map(|m| (m * 1e6).round() as u64),
+                "gs_addr": e.get("gs_addr"),
+            }))
+            .collect::<Vec<_>>())
+    } else if key == "xid_sequencing" && !octets.is_empty() {
+        json!({ "seq": octets[0] & 0x7, "retry": octets[0] >> 4 })
+    } else if key == "conn_mgmt" && !octets.is_empty() {
+        json!(octets[0])
+    } else if let Some(v) = p.get("value_int") {
+        v.clone()
+    } else if let Some(text) = p.get("text").and_then(Value::as_str) {
+        if matches!(
+            key.as_str(),
+            "alternate_ground_stations" | "replacement_ground_stations" | "gs_addr_filter" | "system_mask"
+        ) {
+            json!(text.split(',').collect::<Vec<_>>())
+        } else {
+            json!(text)
+        }
+    } else {
+        json!(octets)
+    };
+    Some(json!({ "name": key, "value": value }))
+}
+
+/// The dumpvdl2 `avlc` object of an xng XID frame (`MessageBody::Vdl2`
+/// details: `src`, `dst`, `control`, `params`).
+fn xid_avlc(details: &Value) -> Option<Value> {
+    let src = details.get("src")?;
+    let dst = details.get("dst")?;
+    let control = details.get("control")?;
+    let params = details.get("params")?.as_array()?;
+    let kind = |e: &Value| addr_type(e.get("kind").and_then(Value::as_str).unwrap_or(""));
+    let ag_on_ground = dst.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
+    let cr_response = src.get("status_bit").and_then(Value::as_bool).unwrap_or(false);
+    let poll = control.get("poll").and_then(Value::as_bool).unwrap_or(false);
+
+    let mut pub_params = Vec::new();
+    let mut vdl_params = Vec::new();
+    let mut conn_mgmt: Option<u8> = None;
+    for p in params {
+        let Some(param) = xid_param(p) else { continue };
+        if param["name"] == "conn_mgmt" {
+            conn_mgmt = param["value"].as_u64().map(|v| v as u8);
+        }
+        match p.get("group").and_then(Value::as_u64) {
+            Some(0x80) => pub_params.push(param),
+            Some(0xF0) => vdl_params.push(param),
+            _ => {}
+        }
+    }
+    if vdl_params.is_empty() {
+        return None; // dumpvdl2: vdl_params are mandatory
+    }
+    let (h, r) = conn_mgmt.map(|c| (c & 1, (c >> 1) & 1)).unwrap_or((1, 1));
+    let idx = ((cr_response as usize) << 3) | ((poll as usize) << 2) | ((h as usize) << 1) | r as usize;
+    let (type_name, type_descr) = XID_NAMES[idx];
+    let mut xid = json!({ "err": false, "vdl_params": vdl_params });
+    if !pub_params.is_empty() {
+        xid["pub_params"] = json!(pub_params);
+    }
+    if !type_name.is_empty() {
+        xid["type"] = json!(type_name);
+        xid["type_descr"] = json!(type_descr);
+    }
+    Some(json!({
+        "src": {
+            "addr": src.get("addr"),
+            "type": kind(src),
+            "status": if ag_on_ground { "On ground" } else { "Airborne" },
+        },
+        "dst": { "addr": dst.get("addr"), "type": kind(dst) },
+        "cr": if cr_response { "Response" } else { "Command" },
+        "frame_type": "U",
+        "cmd": "XID",
+        "pf": poll,
+        "xid": xid,
+    }))
 }
 
 /// `(sig_level, noise_level, freq_skew)` for the dumpvdl2/dumphfdl
@@ -177,6 +332,118 @@ pub(crate) fn libacars_object(msg: &Message, core: &AcarsCore) -> serde_json::Ma
 mod tests {
     use super::*;
     use num_complex::Complex;
+
+    /// XID information field: FI, then a public and a VDL-private group.
+    fn xid_info(vdl: &[(u8, &[u8])]) -> Vec<u8> {
+        let mut private = Vec::new();
+        for (id, v) in vdl {
+            private.push(*id);
+            private.push(v.len() as u8);
+            private.extend_from_slice(v);
+        }
+        let public: &[u8] = &[0x01, 0x02, 0x88, 0x85]; // parameter-set-id
+        let mut b = vec![0x82, 0x80, 0x00, public.len() as u8];
+        b.extend_from_slice(public);
+        b.extend_from_slice(&[0xF0, 0x00, private.len() as u8]);
+        b.extend_from_slice(&private);
+        b
+    }
+
+    fn vdl2_message(body: MessageBody) -> Message {
+        Message {
+            mode: xng_types::Mode::Vdl2,
+            timestamp: chrono::Utc::now(),
+            frequency_hz: 136_975_000,
+            signal: Default::default(),
+            decode: Default::default(),
+            body,
+            raw: None,
+            source: xng_types::Provenance {
+                station: xng_types::StationIdentity::new("XX-TEST"),
+                app: xng_types::AppInfo::xng(),
+                sdr: None,
+                channel: None,
+            },
+        }
+    }
+
+    fn xid_message(src: Value, dst: Value, poll: bool, info: &[u8]) -> Message {
+        let params = xng_mode_vdl2::avlc::parse_xid(info).expect("valid XID");
+        let mut msg = vdl2_message(MessageBody::Vdl2 { kind: String::new(), details: Value::Null });
+        msg.body = MessageBody::Vdl2 {
+            kind: "xid".into(),
+            details: json!({
+                "src": src,
+                "dst": dst,
+                "control": { "type": "unnumbered", "kind": "XID", "poll": poll },
+                "params": params,
+            }),
+        };
+        msg
+    }
+
+    #[test]
+    fn handoff_xid_carries_location_and_destination() {
+        // Aircraft 40768A → ground station: handoff initiation (C, P=1,
+        // conn-mgmt h=1) at 50.6N 1.5W, 28000 ft, bound for EGJJ.
+        let info = xid_info(&[
+            (0x01, &[0x01]),
+            (0x83, b"EGJJ"),
+            (0x84, &[0x1F, 0xAF, 0xF1, 28]),
+        ]);
+        let msg = xid_message(
+            json!({ "kind": "aircraft", "addr": "40768A", "status_bit": false }),
+            json!({ "kind": "ground_icao", "addr": "11949A", "status_bit": false }),
+            true,
+            &info,
+        );
+        let v = format_dumpvdl2(&msg, Some("XX-TEST-VDL2")).expect("XID is fed");
+        let avlc = &v["vdl2"]["avlc"];
+        assert_eq!(avlc["cmd"], "XID");
+        assert_eq!(avlc["src"]["type"], "Aircraft");
+        assert_eq!(avlc["src"]["status"], "Airborne");
+        assert_eq!(avlc["cr"], "Command");
+        let xid = &avlc["xid"];
+        assert_eq!(xid["type"], "XID_CMD_HO");
+        assert_eq!(xid["type_descr"], "Handoff Initiation");
+        let params = xid["vdl_params"].as_array().unwrap();
+        let find = |n: &str| params.iter().find(|p| p["name"] == n).map(|p| p["value"].clone());
+        assert_eq!(find("dst_airport"), Some(json!("EGJJ")));
+        assert_eq!(find("conn_mgmt"), Some(json!(1)));
+        assert_eq!(
+            find("ac_location"),
+            Some(json!({ "loc": { "lat": 50.6, "lon": -1.5 }, "alt": 28000 }))
+        );
+        assert_eq!(xid["pub_params"][0]["name"], "param_set_id");
+        assert!(v["vdl2"]["sig_level"].is_number());
+    }
+
+    #[test]
+    fn gsif_names_the_ground_station() {
+        // GSIF: command, P=0, no connection-management parameter.
+        let info = xid_info(&[(0xC1, b"LEVC"), (0xC8, &[0x18, 0xBF, 0xFB])]);
+        let msg = xid_message(
+            json!({ "kind": "ground_icao", "addr": "10926A", "status_bit": false }),
+            json!({ "kind": "all_stations", "addr": "FFFFFF", "status_bit": true }),
+            false,
+            &info,
+        );
+        let v = format_dumpvdl2(&msg, None).unwrap();
+        let xid = &v["vdl2"]["avlc"]["xid"];
+        assert_eq!(xid["type"], "GSIF");
+        let params = xid["vdl_params"].as_array().unwrap();
+        assert!(params.contains(&json!({ "name": "airport_coverage", "value": "LEVC" })));
+        assert!(params.contains(&json!({ "name": "gs_location", "value": { "lat": 39.5, "lon": -0.5 } })));
+        assert_eq!(v["vdl2"]["avlc"]["src"]["status"], "On ground");
+    }
+
+    #[test]
+    fn link_acks_and_atn_are_not_fed() {
+        let mut msg = vdl2_message(MessageBody::Vdl2 { kind: "avlc-rr".into(), details: json!({}) });
+        assert!(format_dumpvdl2(&msg, None).is_none());
+        msg.body = MessageBody::Vdl2 { kind: "atn".into(), details: json!({}) };
+        assert!(format_dumpvdl2(&msg, None).is_none());
+    }
 
     // FEED-2.1: decode the vendored VDL2 off-air fixture and assert the
     // serialized dumpvdl2 JSON matches the captured dumpvdl2 2.6.0 output for
