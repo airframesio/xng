@@ -81,8 +81,10 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
     match ctype {
         "info" => {
             a.insert("frame_type".into(), json!("I"));
-            a.insert("rseq".into(), control.get("nr").cloned().unwrap_or(json!(0)));
-            a.insert("sseq".into(), control.get("ns").cloned().unwrap_or(json!(0)));
+            // dumpvdl2 2.6.0 prints an I-frame's N(S) as `rseq` and N(R) as
+            // `sseq` (checked on off-air frames).
+            a.insert("rseq".into(), control.get("ns").cloned().unwrap_or(json!(0)));
+            a.insert("sseq".into(), control.get("nr").cloned().unwrap_or(json!(0)));
         }
         "supervisory" => {
             a.insert("frame_type".into(), json!("S"));
@@ -408,9 +410,8 @@ pub(crate) fn libacars_object(msg: &Message, core: &AcarsCore) -> serde_json::Ma
     if let Some(s) = msg_num_seq {
         acars.insert("msg_num_seq".into(), json!(s));
     }
-    if !core.text.is_empty() {
-        acars.insert("msg_text".into(), json!(core.text));
-    }
+    // libacars always prints msg_text, empty for label _d acknowledgements.
+    acars.insert("msg_text".into(), json!(core.text));
     acars
 }
 
