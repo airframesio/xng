@@ -98,6 +98,22 @@ fn rate_needed(width: f64, members: &[Member]) -> f64 {
     (width / USABLE).max(width + 2.0 * edge).max(ch)
 }
 
+/// Whether the radio runs at `rate` (true when it can't be asked).
+fn offers(caps: &RateCaps, rate: f64) -> bool {
+    match caps {
+        RateCaps::Discrete(r) => r.iter().any(|&x| (x as f64 - rate).abs() < 1.0),
+        RateCaps::Ranges(ranges) => ranges.iter().any(|&(lo, hi, step)| {
+            rate >= lo - 1.0
+                && rate <= hi + 1.0
+                && (step <= 0.0 || {
+                    let k = ((rate - lo) / step).round();
+                    (lo + k * step - rate).abs() < 1.0
+                })
+        }),
+        RateCaps::Unknown => true,
+    }
+}
+
 /// Smallest rate at or above `need` the radio offers, preferring one every
 /// member's channel rate divides (no resampling), never above `cap`.
 fn pick_rate(caps: &RateCaps, members: &[Member], need: f64, cap: f64) -> Option<f64> {
@@ -183,6 +199,13 @@ pub fn plan(
             m.mode
         );
     }
+    if let Some(rate) = fixed.rate {
+        anyhow::ensure!(
+            offers(caps, rate),
+            "sample-rate {:.3} MS/s is not one this radio offers",
+            rate / 1e6
+        );
+    }
     let rate_cap = fixed.rate.unwrap_or(cap);
     let usable = rate_cap * USABLE;
     // Whether a set of channels stays inside the usable window wherever the
@@ -230,8 +253,9 @@ pub fn plan(
         });
         let Some(f) = first else {
             anyhow::bail!(
-                "no {mode} channels fit in one capture with the other modes on this radio ({:.1} MHz wide); list {mode} channels near them or give {mode} its own radio",
-                usable / 1e6
+                "no {mode} channels fit in one capture with the other modes on this radio ({:.1} MHz usable at {:.2} MS/s); list {mode} channels near them or give {mode} its own radio",
+                usable / 1e6,
+                rate_cap / 1e6
             );
         };
         chosen[i].push(f);
@@ -571,7 +595,7 @@ mod tests {
         };
         assert_eq!(plan(&both, &caps, 3.2e6, 16, fixed).unwrap().sample_rate, 3.2e6);
         let narrow = Fixed {
-            rate: Some(300_000.0),
+            rate: Some(2.4e6),
             center: None,
         };
         let err = plan(
@@ -583,7 +607,28 @@ mod tests {
         )
         .unwrap_err()
         .to_string();
-        assert!(err.contains("sample-rate is 0.30 MS/s"), "{err}");
+        assert!(err.contains("sample-rate is 2.40 MS/s"), "{err}");
+        // A rate the radio doesn't offer is refused before anything opens.
+        let odd = Fixed {
+            rate: Some(2.8e6),
+            center: None,
+        };
+        let err = plan(&both, &caps, 3.2e6, 16, odd).unwrap_err().to_string();
+        assert!(err.contains("not one this radio offers"), "{err}");
+        // An automatic mode that can't fit names the rate it was fitted to.
+        let err = plan(
+            &[m(Mode::AcarsPoa, &[129_125_000]), m(Mode::Vdl2, &[])],
+            &caps,
+            3.2e6,
+            16,
+            Fixed {
+                rate: Some(2.4e6),
+                center: None,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("at 2.40 MS/s"), "{err}");
     }
 
     #[test]
