@@ -1336,24 +1336,63 @@ pub(crate) fn spawn_interrupt_handler(stop: Arc<AtomicBool>, what: &'static str)
     });
 }
 
-/// Run a decode session until the source ends or `stop` is set.
-pub fn run_session(mut source: Box<dyn IqSource>, cfg: SessionConfig) -> anyhow::Result<()> {
-    crate::airband::hub::hub().reset();
-    let sample_rate = source.sample_rate();
-    let capture_center = if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
+/// Drop the channels a capture can't hold (`2 * (|offset| + passband) >
+/// rate`), each with a warning, so one bad channel doesn't stop the session.
+/// Errors only when no channel is left. `label` prefixes the messages.
+pub(crate) fn drop_out_of_capture(
+    cfg: &mut SessionConfig,
+    sample_rate: f64,
+    capture_center: u64,
+    label: &str,
+) -> anyhow::Result<()> {
+    cfg.channels_hz = fitting_channels(cfg, sample_rate, capture_center, label)?;
+    Ok(())
+}
 
-    // Build one decoder per channel up front so config errors surface early.
-    let mut decoders = Vec::new();
-    for &freq in &cfg.channels_hz {
+/// The channels of `cfg` that fit the capture; see [`drop_out_of_capture`].
+pub(crate) fn fitting_channels(
+    cfg: &SessionConfig,
+    sample_rate: f64,
+    capture_center: u64,
+    label: &str,
+) -> anyhow::Result<Vec<u64>> {
+    let before = cfg.channels_hz.len();
+    let mode = cfg.mode;
+    let mut channels = cfg.channels_hz.clone();
+    channels.retain(|&freq| {
         let offset = freq as f64 - capture_center as f64;
-        if 2.0 * (offset.abs() + ModeChannel::capture_passband_hz(cfg.mode, freq)) > sample_rate {
-            anyhow::bail!(
-                "channel {:.3} MHz is outside the capture (center {:.3} MHz, rate {} S/s)",
+        let fits = 2.0 * (offset.abs() + ModeChannel::capture_passband_hz(mode, freq)) <= sample_rate;
+        if !fits {
+            tracing::warn!(
+                "{label}channel {:.3} MHz is outside the capture (center {:.3} MHz, rate {} S/s); skipping it",
                 freq as f64 / 1e6,
                 capture_center as f64 / 1e6,
                 sample_rate
             );
         }
+        fits
+    });
+    if before > 0 && channels.is_empty() {
+        anyhow::bail!(
+            "{label}no channel fits the capture (center {:.3} MHz, rate {} S/s)",
+            capture_center as f64 / 1e6,
+            sample_rate
+        );
+    }
+    Ok(channels)
+}
+
+/// Run a decode session until the source ends or `stop` is set.
+pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> anyhow::Result<()> {
+    crate::airband::hub::hub().reset();
+    let sample_rate = source.sample_rate();
+    let capture_center = if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
+
+    // Build one decoder per channel up front so config errors surface early.
+    drop_out_of_capture(&mut cfg, sample_rate, capture_center, "")?;
+    let mut decoders = Vec::new();
+    for &freq in &cfg.channels_hz {
+        let offset = freq as f64 - capture_center as f64;
         let mut dec = ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
             .map_err(|e| anyhow::anyhow!("channel {:.3} MHz: {e}", freq as f64 / 1e6))?;
         if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
@@ -1668,22 +1707,20 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
     }
     let mut prepared = Vec::new();
     let mut sessions_desc = Vec::new();
-    for (source, cfg) in sessions {
+    for (source, mut cfg) in sessions {
         let sample_rate = source.sample_rate();
         let capture_center =
             if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
+        // A session none of whose channels fit is left out; the station's
+        // other sessions keep running.
+        let label = format!("[{}] ", cfg.mode);
+        if let Err(e) = drop_out_of_capture(&mut cfg, sample_rate, capture_center, &label) {
+            tracing::error!("{e}; leaving this session out");
+            continue;
+        }
         let mut decoders = Vec::new();
         for &freq in &cfg.channels_hz {
             let offset = freq as f64 - capture_center as f64;
-            if 2.0 * (offset.abs() + ModeChannel::capture_passband_hz(cfg.mode, freq)) > sample_rate {
-                anyhow::bail!(
-                    "[{}] channel {:.3} MHz is outside the capture (center {:.3} MHz, rate {} S/s)",
-                    cfg.mode,
-                    freq as f64 / 1e6,
-                    capture_center as f64 / 1e6,
-                    sample_rate
-                );
-            }
             let mut dec =
                 ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
                     .map_err(|e| anyhow::anyhow!("[{}] {:.3} MHz: {e}", cfg.mode, freq as f64 / 1e6))?;
@@ -1713,6 +1750,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
         ));
         prepared.push(Prepared { source, decoders, cfg, capture_center });
     }
+    anyhow::ensure!(!prepared.is_empty(), "no station session has a channel its capture can hold");
 
     let station = StationIdentity::new(prepared[0].cfg.station_ident.clone());
     let stop = Arc::new(AtomicBool::new(false));
@@ -1976,15 +2014,10 @@ pub(crate) fn build_decoders(
     capture_center: u64,
     cfg: &SessionConfig,
 ) -> anyhow::Result<Vec<ChannelGroup>> {
+    let channels = fitting_channels(cfg, sample_rate, capture_center, "")?;
     let mut decoders = Vec::new();
-    for &freq in &cfg.channels_hz {
+    for &freq in &channels {
         let offset = freq as f64 - capture_center as f64;
-        if 2.0 * (offset.abs() + ModeChannel::capture_passband_hz(cfg.mode, freq)) > sample_rate {
-            anyhow::bail!(
-                "channel {:.3} MHz is outside the capture",
-                freq as f64 / 1e6
-            );
-        }
         let mut dec = ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
             .map_err(|e| anyhow::anyhow!("channel {:.3} MHz: {e}", freq as f64 / 1e6))?;
         if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
