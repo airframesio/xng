@@ -17,6 +17,7 @@ pub mod cfb;
 pub mod fpn;
 pub mod gate;
 pub mod loadsheet;
+pub mod maintenance;
 pub mod media_adv;
 pub mod met;
 pub mod miam;
@@ -83,6 +84,10 @@ pub enum AcarsApp {
     /// airline gate, stand and parking messages on 10, 11, 21, 25, 3M, 3T,
     /// 40, 41, 42, 5Z and C1.
     Gate(gate::GateInfo),
+    /// Maintenance or engine monitoring report on H1: MDC pages, PLF faults,
+    /// flight deck effects, APM/ACMF/ACMS snapshots, GE engine reports,
+    /// Airbus ACMS headers.
+    Maintenance(Box<maintenance::MaintenanceReport>),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -181,6 +186,7 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         "H1" => arinc622::parse(body, downlink)
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
+            .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| cfb::classify(text).map(AcarsApp::Cfb))
             .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message })),
         "MA" => miam::parse(body).map(|frame| AcarsApp::Miam { frame }),
@@ -250,6 +256,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Military(m) => Some(m.summary()),
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
+        AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
                 "MIAM v{} {}{}{}",

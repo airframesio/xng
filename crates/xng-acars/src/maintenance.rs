@@ -1,0 +1,1126 @@
+//! Maintenance and engine monitoring reports on H1.
+//!
+//! Port of acars-decoder-typescript `lib/utils/maintenance.ts` and the
+//! `Label_H1_Maintenance` / `Label_H1_Airbus_ACMS` plugins; keep the rules in
+//! step with it. Families:
+//!
+//! | Family | Example start |
+//! |---|---|
+//! | Bombardier CRJ MDC pages | `PAGE 00001` / `MDC REPORT: ENGINE TREND` |
+//! | Boeing PLF present leg faults | `PLF 1 01DEC26 1151 QR A7-BIA QTR51F OTHH/EGPH ...` |
+//! | Flight deck effect lists | `FDE1722401130ABZ` |
+//! | Boeing APM snapshots | `B03A` / `APM     N47569          UAL1385 KIADKLAX011226070620,...` |
+//! | ACMF snapshot files | `ACMF230_CRUISE_20261201102500S.CSV` |
+//! | Boeing 747/777 ACMS | `ACM01ACM230FSG-STBE  BAW8DS  KLAXEGLL011226  46ER051803...` |
+//! | GE engine reports | `/ILNGE7X.TOF005UA N120211UAL945    261201081716EDDFKORD...` |
+//! | United HYD / PNM | `HYDN27246011226KDENCYVR...`, `PNM4G941N15751...KIAHKDFWCRS ...` |
+//! | Delta 239 | `239N391DA108012 126 33350777 3371-11163329-16-44278 88...KLAXKMEM` |
+//! | Airbus ACMS | `A320,016354,1,1,TB000000/REP021,00,00,4/CCN393FR,DEC01,...` |
+//!
+//! Headers are read everywhere; MDC and PLF faults (with the ATA chapter),
+//! MDC parameters and the APM values are read from the body.
+
+use regex::Regex;
+use serde::Serialize;
+use std::sync::LazyLock;
+
+/// One fault, flight deck effect or maintenance message.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Fault {
+    /// `fde`, `message` (maintenance/service message) or `fault` (MDC).
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// Two-digit ATA chapter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ata_chapter: Option<String>,
+    /// ATA chapter-section (`32-51`) when the report names it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ata: Option<String>,
+    /// System named by the report, else the ATA chapter name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lru: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+}
+
+/// A measured value (engine trend, system parameters, APM).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Parameter {
+    pub name: String,
+    pub value: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+}
+
+/// A decoded maintenance or engine monitoring report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct MaintenanceReport {
+    /// `airbus_acms`, `mdc`, `plf`, `fde`, `apm`, `acmf_snapshot`,
+    /// `boeing_acms`, `ge_engine`, `ual_hydraulic`, `ual_pneumatic`,
+    /// `delta_239`.
+    pub family: &'static str,
+    /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`).
+    pub report: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aircraft_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub part: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parts: Option<u32>,
+    /// Engine position (GE engine reports).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flight: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub departure: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arrival: Option<String>,
+    /// Report time, seconds since the epoch, when the date is complete.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
+    /// Report time of day (`HH:MM:SS`) when only that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub month: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latitude: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub longitude: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub altitude_ft: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub faults: Vec<Fault>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub parameters: Vec<Parameter>,
+}
+
+impl MaintenanceReport {
+    fn new(family: &'static str, report: impl Into<String>) -> Self {
+        MaintenanceReport {
+            family,
+            report: report.into(),
+            ..Default::default()
+        }
+    }
+
+    fn param(&mut self, name: &str, value: Option<f64>, unit: Option<&str>) {
+        if let Some(value) = value {
+            self.parameters.push(Parameter {
+                name: name.to_string(),
+                value,
+                unit: unit.map(str::to_string),
+            });
+        }
+    }
+
+    /// One-line summary for console output.
+    pub fn summary(&self) -> String {
+        let mut s = format!("MAINT {}", self.name.as_deref().unwrap_or(&self.report));
+        if let Some(t) = &self.tail {
+            s.push_str(&format!(" {t}"));
+        }
+        if let (Some(d), Some(a)) = (&self.departure, &self.arrival) {
+            s.push_str(&format!(" {d}-{a}"));
+        }
+        if !self.faults.is_empty() {
+            s.push_str(&format!(" ({} faults)", self.faults.len()));
+        }
+        s
+    }
+}
+
+/// ATA iSpec 2200 chapter name.
+pub fn ata_system(chapter: &str) -> Option<&'static str> {
+    Some(match chapter {
+        "05" => "Time Limits / Maintenance Checks",
+        "12" => "Servicing",
+        "21" => "Air Conditioning",
+        "22" => "Auto Flight",
+        "23" => "Communications",
+        "24" => "Electrical Power",
+        "25" => "Equipment / Furnishings",
+        "26" => "Fire Protection",
+        "27" => "Flight Controls",
+        "28" => "Fuel",
+        "29" => "Hydraulic Power",
+        "30" => "Ice and Rain Protection",
+        "31" => "Indicating / Recording Systems",
+        "32" => "Landing Gear",
+        "33" => "Lights",
+        "34" => "Navigation",
+        "35" => "Oxygen",
+        "36" => "Pneumatic",
+        "37" => "Vacuum",
+        "38" => "Water / Waste",
+        "41" => "Water Ballast",
+        "42" => "Integrated Modular Avionics",
+        "44" => "Cabin Systems",
+        "45" => "Central Maintenance System",
+        "46" => "Information Systems",
+        "47" => "Inert Gas System",
+        "49" => "Airborne Auxiliary Power",
+        "50" => "Cargo and Accessory Compartments",
+        "51" => "Standard Practices and Structures",
+        "52" => "Doors",
+        "53" => "Fuselage",
+        "54" => "Nacelles / Pylons",
+        "55" => "Stabilizers",
+        "56" => "Windows",
+        "57" => "Wings",
+        "61" => "Propellers",
+        "71" => "Power Plant",
+        "72" => "Engine",
+        "73" => "Engine Fuel and Control",
+        "74" => "Ignition",
+        "75" => "Air",
+        "76" => "Engine Controls",
+        "77" => "Engine Indicating",
+        "78" => "Exhaust",
+        "79" => "Oil",
+        "80" => "Starting",
+        "83" => "Accessory Gearboxes",
+        _ => return None,
+    })
+}
+
+fn month_number(name: &str) -> Option<u32> {
+    const M: [&str; 12] = [
+        "JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC",
+    ];
+    let upper = name.to_ascii_uppercase();
+    M.iter().position(|m| *m == upper).map(|i| i as u32 + 1)
+}
+
+/// Days from 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = m as i64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn days_in_month(y: i64, m: u32) -> u32 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        _ => 28,
+    }
+}
+
+/// UTC epoch seconds; `None` when a part is out of range. Two-digit years
+/// are 20xx.
+pub fn utc_epoch(year: i64, month: u32, day: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
+    let year = if year < 100 { year + 2000 } else { year };
+    if !(1..=12).contains(&month) || day < 1 || day > days_in_month(year, month) {
+        return None;
+    }
+    if h > 23 || mi > 59 || s > 59 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86400 + (h * 3600 + mi * 60 + s) as i64)
+}
+
+fn num<T: std::str::FromStr>(s: &str) -> Option<T> {
+    s.trim().parse().ok()
+}
+
+fn hhmmss(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.len() < 6 || !b[..6].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(format!("{}:{}:{}", &s[0..2], &s[2..4], &s[4..6]))
+}
+
+fn lines(text: &str) -> Vec<&str> {
+    static SPLIT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\r\n|\n\r|\n|\r").unwrap());
+    SPLIT.split(text).collect()
+}
+
+fn title_case(value: &str) -> String {
+    value
+        .split_whitespace()
+        .map(|w| {
+            let lower = w.to_ascii_lowercase();
+            if w.len() <= 3 {
+                w.to_ascii_uppercase()
+            } else {
+                let mut c = lower.chars();
+                c.next()
+                    .map(|f| f.to_ascii_uppercase().to_string() + c.as_str())
+                    .unwrap_or_default()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+macro_rules! re {
+    ($name:ident, $pat:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| Regex::new($pat).unwrap());
+    };
+}
+
+/// Decodes an H1 maintenance report (the text after any sublabel prefix).
+pub fn parse(text: &str) -> Option<MaintenanceReport> {
+    let b = text.as_bytes();
+    match b.first()? {
+        b'P' if text.starts_with("PAGE ") => parse_mdc(text),
+        b'M' if text.starts_with("MDC REPORT:") => parse_mdc(text),
+        b'P' if text.starts_with("PLF ") => parse_plf(text),
+        b'P' if text.starts_with("PNM") => parse_ual_pneumatic(text),
+        b'F' if text.starts_with("FDE") => parse_fde(text),
+        b'B' | b'A' if text.starts_with("B03A") || text.starts_with("APM ") => parse_apm(text),
+        b'A' if text.starts_with("ACMF") || text.starts_with("APM_REPORT") => parse_acmf(text),
+        b'A' if text.starts_with("ACM") => parse_boeing_acms(text),
+        b'A' if text.starts_with("A3") => parse_airbus(text),
+        b'/' if text.starts_with("/ILNGE7X.") => parse_ge(text),
+        b'H' if text.starts_with("HYD") => parse_ual_hydraulic(text),
+        b'2' if text.starts_with("239") => parse_delta_239(text),
+        _ => None,
+    }
+}
+
+// --- Bombardier MDC --------------------------------------------------------
+
+re!(MDC_PAGE, r"^PAGE (\d+)\s*$");
+re!(MDC_TITLE, r"^MDC REPORT:\s*(.*?)\s*$");
+re!(
+    MDC_KV,
+    r"^(WRITE OPTION|FILENAME|TIME|DATE|MDC APPLICATION PN|MDC TABLES PN):\s*(.*?)\s*$"
+);
+re!(
+    MDC_PARAM,
+    r"^\s*([A-Z][A-Z0-9 /().+,-]*?[A-Z0-9)])\s{2,}(-?\d+(?:\.\d+)?)(?:\s+(%|[A-Z][A-Z/]*))?\s*$"
+);
+re!(MDC_ATA, r"^\s*ATA\s?(\d\d)-(\d\d)\s+(\S.*?)\s*$");
+re!(
+    MDC_LRU,
+    r"^\s+(\S.*?)(?:\s{2,}([A-Z0-9-]+))?(?:\s+(\d\d[A-Za-z]{3}\d{4}))?\s*$"
+);
+re!(
+    MDC_STATUS,
+    r"^\s+(\S.*?)(?:\s{2,}(\d{4,5})\s+(\d\d:\d\d))?\s*$"
+);
+re!(MDC_DATE, r"^(\d\d)([A-Za-z]{3})(\d{4})$");
+re!(
+    MDC_SKIP,
+    r"^[-\s]+$|^\s*(ATA/LRU|FAULT MESSAGE/|PARAMETER\s)"
+);
+
+fn parse_mdc(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let mut i = 0;
+    let page = MDC_PAGE.captures(ls[0]).and_then(|c| num::<u32>(&c[1]));
+    if page.is_some() {
+        i += 1;
+    }
+    let title = ls
+        .get(i)
+        .and_then(|l| MDC_TITLE.captures(l))
+        .map(|c| c[1].to_string());
+    let title = title.filter(|t| !t.is_empty());
+    if title.is_none() && !page.is_some_and(|p| p > 1) {
+        return None;
+    }
+    if title.is_some() {
+        i += 1;
+    }
+    let mut r = MaintenanceReport::new("mdc", title.clone().unwrap_or_default());
+    r.name = Some(match &title {
+        Some(t) => format!("MDC {}", title_case(t)),
+        None => "MDC Report".to_string(),
+    });
+    r.part = page;
+    let (mut date, mut time) = (None, None);
+    while i < ls.len() {
+        let Some(kv) = MDC_KV.captures(ls[i]) else {
+            break;
+        };
+        match &kv[1] {
+            "DATE" => date = Some(kv[2].to_string()),
+            "TIME" => time = Some(kv[2].to_string()),
+            _ => {}
+        }
+        i += 1;
+    }
+    if let (Some(d), Some(t)) = (date.as_deref().and_then(|d| MDC_DATE.captures(d)), time) {
+        let tp: Vec<u32> = t.split(':').filter_map(num).collect();
+        if tp.len() == 2 {
+            r.timestamp = month_number(&d[2])
+                .and_then(|m| utc_epoch(num(&d[3])?, m, num(&d[1])?, tp[0], tp[1], 0));
+        }
+    }
+    // A message cut at the block boundary ends mid-line; skip that line.
+    let cut = !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']) && ls.len() - 1 > i;
+    let end = if cut { ls.len() - 1 } else { ls.len() };
+    let mut fault_line = 0;
+    let mut in_diag = false;
+    for line in &ls[i..end] {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(c) = MDC_ATA.captures(line) {
+            r.faults.push(Fault {
+                kind: "fault",
+                ata_chapter: Some(c[1].to_string()),
+                ata: Some(format!("{}-{}", &c[1], &c[2])),
+                system: Some(c[3].to_string()),
+                ..Default::default()
+            });
+            fault_line = 1;
+            in_diag = false;
+            continue;
+        }
+        if line.starts_with("LEG:") {
+            continue;
+        }
+        if let Some(f) = r.faults.last_mut() {
+            if let Some(eq) = line.trim().strip_prefix("Equation ID:") {
+                f.code = eq.split_whitespace().next().map(str::to_string);
+                in_diag = true;
+                continue;
+            }
+            if in_diag {
+                continue;
+            }
+            match fault_line {
+                1 => {
+                    if let Some(c) = MDC_LRU.captures(line) {
+                        f.lru = Some(c[1].to_string());
+                        f.date = c.get(3).map(|m| m.as_str().to_string());
+                    }
+                }
+                2 => {
+                    if let Some(c) = MDC_STATUS.captures(line) {
+                        f.status = Some(c[1].to_string());
+                        f.time = c.get(3).map(|m| m.as_str().to_string());
+                    }
+                }
+                3 => f.description = Some(line.trim().to_string()),
+                _ => {}
+            }
+            fault_line += 1;
+            continue;
+        }
+        if MDC_SKIP.is_match(line) {
+            continue;
+        }
+        if let Some(c) = MDC_PARAM.captures(line) {
+            let name = c[1].split_whitespace().collect::<Vec<_>>().join(" ");
+            r.param(&name, num(&c[2]), c.get(3).map(|m| m.as_str()));
+        }
+    }
+    Some(r)
+}
+
+// --- Boeing PLF -------------------------------------------------------------
+
+re!(
+    PLF_HEADER,
+    r"^PLF (\d+) (\d\d)([A-Z]{3})(\d\d) (\d\d)(\d\d) (?:([A-Z0-9]{2}) )?(\S+) (\S+) ([A-Z0-9]{4})/([A-Z0-9]{4})\b"
+);
+re!(
+    PLF_ENTRY,
+    r"^(FDE|MSG) (\d{5,10}) ([A-Z]) (\d{4}) (\d\d[A-Z]{3}\d\d)"
+);
+
+fn parse_plf(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let h = PLF_HEADER.captures(ls[0])?;
+    let mut r = MaintenanceReport::new("plf", "PLF");
+    r.name = Some("Present Leg Faults".into());
+    r.part = num(&h[1]);
+    r.tail = Some(h[8].to_string());
+    r.flight = Some(h[9].to_string());
+    r.departure = Some(h[10].to_string());
+    r.arrival = Some(h[11].to_string());
+    r.timestamp = month_number(&h[3])
+        .and_then(|m| utc_epoch(num(&h[4])?, m, num(&h[2])?, num(&h[5])?, num(&h[6])?, 0));
+    for line in &ls[1..] {
+        let t = line.trim();
+        if let Some(c) = PLF_ENTRY.captures(t) {
+            let chapter = c[2][..2].to_string();
+            r.faults.push(Fault {
+                kind: if &c[1] == "FDE" { "fde" } else { "message" },
+                code: Some(c[2].to_string()),
+                system: ata_system(&chapter).map(str::to_string),
+                ata_chapter: Some(chapter),
+                status: Some(c[3].to_string()),
+                time: Some(c[4].to_string()),
+                date: Some(c[5].to_string()),
+                ..Default::default()
+            });
+        } else if let Some(db) = t.strip_prefix("DB ") {
+            if let Some(f) = r.faults.last_mut() {
+                if !db.trim().is_empty() {
+                    f.lru = Some(db.trim().to_string());
+                }
+            }
+        }
+    }
+    Some(r)
+}
+
+// --- Flight deck effect lists ----------------------------------------------
+
+re!(FDE_HEADER, r"^FDE(\d{6})(\d\d)(\d\d)(\S*)\s*$");
+re!(FDE_ENTRY, r"^(\d{6})(\d{4,5})\s+(\d+)\s+(\d+)\s*$");
+
+fn parse_fde(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let h = FDE_HEADER.captures(ls[0])?;
+    let mut r = MaintenanceReport::new("fde", "FDE");
+    r.name = Some("Flight Deck Effects".into());
+    r.time = hhmmss(&h[1]);
+    r.month = num(&h[2]);
+    r.day = num(&h[3]);
+    for line in &ls[1..] {
+        if let Some(c) = FDE_ENTRY.captures(line) {
+            r.faults.push(Fault {
+                kind: "fde",
+                code: Some(c[2].to_string()),
+                time: Some(c[1].to_string()),
+                ..Default::default()
+            });
+        }
+    }
+    Some(r)
+}
+
+// --- Boeing APM ---------------------------------------------------------------
+
+re!(
+    APM_HEADER,
+    r"^(?:B03A\s*(?:\r\n|\n))?APM\s+(\d*)\s+(\S+)\s+(\S+)\s+([A-Z]{4})([A-Z]{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d),"
+);
+
+fn parse_apm(text: &str) -> Option<MaintenanceReport> {
+    let h = APM_HEADER.captures(text)?;
+    let mut r = MaintenanceReport::new("apm", "APM");
+    r.name = Some("Airplane Performance Monitoring".into());
+    r.part = num(&h[1]);
+    r.tail = Some(h[2].to_string());
+    r.flight = Some(h[3].to_string());
+    r.departure = Some(h[4].to_string());
+    r.arrival = Some(h[5].to_string());
+    r.timestamp = utc_epoch(
+        num(&h[8])?,
+        num(&h[7])?,
+        num(&h[6])?,
+        num(&h[9])?,
+        num(&h[10])?,
+        num(&h[11])?,
+    );
+    let body: String = text[h.get(0)?.end()..]
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    let f: Vec<&str> = body.split(',').collect();
+    let n = |i: usize| f.get(i).and_then(|v| num::<f64>(v));
+    if let Some(model) = f.first().map(|m| m.trim()).filter(|m| !m.is_empty()) {
+        r.aircraft_type = Some(model.to_string());
+    }
+    // Positions checked against each other: TAT and Mach give an ISA-like
+    // static temperature at the reported level, TAS matches Mach.
+    r.param("MACH", n(2), None);
+    r.param("TAS", n(4), Some("KT"));
+    r.param("CAS", n(5), Some("KT"));
+    r.param("TAT", n(8), Some("C"));
+    r.altitude_ft = n(11).map(|a| a as i64);
+    r.param("GROSS WEIGHT", n(14), Some("LB"));
+    r.param("ENG 1 FUEL FLOW", n(17), Some("LB/HR"));
+    r.param("ENG 2 FUEL FLOW", n(18), Some("LB/HR"));
+    r.param("ENG 1 N1", n(21), Some("%"));
+    r.param("ENG 2 N1", n(22), Some("%"));
+    if let (Some(lat), Some(lon)) = (n(43), n(46)) {
+        if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+            r.latitude = Some(lat);
+            r.longitude = Some(lon);
+        }
+    }
+    Some(r)
+}
+
+// --- ACMF snapshot files ----------------------------------------------------
+
+re!(
+    ACMF_FILE,
+    r"^([A-Z0-9_]+?)_(\d{4})(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)S\.CSV\s*$"
+);
+re!(ACMF_NAMED, r"^(ACMF\d+)_([A-Z_]+)$");
+
+fn parse_acmf(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let f = ACMF_FILE.captures(ls[0])?;
+    if !ls
+        .get(1)
+        .is_some_and(|l| l.starts_with("ACMF SNAPSHOT REPORT"))
+    {
+        return None;
+    }
+    let mut report = f[1].to_string();
+    let mut phase = None;
+    if let Some(c) = ACMF_NAMED.captures(&f[1]) {
+        report = c[1].to_string();
+        phase = Some(c[2].to_string());
+    }
+    let mut r = MaintenanceReport::new("acmf_snapshot", report.clone());
+    r.name = Some(match &phase {
+        Some(p) => format!("{report} {}", title_case(&p.replace('_', " "))),
+        None => report.replace('_', " "),
+    });
+    r.phase = phase;
+    r.timestamp = utc_epoch(
+        num(&f[2])?,
+        num(&f[3])?,
+        num(&f[4])?,
+        num(&f[5])?,
+        num(&f[6])?,
+        num(&f[7])?,
+    );
+    r.tail = ls[2..]
+        .iter()
+        .find_map(|l| l.strip_prefix("A/C ").map(|t| t.trim().to_string()));
+    Some(r)
+}
+
+// --- Boeing 747/777 ACMS --------------------------------------------------------
+
+re!(
+    BOEING_ACMS,
+    r"^ACM(\d\d)ACM(\d{3})([A-Z])S(.+?)\s*([A-Z]{3}\d{1,4}[A-Z]{0,2})\s+([A-Z]{4})([A-Z]{4})(\d\d)(\d\d)(\d\d)\s*(\d+)([A-Z]{2})(\d\d)(\d\d)(\d\d)"
+);
+
+fn parse_boeing_acms(text: &str) -> Option<MaintenanceReport> {
+    let h = BOEING_ACMS.captures(text)?;
+    let mut r = MaintenanceReport::new("boeing_acms", format!("ACM{}", &h[2]));
+    let phase = match &h[12] {
+        "TR" => Some("Takeoff"),
+        "CL" => Some("Climb"),
+        "ER" => Some("Cruise"),
+        _ => None,
+    };
+    r.name = Some(match phase {
+        Some(p) => format!("ACMS {} {p}", &h[2]),
+        None => format!("ACMS {}", &h[2]),
+    });
+    r.phase = Some(h[12].to_string());
+    r.tail = Some(h[4].trim().to_string());
+    r.flight = Some(h[5].to_string());
+    r.departure = Some(h[6].to_string());
+    r.arrival = Some(h[7].to_string());
+    r.timestamp = utc_epoch(
+        num(&h[10])?,
+        num(&h[9])?,
+        num(&h[8])?,
+        num(&h[13])?,
+        num(&h[14])?,
+        num(&h[15])?,
+    );
+    Some(r)
+}
+
+// --- GE engine reports --------------------------------------------------------
+
+re!(GE_ENV, r"^/([A-Z0-9]{7})\.([A-Z0-9]{3})(\d{3})");
+re!(
+    GE_TAIL_FIRST,
+    r"^(.{7})([A-Z0-9]{2})(\d)(\S+)\s*(\d{12})([A-Z0-9]{4})([A-Z0-9]{4})"
+);
+re!(
+    GE_AIRLINE_FIRST,
+    r"^([A-Z0-9]{2})(.{7})(\d)(\S+)\s*(\d{12})([A-Z0-9]{4})([A-Z0-9]{4})"
+);
+
+fn parse_ge(text: &str) -> Option<MaintenanceReport> {
+    let env = GE_ENV.captures(text)?;
+    let body = &text[env.get(0)?.end()..];
+    let tail_first = env[3].starts_with('1');
+    let m = if tail_first {
+        GE_TAIL_FIRST.captures(body)?
+    } else {
+        GE_AIRLINE_FIRST.captures(body)?
+    };
+    let tail = if tail_first { &m[1] } else { &m[2] };
+    let ts = &m[5];
+    let mut r = MaintenanceReport::new("ge_engine", env[2].to_string());
+    let kind = match &env[2] {
+        "TOF" => "Takeoff",
+        "CLB" => "Climb",
+        "SCR" => "Stable Cruise",
+        other => other,
+    };
+    r.name = Some(format!("GE Engine {kind}"));
+    r.tail = Some(tail.trim_start_matches(['.', ' ']).trim().to_string());
+    r.engine = num(&m[3]);
+    r.flight = Some(m[4].to_string());
+    r.timestamp = Some(utc_epoch(
+        num(&ts[0..2])?,
+        num(&ts[2..4])?,
+        num(&ts[4..6])?,
+        num(&ts[6..8])?,
+        num(&ts[8..10])?,
+        num(&ts[10..12])?,
+    )?);
+    let is_airport = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_uppercase());
+    r.departure = Some(m[6].to_string()).filter(|s| is_airport(s));
+    r.arrival = Some(m[7].to_string()).filter(|s| is_airport(s));
+    Some(r)
+}
+
+// --- United HYD / PNM ---------------------------------------------------------
+
+re!(
+    UAL_HYD,
+    r"^HYD(N[0-9A-Z]{5})(\d\d)(\d\d)(\d\d)([A-Z]{4})([A-Z]{4})"
+);
+re!(
+    UAL_PNM,
+    r"^PNM(?:([0-9][A-Z0-9]{3})\d)?(N[0-9A-Z]{5})([\d ]+?)([A-Z]{4})([A-Z]{4})([A-Z][A-Z0-9]{2,3})"
+);
+
+fn parse_ual_hydraulic(text: &str) -> Option<MaintenanceReport> {
+    let c = UAL_HYD.captures(text)?;
+    let mut r = MaintenanceReport::new("ual_hydraulic", "HYD");
+    r.name = Some("Hydraulic Report".into());
+    r.tail = Some(c[1].to_string());
+    r.day = num(&c[2]);
+    r.month = num(&c[3]);
+    r.departure = Some(c[5].to_string());
+    r.arrival = Some(c[6].to_string());
+    Some(r)
+}
+
+fn parse_ual_pneumatic(text: &str) -> Option<MaintenanceReport> {
+    let c = UAL_PNM.captures(text)?;
+    let mut r = MaintenanceReport::new("ual_pneumatic", "PNM");
+    r.name = Some("Pneumatic Report".into());
+    r.aircraft_type = c.get(1).map(|m| m.as_str().to_string());
+    r.tail = Some(c[2].to_string());
+    r.departure = Some(c[4].to_string());
+    r.arrival = Some(c[5].to_string());
+    r.phase = Some(c[6].to_string());
+    Some(r)
+}
+
+// --- Delta 239 ---------------------------------------------------------------
+
+re!(
+    DELTA_239,
+    r"^239([A-Z0-9 ]{5,6}?)(\d{4})[\d ]{6}([\d ]{6})[\d ]{3}([- \d]{5})([- \d]{6})([\d ]{3})([- \d]{3})([- \d]{3})([\d ]{3})([\d ]{3})"
+);
+re!(ROUTE_END, r"([A-Z]{4})([A-Z]{4})\s*$");
+
+fn parse_delta_239(text: &str) -> Option<MaintenanceReport> {
+    let c = DELTA_239.captures(text)?;
+    let int = |s: &str| -> Option<i64> {
+        let t = s.trim();
+        if t.is_empty()
+            || !t
+                .trim_start_matches('-')
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        t.parse().ok()
+    };
+    let time = c[3].replace(' ', "0");
+    let lat = int(&c[4])? as f64 / 100.0;
+    let lon = int(&c[5])? as f64 / 100.0;
+    if lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    let (h, m): (u32, u32) = (num(&time[0..2])?, num(&time[2..4])?);
+    if h > 23 || m > 59 {
+        return None;
+    }
+    let mut r = MaintenanceReport::new("delta_239", "239");
+    r.name = Some("Delta 239 Report".into());
+    r.tail = Some(c[1].trim().to_string());
+    r.flight = Some(c[2].to_string());
+    // The date order differs between fleets: only the time is read.
+    r.time = hhmmss(&time);
+    r.latitude = Some(lat);
+    r.longitude = Some(lon);
+    r.altitude_ft = int(&c[6]).map(|fl| fl * 100);
+    r.param("TAT", int(&c[7]).map(|v| v as f64), Some("C"));
+    r.param("SAT", int(&c[8]).map(|v| v as f64), Some("C"));
+    r.param("WIND DIRECTION", int(&c[9]).map(|v| v as f64), Some("DEG"));
+    r.param("WIND SPEED", int(&c[10]).map(|v| v as f64), Some("KT"));
+    if let Some(route) = ROUTE_END.captures(&text[c.get(0)?.end()..]) {
+        r.departure = Some(route[1].to_string());
+        r.arrival = Some(route[2].to_string());
+    }
+    Some(r)
+}
+
+// --- Airbus ACMS ---------------------------------------------------------------
+
+re!(
+    AIRBUS_HEADER,
+    r"^(A3[0-9A-Z]{2}),(\d{6}),(\d),(\d),([A-Z0-9]{8})/(?:REP(\d{3}),(\d\d),(\d\d)(?:,(\d)/|;))?"
+);
+re!(AIRBUS_TITLE, r"([A-Z][A-Z ]*[A-Z])\s*<(\d{2,3})>");
+re!(AIRBUS_TITLE2, r"^([A-Z]+),REPORT,");
+re!(
+    AIRBUS_TABLE,
+    r"(?m)^C1 (\S+) ([A-Z]{3})(\d\d) (\d\d)\.(\d\d)\.(\d\d) ([A-Z]{4}) ([A-Z]{4}) (\d{1,4})\s*$"
+);
+re!(
+    AIRBUS_H01,
+    r"^H01,\d{3},\d\d,\d\d,\d+,\d+,\.?([A-Z0-9-]{2,8}),\d+,\d+,(\d\d),(\d\d),(\d\d),(\d\d),(\d\d),(\d\d),"
+);
+re!(AIRBUS_H02, r"/H02,([A-Z]{4}) ([A-Z]{4}),([A-Z0-9]+)\s*,");
+re!(AIRBUS_CC, r"^C[C1]\.?[A-Z0-9-]{2,8},");
+
+fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
+    let h = AIRBUS_HEADER.captures(text)?;
+    let rep = h.get(6).map(|m| m.as_str().to_string());
+    let mut r = MaintenanceReport::new(
+        "airbus_acms",
+        rep.as_ref().map(|n| format!("REP{n}")).unwrap_or_default(),
+    );
+    r.aircraft_type = Some(h[1].to_string());
+    r.part = num(&h[3]);
+    r.parts = num(&h[4]);
+    let mut body = &text[h.get(0)?.end()..];
+    if body.len() > 7 && body.starts_with("REP") && body.as_bytes()[6] == b'/' {
+        body = &body[7..];
+    }
+    let title = AIRBUS_TITLE
+        .captures(body)
+        .map(|c| c[1].to_string())
+        .or_else(|| AIRBUS_TITLE2.captures(body).map(|c| c[1].to_string()));
+    r.name = Some(match (title, &rep) {
+        (Some(t), _) => title_case(&if t.contains("REPORT") {
+            t
+        } else {
+            format!("{t} REPORT")
+        }),
+        (None, Some(n)) => format!("Airbus ACMS Report {n}"),
+        (None, None) => format!("Airbus ACMS Report (part {} of {})", &h[3], &h[4]),
+    });
+    airbus_block(&mut r, body);
+    Some(r)
+}
+
+fn airbus_block(r: &mut MaintenanceReport, body: &str) {
+    if let Some(c) = AIRBUS_H01.captures(body) {
+        // DD,MM,YY,hh,mm,ss after the tail.
+        r.tail = Some(c[1].to_string());
+        r.day = num(&c[2]);
+        r.month = num(&c[3]);
+        r.time = Some(format!("{}:{}:{}", &c[5], &c[6], &c[7]));
+        if let Some(h2) = AIRBUS_H02.captures(body) {
+            r.departure = Some(h2[1].to_string());
+            r.arrival = Some(h2[2].to_string());
+            r.flight = Some(h2[3].to_string());
+        }
+        return;
+    }
+    if let Some(c) = AIRBUS_TABLE.captures(body) {
+        r.tail = Some(c[1].to_string());
+        r.month = month_number(&c[2]);
+        r.day = num(&c[3]);
+        r.time = Some(format!("{}:{}:{}", &c[4], &c[5], &c[6]));
+        r.departure = Some(c[7].to_string());
+        r.arrival = Some(c[8].to_string());
+        if !c[9].bytes().all(|b| b == b'0') {
+            r.flight = Some(c[9].to_string());
+        }
+        return;
+    }
+    let Some(section) = body.split('/').find(|s| AIRBUS_CC.is_match(s)) else {
+        return;
+    };
+    let f: Vec<&str> = section.split(',').collect();
+    let is_c1 = f[0].starts_with("C1");
+    let mut i = 1;
+    let mut date: Option<(u32, u32)> = None;
+    let get = |i: usize| f.get(i).copied().unwrap_or("");
+    let d1 = get(1);
+    if d1.len() == 5 && d1.is_char_boundary(3) {
+        if let (Some(m), Some(d)) = (month_number(&d1[..3]), num::<u32>(&d1[3..])) {
+            date = Some((m, d));
+            i = 2;
+        }
+    }
+    if date.is_none() {
+        if let (Some(m), Some(d)) = (
+            month_number(d1),
+            num::<u32>(get(2)).filter(|_| get(2).len() == 2),
+        ) {
+            date = Some((m, d));
+            i = 3;
+        } else if is_c1 {
+            // C1 starts other blocks too (C14001,63736 ...).
+            return;
+        }
+    }
+    r.tail = Some(f[0][2..].trim_start_matches('.').to_string());
+    if let Some((m, d)) = date {
+        r.month = Some(m);
+        r.day = Some(d);
+    }
+    if get(i).len() == 6 && get(i).bytes().all(|b| b.is_ascii_digit()) {
+        r.time = hhmmss(get(i));
+        i += 1;
+    }
+    let rest: Vec<&str> = f.get(i..).unwrap_or(&[]).iter().map(|v| v.trim()).collect();
+    let is_icao = |s: &str| s.len() == 4 && s.bytes().all(|b| b.is_ascii_uppercase());
+    if rest.len() >= 2 && is_icao(rest[0]) && is_icao(rest[1]) {
+        r.departure = Some(rest[0].to_string());
+        r.arrival = Some(rest[1].to_string());
+    }
+    if rest.len() >= 3 {
+        let last = rest[rest.len() - 1];
+        let digits = last.trim_end_matches(|c: char| c.is_ascii_uppercase());
+        if !digits.is_empty()
+            && digits.len() <= 4
+            && last.len() - digits.len() <= 1
+            && digits.bytes().all(|b| b.is_ascii_digit())
+            && !last.bytes().all(|b| b == b'0')
+        {
+            r.flight = Some(last.to_string());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mdc_engine_trend_skips_the_cut_line() {
+        let text =
+            "PAGE 00001\nMDC REPORT: ENGINE TREND   \r\nWRITE OPTION: ACARS AUTO          \r\n\
+            FILENAME: AC15435B.ETD \r\nTIME: 21:23 \r\nDATE: 30Nov2026 \r\n\
+            MDC APPLICATION PN: 832-6207-426 \r\nMDC TABLES PN:      810-0042-115 \r\n\n\r\n\
+            LEG:16073  DATE:30NOV26 TIME:21:22  \r\n\n------------------------------------\r\n\
+            L N1                      82.1 %    \r\nL ITT                      720 C    \r\n\
+            L FUEL FLOW               1";
+        let r = parse(text).unwrap();
+        assert_eq!(r.family, "mdc");
+        assert_eq!(r.name.as_deref(), Some("MDC Engine Trend"));
+        assert_eq!(r.timestamp, Some(1_796_073_780)); // 2026-11-30T21:23:00Z
+        assert_eq!(r.parameters.len(), 2);
+        assert_eq!(
+            r.parameters[0],
+            Parameter {
+                name: "L N1".into(),
+                value: 82.1,
+                unit: Some("%".into())
+            }
+        );
+        assert_eq!(r.parameters[1].value, 720.0);
+    }
+
+    #[test]
+    fn mdc_faults() {
+        let text = "MDC REPORT: CURRENT FAULTS\r\nFILENAME: AC15428L.CFM \r\nTIME: 16:57 \r\n\
+            DATE: 30Nov2026 \r\n\r\n   ATA/LRU/STATUS/FAULT MESSAGE\r\n-----------------------------------\r\n\
+            ATA33-42 NAVIGATION LIGHTS         \r\n R SEC NAV LT       DS26   \r\n  FAILED/WIRING      \r\n\
+            \x20 BULB FAILED/OPEN CIRCUIT          \r\nEquation ID: B1-007838   \r\n\r\n\
+            \x20       LRU DIAGNOSTIC DATA\r\n  252   AIRCRAFT DISCR L     084001\r\n";
+        let r = parse(text).unwrap();
+        assert_eq!(
+            r.faults,
+            vec![Fault {
+                kind: "fault",
+                code: Some("B1-007838".into()),
+                ata_chapter: Some("33".into()),
+                ata: Some("33-42".into()),
+                system: Some("NAVIGATION LIGHTS".into()),
+                lru: Some("R SEC NAV LT".into()),
+                status: Some("FAILED/WIRING".into()),
+                description: Some("BULB FAILED/OPEN CIRCUIT".into()),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn plf() {
+        let text =
+            "PLF 1 01DEC26 1151 QR A7-BIA QTR51F OTHH/EGPH BCG47-45LD-0080 C L 0457 01DEC26\r\n\
+            FDE 34211500 A 1010 01DEC26\r\nMSG 3420113 A 0901 01DEC26 ER I 3 PL\r\n\
+            DB LEFT AHRU SENSOR\r\nFRC 35322  \r\nEOR";
+        let r = parse(text).unwrap();
+        assert_eq!(r.tail.as_deref(), Some("A7-BIA"));
+        assert_eq!(r.flight.as_deref(), Some("QTR51F"));
+        assert_eq!(r.departure.as_deref(), Some("OTHH"));
+        assert_eq!(r.timestamp, Some(1_796_125_860)); // 2026-12-01T11:51:00Z
+        assert_eq!(r.faults.len(), 2);
+        assert_eq!(r.faults[0].kind, "fde");
+        assert_eq!(r.faults[1].system.as_deref(), Some("Navigation"));
+        assert_eq!(r.faults[1].lru.as_deref(), Some("LEFT AHRU SENSOR"));
+    }
+
+    #[test]
+    fn fde_list() {
+        let r = parse("FDE1722401130ABZ\n17203907301   0   0\n17204507310   0   0\n").unwrap();
+        assert_eq!(r.time.as_deref(), Some("17:22:40"));
+        assert_eq!((r.month, r.day), (Some(11), Some(30)));
+        assert_eq!(r.faults.len(), 2);
+        assert_eq!(r.faults[1].code.as_deref(), Some("07310"));
+    }
+
+    #[test]
+    fn apm() {
+        let text = "B03A     \r\nAPM     N47569          UAL1385 KIADKLAX011226070620,737789     ,BCG3AL2000002,\
+            .776,,448.8,269.2,,,-26.68,,,33989,,,168073,,,2592,2598,,, 84.76, 84.77,,, 2.8,352.7,,,\
+            0,0,,0,0,,0,0,0,0,0,0,,, 38.1748,,,-103.3712,,,-101.59\r\n";
+        let r = parse(text).unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N47569"));
+        assert_eq!(r.aircraft_type.as_deref(), Some("737789"));
+        assert_eq!(r.timestamp, Some(1_796_108_780)); // 2026-12-01T07:06:20Z
+        assert_eq!(r.altitude_ft, Some(33989));
+        assert_eq!((r.latitude, r.longitude), (Some(38.1748), Some(-103.3712)));
+        let names: Vec<&str> = r.parameters.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "MACH",
+                "TAS",
+                "CAS",
+                "TAT",
+                "GROSS WEIGHT",
+                "ENG 1 FUEL FLOW",
+                "ENG 2 FUEL FLOW",
+                "ENG 1 N1",
+                "ENG 2 N1"
+            ]
+        );
+    }
+
+    #[test]
+    fn acmf_and_boeing_acms() {
+        let r = parse(
+            "ACMF230_CRUISE_20261201102500S.CSV\nACMF SNAPSHOT REPORT 2026DEC01 10:25:01\nA/C N307LH\n",
+        )
+        .unwrap();
+        assert_eq!(r.report, "ACMF230");
+        assert_eq!(r.name.as_deref(), Some("ACMF230 Cruise"));
+        assert_eq!(r.tail.as_deref(), Some("N307LH"));
+
+        let r =
+            parse("ACM01ACM221ASB-16732 EVA272  RPLLRCTP011226  71CL053813 65803103EVA77P30\r\n")
+                .unwrap();
+        assert_eq!(r.report, "ACM221");
+        assert_eq!(r.name.as_deref(), Some("ACMS 221 Climb"));
+        assert_eq!(r.tail.as_deref(), Some("B-16732"));
+        assert_eq!(r.timestamp, Some(1_796_103_493)); // 2026-12-01T05:38:13Z
+    }
+
+    #[test]
+    fn ge_engine() {
+        let r =
+            parse("/ILNGE7X.TOF005UA N120211UAL945    261201081716EDDFKORD-1220504958").unwrap();
+        assert_eq!(r.name.as_deref(), Some("GE Engine Takeoff"));
+        assert_eq!(r.tail.as_deref(), Some("N12021"));
+        assert_eq!(r.engine, Some(1));
+        assert_eq!(r.flight.as_deref(), Some("UAL945"));
+        let r = parse("/ILNGE7X.CLB103.N859GT5Y1GTI537    261130174645PANCZSPD+00007").unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N859GT"));
+        assert_eq!(r.flight.as_deref(), Some("GTI537"));
+    }
+
+    #[test]
+    fn ual_and_delta() {
+        let r = parse("HYDN27246011226KDENCYVR10862000 4000").unwrap();
+        assert_eq!((r.day, r.month), (Some(1), Some(12)));
+        let r = parse("PNM4G941N1375012010057 733170726050KMCIKIAHSCR1874461888674RBTL231\r\n")
+            .unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N13750"));
+        assert_eq!(r.phase.as_deref(), Some("SCR1"));
+        let r = parse("239N391DA108012 126 33350777 3371-11163329-16-44278 88AA-528 18920\r\n 275 5400051 6385003020)KLAXKMEM")
+            .unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N391DA"));
+        assert_eq!(r.time.as_deref(), Some("03:33:50"));
+        assert_eq!((r.latitude, r.longitude), (Some(33.71), Some(-111.63)));
+        assert_eq!(r.altitude_ft, Some(32900));
+        assert_eq!(r.arrival.as_deref(), Some("KMEM"));
+    }
+
+    #[test]
+    fn airbus() {
+        let r = parse(
+            "A320,016940,1,1,TB000000/REP019,00,00,1/CCG-EUYN,NOV30,204904,EGLL,EHAM,0048/C0TIA050BA210101",
+        )
+        .unwrap();
+        assert_eq!(r.report, "REP019");
+        assert_eq!(r.name.as_deref(), Some("Airbus ACMS Report 019"));
+        assert_eq!(r.tail.as_deref(), Some("G-EUYN"));
+        assert_eq!((r.month, r.day), (Some(11), Some(30)));
+        assert_eq!(r.time.as_deref(), Some("20:49:04"));
+        assert_eq!(r.flight.as_deref(), Some("0048"));
+
+        let r =
+            parse("A320,015096,1,1,TB000000/REP021,00,00,4/CCN368FR,DEC01,    ,    ,0000/C1XXXX")
+                .unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N368FR"));
+        assert_eq!(r.departure, None);
+        assert_eq!(r.flight, None);
+
+        let r = parse(
+            "A321,004791,1,1,TB000000/REP230,00,00,1/\r\n          APU USAGE REPORT <230>\r\n\r\n\
+             C1 VH-OYD DEC01 02.04.50 YPPH WADD 0110\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.name.as_deref(), Some("APU Usage Report"));
+        assert_eq!(r.tail.as_deref(), Some("VH-OYD"));
+        assert_eq!(r.flight.as_deref(), Some("0110"));
+
+        let r = parse("A350,000354,1,1,TB000000/REP035,01,02;H01,035,01,02,4000,00066,.F-HREV,3,0,08,12,19,06,58,42,071/H02,KSFO LFPO,FBU711  ,S0285").unwrap();
+        assert_eq!(r.tail.as_deref(), Some("F-HREV"));
+        assert_eq!(r.flight.as_deref(), Some("FBU711"));
+
+        let r = parse("A321,021092,2,2,TB000000/0,00000/I000000").unwrap();
+        assert_eq!(r.name.as_deref(), Some("Airbus ACMS Report (part 2 of 2)"));
+        assert_eq!((r.part, r.parts), (Some(2), Some(2)));
+    }
+
+    #[test]
+    fn rejects_other_text() {
+        for t in [
+            "PAGE 00001\nHELLO",
+            "PLF NOT A REPORT",
+            "FDE INVALID",
+            "APM x",
+            "ACMF",
+            "ACM01 x",
+            "/ILNGE7X.TOF",
+            "HYD",
+            "PNM",
+            "239 TEST",
+            "A320,not",
+        ] {
+            assert!(parse(t).is_none(), "{t}");
+        }
+    }
+}
