@@ -18,6 +18,7 @@ pub mod fans_text;
 pub mod fpn;
 pub mod gate;
 pub mod loadsheet;
+pub mod maintenance;
 pub mod media_adv;
 pub mod met;
 pub mod miam;
@@ -92,6 +93,10 @@ pub enum AcarsApp {
     /// departure (DC1) and oceanic (OC1) clearances, flight system
     /// messages (FS1).
     FansText(Box<fans_text::FansText>),
+    /// Maintenance or engine monitoring report on H1: MDC pages, PLF faults,
+    /// flight deck effects, APM/ACMF/ACMS snapshots, GE engine reports,
+    /// Airbus ACMS headers.
+    Maintenance(Box<maintenance::MaintenanceReport>),
     /// Weather observations (position, altitude, temperature, wind) on H1:
     /// Boeing AMDAR style `ABS`/`SB0`/`EB0`, `A3M`/`D3M` climb and descent
     /// reports, and `TRP`/`C1TRP` weather track reports.
@@ -200,9 +205,14 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
+            .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| wxobs::parse(body).map(AcarsApp::WeatherObs))
             .or_else(|| cfb::classify(text).map(AcarsApp::Cfb))
-            .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message })),
+            .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message }))
+            .or_else(|| {
+                maintenance::parse_mdc_continuation(body)
+                    .map(|m| AcarsApp::Maintenance(Box::new(m)))
+            }),
         "MA" => miam::parse(body).map(|frame| AcarsApp::Miam { frame }),
         "SA" => media_adv::parse(body).map(AcarsApp::MediaAdvisory),
         "5Z" => airline5z::parse(body).map(AcarsApp::Airline5z),
@@ -246,12 +256,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
             }
             _ => format!("CPDLC {} ({})", envelope.imi.as_str(), envelope.gs_addr),
         }),
-        AcarsApp::MediaAdvisory(m) => Some(format!(
-            "MEDIA-ADV link {} {} at {}",
-            m.current_link,
-            if m.established { "established" } else { "lost" },
-            m.time
-        )),
+        AcarsApp::MediaAdvisory(m) => Some(format!("MEDIA-ADV {}", m.describe())),
         AcarsApp::QSeries(q) => Some(format!("{} {}", q.label, q.description)),
         AcarsApp::Cfb(c) => Some(if c.subtype.is_empty() {
             format!("CFB {}", c.description)
@@ -274,6 +279,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
         AcarsApp::FansText(f) => Some(f.summary()),
+        AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(

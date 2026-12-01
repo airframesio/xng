@@ -202,6 +202,38 @@ pub struct XidParam {
     /// Frequency-support-list entries: (ground station address, MHz).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub freq_support: Vec<FreqSupportEntry>,
+    /// Decoded aircraft-location (0x84) / ground-station-location (0xC8).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<XidLocation>,
+}
+
+/// A position carried in an XID parameter: 0.1 degree steps, plus the
+/// aircraft's altitude in 1000 ft steps for aircraft-location.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct XidLocation {
+    pub lat: f64,
+    pub lon: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt_ft: Option<i32>,
+}
+
+/// Decode an XID location: a 12-bit two's-complement latitude then a
+/// 12-bit longitude, each in tenths of a degree, packed in 3 octets
+/// (dumpvdl2 `parse_location`). Aircraft-location adds a 4th octet with
+/// the altitude in thousands of feet.
+pub fn decode_xid_location(buf: &[u8]) -> Option<XidLocation> {
+    if buf.len() < 3 {
+        return None;
+    }
+    let sign12 = |v: u16| -> i32 { ((v as i32) << 20) >> 20 };
+    let lat = sign12(((buf[0] as u16) << 4) | ((buf[1] as u16) >> 4));
+    let lon = sign12((((buf[1] & 0x0F) as u16) << 8) | buf[2] as u16);
+    let (lat, lon) = (lat as f64 / 10.0, lon as f64 / 10.0);
+    if lat.abs() > 90.0 || lon.abs() > 180.0 {
+        return None;
+    }
+    let alt_ft = (buf.len() >= 4).then(|| buf[3] as i32 * 1000);
+    Some(XidLocation { lat, lon, alt_ft })
 }
 
 /// One entry of the VDL2 frequency-support-list parameter (0xC0).
@@ -377,6 +409,15 @@ pub fn parse_xid(info: &[u8]) -> Option<Vec<XidParam>> {
                 }
                 _ => None,
             };
+            let location = match (group, id) {
+                (XID_GID_PRIVATE, 0x84) if value.len() >= 4 => decode_xid_location(value),
+                // dumpvdl2 reads three octets for a ground station; any
+                // further octets are not an altitude.
+                (XID_GID_PRIVATE, 0xC8) if value.len() >= 3 => decode_xid_location(&value[..3]),
+                _ => None,
+            };
+            // A location is binary; never show it as text.
+            let text = if location.is_some() { None } else { text };
             params.push(XidParam {
                 group,
                 id,
@@ -386,6 +427,7 @@ pub fn parse_xid(info: &[u8]) -> Option<Vec<XidParam>> {
                 value_int,
                 freq_mhz,
                 freq_support,
+                location,
             });
         }
         pos = end;
@@ -540,6 +582,25 @@ pub fn encode_address(kind: AddressType, specific: u32, status_bit: bool, last: 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn xid_locations_decode_like_dumpvdl2() {
+        // 50.6N 1.5W at 28000 ft; 39.5N 0.5W (12-bit two's complement).
+        let ac = decode_xid_location(&[0x1F, 0xAF, 0xF1, 28]).unwrap();
+        assert_eq!(ac, XidLocation { lat: 50.6, lon: -1.5, alt_ft: Some(28000) });
+        let gs = decode_xid_location(&[0x18, 0xBF, 0xFB]).unwrap();
+        assert_eq!(gs, XidLocation { lat: 39.5, lon: -0.5, alt_ft: None });
+        let south_east = decode_xid_location(&[0xF0, 0x60, 0x96]).unwrap();
+        assert_eq!((south_east.lat, south_east.lon), (-25.0, 15.0));
+        assert!(decode_xid_location(&[0x01]).is_none());
+        // Parsed as part of an XID, not shown as text.
+        let info = [0x82, 0xF0, 0x00, 0x06, 0x84, 0x04, 0x1F, 0xAF, 0xF1, 28];
+        let p = &parse_xid(&info).unwrap()[0];
+        assert_eq!(p.name, Some("aircraft-location"));
+        assert_eq!(p.location.as_ref().unwrap().alt_ft, Some(28000));
+        assert!(p.text.is_none());
+    }
+
     use super::*;
 
     fn test_frame() -> Vec<u8> {
