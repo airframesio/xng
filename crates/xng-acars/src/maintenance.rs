@@ -81,7 +81,8 @@ pub struct Parameter {
 pub struct MaintenanceReport {
     /// `airbus_acms`, `mdc`, `plf`, `fde`, `apm`, `acmf_snapshot`,
     /// `boeing_acms`, `ge_engine`, `ual_hydraulic`, `ual_pneumatic`,
-    /// `delta_239`, `swa_engine`, `lru_config`, `apu_start`.
+    /// `delta_239`, `swa_engine`, `lru_config`, `apu_start`, `boeing_ahm`,
+    /// `cruise_report`, `acms_snapshot`, `ei_command`.
     pub family: &'static str,
     /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`); empty
     /// on later parts of an Airbus report, which carry no REP block.
@@ -140,6 +141,9 @@ pub struct MaintenanceReport {
     /// MDC leg number (`LEG:05651`) of a headerless engine trend block.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leg: Option<String>,
+    /// ACMS software part (`BCG3C-L200-0004`, A380 `S0586S0785T900200101`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub software: Option<String>,
 }
 
 /// One unit and its part numbers, from a Boeing 787 CFG report.
@@ -418,7 +422,22 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
         b'B' | b'A' if text.starts_with("B03A") || text.starts_with("APM ") => parse_apm(text),
         b'A' if text.starts_with("ACMF") || text.starts_with("APM_REPORT") => parse_acmf(text),
         b'A' if text.starts_with("ACM") => parse_boeing_acms(text),
+        b'A' if text.starts_with("A38")
+            && text.as_bytes().get(3).is_some_and(u8::is_ascii_digit) =>
+        {
+            parse_a380(text).or_else(|| parse_airbus(text))
+        }
         b'A' if text.starts_with("A3") => parse_airbus(text),
+        b'A' | b'B'
+            if text.starts_with("A53A")
+                || text.starts_with("A86B")
+                || text.starts_with("B31B")
+                || text.starts_with("B43C") =>
+        {
+            parse_boeing_ahm(text)
+        }
+        b'C' if text.starts_with("CRZN") => parse_cruise(text),
+        b'S' if text.starts_with("SB01") => parse_sb01(text),
         b'A' if AIRBUS_SLASHED.is_match(text) => parse_airbus_slashed(text),
         b'<' if text.starts_with("<701>") => parse_engine_701(text),
         b'/' if text.starts_with("/ILNGE7X.") => parse_ge(text),
@@ -825,6 +844,304 @@ fn parse_boeing_acms(text: &str) -> Option<MaintenanceReport> {
         num(&h[14])?,
         num(&h[15])?,
     );
+    Some(r)
+}
+
+// --- Boeing 737 ACMS (B31B, B43C, A53A, A86B) --------------------------------
+//
+// Port of acars-decoder-typescript `parseBoeingAhm`. Fixed-width headers:
+//   B31BN1801U  306868 KBURKLASCL301126151801 7593...BCG3C-L200-0004 ...
+//   B43C\r\nN8906K  4053138KMSYKAUSER301126233252\r\n...
+// B31B (climb) and B43C (cruise): 11 characters holding the tail and a
+// counter, the flight (4), route, phase, DDMMYY and HHMMSS.
+//   A53A\r\nN8969S 01120018  65 264\r\n1  17KMCOKMCOESBSM23-H200-0005
+//   A86BBSM25-H200-0003\r\nN37368 3011152626112253\r\n10942CLKORDKTPA...
+// A53A and A86B: tail (7, either aligned), DDMMhhmm, 8 characters not read,
+// then the flight (4), one digit, route and phase (A53A) or phase and route
+// (A86B). Data rows are not read.
+
+re!(
+    AHM_CLIMB_CRUISE,
+    r"^(B31B|B43C)(?:\r\n|\n|\r)?(.{11})(.{4})([A-Z0-9]{4})([A-Z0-9]{4})([A-Z]{2})([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9]{6})"
+);
+re!(
+    AHM_A53A,
+    r"^A53A(?:\r\n|\n|\r)(.{7})([0-9][0-9])([0-9][0-9])([0-9]{4}).{8}(?:\r\n|\n|\r)(.{4})[0-9]([A-Z0-9]{4})([A-Z0-9]{4})([A-Z]{2})([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})"
+);
+re!(
+    AHM_A86B,
+    r"^A86B([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})(?:\r\n|\n|\r)(.{7})([0-9][0-9])([0-9][0-9])([0-9]{4}).{8}(?:\r\n|\n|\r)(.{4})[0-9]([A-Z]{2})([A-Z0-9]{4})([A-Z0-9]{4})"
+);
+re!(
+    AHM_SOFTWARE,
+    r"([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})"
+);
+re!(AHM_TAIL, r"^[A-Z0-9]{1,2}-?[A-Z0-9]{2,5}$");
+re!(AHM_FLIGHT, r"^[A-Z0-9]{1,4}$");
+
+fn ahm_tail(field: &str) -> Option<String> {
+    let t = field.trim();
+    (t.len() >= 4 && AHM_TAIL.is_match(t)).then(|| t.to_string())
+}
+
+/// A flight field without leading zeros; None when blank or zero.
+fn ahm_flight(field: &str) -> Option<String> {
+    let f = field.trim().trim_start_matches('0');
+    AHM_FLIGHT.is_match(f).then(|| f.to_string())
+}
+
+/// Day and month when they are a real calendar day; the year is not sent,
+/// so 29 February is allowed.
+fn day_month(day: &str, month: &str) -> Option<(u32, u32)> {
+    let (d, m): (u32, u32) = (num(day)?, num(month)?);
+    let max = *[31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].get(m.checked_sub(1)? as usize)?;
+    (d >= 1 && d <= max).then_some((d, m))
+}
+
+fn acms_phase_name(code: &str) -> Option<&'static str> {
+    match code {
+        "TR" => Some("Takeoff"),
+        "CL" => Some("Climb"),
+        "ER" => Some("Cruise"),
+        _ => None,
+    }
+}
+
+fn acms_name(report: &str, phase: &str) -> String {
+    match acms_phase_name(phase) {
+        Some(p) => format!("ACMS {report} {p}"),
+        None => format!("ACMS {report}"),
+    }
+}
+
+fn parse_boeing_ahm(text: &str) -> Option<MaintenanceReport> {
+    if let Some(c) = AHM_CLIMB_CRUISE.captures(text) {
+        let mut r = MaintenanceReport::new("boeing_ahm", c[1].to_string());
+        // Tail and counter share 11 characters: `N8906K  405`, ` N8848Q 438`.
+        let mut words: Vec<&str> = c[2].split_whitespace().collect();
+        if words.len() > 1 {
+            words.pop();
+        }
+        r.tail = ahm_tail(&words.join(" "));
+        r.flight = ahm_flight(&c[3]);
+        r.departure = Some(c[4].to_string());
+        r.arrival = Some(c[5].to_string());
+        r.phase = Some(c[6].to_string());
+        r.name = Some(acms_name(&c[1], &c[6]));
+        let t = &c[10];
+        r.timestamp = utc_epoch(
+            num(&c[9])?,
+            num(&c[8])?,
+            num(&c[7])?,
+            num(&t[0..2])?,
+            num(&t[2..4])?,
+            num(&t[4..6])?,
+        );
+        r.software = AHM_SOFTWARE
+            .captures(&text[c.get(0)?.end()..])
+            .map(|m| m[1].to_string());
+        return Some(r);
+    }
+    // tail, DD, MM, hhmm, flight, dep, arr, phase, software
+    let (report, g): (&str, [String; 9]) = if let Some(a) = AHM_A53A.captures(text) {
+        let f = |i: usize| a[i].to_string();
+        (
+            "A53A",
+            [f(1), f(2), f(3), f(4), f(5), f(6), f(7), f(8), f(9)],
+        )
+    } else {
+        let b = AHM_A86B.captures(text)?;
+        let f = |i: usize| b[i].to_string();
+        (
+            "A86B",
+            [f(2), f(3), f(4), f(5), f(6), f(8), f(9), f(7), f(1)],
+        )
+    };
+    let mut r = MaintenanceReport::new("boeing_ahm", report);
+    r.tail = ahm_tail(&g[0]);
+    if let Some((d, m)) = day_month(&g[1], &g[2]) {
+        r.day = Some(d);
+        r.month = Some(m);
+    }
+    let clock = format!("{}00", g[3]);
+    r.time = is_hhmmss(&clock).then(|| hhmmss(&clock)).flatten();
+    r.flight = ahm_flight(&g[4]);
+    r.departure = Some(g[5].clone());
+    r.arrival = Some(g[6].clone());
+    r.name = Some(acms_name(report, &g[7]));
+    r.phase = Some(g[7].clone());
+    r.software = Some(g[8].clone());
+    Some(r)
+}
+
+// --- Cruise reports (CRZN) -----------------------------------------------------
+//
+// Port of acars-decoder-typescript `parseCruiseReport`:
+//   CRZN69885KEWRKFLL011200013861-1975-470 34001077515768016421SCR24G3
+//   CRZN357PV1736MCI DFW 0112000835581732 -267-530 3599807681301200562
+// The tail without its N, the route (ICAO on United; IATA with spaces and 4
+// characters before it on American) and DDMMhhmm. United's first line ends
+// with the flight, a digit, `SCR` and a code; American's with the flight.
+
+re!(
+    CRZN_UA,
+    r"^CRZN([1-9](?:[0-9]{4}|[0-9]{3}[A-HJ-NP-Z]|[0-9]{2}[A-HJ-NP-Z]{2}))([A-Z]{4})([A-Z]{4})([0-9][0-9])([0-9][0-9])([0-9]{4})"
+);
+re!(
+    CRZN_AA,
+    r"^CRZN([1-9](?:[0-9]{4}|[0-9]{3}[A-HJ-NP-Z]|[0-9]{2}[A-HJ-NP-Z]{2})).{4}([A-Z]{3}) ([A-Z]{3}) ([0-9][0-9])([0-9][0-9])([0-9]{4})"
+);
+re!(CRZN_UA_FLIGHT, r"([0-9]{4})[0-9]SCR[0-9A-Z]*\s*$");
+re!(CRZN_AA_FLIGHT, r"([0-9]{4})\s*$");
+
+fn parse_cruise(text: &str) -> Option<MaintenanceReport> {
+    let line = lines(text).into_iter().next()?;
+    let (c, ua) = match CRZN_UA.captures(line) {
+        Some(c) => (c, true),
+        None => (CRZN_AA.captures(line)?, false),
+    };
+    let mut r = MaintenanceReport::new("cruise_report", "CRZN");
+    r.name = Some("Cruise Report".into());
+    r.tail = Some(format!("N{}", &c[1]));
+    r.departure = Some(c[2].to_string());
+    r.arrival = Some(c[3].to_string());
+    if let Some((d, m)) = day_month(&c[4], &c[5]) {
+        r.day = Some(d);
+        r.month = Some(m);
+    }
+    let clock = format!("{}00", &c[6]);
+    r.time = is_hhmmss(&clock).then(|| hhmmss(&clock)).flatten();
+    let rest = &line[c.get(0)?.end()..];
+    let flight = if ua {
+        CRZN_UA_FLIGHT.captures(rest)
+    } else {
+        CRZN_AA_FLIGHT.captures(rest)
+    };
+    r.flight = flight.and_then(|f| ahm_flight(&f[1]));
+    Some(r)
+}
+
+// --- 777 SB01 snapshots ---------------------------------------------------------
+//
+// `SB016BA_ 23030-193  3112   30001\r\n030-193 ...\r\nER001620  02 ...`: the
+// third line starts with a phase code (ER, DC, ...) and the HHMMSS time.
+// AMDAR (`SB0122BA_` with a tail) does not match.
+
+re!(SB01_HEAD, r"^SB01[0-9][A-Z]{2}_");
+re!(SB01_PHASE, r"^([A-Z]{2})([0-9]{6})");
+
+fn parse_sb01(text: &str) -> Option<MaintenanceReport> {
+    if !SB01_HEAD.is_match(text) {
+        return None;
+    }
+    let c = SB01_PHASE.captures(lines(text).get(2)?)?;
+    if !is_hhmmss(&c[2]) {
+        return None;
+    }
+    let mut r = MaintenanceReport::new("acms_snapshot", "SB01");
+    r.name = Some(acms_name("SB01", &c[1]));
+    r.phase = Some(c[1].to_string());
+    r.time = hhmmss(&c[2]);
+    Some(r)
+}
+
+// --- 787 `#EI` uplinks ------------------------------------------------------------
+
+re!(EI_COMMAND, r"^([A-Z]{2})([0-9][0-9])[A-Z][A-Z0-9]?\s*$");
+
+/// The body of a 787 `- #EI` uplink (`EM07R0`, `EM26A1`, `EM10S`): the
+/// command and its number. Only called for the `EI` sublabel.
+pub fn parse_ei_command(body: &str) -> Option<MaintenanceReport> {
+    let c = EI_COMMAND.captures(body)?;
+    let mut r = MaintenanceReport::new("ei_command", format!("{}{}", &c[1], &c[2]));
+    r.name = Some(format!("Command {} {}", &c[1], &c[2]));
+    Some(r)
+}
+
+// --- A380 ACMS ---------------------------------------------------------------------
+//
+// Port of the A380 branch of acars-decoder-typescript Label_H1_Airbus_ACMS.
+// The serial follows the type without a comma and blocks end with `;`:
+//   A380000064,1,1,TB000000;REP520,44;H0152044500300014.D-AIMK10301126152938080;
+//   H02KSFO EDDMDLH459    S0586S0685A1ACC11C02;H03OIQ Consumption Exceedance Engine 3 ;
+// H01: report, counter, 9 digits, `.`, tail, 2 digits, DDMMYYhhmmss, 3 digits.
+// H02: 19 columns of route and flight (19 dashes before they are entered),
+// then the ACMS software. H03: the trigger, used as the name. REP511 (takeoff path) starts
+// `02P010346OMDB GMMN...`. `PRM` and `MODA` messages have no REP block.
+
+re!(
+    A380_HEADER,
+    r"^(A38[0-9])([0-9]{6}),([0-9]),([0-9]),([A-Z0-9]{8});(?:REP([0-9]{3}),([0-9][0-9]);)?"
+);
+re!(
+    A380_H01,
+    r"^H01[0-9]{3}[0-9]{2}[0-9]{9}\.(.+?)[0-9]{2}([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})[0-9]{3}$"
+);
+re!(A380_ROUTE, r"^([A-Z]{4}) ([A-Z]{4})$");
+re!(A380_FLIGHT, r"^[A-Z0-9]*$");
+re!(A380_PATH, r"^[0-9]{2}[A-Z][0-9]{6}([A-Z]{4}) ([A-Z]{4})");
+re!(A380_TAIL, r"^[A-Z0-9-]{3,8}$");
+
+fn parse_a380(text: &str) -> Option<MaintenanceReport> {
+    let h = A380_HEADER.captures(text)?;
+    let rep = h.get(6).map(|m| m.as_str().to_string());
+    let mut r = MaintenanceReport::new(
+        "airbus_acms",
+        rep.as_ref().map(|n| format!("REP{n}")).unwrap_or_default(),
+    );
+    r.serial = Some(h[2].to_string());
+    r.aircraft_type = Some(h[1].to_string());
+    r.part = num(&h[3]);
+    r.parts = num(&h[4]);
+    let body = &text[h.get(0)?.end()..];
+    let mut trigger = String::new();
+    for block in body.split(';') {
+        if let Some(c) = A380_H01.captures(block) {
+            let tail = c[1].trim();
+            if A380_TAIL.is_match(tail) {
+                r.tail = Some(tail.to_string());
+            }
+            let n = |i: usize| num::<u32>(&c[i]);
+            r.timestamp = (|| utc_epoch(num(&c[4])?, n(3)?, n(2)?, n(5)?, n(6)?, n(7)?))();
+        } else if block.starts_with("H02") && block.len() >= 22 && block.is_char_boundary(22) {
+            // 19 columns: `DEPT ARRV` and the flight (10, padded), or dashes.
+            let field = &block[3..22];
+            let flight = field[9..].trim();
+            if let Some(c) = A380_ROUTE.captures(&field[..9]) {
+                if A380_FLIGHT.is_match(flight) {
+                    r.departure = Some(c[1].to_string());
+                    r.arrival = Some(c[2].to_string());
+                    // An all-zero flight is a blank field, not a flight.
+                    r.flight = flight
+                        .bytes()
+                        .any(|b| b != b'0')
+                        .then(|| flight.to_string());
+                }
+            }
+            let sw = block[22..].trim();
+            if !sw.is_empty() {
+                r.software = Some(sw.to_string());
+            }
+        } else if let Some(t) = block.strip_prefix("H03") {
+            trigger = t.trim().to_string();
+        } else if rep.as_deref() == Some("511") {
+            if let Some(c) = A380_PATH.captures(block) {
+                r.departure = Some(c[1].to_string());
+                r.arrival = Some(c[2].to_string());
+            }
+        }
+    }
+    r.name = Some(if !trigger.is_empty() {
+        trigger
+    } else if let Some(n) = &rep {
+        format!("Airbus ACMS Report {n}")
+    } else if body.starts_with("PRM;") {
+        "Airbus ACMS Parameters".into()
+    } else if body.starts_with("MODA;") {
+        "Airbus ACMS Modes".into()
+    } else {
+        format!("Airbus ACMS Report (part {} of {})", &h[3], &h[4])
+    });
     Some(r)
 }
 
@@ -2848,5 +3165,159 @@ mod tests {
         ] {
             assert!(parse_mdc_continuation(text).is_none(), "{text:?}");
         }
+    }
+
+    // Boeing 737 ACMS, cruise, SB01 and A380 reports; same messages as the
+    // acars-decoder-typescript Label_H1_Maintenance_ACMS tests.
+
+    #[test]
+    fn boeing_b31b_climb_report() {
+        let r = parse("B31BN1801U  306868 KBURKLASCL301126151801 7593040602982602987BCG3C-L200-0004  4630 -850220122690361").unwrap();
+        assert_eq!(r.family, "boeing_ahm");
+        assert_eq!(r.report, "B31B");
+        assert_eq!(r.name.as_deref(), Some("ACMS B31B Climb"));
+        assert_eq!(r.tail.as_deref(), Some("N1801U"));
+        assert_eq!(r.flight.as_deref(), Some("868"));
+        assert_eq!(r.departure.as_deref(), Some("KBUR"));
+        assert_eq!(r.arrival.as_deref(), Some("KLAS"));
+        assert_eq!(r.timestamp, utc_epoch(2026, 11, 30, 15, 18, 1));
+        assert_eq!(r.software.as_deref(), Some("BCG3C-L200-0004"));
+    }
+
+    #[test]
+    fn boeing_b43c_tail_with_leading_space() {
+        let r = parse("B43C\r\n N8848Q 4382198KINDKAUSER011226015853\r\n 115 46360A79660B017BCG3C-L200-0004\r\n").unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N8848Q"));
+        assert_eq!(r.flight.as_deref(), Some("2198"));
+        assert_eq!(r.name.as_deref(), Some("ACMS B43C Cruise"));
+        assert_eq!(r.timestamp, utc_epoch(2026, 12, 1, 1, 58, 53));
+    }
+
+    #[test]
+    fn boeing_a53a_cut_tail() {
+        let r = parse(
+            "A53A\r\nC      3011201818533318\r\n21214MMSDCYVRESBSM22-H200-0004\r\n60B356\r\n",
+        )
+        .unwrap();
+        assert_eq!(r.tail, None);
+        assert_eq!(r.flight.as_deref(), Some("2121"));
+        assert_eq!(r.departure.as_deref(), Some("MMSD"));
+        assert_eq!(r.arrival.as_deref(), Some("CYVR"));
+        assert_eq!((r.day, r.month), (Some(30), Some(11)));
+        assert_eq!(r.time.as_deref(), Some("20:18:00"));
+        assert_eq!(r.phase.as_deref(), Some("ES"));
+        assert_eq!(r.name.as_deref(), Some("ACMS A53A"));
+        assert_eq!(r.software.as_deref(), Some("BSM22-H200-0004"));
+    }
+
+    #[test]
+    fn boeing_a86b() {
+        let r = parse("A86BBSM25-H200-0003\r\nN37368 3011152626112253\r\n10942CLKORDKTPA60C25160C253\r\n60C-      \r\n").unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N37368"));
+        assert_eq!(r.flight.as_deref(), Some("1094"));
+        assert_eq!(r.departure.as_deref(), Some("KORD"));
+        assert_eq!(r.arrival.as_deref(), Some("KTPA"));
+        assert_eq!(r.time.as_deref(), Some("15:26:00"));
+        assert_eq!(r.name.as_deref(), Some("ACMS A86B Climb"));
+    }
+
+    #[test]
+    fn cruise_reports() {
+        let r =
+            parse("CRZN69885KEWRKFLL011200013861-1975-470 34001077515768016421SCR24G3\r\n900863")
+                .unwrap();
+        assert_eq!(r.family, "cruise_report");
+        assert_eq!(r.tail.as_deref(), Some("N69885"));
+        assert_eq!(r.flight.as_deref(), Some("1642"));
+        assert_eq!(r.departure.as_deref(), Some("KEWR"));
+        assert_eq!((r.day, r.month), (Some(1), Some(12)));
+        assert_eq!(r.time.as_deref(), Some("00:01:00"));
+        let r = parse(
+            "CRZN928AN 880STL CLT 30111546 275 812 -128-413 3099307851394803198\r\n1SCR1AFA20",
+        )
+        .unwrap();
+        assert_eq!(r.tail.as_deref(), Some("N928AN"));
+        assert_eq!(r.flight.as_deref(), Some("3198"));
+        assert_eq!(r.departure.as_deref(), Some("STL"));
+        assert_eq!(r.arrival.as_deref(), Some("CLT"));
+        assert_eq!(r.time.as_deref(), Some("15:46:00"));
+    }
+
+    #[test]
+    fn sb01_snapshot() {
+        let r = parse("SB016BA_ 23030-193  3112   30001\r\n030-193  3137   50001\r\nER001620  02  26 12-19237001837000M07\r\n").unwrap();
+        assert_eq!(r.family, "acms_snapshot");
+        assert_eq!(r.name.as_deref(), Some("ACMS SB01 Cruise"));
+        assert_eq!(r.time.as_deref(), Some("00:16:20"));
+        // AMDAR keeps going to wxobs.
+        assert!(parse("SB0122BA_F-GZNT  LFPGKLAX 73\r\n 55218-0032221046").is_none());
+    }
+
+    #[test]
+    fn review_edge_cases() {
+        // Bare CR line breaks.
+        let r = parse("A53A\rN77578 3011223636942492\r563 1KBOSKORDESBSM25-H200-0003\r60B558\r")
+            .unwrap();
+        assert_eq!(r.flight.as_deref(), Some("563"));
+        assert_eq!(r.time.as_deref(), Some("22:36:00"));
+        // An impossible day is not stored; CRZN claims no phase.
+        let r =
+            parse("CRZN69885KEWRKFLL311100013861-1975-470 34001077515768016421SCR24G3").unwrap();
+        assert_eq!((r.day, r.month), (None, None));
+        assert_eq!(r.phase, None);
+        assert!(parse("CRZNABCDEKEWRKFLL011200013861").is_none());
+        // A380 H02 by column: blank flight, and a flight with no padding.
+        let r = parse("A380000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSS          S0586S0785T900200101;H03;:").unwrap();
+        assert_eq!(r.departure.as_deref(), Some("YSSY"));
+        assert_eq!(r.flight, None);
+        assert_eq!(r.software.as_deref(), Some("S0586S0785T900200101"));
+        let r = parse("A380000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSSUAE1234AB1S0586S0785T900200101;H03;:").unwrap();
+        assert_eq!(r.flight.as_deref(), Some("UAE1234AB1"));
+        assert_eq!(r.software.as_deref(), Some("S0586S0785T900200101"));
+        // Other A38x types, and an all-zero flight.
+        let r = parse("A388000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSS0000000000S0586S0785T900200101;H03;:").unwrap();
+        assert_eq!(r.departure.as_deref(), Some("YSSY"));
+        assert_eq!(r.flight, None);
+    }
+
+    #[test]
+    fn ei_command() {
+        let r = parse_ei_command("EM07R0").unwrap();
+        assert_eq!(r.family, "ei_command");
+        assert_eq!(r.report, "EM07");
+        assert!(parse_ei_command("HELLO").is_none());
+    }
+
+    #[test]
+    fn a380_reports() {
+        let r = parse("A380000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSSQFA81     S0586S0785T900200101;H03PARK BRAKE DEACTIVATED RIGHT BLG                                  ;:").unwrap();
+        assert_eq!(r.family, "airbus_acms");
+        assert_eq!(r.report, "REP212");
+        assert_eq!(r.serial.as_deref(), Some("000282"));
+        assert_eq!(r.aircraft_type.as_deref(), Some("A380"));
+        assert_eq!(r.tail.as_deref(), Some("VH-OQG"));
+        assert_eq!(r.timestamp, utc_epoch(2026, 12, 1, 1, 37, 52));
+        assert_eq!(r.departure.as_deref(), Some("YSSY"));
+        assert_eq!(r.arrival.as_deref(), Some("WSSS"));
+        assert_eq!(r.flight.as_deref(), Some("QFA81"));
+        assert_eq!(r.software.as_deref(), Some("S0586S0785T900200101"));
+        assert_eq!(r.name.as_deref(), Some("PARK BRAKE DEACTIVATED RIGHT BLG"));
+
+        let r = parse("A380000101,1,1,TB000000;REP212,80;H0121280602125844.9V-SKW10011226003134110;H02-------------------S0586S0785ACMSCDAM09;H03PARK BRAKE DEACTIVATED LEFT BLG ;:").unwrap();
+        assert_eq!(r.tail.as_deref(), Some("9V-SKW"));
+        assert_eq!(r.departure, None);
+        assert_eq!(r.software.as_deref(), Some("S0586S0785ACMSCDAM09"));
+
+        let r = parse(
+            "A380000831,1,1,TB000000;REP511,44;02P010346OMDB GMMNN25262E055355010414####P248",
+        )
+        .unwrap();
+        assert_eq!(r.departure.as_deref(), Some("OMDB"));
+        assert_eq!(r.arrival.as_deref(), Some("GMMN"));
+        assert_eq!(r.name.as_deref(), Some("Airbus ACMS Report 511"));
+
+        let r =
+            parse("A380000176,1,1,TBS32230;PRM;DS1,1,041514;PR17949.22422.68,4943.0664;:").unwrap();
+        assert_eq!(r.name.as_deref(), Some("Airbus ACMS Parameters"));
     }
 }

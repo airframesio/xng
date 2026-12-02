@@ -206,6 +206,13 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
+            .or_else(|| {
+                // 787 `- #EIEM07R0` uplinks: only the sublabel tells them apart.
+                (out.sublabel.as_deref() == Some("EI"))
+                    .then(|| maintenance::parse_ei_command(body))
+                    .flatten()
+                    .map(|m| AcarsApp::Maintenance(Box::new(m)))
+            })
             .or_else(|| wxobs::parse(body).map(AcarsApp::WeatherObs))
             .or_else(|| {
                 // A headerless MDC block behind a bare `#CFB` sublabel is
