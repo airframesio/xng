@@ -128,20 +128,13 @@ impl QuicSettings {
 pub const XNG_FORMAT: &str = "xng";
 
 /// Whether a mode may go to the gateway at all. ADS-B and UAT never go to
-/// Airframes (they belong on ADS-B networks), airband audio goes to the ATC
-/// ingest, sondes to their own intake. Navaid monitoring (VOR, ILS) stays
-/// local until Airframes has an ingest for it.
+/// Airframes (they belong on ADS-B networks) and airband audio goes to the
+/// ATC ingest. Navaid monitoring (VOR, ILS) and time signals stay local
+/// until Airframes has an ingest for them.
 pub fn gateway_eligible(mode: Mode) -> bool {
     !matches!(
         mode,
-        Mode::Adsb
-            | Mode::Uat
-            | Mode::Airband
-            | Mode::Sonde
-            | Mode::Extern
-            | Mode::Time
-            | Mode::Vor
-            | Mode::Ils
+        Mode::Adsb | Mode::Uat | Mode::Airband | Mode::Extern | Mode::Time | Mode::Vor | Mode::Ils
     )
 }
 
@@ -178,6 +171,9 @@ pub fn format_for(mode: Mode) -> Option<&'static str> {
         Mode::AeroC => Some("jaero-c"),
         Mode::Iridium => Some("iridium-toolkit"),
         Mode::Ais => Some("aiscatcher"),
+        // radiosonde_auto_rx payload summary, as UDP 5573 takes it; relayed
+        // to the sonde importer.
+        Mode::Sonde => Some("payload-summary"),
         _ => None,
     }
 }
@@ -298,6 +294,9 @@ pub struct FeedSpec {
     pub station_ident: String,
     pub station_uuid: Option<String>,
     pub sdr_id: Option<String>,
+    /// The decoder that produced the feed's messages: xng, or the external
+    /// decoder `xng extern` wraps. Airframes counts messages by it.
+    pub decoder: (String, String),
 }
 
 /// A request to open a feed (the session opens it; messages go straight to
@@ -1120,7 +1119,7 @@ async fn open_feed(
         "station_ident": spec.station_ident,
         "station_uuid": spec.station_uuid,
         "sdr": spec.sdr_id.as_ref().map(|id| json!({ "id": id })),
-        "decoder": { "name": "xng", "version": env!("CARGO_PKG_VERSION") },
+        "decoder": { "name": spec.decoder.0, "version": spec.decoder.1 },
     });
     match link {
         Link::Quic { conn, .. } => {
@@ -1263,6 +1262,10 @@ mod tests {
         // A gateway that lists nothing takes the native formats only.
         assert_eq!(choose_format(Mode::Vdl2, None), Some("dumpvdl2"));
         assert_eq!(choose_format(Mode::StdC, None), None);
+        // Sondes go as payload summaries once the gateway lists them.
+        let with_sonde = vec![("payload-summary".to_string(), "sonde".to_string())];
+        assert_eq!(choose_format(Mode::Sonde, Some(&with_sonde)), Some("payload-summary"));
+        assert_eq!(choose_format(Mode::Sonde, Some(&list)), None, "older gateway: per port");
         assert!(parse_ingests(&json!({})).is_none());
     }
 
@@ -1301,7 +1304,7 @@ mod tests {
         assert_eq!(format_for(Mode::Vdl2), Some("dumpvdl2"));
         assert_eq!(format_for(Mode::AeroC), Some("jaero-c"));
         assert_eq!(format_for(Mode::Ais), Some("aiscatcher"));
-        assert_eq!(format_for(Mode::Sonde), None);
+        assert_eq!(format_for(Mode::Sonde), Some("payload-summary"));
         assert_eq!(format_for(Mode::Adsb), None);
     }
 }

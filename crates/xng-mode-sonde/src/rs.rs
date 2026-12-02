@@ -60,11 +60,16 @@ impl RsResult {
 /// The RS41 Reed-Solomon engine. Holds the GF(2^8) tables.
 pub struct Rs41Rs {
     gf: Gf256,
+    /// Errors-and-erasures decoder (same code: 0x11D, 24 roots from alpha^0).
+    errata: xng_dsp::rs::ReedSolomon,
 }
 
 impl Rs41Rs {
     pub fn new() -> Self {
-        Rs41Rs { gf: Gf256::new() }
+        Rs41Rs {
+            gf: Gf256::new(),
+            errata: xng_dsp::rs::ReedSolomon::new(crate::gf256::FIELD_POLY, R, 0),
+        }
     }
 
     /// Correct the two interleaved codewords in place inside a de-whitened
@@ -244,8 +249,128 @@ impl Rs41Rs {
     }
 }
 
+impl Rs41Rs {
+    /// Codeword `which` of a frame as `(codeword, frame position per symbol)`.
+    /// Symbols past the end of a short frame are zero padding and get
+    /// `None`: they are known, so they are never erased.
+    pub fn gather_with_positions(
+        &self,
+        frame: &[u8],
+        which: usize,
+    ) -> ([u8; N], [Option<usize>; N]) {
+        let cw = self.gather(frame, which);
+        let mut pos = [None; N];
+        for (i, p) in pos.iter_mut().enumerate() {
+            let fp = if i < R {
+                PARITY_POS + which * R + i
+            } else {
+                MSG_POS + 2 * (i - R) + which
+            };
+            if fp < frame.len() {
+                *p = Some(fp);
+            }
+        }
+        (cw, pos)
+    }
+
+    /// Write codeword `which` back into the frame (see [`Self::gather_with_positions`]).
+    pub fn scatter_codeword(&self, frame: &mut [u8], which: usize, cw: &[u8; N]) {
+        self.scatter(frame, which, cw);
+    }
+
+    /// Errors-and-erasures decode of one codeword in place.
+    ///
+    /// `erasures` are codeword symbol indices (0..255) whose values are
+    /// unreliable. With `e` erasures the code corrects `v` further errors
+    /// when `2v + e <= 24`, so erasing the weakest symbols of a noisy
+    /// codeword can recover up to twice as many bad bytes as hard decoding.
+    /// Returns `Some(symbols changed)` or `None` if uncorrectable.
+    pub fn decode_errata(&self, cw: &mut [u8; N], erasures: &[usize]) -> Option<usize> {
+        // xng-dsp's errata decoder takes the codeword highest degree first;
+        // ours holds the coefficient of x^n at index n.
+        let mut rev = *cw;
+        rev.reverse();
+        let erased: Vec<usize> = erasures.iter().map(|&i| N - 1 - i).collect();
+        let n = self.errata.correct(&mut rev, &erased).ok()?;
+        rev.reverse();
+        *cw = rev;
+        Some(n)
+    }
+}
+
 impl Default for Rs41Rs {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod errata_tests {
+    use super::*;
+
+    /// A valid codeword: the oracle-free way is to correct a random word
+    /// with 24 erasures (the parity), which always succeeds.
+    fn valid_codeword(rs: &Rs41Rs, seed: u32) -> [u8; N] {
+        let mut s = seed;
+        let mut cw = [0u8; N];
+        for c in cw.iter_mut().skip(R) {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            *c = (s >> 16) as u8;
+        }
+        let parity: Vec<usize> = (0..R).collect();
+        rs.decode_errata(&mut cw, &parity)
+            .expect("encode by erasure");
+        cw
+    }
+
+    #[test]
+    fn errors_and_erasures_up_to_the_bound() {
+        let rs = Rs41Rs::new();
+        let mut s = 7u32;
+        let mut rnd = |m: usize| {
+            s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (s >> 8) as usize % m
+        };
+        for trial in 0..200u32 {
+            let good = valid_codeword(&rs, trial + 1);
+            let e = rnd(R + 1);
+            let v = (R - e) / 2;
+            let mut pos: Vec<usize> = Vec::new();
+            while pos.len() < e + v {
+                let p = rnd(N);
+                if !pos.contains(&p) {
+                    pos.push(p);
+                }
+            }
+            let mut bad = good;
+            for &p in &pos {
+                bad[p] ^= 1 + rnd(255) as u8;
+            }
+            let erasures = &pos[..e];
+            let mut fixed = bad;
+            let n = rs.decode_errata(&mut fixed, erasures);
+            assert!(n.is_some(), "trial {trial}: e={e} v={v} failed");
+            assert_eq!(fixed, good, "trial {trial}");
+        }
+    }
+
+    #[test]
+    fn plain_decode_agrees_with_errata_decode() {
+        let rs = Rs41Rs::new();
+        for trial in 0..50u32 {
+            let good = valid_codeword(&rs, trial + 100);
+            let mut bad = good;
+            for k in 0..(trial as usize % 13) {
+                bad[(k * 37 + trial as usize) % N] ^= 0x5A;
+            }
+            let mut a = bad;
+            let mut b = bad;
+            let ra = rs.decode_codeword(&mut a);
+            let rb = rs.decode_errata(&mut b, &[]);
+            assert_eq!(ra.is_some(), rb.is_some());
+            if ra.is_some() {
+                assert_eq!(a, b);
+            }
+        }
     }
 }
