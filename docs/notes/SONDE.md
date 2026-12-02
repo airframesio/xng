@@ -1,6 +1,6 @@
 # Radiosondes — implementation notes
 
-**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17, Meteomodem M10/M20 and InterMet iMet-4 and iMet-54/iMet-50.
+**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17, Meteomodem M10/M20 and InterMet iMet-4 and iMet-54/iMet-50, and Lockheed Martin LMS6-403.
 Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
 `serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
 course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
@@ -19,6 +19,7 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 94 reports, serial 637797 |
 | M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
 | iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
+| LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
 
 iMet-4 sends calibrated temperature, humidity and pressure in its PTU
@@ -33,6 +34,10 @@ to air temperature (saturation vapor pressure ratio, Hyland and Wexler) and
 left out when the raw reading is pinned at 0 or 100 % (the heated sensor on
 the ground). The iMet-50 sends the same frame with no PTU and is reported as
 subtype `iMet-50`.
+
+LMS6 sends GPS time of week without the week number (placed in the week
+nearest the receive time, then GPS minus 18 s to UTC), position, ellipsoid
+altitude and east/north/up velocity. Its PTU is not decoded yet.
 
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least

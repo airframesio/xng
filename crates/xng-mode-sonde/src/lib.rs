@@ -35,6 +35,7 @@ pub mod fsk;
 pub mod gf256;
 pub mod imet;
 pub mod imet54;
+pub mod lms6;
 pub mod m10;
 pub mod modulate;
 pub mod report;
@@ -167,6 +168,8 @@ struct OtherTypes {
     imet: imet::ImetDecoder,
     imet54_slicer: fsk::SymbolSlicer,
     imet54: imet54::Imet54Decoder,
+    lms6_slicer: fsk::SymbolSlicer,
+    lms6: lms6::Lms6Decoder,
 }
 
 impl OtherTypes {
@@ -194,6 +197,8 @@ impl OtherTypes {
             imet: imet::ImetDecoder::new(rate),
             imet54_slicer: fsk::SymbolSlicer::new(rate, imet54::BAUD),
             imet54: imet54::Imet54Decoder::new(),
+            lms6_slicer: fsk::SymbolSlicer::new(rate, lms6::BAUD),
+            lms6: lms6::Lms6Decoder::new(),
         })
     }
 
@@ -241,6 +246,14 @@ impl OtherTypes {
         self.imet54_slicer.process(&self.freq, &mut self.soft);
         out.extend(
             self.imet54
+                .process(&self.soft)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+        self.soft.clear();
+        self.lms6_slicer.process(&self.freq, &mut self.soft);
+        out.extend(
+            self.lms6
                 .process(&self.soft)
                 .into_iter()
                 .map(SondeFrame::Report),

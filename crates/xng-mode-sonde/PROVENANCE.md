@@ -267,3 +267,33 @@ Verified:
 - Full sample: **242 frames in 240 s, all passing the check**. No other
   sample yields an iMet-54 report; RS41 119, DFM 94, M10 120, M20 120 and
   iMet-4 119 unchanged.
+
+## Lockheed Martin LMS6-403 (`lms6/`)
+
+Facts, from rs1729/RS (`lms6/lms6.txt`, `demod/mod/lms6Xmod.c`, used as a
+reference only): 4800 bd FSK; rate 1/2, K = 7 convolutional code with
+generators x^6+x^3+x^2+x+1 and x^6+x^5+x^3+x^2+1 and the second output
+inverted (these are the CCSDS generators 0o171 / 0o133 written oldest bit
+first, so xng-dsp's `Viterbi::k7()` decodes them); decoded bytes LSB first;
+260-byte blocks of sync `00 58 F3 3F B8` plus an RS(255,223) codeword
+(field 0x187, roots (α^11)^112.., first byte highest degree); 223-byte data
+frames `24 54 00 00` / `24 54 00 05` carried across the blocks' message
+bytes; CRC-16 0x1021 (initial 0) over 221 bytes; field offsets, the 2^31 =
+180° coordinate scale, millimeter altitude and 24-bit mm/s velocities.
+
+Shared code: `xng_dsp::rs::ReedSolomon::with_generator` (new) builds the
+field tables on β = α^11 so the existing Berlekamp-Massey/Forney decoder
+handles codes whose roots are powers of β.
+
+Verified:
+- `lms6::tests`: the coded block sync computed with `Viterbi::k7()` equals
+  the on-air header; CRC-16 check value; time-of-week placement around week
+  boundaries; a synthetic two-block stream (frame across the block boundary,
+  symbol errors, both polarities) decodes through Viterbi, RS and the frame
+  search. `xng_dsp::rs` test: RS(255,223) with β roots corrects 16 errors.
+- `tests/lms6_frames.rs`: the first 40 frames of the auto_rx
+  `lms6-400_96k_float.bin` sample pass the CRC; serial 8097164, counters
+  404.. one second apart, on the ground at 37.778, -77.609.
+- Full sample: **120 frames in 120 s, counters 404 to 523 with none
+  missing**. No other sample yields an LMS6 report; the other types' counts
+  are unchanged.
