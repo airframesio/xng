@@ -94,6 +94,36 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 10_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "lms6",
+        models: "Lockheed Martin LMS6-403",
+        symbol_rate: 4800.0,
+        // Convolutionally coded NRZ (K=7, rate 1/2).
+        coding: LineCoding::Nrz,
+        // Coded block sync 58 F3 3F B8 after a zero byte.
+        sync: crate::lms6::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "mrz",
+        models: "Meteo-Radiy MRZ-H1 (MP3-H1)",
+        symbol_rate: 2399.0,
+        coding: LineCoding::Manchester,
+        sync: crate::mrz::RAW_HEADER,
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "mts01",
+        models: "Meteosis MTS01",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Nrz,
+        // AA AA B4 2B.
+        sync: crate::mts01::RAW_HEADER,
+        bandwidth_hz: 6_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.
