@@ -859,7 +859,7 @@ const EVTOL_MODELS: [RegExp, AircraftIconKey][] = [
   [/\bJOBY\b|\bJAS-?4\b|\bS4\b.*\bJOBY/i, 'evtol'],
   [/\bHEAVISIDE\b/i, 'evtol'],
   // Before the generic Wisk match: Cora (Wisk, Kitty Hawk) is lift and cruise, the Flyer a multicopter.
-  [/\bCORA\b.*\b(?:WISK|KITTY HAWK)\b|\b(?:WISK|KITTY HAWK)\b.*\bCORA\b/i, 'evtol-lift-cruise'],
+  [/\bCORA\b/i, 'evtol-lift-cruise'],
   [/\bKITTY HAWK\b.*\bFLYER\b|\bFLYER\b.*\bKITTY HAWK\b/i, 'evtol-multicopter'],
   [/\bMIDNIGHT\b.*ARCHER|ARCHER\b.*\bMIDNIGHT\b|\bARCHER MAKER\b|\bWISK\b|\bVX4\b|\bVERTICAL AEROSPACE\b/i, 'evtol-boom'],
   [/\bALIA[- ]?250\b|\bA250\b.*BETA|\bEVE\b.*\bEVTOL\b|\bCHAPARRAL\b/i, 'evtol-lift-cruise'],
