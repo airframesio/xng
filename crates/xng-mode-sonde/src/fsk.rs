@@ -34,23 +34,10 @@ impl Discriminator {
     /// Replace `out` with one frequency sample (radians/sample, DC removed)
     /// per input sample.
     pub fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<f32>) {
-        self.run(input, out, None);
+        self.run(input, out);
     }
 
-    /// As [`Self::process`], and also fill `raw` with the frequency before
-    /// the DC removal (for types whose data has long runs of one tone).
-    pub fn process_with_raw(
-        &mut self,
-        input: &[Complex<f32>],
-        out: &mut Vec<f32>,
-        raw: &mut Vec<f32>,
-    ) {
-        raw.clear();
-        raw.reserve(input.len());
-        self.run(input, out, Some(raw));
-    }
-
-    fn run(&mut self, input: &[Complex<f32>], out: &mut Vec<f32>, mut raw: Option<&mut Vec<f32>>) {
+    fn run(&mut self, input: &[Complex<f32>], out: &mut Vec<f32>) {
         out.clear();
         out.reserve(input.len());
         for &x in input {
@@ -59,9 +46,6 @@ impl Discriminator {
             self.prev = x;
             self.offset += FREQ_ALPHA * (f - self.offset);
             out.push(f - self.offset);
-            if let Some(r) = raw.as_deref_mut() {
-                r.push(f);
-            }
         }
     }
 
@@ -94,7 +78,7 @@ impl SymbolSlicer {
             timing: 0.0,
             acc: 0.0,
             prev: 0.0,
-            gain: 0.08,
+            gain: 0.02,
         }
     }
 

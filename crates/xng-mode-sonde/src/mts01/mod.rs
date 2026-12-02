@@ -99,11 +99,11 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
 /// Streaming MTS01 decoder.
 ///
 /// Headers are found on symbols from a [`SymbolSlicer`], but the frame is
-/// sliced again from the raw frequency samples: the text is padded with
-/// about 300 bits of NULs, long enough for a running DC removal to drift
-/// and for a tracking loop to lose the symbol phase before the CRC. Each
-/// frame instead gets the tone center from its header and the symbol
-/// period and phase from a fit to all of its transitions.
+/// sliced again from the samples: the text is padded with about 300 bits
+/// of NULs, long enough for a tracking loop to lose the symbol phase (and
+/// a running DC removal to drift) before the CRC. Each frame instead gets
+/// its center level from its own samples and the symbol period and phase
+/// from a fit to all of its transitions.
 pub struct Mts01Decoder {
     slicer: SymbolSlicer,
     sps: f64,
@@ -136,15 +136,16 @@ impl Mts01Decoder {
         }
     }
 
-    /// Feed discriminator samples, DC removed (`freq`) and raw (`raw`);
-    /// returns a report per CRC-checked frame.
-    pub fn process(&mut self, freq: &[f32], raw: &[f32]) -> Vec<SondeReport> {
+    /// Feed tone samples (positive = high tone, from a tone detector or a
+    /// discriminator; an offset is fine); returns a report per CRC-checked
+    /// frame.
+    pub fn process(&mut self, samples: &[f32]) -> Vec<SondeReport> {
         let mut out = Vec::new();
         let hl = self.header.len();
         let head_samples = ((hl + 8) as f64 * self.sps) as usize + 256;
         let need = ((hl + 8 * FRAME_LEN + 8) as f64 * self.sps) as usize;
-        for (chunk_f, chunk_r) in freq.chunks(256).zip(raw.chunks(256)) {
-            for &x in chunk_r {
+        for chunk in samples.chunks(256) {
+            for &x in chunk {
                 if self.history.len() == head_samples {
                     self.history.pop_front();
                 }
@@ -173,7 +174,7 @@ impl Mts01Decoder {
             // within the last chunk; the capture starts from the history,
             // which ends at the chunk's end, so it covers the header.
             self.soft.clear();
-            self.slicer.process(chunk_f, &mut self.soft);
+            self.slicer.process(chunk, &mut self.soft);
             for i in 0..self.soft.len() {
                 let s = self.soft[i];
                 self.seen += 1;
@@ -301,7 +302,7 @@ mod tests {
 
     /// A frame sent 0.2 % slow with a carrier offset still decodes: across
     /// the NUL padding a free-running symbol clock would slip half a bit
-    /// and a running DC removal would drift toward the low tone.
+    /// (the carrier offset stays in the samples).
     #[test]
     fn frame_with_rate_error_and_offset_decodes() {
         let text = b"10010365,3,1251,221110201227,4800,40.923183,29.302128,125,0.0,0.0,9,7.25,7.25,242.93,5,3,1,0";
@@ -328,17 +329,8 @@ mod tests {
             0.01 + if b == 1 { 0.04 } else { -0.04 }
         }));
         raw.extend(vec![0.01f32; 4000]);
-        // The DC-removed copy the channel decoder gives, drifting as it does.
-        let mut off = 0.0f32;
-        let freq: Vec<f32> = raw
-            .iter()
-            .map(|&x| {
-                off += 0.0005 * (x - off);
-                x - off
-            })
-            .collect();
         let mut d = Mts01Decoder::new(rate);
-        let rs = d.process(&freq, &raw);
+        let rs = d.process(&raw);
         assert_eq!(rs.len(), 1);
         assert_eq!(rs[0].raw, f);
     }

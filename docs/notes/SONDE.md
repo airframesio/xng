@@ -7,9 +7,10 @@ course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
 `battery_v`, `temp_c`/`humidity_pct`/`pressure_hpa`/`dewpoint_c`,
 `encrypted`, plus type-specific fields under `<kind>`).
 `SondeChannelDecoder::process_frames` runs every type on the channel at once,
-so a `sonde` channel needs no type setting. Types other than RS41 share one
-FM discriminator and per-rate symbol slicers (`fsk.rs`); each lives in its
-own module (`dfm/`, ...). `types::SONDE_TYPES` lists each type's symbol rate,
+so a `sonde` channel needs no type setting. M10/M20 use one FM
+discriminator and per-rate symbol slicers (`fsk.rs`); the other non-RS41
+types get narrow filters and tone detectors (`narrow.rs`, see "Weak
+signals" below). Each type lives in its own module (`dfm/`, ...). `types::SONDE_TYPES` lists each type's symbol rate,
 line coding and sync pattern for detectors. Provenance and test evidence per
 type: `crates/xng-mode-sonde/PROVENANCE.md`.
 
@@ -20,8 +21,8 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
 | iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
 | LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
-| MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 28/30 frames (signal fades for 2), serial 5667-39155 |
-| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 54/54 frames, serial 10010365 |
+| MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 30/30 frames, serial 5667-39155 |
+| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 53/54 frames, serial 10010365 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
 
 iMet-4 sends calibrated temperature, humidity and pressure in its PTU
@@ -49,10 +50,11 @@ reception have no serial and use the receive date. Temperature and humidity
 are sent calibrated.
 
 MTS01 frames are comma-separated text padded with about 300 bits of NULs
-before the CRC. That run of one tone pulls the shared DC removal toward the
-low tone and lets a tracking symbol clock slip, so the MTS01 decoder slices
-each frame again from the raw frequency: the tone center from the frame's
-levels, the symbol period and phase from a fit to all of its transitions.
+before the CRC. That run of one tone lets a tracking symbol clock slip (and
+pulled a running DC removal toward the low tone), so the MTS01 decoder
+slices each frame again from its tone samples: the center level from the
+frame's levels, the symbol period and phase from a fit to all of its
+transitions.
 Its temperature and humidity are raw readings with no published
 calibration, so they go under `details.mts01` only.
 
@@ -60,6 +62,57 @@ The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least
 that wide: M10/M20 need the room (31 of 120 M10 frames at RS41's 48 kS/s /
 7 kHz).
+
+### Weak signals (`narrow.rs`, `softfec.rs`)
+
+A frequency discriminator fails once the noise in its input bandwidth
+nears the signal (the FM threshold). In the 24 kHz shared channel that hit
+DFM, LMS6, MRZ, MTS01 and iMet-54 15 to 25 dB before their bits ran out.
+Now:
+
+1. `CarrierTracker` finds the sonde's carrier every 100 ms in a spectrum
+   averaged over about a second: midway between the two strongest tone
+   peaks at least 700 Hz apart (not the centroid: MTS01's NUL padding
+   weights one tone). The channel is mixed down by it once.
+2. One filter takes the channel to 48 kS/s; then the 4800 Bd types share a
+   5.2 kHz filter, DFM has 4.0 kHz at 24 kS/s, MTS01 1.7 kHz at 12 kS/s
+   and iMet-4 4.2 kHz at 24 kS/s (cutoffs one-sided).
+3. `ToneDetector` correlates each symbol with both tones (deviations
+   measured on the samples: DFM 2.7 kHz, iMet-54 2.35, LMS6 2.5, MRZ 2.0,
+   MTS01 0.55) and outputs the magnitude difference, so a symbol's energy
+   is collected before any decision. iMet-4 (audio tones on FM) keeps a
+   discriminator, now behind its narrow filter, and one-bit matched tone
+   filters on the audio.
+4. Soft decisions: iMet-54 decodes each Hamming [8,4] codeword to the
+   nearest of the 16 by the soft values (its CRC-32 catches a wrong pick);
+   DFM resolves a two-bit error the same way only when the best codeword
+   wins by 1.5 average bit confidences (DFM has no frame checksum), and
+   takes each data block on its own instead of dropping a frame for one bad
+   block. The symbol slicers' timing loop is slower (gain 0.02, was 0.08).
+
+Measured with `examples/types_sweep.rs` (radiosonde_auto_rx's noise method:
+noise variance = signal variance x fs / (baud x Eb/N0); 60 s of each auto_rx
+sample, 3 seeds; Eb/N0 per symbol at the rate shown). Eb/N0 where half the
+frames decode:
+
+| Type (baud) | Before | Now |
+|---|---|---|
+| LMS6 (4800) | 22.7 dB | 5.8 dB |
+| iMet-54 (4800) | 31.6 dB | 6.4 dB |
+| MRZ (2400) | 27.3 dB | 7.8 dB |
+| DFM-09 (2500) | 24.9 dB | 8.9 dB |
+| MTS01 (1200) | over 34 dB | 11.5 dB |
+| iMet-4 (1200) | 21.2 dB | 16.8 dB |
+| M10 (9600) | 6.5 dB | 6.4 dB (unchanged path) |
+| M20 (9600) | 12.2 dB | 12.1 dB (unchanged path) |
+
+```text
+cargo run --release -p xng-mode-sonde --example types_sweep -- \
+    --input dfm09_96k_float.bin --kind dfm --from 4 --to 14 --step 0.5 --seeds 3 --seconds 60
+```
+
+Cost: about 2.8 s of one core per 120 s of 96 kS/s signal with every type
+running (was 1.6 s).
 
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →

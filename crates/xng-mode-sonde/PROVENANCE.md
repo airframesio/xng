@@ -126,11 +126,17 @@ decoder emits the raw 24-bit channels + that frame's calibration sub-frame.
 
 # Other sonde types (shared FSK front end)
 
-The types other than RS41 share one front end (`fsk.rs`): an FM
-discriminator with slow DC removal and, per symbol rate, an
-integrate-and-dump slicer with zero-crossing timing. Each type then finds
-its header in the soft symbols (either tone polarity) and applies its own
-line coding and FEC. `SondeChannelDecoder::process_frames` runs every type
+M10/M20 use one front end (`fsk.rs`): an FM discriminator with slow DC
+removal and, per symbol rate, an integrate-and-dump slicer with
+zero-crossing timing. The other non-RS41 types use `narrow.rs`: a carrier
+tracker (midway between the two strongest tone peaks of an averaged
+spectrum), per-type low-pass filters as narrow as each signal, and a
+non-coherent tone detector per type (one-symbol correlation with each tone,
+magnitude difference) ahead of the same slicers; iMet-4 keeps a
+discriminator behind its narrow filter. These are textbook FSK receiver
+methods; the tone deviations and filter widths were measured on the sample
+recordings. Each type then finds its header in the soft symbols (either
+tone polarity) and applies its own line coding and FEC. `SondeChannelDecoder::process_frames` runs every type
 on the channel at once and returns `SondeFrame::Rs41` or
 `SondeFrame::Report` (the shared shape in `report.rs`).
 
@@ -352,8 +358,34 @@ Verified:
   serial 10010365, counters 1251.., a frame every 2 s from
   2022-11-10 20:12:27 UTC, 40.9232, 29.3021, 125 m, battery 4.8 V.
 - Full sample (110 s): **54 frames, counters 1251 to 1304 with none
-  missing**. No other sample yields an MTS01 report; the other types'
+  missing** with the shared discriminator; 53 with the tone detector (1251,
+  at the very start of the file, is cut before the receiver settles). No other sample yields an MTS01 report; the other types'
   counts are unchanged.
+
+## Weak-signal decoding (`narrow.rs`, `softfec.rs`, `examples/types_sweep.rs`)
+
+Our own; the noise method is radiosonde_auto_rx's (`generate_lowsnr.py`:
+signal variance over samples above a level, noise variance = variance x fs /
+(baud x Eb/N0)), re-implemented in `types_sweep` and run on 60 s of each
+sample with 3 noise seeds. Eb/N0 where half the frames decode, before and
+after: LMS6 22.7 to 5.8 dB, iMet-54 31.6 to 6.4, MRZ 27.3 to 7.8, DFM-09
+24.9 to 8.9, MTS01 over 34 to 11.5, iMet-4 21.2 to 16.8 (M10 6.4 and M20
+12.1, unchanged). No frames decode from noise alone (DFM at -30 dB, 6 seeds;
+DFM is the one type without a frame checksum).
+
+Soft decisions: iMet-54 decodes every Hamming [8,4] codeword to the nearest
+codeword by its soft values (checked by the frame's CRC-32); DFM accepts a
+soft resolution of a two-bit error only with a margin of 1.5 average bit
+confidences over the next codeword, and accepts each 13-codeword data block
+on its own (at most 4 corrected codewords).
+
+Verified: `narrow::tests` (the tracker finds an FSK carrier at +3.15 kHz
+within 150 Hz; the filter passes the tones and decimates; the tone detector
+tells the tones apart), `softfec::tests`, `dfm::frame::tests` (codebook
+equals the encoder; clear two-bit errors resolve, confident ones still
+fail), the frame tests on the recordings, and full-sample counts: DFM 94
+reports, iMet-4 119, iMet-54 242, LMS6 121 (120 counters, one twice), MRZ
+30 (was 28), MTS01 53, M10/M20 120, RS41 119.
 ## Soft-decision live path (`soft.rs`, `softdec.rs`, `rs.rs` errata)
 
 Designed here, no reference code. The demodulator (carrier estimate from
