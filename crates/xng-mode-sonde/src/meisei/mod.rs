@@ -311,6 +311,8 @@ pub struct MeiseiDecoder {
     last_fix: Option<(u16, f64, f64, f64, f64)>,
     /// Latest date the sonde sent.
     date: Option<NaiveDate>,
+    /// GPS time of the frame that sent `date`, to roll it over midnight.
+    date_at: Option<NaiveTime>,
     last_report: Option<u16>,
     /// Day used when the sonde sends none (normally today).
     pub now: Option<DateTime<Utc>>,
@@ -348,6 +350,7 @@ impl MeiseiDecoder {
             time_ref: None,
             last_fix: None,
             date: None,
+            date_at: None,
             last_report: None,
             now: None,
             tap: None,
@@ -464,6 +467,7 @@ impl MeiseiDecoder {
             self.time_ref = None;
             self.last_fix = None;
             self.date = None;
+            self.date_at = None;
         }
         self.model = Some(model);
         // Two copies of one subframe (two header matches): keep the first.
@@ -628,16 +632,23 @@ impl MeiseiDecoder {
         // The date's block (iMS-100 0, RS-11G 5) taken as sent, or the same
         // date as before.
         let date_block = if model == Model::Ims100 { 0 } else { 5 };
+        let time = self.time_at(cnt);
         let date = match date {
             Some(d) if sure(fixed[date_block]) || self.date.is_none_or(|p| p == d) => {
                 self.date = Some(d);
+                self.date_at = time;
                 Some(d)
             }
-            _ => self.date,
+            // A date from an earlier frame: move it on if the time has
+            // crossed midnight since.
+            _ => self.date.map(|d| match (time, self.date_at) {
+                (Some(t), Some(a)) => roll_day(d, a, t),
+                _ => d,
+            }),
         };
 
         // Time: the latest GPS time moved on by the counter.
-        let datetime = self.time_at(cnt).map(|t| {
+        let datetime = time.map(|t| {
             let t = t - chrono::Duration::nanoseconds(t.nanosecond() as i64);
             let day = date.unwrap_or_else(|| now.date_naive());
             Utc.from_utc_datetime(&day.and_time(t))
@@ -659,9 +670,31 @@ impl MeiseiDecoder {
     }
 }
 
+/// The day of time `t`, given that time `a` fell on day `d` and the two
+/// are less than 12 h apart.
+fn roll_day(d: NaiveDate, a: NaiveTime, t: NaiveTime) -> NaiveDate {
+    let delta = (t - a).num_seconds();
+    if delta < -43_200 {
+        d.succ_opt().unwrap_or(d)
+    } else if delta > 43_200 {
+        d.pred_opt().unwrap_or(d)
+    } else {
+        d
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn date_rolls_over_midnight() {
+        let d = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert_eq!(roll_day(d, t(23, 59), t(0, 1)), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        assert_eq!(roll_day(d, t(0, 1), t(23, 59)), NaiveDate::from_ymd_opt(2026, 12, 30).unwrap());
+        assert_eq!(roll_day(d, t(10, 0), t(10, 5)), d);
+    }
 
     fn block_bits(w: u32) -> Vec<u8> {
         // 16 + parity + 16 + parity, then the 12 check bits.
