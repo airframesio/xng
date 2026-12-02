@@ -61,3 +61,16 @@ fn gps_subframes_decode_once_each() {
         }
     }
 }
+
+#[test]
+fn l_band_level_follows_the_channel() {
+    use num_complex::Complex;
+    let mut d = xng_mode_sonde::SondeChannelDecoder::new_l_band(384_000.0, 0.0).unwrap();
+    // A tone 0.1 full scale (-20 dBFS) 30 kHz off the channel center.
+    let step = 2.0 * std::f64::consts::PI * 30_000.0 / 384_000.0;
+    let iq: Vec<Complex<f32>> =
+        (0..384_000).map(|n| Complex::from_polar(0.1f32, (step * n as f64) as f32)).collect();
+    d.process_frames(&iq);
+    let level = d.level_dbfs();
+    assert!((level + 20.0).abs() < 1.5, "level {level}");
+}

@@ -436,7 +436,10 @@ impl OtherTypes {
 /// Sample rate of the 1680 MHz path: LMS6-1680 tones sit about ±50 kHz
 /// from the carrier.
 pub const LBAND_RATE: f64 = 192_000.0;
-const LBAND_PASSBAND_HZ: f64 = 90_000.0;
+/// One-sided passband of the 1680 MHz channel (tones about ±50 kHz).
+pub const LBAND_PASSBAND_HZ: f64 = 90_000.0;
+/// Smoothing of the 1680 MHz channel power (per channel sample).
+const LBAND_LEVEL_ALPHA: f32 = 1e-3;
 
 /// The 1680 MHz types (LMS6-1680): a wide channel, FM discriminator and
 /// symbol slicer.
@@ -448,6 +451,8 @@ struct LBand {
     iq: Vec<Complex<f32>>,
     freq: Vec<f32>,
     soft: Vec<f32>,
+    /// Smoothed channel power (linear), for the RSSI.
+    level: f32,
 }
 
 impl LBand {
@@ -466,12 +471,16 @@ impl LBand {
             iq: Vec::new(),
             freq: Vec::new(),
             soft: Vec::new(),
+            level: 0.0,
         })
     }
 
     fn process(&mut self, input: &[Complex<f32>]) -> Vec<SondeFrame> {
         self.iq.clear();
         self.ddc.process(input, &mut self.iq);
+        for x in &self.iq {
+            self.level += LBAND_LEVEL_ALPHA * (x.norm_sqr() - self.level);
+        }
         self.disc.process(&self.iq, &mut self.freq);
         self.soft.clear();
         self.slicer.process(&self.freq, &mut self.soft);
@@ -593,7 +602,10 @@ impl SondeChannelDecoder {
 
     /// Smoothed channel power level in dBFS.
     pub fn level_dbfs(&self) -> f32 {
-        self.demod.level_dbfs()
+        match &self.lband {
+            Some(l) => 10.0 * l.level.max(1e-12).log10(),
+            None => self.demod.level_dbfs(),
+        }
     }
 }
 
