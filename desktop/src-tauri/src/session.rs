@@ -257,6 +257,7 @@ fn start_single(req: &SessionRequest) -> anyhow::Result<Started> {
         demod_effort: tune.demod_effort.unwrap_or(demod_default),
         max_ppm: tune.max_ppm,
         airband: Default::default(),
+        sonde: Default::default(),
     };
 
     let engine = Engine::start(vec![(source, cfg)], EngineOptions { handle_signals: false })?;

@@ -13,6 +13,15 @@
 //! - 0x093 `7C1E` GPS-INFO: GPS week, time-of-week (RXM-RAW)
 //! - 0x112 `7B15` GPS-POS:  ECEF position + velocity, #SVs (NAV-SOL)
 //!
+//! The decoder walks the chain from 0x039 rather than reading fixed
+//! positions, so it also reads the blocks that only some frames carry:
+//! GPS raw measurements (0x7D), XDATA (0x7E) in extended frames, the short
+//! metrology block (0x7F) and the encrypted blocks (0x78, 0x80) of the
+//! military RS41-SGM. Byte 0x038 says whether the frame is standard (0x0F,
+//! 320 bytes) or extended (0xF0, 518 bytes). Status and GPS field meanings
+//! beyond rs1729/RS follow ra-firmware `src/rs41/rs41private.h`
+//! (BSD-3-Clause); see PROVENANCE.md.
+//!
 //! All multi-byte integers are little-endian.
 
 use crate::crc::crc16;
@@ -59,6 +68,21 @@ pub const PCK_STATUS: u8 = 0x79;
 pub const PCK_PTU: u8 = 0x7A;
 pub const PCK_GPS_INFO: u8 = 0x7C;
 pub const PCK_GPS_POS: u8 = 0x7B;
+/// GPS raw measurements (UBX RXM-RAW style pseudoranges and Doppler).
+pub const PCK_GPS_RAW: u8 = 0x7D;
+/// XDATA (auxiliary instruments: ozone, frost point hygrometers, ...).
+pub const PCK_XDATA: u8 = 0x7E;
+/// Zero-filled padding to the end of the frame.
+pub const PCK_EMPTY: u8 = 0x76;
+/// Short metrology block (temperature and humidity only; RS41-SGM).
+pub const PCK_PTU_SHORT: u8 = 0x7F;
+/// Encrypted blocks of the military RS41-SGM.
+pub const PCK_CRYPT78: u8 = 0x78;
+pub const PCK_CRYPT80: u8 = 0x80;
+/// Frame type byte (after the Reed-Solomon parity): standard or extended.
+pub const POS_FRAME_TYPE: usize = 0x038;
+pub const FRAME_TYPE_STANDARD: u8 = 0x0F;
+pub const FRAME_TYPE_EXTENDED: u8 = 0xF0;
 
 /// Standard (non-extended) RS41 frame length.
 pub const STD_FRAME_LEN: usize = 320;
@@ -137,6 +161,12 @@ pub struct GpsPos {
     pub climb_ms: f64,
     /// Number of satellites used in the navigation solution.
     pub num_sv: u8,
+    /// Position dilution of precision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdop: Option<f32>,
+    /// Speed accuracy estimate, as sent by the receiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_acc: Option<u8>,
 }
 
 /// Decoded GPS time (from the RXM-RAW sub-block).
@@ -148,21 +178,47 @@ pub struct GpsTime {
     pub tow_ms: u32,
 }
 
+/// One satellite the receiver tracks (GPS-INFO, joined with GPS raw
+/// measurements when the frame carries them).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GpsSat {
+    /// Satellite PRN.
+    pub prn: u8,
+    /// Signal strength and measurement quality byte, as sent.
+    pub quality: u8,
+    /// Pseudorange, metres (GPS raw block).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pseudorange_m: Option<f64>,
+    /// Doppler, Hz (GPS raw block).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doppler_hz: Option<i32>,
+}
+
+/// GPS raw measurement block (0x7D, often called GPS2).
+struct GpsRaw {
+    /// Smallest pseudorange of all channels, metres.
+    min_pseudorange_m: u32,
+    /// Jamming indicator (0..15), when the receiver reports it.
+    jamming: Option<u8>,
+    /// Automatic gain control count (0..15), when reported.
+    agc: Option<u8>,
+    /// Per channel: pseudorange (m) and Doppler (Hz).
+    channels: Vec<(f64, i32)>,
+}
+
 /// Decoded PTU sub-block: the 12 raw 24-bit measurement channels plus the
 /// per-frame calibration sub-frame.
 ///
-/// The RS41's calibrated temperature/humidity/pressure require the full
-/// 51-sub-frame calibration table (counter 0x00..0x32) reassembled over
-/// ~51 consecutive frames; from a single frame only the raw channel
-/// readings and this frame's one calibration sub-frame are available.
+/// Calibrated values need the calibration table, which arrives one
+/// fragment per frame; [`crate::Rs41Session`] collects it and fills the
+/// weather fields of [`Rs41Frame`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Ptu {
-    /// 12 raw 24-bit channels: [0..3] main temperature ratio, [3..6]
-    /// humidity, [6..9] humidity-sensor temperature, [9..12] pressure
-    /// (sensor-dependent).
+    /// 12 raw 24-bit channels, three per sensor (sensor, low reference,
+    /// high reference): [0..3] air temperature, [3..6] humidity, [6..9]
+    /// humidity-sensor temperature, [9..12] pressure (RS41-SGP only).
     pub raw: [u32; 12],
-    /// Signed-16 pressure auxiliary value (sensor temperature for the
-    /// pressure transducer on RS41-SGP).
+    /// Signed-16 pressure module temperature, 0.01 degrees C (RS41-SGP).
     pub p_aux: i16,
     /// Calibration sub-frame counter carried in this frame (0x00..0x32).
     pub cal_index: u8,
@@ -170,8 +226,46 @@ pub struct Ptu {
     pub cal_bytes: [u8; 16],
 }
 
+/// Fields of the STATUS sub-block beyond serial, frame number and battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StatusInfo {
+    /// Flag word: bit 0 flight mode, bit 1 descending, bit 12 battery low.
+    pub flags: u16,
+    /// 0 on normal sondes; non-zero on the military RS41-SGM.
+    pub crypto_mode: u8,
+    /// Reference temperature on the circuit board, degrees C.
+    pub pcb_temp_c: i8,
+    /// Error flags reported by the sonde.
+    pub error_flags: u16,
+    /// Humidity sensor heating PWM (0..1000).
+    pub heater_pwm: u16,
+    /// Transmitter power level (0..7).
+    pub tx_power: u8,
+    /// Calibration fragment index in this frame.
+    pub cal_index: u8,
+    /// Highest calibration fragment index (0x32).
+    pub cal_max: u8,
+}
+
+impl StatusInfo {
+    pub fn flight_mode(&self) -> bool {
+        self.flags & 0x0001 != 0
+    }
+    pub fn descending(&self) -> bool {
+        self.flags & 0x0002 != 0
+    }
+    pub fn battery_low(&self) -> bool {
+        self.flags & 0x1000 != 0
+    }
+}
+
 /// A fully decoded RS41 frame.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// The fields after `crc` are filled by [`crate::Rs41Session`], which keeps
+/// per-sonde state (the calibration table, the flight track) across
+/// frames; [`decode_frame`] alone leaves them empty. Empty fields are left
+/// out of the JSON.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Rs41Frame {
     /// Sonde serial number (e.g. "K1930293").
     pub serial: String,
@@ -187,6 +281,104 @@ pub struct Rs41Frame {
     pub ptu: Option<Ptu>,
     /// Per-sub-block CRC results, for diagnostics.
     pub crc: CrcStatus,
+
+    /// "standard" (320 bytes) or "extended" (518 bytes, room for XDATA).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_type: Option<String>,
+    /// Further STATUS fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<StatusInfo>,
+    /// Satellites tracked (GPS-INFO), with raw measurements when sent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gps_sats: Vec<GpsSat>,
+    /// GPS raw block summary (jamming and AGC indicators).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gps_raw: Option<GpsRawInfo>,
+    /// XDATA instrument packets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub xdata: Vec<crate::xdata::XdataPacket>,
+    /// True when the frame carries encrypted blocks (RS41-SGM): position
+    /// and weather cannot be decoded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub encrypted: bool,
+    /// This frame's calibration fragment (index in `status.cal_index`).
+    #[serde(skip)]
+    pub cal_fragment: Option<[u8; 16]>,
+
+    // --- filled by Rs41Session ---
+    /// Air temperature, degrees C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temp_c: Option<f64>,
+    /// Relative humidity over water, percent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humidity_pct: Option<f64>,
+    /// Pressure, hPa: measured on RS41-SGP, else computed from GPS
+    /// altitude (see `pressure_source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_hpa: Option<f64>,
+    /// "sensor" or "computed".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_source: Option<String>,
+    /// Dew point, degrees C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dewpoint_c: Option<f64>,
+    /// Frost point, degrees C (air below freezing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frostpoint_c: Option<f64>,
+    /// Temperature of the humidity element, degrees C.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub humidity_sensor_temp_c: Option<f64>,
+    /// Pressure module temperature, degrees C (RS41-SGP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_sensor_temp_c: Option<f64>,
+    /// Altitude in the standard atmosphere for the measured pressure, m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure_altitude_m: Option<f64>,
+    /// Calibration fragments collected so far, of 51.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cal_progress: Option<u8>,
+    /// True once the whole calibration table passed its CRC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cal_complete: bool,
+    /// Sonde variant: "RS41-SG", "RS41-SGP", "RS41-SGM".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtype: Option<String>,
+    /// Mainboard type, e.g. "RSM412".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mainboard: Option<String>,
+    /// Firmware version, e.g. "2.02.15".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<String>,
+    /// Transmit frequency set in the sonde, MHz.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_frequency_mhz: Option<f64>,
+    /// Seconds until the sonde switches off, while its kill countdown runs
+    /// (after burst, when burst kill is on).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub burst_timer_s: Option<u16>,
+    /// Vertical speed smoothed over the last ~10 s of GPS fixes, m/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ascent_rate_ms: Option<f64>,
+    /// "ground", "ascent", "descent".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flight_phase: Option<String>,
+    /// True from the frame where the balloon burst was detected on.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub burst: bool,
+    /// Highest altitude reached (the burst altitude after burst), m.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_alt_m: Option<f64>,
+}
+
+/// GPS raw block indicators (the per-channel measurements are joined into
+/// [`Rs41Frame::gps_sats`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GpsRawInfo {
+    pub min_pseudorange_m: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jamming: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agc: Option<u8>,
 }
 
 /// Which sub-blocks passed their CRC.
@@ -196,6 +388,10 @@ pub struct CrcStatus {
     pub ptu: bool,
     pub gps_info: bool,
     pub gps_pos: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gps_raw: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub xdata: bool,
 }
 
 /// Errors that prevent decoding a frame.
@@ -221,34 +417,59 @@ impl std::fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Check the CRC of the sub-block whose header (`ID | LEN`) starts at
-/// `pos`, against the expected packet ID. Returns true when the trailing
-/// little-endian CRC matches the body.
-fn check_subblock(frame: &[u8], pos: usize, pck: u8) -> bool {
-    if frame.get(pos) != Some(&pck) {
-        return false;
+/// Data length of the frame from its type byte: 518 for an extended frame
+/// that was captured in full, else 320. A damaged type byte is read as the
+/// nearer of the two values.
+pub fn frame_len(frame: &[u8]) -> usize {
+    let extended = frame
+        .get(POS_FRAME_TYPE)
+        .map(|&b| (b ^ FRAME_TYPE_EXTENDED).count_ones() < (b ^ FRAME_TYPE_STANDARD).count_ones())
+        .unwrap_or(false);
+    if extended && frame.len() >= MAX_FRAME_LEN {
+        MAX_FRAME_LEN
+    } else {
+        STD_FRAME_LEN
     }
-    let Some(&len) = frame.get(pos + 1) else {
-        return false;
-    };
-    let len = len as usize;
-    let body_start = pos + 2;
-    let crc_pos = body_start + len;
-    if crc_pos + 2 > frame.len() {
-        return false;
+}
+
+/// One sub-block of the chain.
+struct Block<'a> {
+    id: u8,
+    /// Absolute offset of the body in the frame.
+    at: usize,
+    body: &'a [u8],
+    crc_ok: bool,
+}
+
+/// Walk the `ID | LEN | DATA | CRC16` chain from `start` to `end`.
+fn blocks(frame: &[u8], start: usize, end: usize) -> Vec<Block<'_>> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while i + 4 <= end {
+        let id = frame[i];
+        let len = frame[i + 1] as usize;
+        if len == 0 || i + 4 + len > end {
+            break;
+        }
+        let body = &frame[i + 2..i + 2 + len];
+        let crc_ok = u16le(frame, i + 2 + len) == Some(crc16(body));
+        out.push(Block {
+            id,
+            at: i + 2,
+            body,
+            crc_ok,
+        });
+        i += len + 4;
     }
-    let Some(stored) = u16le(frame, crc_pos) else {
-        return false;
-    };
-    stored == crc16(&frame[body_start..crc_pos])
+    out
 }
 
 /// Decode a de-whitened, post-FEC RS41 frame.
 ///
 /// The STATUS sub-block (serial + frame#) must CRC-check, otherwise the
-/// frame is rejected. The GPS and PTU sub-blocks are decoded only when
-/// their own CRC checks; a failing one leaves the corresponding field
-/// `None` rather than emitting garbage.
+/// frame is rejected. Every other sub-block is decoded only when its own
+/// CRC checks; a failing one leaves the corresponding field empty rather
+/// than emitting garbage.
 pub fn decode_frame(frame: &[u8]) -> Result<Rs41Frame, DecodeError> {
     if frame.len() < STD_FRAME_LEN {
         return Err(DecodeError::TooShort(frame.len()));
@@ -256,72 +477,165 @@ pub fn decode_frame(frame: &[u8]) -> Result<Rs41Frame, DecodeError> {
     if frame[..8] != crate::whitening::HEADER {
         return Err(DecodeError::BadHeader);
     }
+    let end = frame_len(frame);
+    let chain = blocks(frame, POS_STATUS, end);
 
-    let crc = CrcStatus {
-        status: check_subblock(frame, POS_STATUS, PCK_STATUS),
-        ptu: check_subblock(frame, POS_PTU, PCK_PTU),
-        gps_info: check_subblock(frame, POS_GPS_INFO, PCK_GPS_INFO),
-        gps_pos: check_subblock(frame, POS_GPS_POS, PCK_GPS_POS),
+    let status_block = chain
+        .first()
+        .filter(|b| b.id == PCK_STATUS && b.at == POS_STATUS + 2 && b.crc_ok && b.body.len() >= 40)
+        .ok_or(DecodeError::StatusCrcFailed)?;
+
+    let mut out = Rs41Frame {
+        frame_type: Some(
+            if end == MAX_FRAME_LEN {
+                "extended"
+            } else {
+                "standard"
+            }
+            .into(),
+        ),
+        ..Default::default()
     };
+    out.crc.status = true;
 
-    if !crc.status {
-        return Err(DecodeError::StatusCrcFailed);
+    // STATUS: serial, frame#, battery, flags, calibration fragment.
+    let s = status_block.body;
+    out.frame_num = u16le(s, 0).unwrap_or(0);
+    out.serial = decode_serial(&s[2..10]);
+    out.battery_v = s[10] as f32 / 10.0;
+    out.status = Some(StatusInfo {
+        flags: u16le(s, 13).unwrap_or(0),
+        crypto_mode: s[15],
+        pcb_temp_c: s[16] as i8,
+        error_flags: u16le(s, 17).unwrap_or(0),
+        heater_pwm: u16le(s, 19).unwrap_or(0),
+        tx_power: s[21],
+        cal_max: s[22],
+        cal_index: s[23],
+    });
+    let cal_index = s[23];
+    let mut cal_bytes = [0u8; 16];
+    cal_bytes.copy_from_slice(&s[24..40]);
+    out.cal_fragment = Some(cal_bytes);
+
+    let mut raw: Option<GpsRaw> = None;
+    for b in chain.iter().skip(1) {
+        match b.id {
+            PCK_PTU => {
+                out.crc.ptu = b.crc_ok;
+                if b.crc_ok {
+                    out.ptu = decode_ptu(b.body, cal_index, cal_bytes);
+                }
+            }
+            PCK_PTU_SHORT => {
+                out.crc.ptu = b.crc_ok;
+                if b.crc_ok && b.body.len() >= 27 {
+                    let mut body = [0u8; 42];
+                    body[..27].copy_from_slice(&b.body[..27]);
+                    out.ptu = decode_ptu(&body, cal_index, cal_bytes);
+                }
+            }
+            PCK_GPS_INFO => {
+                out.crc.gps_info = b.crc_ok;
+                if b.crc_ok && b.body.len() >= 6 {
+                    out.gps_time = Some(GpsTime {
+                        week: u16le(b.body, 0).unwrap_or(0),
+                        tow_ms: u32le(b.body, 2).unwrap_or(0),
+                    });
+                    out.gps_sats = b.body[6..]
+                        .chunks_exact(2)
+                        .take(12)
+                        .filter(|c| c[0] != 0 && c[0] != 0xFF)
+                        .map(|c| GpsSat {
+                            prn: c[0],
+                            quality: c[1],
+                            pseudorange_m: None,
+                            doppler_hz: None,
+                        })
+                        .collect();
+                }
+            }
+            PCK_GPS_POS => {
+                out.crc.gps_pos = b.crc_ok;
+                if b.crc_ok {
+                    out.gps_pos = decode_gps_pos(b.body);
+                }
+            }
+            PCK_GPS_RAW => {
+                out.crc.gps_raw = b.crc_ok;
+                if b.crc_ok {
+                    raw = decode_gps_raw(b.body);
+                }
+            }
+            PCK_XDATA => {
+                out.crc.xdata = b.crc_ok;
+                if b.crc_ok {
+                    out.xdata.extend(crate::xdata::parse_block(b.body));
+                }
+            }
+            PCK_CRYPT78 | PCK_CRYPT80 => out.encrypted = true,
+            _ => {}
+        }
+    }
+    if out.status.is_some_and(|s| s.crypto_mode >= 3) {
+        out.encrypted = true;
     }
 
-    // STATUS: serial, frame#, battery, calibration index.
-    let serial = decode_serial(frame);
-    let frame_num = u16le(frame, POS_FRAME_NB).unwrap_or(0);
-    let battery_v = frame[POS_BATT] as f32 / 10.0;
+    // Join the raw measurements to the tracked satellites (same channel
+    // order in both blocks).
+    if let Some(r) = raw {
+        let mut ch = 0;
+        let info_slots: Vec<bool> = chain
+            .iter()
+            .find(|b| b.id == PCK_GPS_INFO && b.crc_ok)
+            .map(|b| {
+                b.body[6..]
+                    .chunks_exact(2)
+                    .take(12)
+                    .map(|c| c[0] != 0 && c[0] != 0xFF)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (slot, used) in info_slots.iter().enumerate() {
+            if !used {
+                continue;
+            }
+            if let (Some(sat), Some(&(pr, dop))) = (out.gps_sats.get_mut(ch), r.channels.get(slot))
+            {
+                if pr > 0.0 {
+                    sat.pseudorange_m = Some(pr);
+                    sat.doppler_hz = Some(dop);
+                }
+            }
+            ch += 1;
+        }
+        out.gps_raw = Some(GpsRawInfo {
+            min_pseudorange_m: r.min_pseudorange_m,
+            jamming: r.jamming,
+            agc: r.agc,
+        });
+    }
 
-    // GPS-INFO.
-    let gps_time = if crc.gps_info {
-        Some(GpsTime {
-            week: u16le(frame, POS_GPS_WEEK).unwrap_or(0),
-            tow_ms: u32le(frame, POS_GPS_ITOW).unwrap_or(0),
-        })
-    } else {
-        None
-    };
-
-    // GPS-POS.
-    let gps_pos = if crc.gps_pos {
-        decode_gps_pos(frame)
-    } else {
-        None
-    };
-
-    // PTU.
-    let ptu = if crc.ptu { decode_ptu(frame) } else { None };
-
-    Ok(Rs41Frame {
-        serial,
-        frame_num,
-        battery_v,
-        gps_time,
-        gps_pos,
-        ptu,
-        crc,
-    })
+    Ok(out)
 }
 
-/// Sonde serial: 8 bytes at POS_SONDE_ID, ASCII, trailing NULs trimmed.
-fn decode_serial(frame: &[u8]) -> String {
-    let raw = &frame[POS_SONDE_ID..POS_SONDE_ID + 8];
+/// Sonde serial: 8 ASCII bytes, trailing NULs trimmed.
+fn decode_serial(raw: &[u8]) -> String {
     let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
     raw[..end].iter().map(|&b| b as char).collect()
 }
 
-fn decode_gps_pos(frame: &[u8]) -> Option<GpsPos> {
+fn decode_gps_pos(b: &[u8]) -> Option<GpsPos> {
     // ECEF position: 3 x i32 centimetres -> metres.
-    let x = i32le(frame, POS_ECEF_X)? as f64 / 100.0;
-    let y = i32le(frame, POS_ECEF_X + 4)? as f64 / 100.0;
-    let z = i32le(frame, POS_ECEF_X + 8)? as f64 / 100.0;
+    let x = i32le(b, 0)? as f64 / 100.0;
+    let y = i32le(b, 4)? as f64 / 100.0;
+    let z = i32le(b, 8)? as f64 / 100.0;
     let (lat, lon, alt_m) = ecef_to_geodetic(x, y, z);
 
     // ECEF velocity: 3 x i16 centimetres/second -> metres/second.
-    let vx = i16le(frame, POS_ECEF_V)? as f64 / 100.0;
-    let vy = i16le(frame, POS_ECEF_V + 2)? as f64 / 100.0;
-    let vz = i16le(frame, POS_ECEF_V + 4)? as f64 / 100.0;
+    let vx = i16le(b, 12)? as f64 / 100.0;
+    let vy = i16le(b, 14)? as f64 / 100.0;
+    let vz = i16le(b, 16)? as f64 / 100.0;
 
     // ECEF velocity -> local North/East/Up.
     let phi = lat.to_radians();
@@ -336,7 +650,7 @@ fn decode_gps_pos(frame: &[u8]) -> Option<GpsPos> {
         course_deg += 360.0;
     }
 
-    let num_sv = *frame.get(POS_NUM_SV)?;
+    let num_sv = *b.get(18)?;
 
     Some(GpsPos {
         lat,
@@ -346,18 +660,42 @@ fn decode_gps_pos(frame: &[u8]) -> Option<GpsPos> {
         course_deg,
         climb_ms: vu,
         num_sv,
+        speed_acc: b.get(19).copied(),
+        pdop: b.get(20).map(|&p| p as f32 / 10.0),
     })
 }
 
-fn decode_ptu(frame: &[u8]) -> Option<Ptu> {
+fn decode_gps_raw(b: &[u8]) -> Option<GpsRaw> {
+    let min = u32le(b, 0)?;
+    let jam = *b.get(4)?;
+    let channels = b[5..]
+        .chunks_exact(7)
+        .take(12)
+        .map(|c| {
+            let delta = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 / 256.0;
+            let dop = i32::from_le_bytes([0, c[4], c[5], c[6]]) >> 8;
+            let pr = if delta == 0.0 && dop == 0 {
+                0.0
+            } else {
+                min as f64 + delta
+            };
+            (pr, dop)
+        })
+        .collect();
+    Some(GpsRaw {
+        min_pseudorange_m: min,
+        jamming: (jam != 0xFF).then_some(jam >> 4),
+        agc: (jam != 0xFF).then_some(jam & 0x0F),
+        channels,
+    })
+}
+
+fn decode_ptu(b: &[u8], cal_index: u8, cal_bytes: [u8; 16]) -> Option<Ptu> {
     let mut raw = [0u32; 12];
     for (i, r) in raw.iter_mut().enumerate() {
-        *r = u24le(frame, POS_PTU_MEAS + 3 * i)?;
+        *r = u24le(b, 3 * i)?;
     }
-    let p_aux = i16le(frame, POS_PTU_PAUX)?;
-    let cal_index = *frame.get(POS_CAL_DATA)?;
-    let mut cal_bytes = [0u8; 16];
-    cal_bytes.copy_from_slice(frame.get(POS_CAL_DATA + 1..POS_CAL_DATA + 17)?);
+    let p_aux = i16le(b, 38).unwrap_or(0);
     Some(Ptu {
         raw,
         p_aux,
