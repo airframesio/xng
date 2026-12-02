@@ -1,0 +1,162 @@
+//! Air-interface summary of each sonde type, for detectors and scanners
+//! that want to classify a signal before opening a decoder.
+//!
+//! `SondeChannelDecoder` already runs every supported type on a channel, so
+//! this table is a hint, not a requirement.
+
+/// How data bits map to transmitted symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCoding {
+    /// One symbol per bit.
+    Nrz,
+    /// Two symbols per bit.
+    Manchester,
+    /// Audio FSK on an FM carrier (bits are tones, not carrier shifts).
+    Afsk,
+}
+
+/// One sonde type's air interface.
+#[derive(Debug, Clone, Copy)]
+pub struct SondeType {
+    /// Lowercase family, the message `kind`.
+    pub kind: &'static str,
+    /// Models in this family.
+    pub models: &'static str,
+    /// Symbols per second on air (Manchester: half-bits).
+    pub symbol_rate: f64,
+    pub coding: LineCoding,
+    /// Sync/header as transmitted, one character per symbol ('0'/'1'),
+    /// either polarity.
+    pub sync: &'static str,
+    /// Approximate occupied bandwidth in Hz.
+    pub bandwidth_hz: f64,
+    /// Decoded by xng today.
+    pub supported: bool,
+}
+
+/// Every sonde type xng knows about.
+pub const SONDE_TYPES: &[SondeType] = &[
+    SondeType {
+        kind: "rs41",
+        models: "Vaisala RS41-SG, RS41-SGP, RS41-SGM",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // 10 B6 CA 11 22 96 12 F8, each byte LSB first.
+        sync: "0000100001101101010100111000100001000100011010010100100000011111",
+        bandwidth_hz: 9_600.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "dfm",
+        models: "Graw DFM-06, DFM-09, DFM-09P, DFM-17, PS-15",
+        symbol_rate: 2500.0,
+        coding: LineCoding::Manchester,
+        sync: crate::dfm::RAW_HEADER,
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "m10",
+        models: "Meteomodem M10 (Trimble and GTop GPS)",
+        symbol_rate: 9615.0,
+        coding: LineCoding::Manchester,
+        sync: crate::m10::RAW_HEADER,
+        bandwidth_hz: 20_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "m20",
+        models: "Meteomodem M20",
+        symbol_rate: 9600.0,
+        coding: LineCoding::Manchester,
+        sync: crate::m10::RAW_HEADER,
+        bandwidth_hz: 20_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "imet4",
+        models: "InterMet iMet-1-RS, iMet-4",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Afsk,
+        // Bell 202 tones carry UART bytes; a packet starts with SOH 0x01
+        // (start bit, 1000 0000, stop bit).
+        sync: "0100000001",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "imet54",
+        models: "InterMet iMet-54, iMet-50",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // UART characters 00 55 24 24 (start bit, LSB first, stop bit).
+        sync: crate::imet54::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "lms6",
+        models: "Lockheed Martin LMS6-403",
+        symbol_rate: 4800.0,
+        // Convolutionally coded NRZ (K=7, rate 1/2).
+        coding: LineCoding::Nrz,
+        // Coded block sync 58 F3 3F B8 after a zero byte.
+        sync: crate::lms6::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "mrz",
+        models: "Meteo-Radiy MRZ-H1 (MP3-H1)",
+        symbol_rate: 2399.0,
+        coding: LineCoding::Manchester,
+        sync: crate::mrz::RAW_HEADER,
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "mts01",
+        models: "Meteosis MTS01",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Nrz,
+        // AA AA B4 2B.
+        sync: crate::mts01::RAW_HEADER,
+        bandwidth_hz: 6_000.0,
+        supported: true,
+    },
+];
+
+/// Look up a type by `kind`.
+pub fn by_kind(kind: &str) -> Option<&'static SondeType> {
+    SONDE_TYPES.iter().find(|t| t.kind == kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imet54_sync_is_uart_00_55_24_24() {
+        let mut bits = String::new();
+        for b in [0x00u8, 0x55, 0x24, 0x24] {
+            bits.push('0');
+            for i in 0..8 {
+                bits.push(if (b >> i) & 1 == 1 { '1' } else { '0' });
+            }
+            bits.push('1');
+        }
+        assert_eq!(by_kind("imet54").unwrap().sync, bits);
+    }
+
+    #[test]
+    fn rs41_sync_matches_framer() {
+        let t = by_kind("rs41").unwrap();
+        let mut bits = String::new();
+        for b in crate::framer::SYNC_BYTES {
+            for i in 0..8 {
+                bits.push(if (b >> i) & 1 == 1 { '1' } else { '0' });
+            }
+        }
+        assert_eq!(t.sync, bits);
+    }
+}

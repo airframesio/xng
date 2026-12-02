@@ -34,7 +34,7 @@
 //! Lockouts from the configuration are never opened; pinned frequencies
 //! (channels a session decodes all the time) are left to their own decoder.
 
-use crate::{Decoded, SondeChannelDecoder};
+use crate::{SondeChannelDecoder, SondeFrame};
 use num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 use serde::Serialize;
@@ -159,11 +159,11 @@ pub struct TempLockout {
     pub remaining_s: f64,
 }
 
-/// A decoder the detector opened, and a frame it decoded.
+/// A decoder the detector opened, and a frame it decoded (any sonde type).
 pub struct Found {
     pub freq_hz: u64,
     pub level_dbfs: f32,
-    pub decoded: Decoded,
+    pub decoded: SondeFrame,
 }
 
 /// Why a channel closed (for the log).
@@ -316,7 +316,7 @@ impl SondeScanner {
         }
         let mut found = Vec::new();
         for ch in &mut self.channels {
-            for d in ch.dec.process(iq) {
+            for d in ch.dec.process_frames(iq) {
                 found.push(Found { freq_hz: ch.freq_hz, level_dbfs: ch.dec.level_dbfs(), decoded: d });
             }
         }

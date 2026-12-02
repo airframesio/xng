@@ -1,0 +1,493 @@
+//! InterMet iMet-54 (and iMet-50) radiosondes.
+//!
+//! Air interface: GFSK at 4800 bit/s, NRZ, carrying UART characters (8N1,
+//! LSB first). A frame starts with a preamble of `00 55` pairs (often
+//! written `00 AA`, the same bits read MSB first), then four
+//! `24` sync bytes and `42`. The 8 data bits of every character, in the
+//! order sent, are then grouped in blocks of 64 bits that are sent
+//! transposed (an 8x8 bit interleaver). Each 8 bits is one codeword of an
+//! extended Hamming [8,4] code (single errors corrected, double detected)
+//! carrying one nibble; two nibbles (high first) make a byte. The standard
+//! frame is 108 bytes.
+//!
+//! | offset | field |
+//! |---|---|
+//! | 0x00 | serial number, u32 |
+//! | 0x04 | GPS time of day, i32 `hhmmssmmm` (UTC) |
+//! | 0x08 / 0x0C | latitude / longitude, i32 `dddmm.mmmm` x 10^4 |
+//! | 0x10 | altitude above mean sea level, i32 decimeters |
+//! | 0x1C | air temperature, f32 °C |
+//! | 0x20 | humidity as measured, f32 % |
+//! | 0x24 | humidity sensor temperature, f32 °C |
+//! | 0x2A | status, u16 |
+//! | 0x34 | CRC-32 over 0x00..0x34 (continuous frames) |
+//! | 0x64, 0x6A | CRC-32 over the frame (standard frames, `40 00` at 0x68) |
+//!
+//! Everything is big-endian. A float of `0x4E6E6B28` (1e9) means "no
+//! sensor". Both frame checks are CRC-32 (polynomial 0x04C11DB7, MSB
+//! first) over the frame with the bytes of each 32-bit word reversed; see
+//! [`crc_ok`]. Humidity is reported at the humidity sensor's
+//! temperature; it is scaled to air temperature by the ratio of the
+//! saturation vapor pressures (Hyland and Wexler).
+//!
+//! The iMet-50 sends the same frame with every PTU field empty, a zero
+//! status and zero bytes 0x2C..0x52.
+
+use crate::fsk::{bits_from_str, hamming_to_pattern};
+use crate::imet::nearest_day;
+use crate::report::{GpsFix, SondeReport};
+use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
+use serde_json::json;
+
+/// Symbols per second (the sondes run slightly slow of 4800).
+pub const BAUD: f64 = 4798.0;
+/// The last `00 55` pair and the first two sync bytes, as UART bits.
+pub const RAW_HEADER: &str = "0000000001010101010100010010010001001001";
+const HEADER_TOL: u32 = 3;
+/// UART characters after the header that hold the frame: the two other
+/// sync bytes, `42`, 27 interleaver blocks of 8 characters, and slack.
+const FRAME_CHARS: usize = 220;
+/// Data bits to skip after the header (`24 24 42`).
+const SKIP_BITS: usize = 24;
+/// Interleaver blocks in a standard frame.
+const BLOCKS: usize = 27;
+pub const FRAME_BYTES: usize = BLOCKS * 4;
+const CRC_POS: usize = 0x34;
+const NO_SENSOR: u32 = 0x4E6E6B28;
+
+/// Parity-check matrix rows; the syndrome is row 0 in bit 0.
+const H: [u8; 4] = [0b0101_0101, 0b0110_0110, 0b0111_1000, 0b1111_1111];
+
+/// Correct one codeword (bit j = j-th bit sent). Returns the nibble and
+/// whether a bit was flipped, or None when two or more bits are wrong.
+fn hamming_decode(mut c: u8) -> Option<(u8, bool)> {
+    let syn = H.iter().enumerate().fold(0u8, |s, (i, row)| {
+        s | ((((row & c).count_ones() & 1) as u8) << i)
+    });
+    let fixed = syn != 0;
+    if fixed {
+        // Single errors leave the overall parity (bit 3) set; the other bits
+        // then name the column.
+        if syn & 0x8 == 0 {
+            return None;
+        }
+        let j = (0..8).find(|&j| column(j) == syn)?;
+        c ^= 1 << j;
+    }
+    // Data bits sit at codeword positions 2, 4, 5 and 6.
+    let nib =
+        ((c >> 2) & 1) | (((c >> 4) & 1) << 1) | (((c >> 5) & 1) << 2) | (((c >> 6) & 1) << 3);
+    Some((nib, fixed))
+}
+
+/// Syndrome of a single error in bit `j`.
+fn column(j: usize) -> u8 {
+    H.iter()
+        .enumerate()
+        .fold(0u8, |s, (i, row)| s | (((row >> j) & 1) << i))
+}
+
+const CRC_POLY: u32 = 0x04C1_1DB7;
+
+/// CRC-32 register, MSB first, initial value 0, no final XOR.
+fn crc32_raw(bytes: &[u8]) -> u32 {
+    let mut r = 0u32;
+    for &b in bytes {
+        r ^= (b as u32) << 24;
+        for _ in 0..8 {
+            r = if r & 0x8000_0000 != 0 {
+                (r << 1) ^ CRC_POLY
+            } else {
+                r << 1
+            };
+        }
+    }
+    r
+}
+
+/// Divide by x modulo the CRC polynomial (the inverse of one register
+/// step with a zero input bit).
+fn div_x(v: u32) -> u32 {
+    if v & 1 != 0 {
+        ((v ^ CRC_POLY) >> 1) | 0x8000_0000
+    } else {
+        v >> 1
+    }
+}
+
+/// The frame with the bytes of each 32-bit word reversed, the order in
+/// which the CRCs read it.
+fn word_swapped(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .chunks(4)
+        .flat_map(|w| w.iter().rev().copied())
+        .collect()
+}
+
+/// Standard 108-byte frames: a CRC-32 over the word-swapped frame with the
+/// check bytes (100, 101, 106, 107) zeroed, taken 48 bits back (the check
+/// sits 48 bits before the end of the frame). Its top 20 bits, XOR the
+/// check value read from bytes 106, 107, 100, 101, are always 0x1DAD5; the
+/// low 12 bits are not checked.
+fn crc_ok_standard(frame: &[u8]) -> bool {
+    if frame.len() < FRAME_BYTES || frame[104..106] != [0x40, 0x00] {
+        return false;
+    }
+    let mut f = frame[..FRAME_BYTES].to_vec();
+    for i in [100, 101, 106, 107] {
+        f[i] = 0;
+    }
+    let mut r = crc32_raw(&word_swapped(&f));
+    for _ in 0..48 {
+        r = div_x(r);
+    }
+    let check = u32::from_be_bytes([frame[106], frame[107], frame[100], frame[101]]);
+    (r ^ check) >> 12 == 0x1DAD5
+}
+
+/// Continuous frames: CRC-32 with a final XOR of 0x63D60875 over the
+/// word-swapped first 52 bytes, sent big-endian at 0x34.
+fn crc_ok_continuous(frame: &[u8]) -> bool {
+    frame.len() >= CRC_POS + 4
+        && crc32_raw(&word_swapped(&frame[..CRC_POS])) ^ 0x63D6_0875 == be32(&frame[CRC_POS..])
+}
+
+/// True when either form of the frame check holds.
+pub fn crc_ok(frame: &[u8]) -> bool {
+    crc_ok_standard(frame) || crc_ok_continuous(frame)
+}
+
+fn be32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// Frame bytes from the hard bits after the header (UART framing included).
+/// Returns the bytes and the corrected-codeword count.
+pub fn frame_from_bits(raw: &[u8]) -> Option<(Vec<u8>, u32)> {
+    let soft: Vec<f32> = raw
+        .iter()
+        .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+        .collect();
+    frame_from_soft(&soft)
+}
+
+/// Every codeword as sent (bit j = j-th bit), indexed by its nibble.
+fn codebook() -> [u8; 16] {
+    let mut book = [0u8; 16];
+    for c in 0..=255u8 {
+        if let Some((n, false)) = hamming_decode(c) {
+            book[n as usize] = c;
+        }
+    }
+    book
+}
+
+/// Frame bytes from soft bits after the header (positive = 1, magnitude =
+/// confidence, UART framing included). Each codeword is decoded to the
+/// nearest of the 16 (soft maximum likelihood), which also corrects the
+/// double errors hard decoding cannot; the frame's CRC-32 catches a wrong
+/// choice. Returns the bytes and the codewords that differ from the hard
+/// decisions.
+pub fn frame_from_soft(raw: &[f32]) -> Option<(Vec<u8>, u32)> {
+    let data: Vec<f32> = raw
+        .iter()
+        .enumerate()
+        .filter(|(n, _)| (1..=8).contains(&(n % 10)))
+        .map(|(_, &b)| b)
+        .collect();
+    let data = data.get(SKIP_BITS..SKIP_BITS + BLOCKS * 64)?;
+    let book = codebook();
+    let mut nibbles = Vec::with_capacity(BLOCKS * 8);
+    let mut fixed = 0;
+    for block in data.chunks_exact(64) {
+        for i in 0..8 {
+            // Codeword i is column i of the 8x8 block.
+            let soft: [f32; 8] = std::array::from_fn(|j| block[8 * j + i]);
+            let hard = (0..8).fold(0u8, |c, j| c | (((soft[j] >= 0.0) as u8) << j));
+            let (n, c) = crate::softfec::nearest(&soft, &book);
+            fixed += (c != hard) as u32;
+            nibbles.push(n as u8);
+        }
+    }
+    let bytes = nibbles
+        .chunks_exact(2)
+        .map(|p| (p[0] << 4) | p[1])
+        .collect();
+    Some((bytes, fixed))
+}
+
+fn sensor(frame: &[u8], at: usize) -> Option<f64> {
+    let v = be32(&frame[at..]);
+    let f = f32::from_bits(v) as f64;
+    (v != NO_SENSOR && f.is_finite()).then_some(f)
+}
+
+/// Saturation vapor pressure over water in Pa (Hyland and Wexler 1983).
+fn sat_vapor_pa(t_c: f64) -> f64 {
+    let t = t_c + 273.15;
+    (-5800.2206 / t + 1.3914993 + 6.5459673 * t.ln() - 4.8640239e-2 * t + 4.1764768e-5 * t * t
+        - 1.4452093e-8 * t * t * t)
+        .exp()
+}
+
+/// `dddmm.mmmm` x 10^4 to degrees.
+fn ddmm(v: i32) -> f64 {
+    let x = v as f64 / 1e6;
+    let deg = x.trunc();
+    deg + (x - deg) * 100.0 / 60.0
+}
+
+fn round(v: f64, digits: i32) -> f64 {
+    let p = 10f64.powi(digits);
+    (v * p).round() / p
+}
+
+/// Decode a CRC-checked frame.
+pub fn decode(frame: &[u8], date: Option<NaiveDate>, fec_corrected: u32) -> Option<SondeReport> {
+    if !crc_ok(frame) {
+        return None;
+    }
+    let serial = be32(frame);
+    let ms = be32(&frame[4..]) as i32;
+    if !(0..=235_959_999).contains(&ms) {
+        return None;
+    }
+    let (h, m, s) = (ms / 10_000_000, ms / 100_000 % 100, ms % 100_000);
+    let tod =
+        NaiveTime::from_hms_milli_opt(h as u32, m as u32, (s / 1000) as u32, (s % 1000) as u32)?;
+    let lat = ddmm(be32(&frame[8..]) as i32);
+    let lon = ddmm(be32(&frame[12..]) as i32);
+    let alt = be32(&frame[16..]) as i32 as f64 / 10.0;
+    let gps_ok = (-90.0..=90.0).contains(&lat)
+        && (-180.0..=180.0).contains(&lon)
+        && (-400.0..=60_000.0).contains(&alt)
+        && (lat != 0.0 || lon != 0.0);
+
+    let plausible = |t: &f64| (-120.0..80.0).contains(t);
+    let temp = sensor(frame, 0x1C).filter(plausible);
+    let raw_rh = sensor(frame, 0x20).map(|r| r.clamp(0.0, 100.0));
+    // A reading pinned at 0 or 100 % is the sensor saturating (it reads 100 %
+    // while it is heated on the ground): no humidity from it.
+    let rh_in_range = sensor(frame, 0x20).filter(|r| *r > 0.0 && *r < 100.0);
+    let rh_temp = sensor(frame, 0x24).filter(plausible);
+    let humidity = match (temp, rh_in_range, rh_temp) {
+        (Some(t), Some(rh), Some(trh)) => {
+            Some((rh * sat_vapor_pa(trh) / sat_vapor_pa(t)).clamp(0.0, 100.0))
+        }
+        _ => None,
+    };
+    let status = u16::from_be_bytes([frame[0x2A], frame[0x2B]]);
+    let empty_ptu = [0x1C, 0x20, 0x24]
+        .iter()
+        .all(|&o| be32(&frame[o..]) == NO_SENSOR);
+    // Short (56-byte) frames lack these bytes and count as iMet-54.
+    let imet50 = empty_ptu && status & 0x0F0F == 0 && frame.get(0x2C..0x52).is_some_and(|b| b.iter().all(|&b| b == 0));
+
+    let when = match date {
+        Some(d) => Utc.from_utc_datetime(&d.and_time(tod)),
+        None => nearest_day(tod, Utc::now()),
+    };
+    Some(SondeReport {
+        kind: "imet54",
+        serial: Some(serial.to_string()),
+        subtype: Some(if imet50 { "iMet-50" } else { "iMet-54" }.into()),
+        gps_pos: gps_ok.then(|| GpsFix {
+            lat: round(lat, 6),
+            lon: round(lon, 6),
+            alt_m: alt,
+            alt_ref: Some("msl"),
+            ..Default::default()
+        }),
+        datetime: Some(when),
+        temp_c: temp.map(|t| round(t, 2)),
+        humidity_pct: humidity.map(|r| round(r, 1)),
+        extra: Some(json!({
+            "status": status,
+            "raw_humidity_pct": raw_rh.map(|r| round(r, 1)),
+            "humidity_sensor_temp_c": rh_temp.map(|t| round(t, 2)),
+        })),
+        crc_ok: true,
+        fec_corrected,
+        raw: frame.to_vec(),
+        ..Default::default()
+    })
+}
+
+/// Streaming iMet-54 decoder on soft NRZ symbols.
+pub struct Imet54Decoder {
+    header: Vec<u8>,
+    window: Vec<f32>,
+    /// Symbols after a header, with the header's polarity.
+    captures: Vec<(Vec<f32>, bool)>,
+    seen: u64,
+    hold_until: u64,
+    last: Vec<u8>,
+    /// Date used to complete the GPS time of day (normally today).
+    pub date: Option<NaiveDate>,
+    /// Every CRC-checked frame, when set (fixture dumps).
+    pub tap: Option<Vec<Vec<u8>>>,
+}
+
+impl Default for Imet54Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Imet54Decoder {
+    pub fn new() -> Self {
+        Self {
+            header: bits_from_str(RAW_HEADER),
+            window: Vec::new(),
+            captures: Vec::new(),
+            seen: 0,
+            hold_until: 0,
+            last: Vec::new(),
+            date: None,
+            tap: None,
+        }
+    }
+
+    /// Feed soft symbols (positive = high tone); returns a report per
+    /// CRC-checked frame.
+    pub fn process(&mut self, soft: &[f32]) -> Vec<SondeReport> {
+        let mut out = Vec::new();
+        let hl = self.header.len();
+        for &s in soft {
+            self.seen += 1;
+            let mut done = Vec::new();
+            self.captures.retain_mut(|(buf, inv)| {
+                buf.push(s);
+                if buf.len() == FRAME_CHARS * 10 {
+                    done.push((std::mem::take(buf), *inv));
+                    false
+                } else {
+                    true
+                }
+            });
+            for (buf, inv) in done {
+                let soft: Vec<f32> = buf.iter().map(|&x| if inv { -x } else { x }).collect();
+                let Some((frame, fixed)) = frame_from_soft(&soft) else {
+                    continue;
+                };
+                if frame == self.last || !crc_ok(&frame) {
+                    continue;
+                }
+                self.last = frame.clone();
+                if let Some(tap) = &mut self.tap {
+                    tap.push(frame.clone());
+                }
+                out.extend(decode(&frame, self.date, fixed));
+            }
+            if self.window.len() == hl {
+                self.window.remove(0);
+            }
+            self.window.push(s);
+            if self.window.len() < hl || self.seen < self.hold_until {
+                continue;
+            }
+            let d = hamming_to_pattern(&self.window, &self.header, false);
+            let di = hamming_to_pattern(&self.window, &self.header, true);
+            if d.min(di) <= HEADER_TOL {
+                self.captures
+                    .push((Vec::with_capacity(FRAME_CHARS * 10), di < d));
+                self.hold_until = self.seen + 4;
+            }
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Codeword of a nibble (bit j = j-th bit sent).
+    fn encode(n: u8) -> u8 {
+        (0..=255u8)
+            .find(|&c| hamming_decode(c) == Some((n, false)))
+            .unwrap()
+    }
+
+    #[test]
+    fn hamming_corrects_single_and_rejects_double_errors() {
+        let mut codewords: Vec<u8> = (0..16).map(encode).collect();
+        codewords.sort();
+        codewords.dedup();
+        assert_eq!(codewords.len(), 16);
+        for n in 0..16 {
+            let c = encode(n);
+            for j in 0..8 {
+                assert_eq!(hamming_decode(c ^ (1 << j)), Some((n, true)));
+                for k in j + 1..8 {
+                    assert_eq!(hamming_decode(c ^ (1 << j) ^ (1 << k)), None);
+                }
+            }
+        }
+    }
+
+    /// UART bits for a frame: sync tail, interleaved codewords, padding.
+    fn on_air(frame: &[u8]) -> Vec<u8> {
+        let mut data: Vec<u8> = Vec::new();
+        for b in [0x24u8, 0x24, 0x42] {
+            data.extend((0..8).map(|j| (b >> j) & 1));
+        }
+        let cws: Vec<u8> = frame
+            .iter()
+            .flat_map(|b| [encode(b >> 4), encode(b & 0xF)])
+            .collect();
+        for block in cws.chunks_exact(8) {
+            let mut bits = [0u8; 64];
+            for (i, c) in block.iter().enumerate() {
+                for j in 0..8 {
+                    bits[8 * j + i] = (c >> j) & 1;
+                }
+            }
+            data.extend(bits);
+        }
+        data.resize(FRAME_CHARS * 8, 0);
+        data.chunks_exact(8)
+            .flat_map(|c| std::iter::once(0).chain(c.iter().copied()).chain([1]))
+            .collect()
+    }
+
+    fn fixture() -> Vec<u8> {
+        let l = include_str!("../../tests/data/imet54_frames.txt")
+            .lines()
+            .next()
+            .unwrap();
+        (0..l.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&l[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn frames_survive_one_bad_bit_per_codeword() {
+        let f = fixture();
+        let mut bits = on_air(&f);
+        assert_eq!(frame_from_bits(&bits), Some((f.clone(), 0)));
+        // Flip the first data bit of every 10th character (UART bit 1).
+        let mut flipped = 0;
+        for ch in (3..3 + BLOCKS * 8).step_by(10) {
+            bits[10 * ch + 1] ^= 1;
+            flipped += 1;
+        }
+        assert_eq!(frame_from_bits(&bits), Some((f, flipped)));
+    }
+
+    #[test]
+    fn ddmm_converts_degrees_and_minutes() {
+        // 25°54.7788' S
+        assert!((ddmm(-25_547_788) - -25.912980).abs() < 1e-6);
+        assert!((ddmm(28_125_556) - 28.209260).abs() < 1e-6);
+    }
+
+    #[test]
+    fn humidity_at_equal_temperatures_is_unchanged() {
+        let r = sat_vapor_pa(20.0) / sat_vapor_pa(20.0);
+        assert!((r - 1.0).abs() < 1e-12);
+        // About 2339 Pa at 20 °C.
+        assert!((sat_vapor_pa(20.0) - 2339.0).abs() < 5.0);
+    }
+}

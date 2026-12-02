@@ -846,12 +846,13 @@ impl ModeChannel {
                 (msgs, seen, seen)
             }
             Self::Sonde(dec) => {
-                let decoded = dec.process(iq);
+                // Every sonde type (RS41, DFM, ...) decodes on the channel.
+                let decoded = dec.process_frames(iq);
                 let seen = decoded.len() as u64;
                 let level = dec.level_dbfs();
                 let msgs = decoded
                     .iter()
-                    .map(|d| xng_mode_sonde::to_message(d, freq, level, prov.clone()))
+                    .map(|d| d.to_message(freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, seen)
             }
@@ -1004,7 +1005,7 @@ impl ModeChannel {
             let mut msgs = Vec::new();
             for f in scan.process(iq) {
                 let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
-                let m = xng_mode_sonde::to_message(&f.decoded, f.freq_hz, f.level_dbfs, prov);
+                let m = f.decoded.to_message(f.freq_hz, f.level_dbfs, prov);
                 if let MessageBody::Sonde { kind, details } = &m.body {
                     let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
                     scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
