@@ -33,6 +33,8 @@ pub mod framer;
 pub mod gf256;
 pub mod modulate;
 pub mod rs;
+pub mod soft;
+pub mod softdec;
 pub mod whitening;
 
 use chrono::Utc;
@@ -101,17 +103,16 @@ pub fn decode_on_air(on_air: &[u8]) -> Result<Decoded, DecodeError> {
 /// channel-rate) capture.
 ///
 /// Pipeline: wideband IQ → [`Ddc`] (mix by `freq_offset_hz`, decimate to
-/// [`CHANNEL_RATE`]) → [`demod::GfskDemod`] (frequency discriminator + offset
-/// tracking + integrate-and-dump → hard NRZ bits) → [`framer::Framer`] (sync
-/// correlation + LSB-first byte packing → on-air whitened frame) →
-/// [`decode_on_air`] (de-whiten + interleaved RS(255,231) + sub-block parse).
+/// [`CHANNEL_RATE`]) → [`soft::Rs41SoftDemod`] (carrier estimate, per-tone
+/// matched filters, soft sync correlation → soft bits per frame) →
+/// [`softdec::SoftDecoder`] (de-whiten, Reed-Solomon with erasure retries
+/// and hints from earlier frames, sub-block parse).
 pub struct SondeChannelDecoder {
     ddc: Option<Ddc>,
-    demod: demod::GfskDemod,
-    framer: framer::Framer,
+    demod: soft::Rs41SoftDemod,
+    decoder: softdec::SoftDecoder,
     channel_buf: Vec<Complex<f32>>,
-    bit_buf: Vec<u8>,
-    frame_buf: Vec<Vec<u8>>,
+    frame_buf: Vec<soft::SoftFrame>,
 }
 
 impl SondeChannelDecoder {
@@ -120,6 +121,19 @@ impl SondeChannelDecoder {
     /// center relative to the capture center (e.g. a 404.0 MHz sonde in a
     /// capture centered elsewhere in the ~400–406 MHz sonde band).
     pub fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        Self::with_options(
+            input_rate,
+            freq_offset_hz,
+            softdec::DecodeOptions::default(),
+        )
+    }
+
+    /// [`Self::new`] with a choice of soft-decision stages (benchmarks).
+    pub fn with_options(
+        input_rate: f64,
+        freq_offset_hz: f64,
+        options: softdec::DecodeOptions,
+    ) -> Result<Self, String> {
         let ddc = if (input_rate - CHANNEL_RATE).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
         } else {
@@ -132,16 +146,15 @@ impl SondeChannelDecoder {
         };
         Ok(Self {
             ddc,
-            demod: demod::GfskDemod::new(),
-            framer: framer::Framer::new(),
+            demod: soft::Rs41SoftDemod::new(),
+            decoder: softdec::SoftDecoder::with_options(options),
             channel_buf: Vec::new(),
-            bit_buf: Vec::new(),
             frame_buf: Vec::new(),
         })
     }
 
     /// Feed wideband IQ; returns every RS41 frame whose STATUS sub-block
-    /// decodes (after de-whitening + RS correction).
+    /// decodes (after soft-decision Reed-Solomon correction).
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Decoded> {
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
@@ -152,21 +165,11 @@ impl SondeChannelDecoder {
             None => input,
         };
 
-        self.bit_buf.clear();
-        self.demod.process(channel, &mut self.bit_buf);
-
         self.frame_buf.clear();
-        self.framer.process(&self.bit_buf, &mut self.frame_buf);
-
+        self.demod.process(channel, &mut self.frame_buf);
         let mut out = Vec::new();
-        for on_air in self.frame_buf.drain(..) {
-            // The framer yields the on-air *whitened* frame (header
-            // `10 B6 CA 11 …`). `decode_on_air` expects the header already
-            // de-whitened, so de-whiten the 8 header bytes here, then hand the
-            // header-de-whitened / body-whitened buffer to the decode core.
-            let mut buf = on_air;
-            whitening::xor_mask(&mut buf[..whitening::HEADER.len()], 0);
-            if let Ok(d) = decode_on_air(&buf) {
+        for sf in self.frame_buf.drain(..) {
+            if let Some(d) = self.decoder.decode(&sf) {
                 out.push(d);
             }
         }
@@ -186,12 +189,7 @@ impl SondeChannelDecoder {
 /// (always true here, since a frame only reaches this point when STATUS
 /// decodes); `fec_corrected` carries the RS byte-correction count. `raw` is
 /// the de-whitened, RS-corrected wire frame.
-pub fn to_message(
-    d: &Decoded,
-    frequency_hz: u64,
-    level_dbfs: f32,
-    source: Provenance,
-) -> Message {
+pub fn to_message(d: &Decoded, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
     let fec = d.rs.total_corrected();
     Message {
         mode: Mode::Sonde,
