@@ -398,9 +398,13 @@ fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> 
         // Characters before the BCS keep odd parity, and the framing the
         // deframer found still reads the same.
         c[..n - 2].iter().all(|o| o.count_ones() % 2 == 1)
-            && matches!(c[HEADER_LEN] & 0x7F, STX | ETX)
             && matches!(c[n - 3] & 0x7F, ETX | ETB)
-            && !c[HEADER_LEN + 1..n - 3].iter().any(|o| matches!(o & 0x7F, ETX | ETB))
+            && if n - 3 == HEADER_LEN {
+                true // textless: the suffix sits where STX would be
+            } else {
+                c[HEADER_LEN] & 0x7F == STX
+                    && !c[HEADER_LEN + 1..n - 3].iter().any(|o| matches!(o & 0x7F, ETX | ETB))
+            }
     };
     let invert = |c: &mut [u8], from: usize, to: usize| {
         for i in from..to {
@@ -675,5 +679,30 @@ mod tests {
         let frames = run(&bits);
         assert_eq!(frames.len(), 1);
         assert!(!frames[0].crc_ok);
+    }
+    /// A textless block (suffix right after the header) is repaired too,
+    /// without slicing past its end.
+    #[test]
+    fn repairs_textless_block() {
+        for etb in [false, true] {
+            let clean = frame_octets(&FrameSpec { text: "", msg_num: None, flight: None, block_id: 'A', etb, ..downlink_spec() });
+            assert_eq!(clean.len(), HEADER_LEN + 3);
+            let mut octets = clean.clone();
+            let (from, to) = (8 * 3 + 2, 8 * 7 + 5);
+            for i in from..to {
+                octets[i / 8] ^= 1 << (i % 8);
+            }
+            let data = bits_lsb_first(&octets);
+            let mut soft = vec![5.0f32; data.len()];
+            soft[from] = 0.1;
+            soft[to] = 0.2;
+            let mut d = Deframer::new();
+            let lead: Vec<u8> = [vec![1u8; 40], bits_lsb_first(&[SYN, SYN, SOH])].concat();
+            let mut frames: Vec<AcarsFrame> = lead.iter().filter_map(|&b| d.push_bit(b)).collect();
+            frames.extend(data.iter().zip(&soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)));
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].crc_ok, "etb={etb}");
+            assert_eq!(frames[0].raw, clean);
+        }
     }
 }

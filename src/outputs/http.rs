@@ -1317,11 +1317,12 @@ fn update(d: &mut Dash, m: &Message) {
         "mode": mode,
         "freq": m.frequency_hz,
         "text": line,
-        // A frame that failed its check (CRC/parity) even after error
-        // correction: garbled, never fed anywhere. The log hides these unless
-        // asked. A navaid or time interval with no carrier also carries
-        // crc_ok false but is a reading, not a corrupt frame.
-        "bad": !m.decode.crc_ok && !matches!(m.body, MessageBody::Navaid { .. } | MessageBody::Time { .. }),
+        // An ACARS block that failed its CRC even after error correction:
+        // garbled, never fed anywhere. The log hides these unless asked.
+        // Other modes use crc_ok for things that are still worth reading
+        // (LoRa frames sent without a payload CRC, partial NAVTEX, navaid
+        // intervals with no carrier), so only ACARS is marked.
+        "bad": !m.decode.crc_ok && matches!(m.body, MessageBody::Acars(_)),
         "detail": serde_json::to_value(m).unwrap_or(Value::Null),
     }));
     while d.recent.len() > RECENT_CAP {

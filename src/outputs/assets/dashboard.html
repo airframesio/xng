@@ -2591,7 +2591,8 @@ function render() {
   // latest. The map, entities table and chips above keep updating live.
   if (!paused) logMsgs = s.messages;
   const q = document.getElementById('search').value.toLowerCase();
-  const badCount = logMsgs.filter(m => m.bad && !hiddenModes.has(m.mode)).length;
+  const matches = m => !q || m.text.toLowerCase().includes(q) || m.mode.includes(q);
+  const badCount = logMsgs.filter(m => m.bad && !hiddenModes.has(m.mode) && matches(m)).length;
   const badBtn = document.getElementById('badtoggle');
   badBtn.hidden = !badCount && !showBad;
   badBtn.classList.toggle('on', showBad);
@@ -2599,7 +2600,7 @@ function render() {
   document.getElementById('msgs').innerHTML = logMsgs
     .filter(m => !hiddenModes.has(m.mode))
     .filter(m => showBad || !m.bad)
-    .filter(m => !q || m.text.toLowerCase().includes(q) || m.mode.includes(q))
+    .filter(matches)
     .map(m => {
       const c = modeColor(m.mode);
       const det = expanded.has(m.id)
