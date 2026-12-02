@@ -595,18 +595,24 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Sonde { kind, details } => {
             let mut s = format!("SONDE {}", kind.to_uppercase());
-            for (key, label) in [("serial", "id"), ("frame_num", "frame"), ("battery_v", "batt"), ("num_sv", "sv")] {
+            for (key, label) in [("serial", "id"), ("frame_num", "frame"), ("battery_v", "batt")] {
                 if let Some(v) = details.get(key) {
                     s.push_str(&format!(" {label}={v}"));
                 }
             }
-            if let (Some(lat), Some(lon)) =
-                (details.get("lat").and_then(|v| v.as_f64()), details.get("lon").and_then(|v| v.as_f64()))
-            {
-                s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
-                if let Some(alt) = details.get("alt_m").and_then(|v| v.as_f64()) {
+            if let Some(fix) = super::sonde_summary::sonde_fix(details) {
+                s.push_str(&format!(" pos={:.4},{:.4}", fix.lat, fix.lon));
+                if let Some(alt) = fix.alt_m {
                     s.push_str(&format!(" {alt:.0}m"));
                 }
+                if let Some(climb) = fix.climb_ms {
+                    s.push_str(&format!(" {climb:+.1}m/s"));
+                }
+                if let Some(sv) = fix.num_sv {
+                    s.push_str(&format!(" sv={sv}"));
+                }
+            } else {
+                s.push_str(" no fix");
             }
             s
         }
