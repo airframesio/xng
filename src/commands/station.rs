@@ -63,6 +63,9 @@ pub struct OutputsToml {
     /// Airband audio outputs: recordings, UDP, Icecast, scanner, ATC feed.
     #[serde(default)]
     pub airband: crate::airband::AirbandOutputs,
+    /// Radiosonde tracking, history, SondeHub and APRS (`[outputs.sonde]`).
+    #[serde(default)]
+    pub sonde: crate::outputs::sonde::SondeOutputs,
     pub jsonl: Option<PathBuf>,
     pub metrics: Option<String>,
     #[serde(default)]
@@ -319,6 +322,10 @@ pub fn build(
         zmq: st.outputs.zmq.clone(),
         airframes: Some(airframes_router(&st)),
         own_ship_mmsi: st.outputs.own_ship_mmsi,
+        sonde: {
+            st.outputs.sonde.validate().map_err(|e| anyhow::anyhow!("[outputs.sonde]: {e}"))?;
+            st.outputs.sonde.clone()
+        },
         airband: {
             st.outputs.airband.validate().map_err(|e| anyhow::anyhow!("[outputs.airband]: {e}"))?;
             st.outputs.airband.clone()
