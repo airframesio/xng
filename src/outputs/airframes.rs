@@ -557,13 +557,18 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
         let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return false };
         b
     };
+    // xng extern feeds are named for the decoder they wrap, so one instance
+    // running xng and acarsdec on the same mode keeps two feeds.
+    let app = &msg.source.app;
+    let decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
     let spec = FeedSpec {
-        key: format!("{}:{}:{}", sdr_id.unwrap_or("any"), msg.mode.as_str(), target.station_id),
+        key: format!("{}:{}:{}{}", sdr_id.unwrap_or("any"), msg.mode.as_str(), target.station_id, decoder_tag),
         mode: msg.mode,
         format,
         station_ident: target.station_id.clone(),
         station_uuid: target.station_uuid.clone(),
         sdr_id: sdr_id.map(str::to_string),
+        decoder: (app.name.clone(), app.version.clone()),
     };
     let capture_us = msg.timestamp.timestamp_micros().max(0) as u64;
     up.send(&spec, capture_us, bytes, hold)
