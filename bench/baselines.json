@@ -13,6 +13,7 @@
   "sonde_imet4_offair": 114,
   "sonde_imet54_offair": 230,
   "sonde_lms6_offair": 114,
+  "sonde_mrz_offair": 26,
   "navtex_offair": 25,
   "adsb_quiet_max": 4
 }

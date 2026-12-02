@@ -120,8 +120,9 @@ fi
 # Radiosonde M10 / M20 / iMet-4 / iMet-54 / LMS6: the radiosonde_auto_rx
 # samples (release assets): 120 checksummed frames each for M10 (no GPS fix
 # yet) and M20, 119 GPS packets for iMet-4, 242 CRC-checked frames for
-# iMet-54, 120 CRC-checked frames for LMS6.
-for t in m10 m20 imet4 imet54 lms6; do
+# iMet-54, 120 CRC-checked frames for LMS6, 28 of 30 frames for MRZ-H1 (the
+# signal fades for the other two).
+for t in m10 m20 imet4 imet54 lms6 mrz; do
   if [ -f bench/data/sonde_${t}_96k.cf32 ]; then
     n=$(count bench/data/sonde_${t}_96k.cf32 cf32 sonde 96000 403000000 403M)
     check sonde_${t}_offair "$n"

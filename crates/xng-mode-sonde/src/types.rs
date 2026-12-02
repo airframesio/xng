@@ -105,6 +105,15 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 10_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "mrz",
+        models: "Meteo-Radiy MRZ-H1 (MP3-H1)",
+        symbol_rate: 2399.0,
+        coding: LineCoding::Manchester,
+        sync: crate::mrz::RAW_HEADER,
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.

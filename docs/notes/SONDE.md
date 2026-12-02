@@ -1,6 +1,6 @@
 # Radiosondes — implementation notes
 
-**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17, Meteomodem M10/M20 and InterMet iMet-4 and iMet-54/iMet-50, and Lockheed Martin LMS6-403.
+**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17, Meteomodem M10/M20 and InterMet iMet-4 and iMet-54/iMet-50, Lockheed Martin LMS6-403 and Meteo-Radiy MRZ-H1.
 Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
 `serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
 course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
@@ -20,6 +20,7 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
 | iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
 | LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
+| MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 28/30 frames (signal fades for 2), serial 5667-39155 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
 
 iMet-4 sends calibrated temperature, humidity and pressure in its PTU
@@ -38,6 +39,13 @@ subtype `iMet-50`.
 LMS6 sends GPS time of week without the week number (placed in the week
 nearest the receive time, then GPS minus 18 s to UTC), position, ellipsoid
 altitude and east/north/up velocity. Its PTU is not decoded yet.
+
+MRZ-H1 sends each 2-second frame six times; copies that fail the CRC are
+summed (soft bits) with the earlier failed copies of the same frame, which
+recovers frames no single copy carries. The serial (`<sonde>-<sensor>`) and
+date come from rotating configuration slots, so the first frames of a
+reception have no serial and use the receive date. Temperature and humidity
+are sent calibrated.
 
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least

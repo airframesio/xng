@@ -297,3 +297,30 @@ Verified:
 - Full sample: **120 frames in 120 s, counters 404 to 523 with none
   missing**. No other sample yields an LMS6 report; the other types' counts
   are unchanged.
+
+## Meteo-Radiy MRZ-H1 / MP3-H1 (`mrz/`)
+
+Facts, from rs1729/RS (`demod/mod/mp3h1mod.c`, used as a reference only):
+Manchester at 2399 half-bit symbols a second (1 = high then low), MSB-first
+bytes; the preamble and `AA BF 35` frame start; frame repeated six times;
+CRC-16 with reflected polynomial 0xA001 and initial value 0xFFFF (this is
+CRC-16/MODBUS) over bytes 3..48, little-endian; field offsets (time, ECEF
+position in cm and velocity in cm/s, satellites, temperature and humidity
+x 100, configuration slot and value), the slot meanings (12/13 serials, 15
+date `ddmmyy`) and the lat/lon variant marked by `FF FF` at 30.
+
+Combining failed copies is our own addition.
+
+Verified:
+- `mrz::tests`: CRC-16/MODBUS check value (0x4B37); the header decodes to
+  the preamble and the start of `AA BF`; ECEF-to-ENU velocity at the
+  equator; three copies of a real frame, each failing the CRC on a
+  different weak bit, combine into the original frame.
+- `tests/mrz_frames.rs`: the 28 frames from the auto_rx `mrz_96k_float.bin`
+  sample pass the CRC and fail it with a flipped bit; serial 5667-39155 once
+  slots 12 and 13 arrive, date 2021-02-22 from slot 15, climbing through
+  14 km at about 5 m/s near Kaliningrad, -60 °C, 19-21 satellites.
+- Full sample (60 s, a frame every 2 s from 12:17:16 to 12:18:14): **28 of
+  30 frames**; the frames of 12:18:00 and 12:18:02 are not found at all
+  while the signal fades. Without combining, 23. No other sample yields an
+  MRZ report; the other types' counts are unchanged.

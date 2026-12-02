@@ -38,6 +38,7 @@ pub mod imet54;
 pub mod lms6;
 pub mod m10;
 pub mod modulate;
+pub mod mrz;
 pub mod report;
 pub mod rs;
 pub mod types;
@@ -170,6 +171,8 @@ struct OtherTypes {
     imet54: imet54::Imet54Decoder,
     lms6_slicer: fsk::SymbolSlicer,
     lms6: lms6::Lms6Decoder,
+    mrz_slicer: fsk::SymbolSlicer,
+    mrz: mrz::MrzDecoder,
 }
 
 impl OtherTypes {
@@ -199,6 +202,8 @@ impl OtherTypes {
             imet54: imet54::Imet54Decoder::new(),
             lms6_slicer: fsk::SymbolSlicer::new(rate, lms6::BAUD),
             lms6: lms6::Lms6Decoder::new(),
+            mrz_slicer: fsk::SymbolSlicer::new(rate, mrz::BAUD),
+            mrz: mrz::MrzDecoder::new(),
         })
     }
 
@@ -254,6 +259,14 @@ impl OtherTypes {
         self.lms6_slicer.process(&self.freq, &mut self.soft);
         out.extend(
             self.lms6
+                .process(&self.soft)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+        self.soft.clear();
+        self.mrz_slicer.process(&self.freq, &mut self.soft);
+        out.extend(
+            self.mrz
                 .process(&self.soft)
                 .into_iter()
                 .map(SondeFrame::Report),
