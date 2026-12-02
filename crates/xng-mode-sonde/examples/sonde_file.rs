@@ -3,6 +3,7 @@
 //! `cargo run --release -p xng-mode-sonde --example sonde_file -- <file.cf32> [rate] [offset_hz]`
 //! Set `HEX=1` to print the frame bytes of checksummed types (fixture dumps).
 //! (cf32 = interleaved little-endian f32 I/Q, the radiosonde_auto_rx sample format).
+//! Set `CS16=1` for interleaved little-endian i16 I/Q.
 
 use num_complex::Complex;
 use std::io::Read;
@@ -17,6 +18,7 @@ fn main() {
     let offset: f64 = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(0.0);
     // `HEX=1`: print each non-RS41 frame's bytes instead (fixture dumps).
     let hex = std::env::var("HEX").is_ok();
+    let cs16 = std::env::var("CS16").is_ok();
     let mut f = std::fs::File::open(path).unwrap();
     let mut dec = SondeChannelDecoder::new(rate, offset).unwrap();
     let mut buf = vec![0u8; 8 * 65536];
@@ -26,15 +28,25 @@ fn main() {
         if got == 0 {
             break;
         }
-        let iq: Vec<Complex<f32>> = buf[..got - got % 8]
-            .chunks_exact(8)
-            .map(|c| {
-                Complex::new(
-                    f32::from_le_bytes(c[0..4].try_into().unwrap()),
-                    f32::from_le_bytes(c[4..8].try_into().unwrap()),
-                )
-            })
-            .collect();
+        let iq: Vec<Complex<f32>> = if cs16 {
+            buf[..got - got % 4]
+                .chunks_exact(4)
+                .map(|c| {
+                    let v = |k: usize| i16::from_le_bytes([c[k], c[k + 1]]) as f32 / 32768.0;
+                    Complex::new(v(0), v(2))
+                })
+                .collect()
+        } else {
+            buf[..got - got % 8]
+                .chunks_exact(8)
+                .map(|c| {
+                    Complex::new(
+                        f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                    )
+                })
+                .collect()
+        };
         for fr in dec.process_frames(&iq) {
             n += 1;
             match fr {
