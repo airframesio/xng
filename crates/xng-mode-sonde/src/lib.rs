@@ -33,6 +33,7 @@ pub mod framer;
 pub mod gf256;
 pub mod modulate;
 pub mod rs;
+pub mod scanner;
 pub mod whitening;
 
 use chrono::Utc;

@@ -131,6 +131,8 @@
   #sdrbody .dead, #sdrbody .none { color: #565f89; }
   /* Compact per-receiver table: one row each, status dot for liveness. */
   #sdrbody table.sdrtab td { padding: 2px 10px 2px 0; }
+  #sdrbody svg.sscan { display: block; margin-top: 4px; border: 1px solid #1c2230; border-radius: 3px; }
+  #sdrbody .sscan-ax { display: flex; justify-content: space-between; color: #565f89; font-size: 10px; }
   #sdrbody .sdrtab th { text-align: left; font-weight: 400; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: #565f89; padding: 0 10px 3px 0; }
   #sdrbody .sdrtab td.rx { color: #c8ccd4; }
   #sdrbody .sdrtab td.mode { color: #7dcfff; }
@@ -2064,7 +2066,8 @@ function renderSdr(s) {
   const sess = s.sessions || [];
   const n = sess.length;
   document.getElementById('sdrsum').textContent =
-    n ? `${n} receiver${n > 1 ? 's' : ''} · ${[...new Set(sess.map(x => x.mode).filter(Boolean))].join(', ')}` : 'none';
+    (n ? `${n} receiver${n > 1 ? 's' : ''} · ${[...new Set(sess.map(x => x.mode).filter(Boolean))].join(', ')}` : 'none') +
+    ((s.sonde_scan || []).length ? ` · ${(s.sonde_scan || []).reduce((a, sc) => a + (sc.channels || []).length, 0)} sonde(s) decoding` : '');
   const body = document.getElementById('sdrbody');
   if (body.hidden) return; // skip the table build while collapsed
   if (!n) { body.innerHTML = '<span class="sub">no active receivers</span>'; return; }
@@ -2085,12 +2088,46 @@ function renderSdr(s) {
       `<td class="rx"><span class="dot ${cls}"></span>${escapeHtml(serial)}</td>` +
       `<td class="mode">${escapeHtml(mode)}</td>` +
       `<td class="freq">${freq}</td>` +
-      `<td class="ch">${ch}ch</td>` +
+      `<td class="ch">${!ch && mode === 'sonde' && (s.sonde_scan || []).length ? 'scan' : ch + 'ch'}</td>` +
       `<td class="${cls}">${last}</td></tr>`;
   }).join('');
   body.innerHTML = `<table class="sdrtab">` +
     `<tr class="sdrhdr-row"><th>rx</th><th>mode</th><th>freq MHz</th><th>ch</th><th>last msg</th></tr>` +
-    `${rows}</table>`;
+    `${rows}</table>` + (s.sonde_scan || []).map(sondeScanHtml).join('');
+}
+
+// Sonde band scanner: the watched part of 400-406 MHz as a strip (signals
+// amber, decoding sondes green, lockouts gray), then the sondes it decodes.
+function sondeScanHtml(sc) {
+  const lo = sc.watch_lo_hz, hi = sc.watch_hi_hz, span = Math.max(1, hi - lo);
+  const x = f => Math.max(0, Math.min(100, (f - lo) / span * 100));
+  const mhz = f => (f / 1e6).toFixed(3);
+  const marks = [];
+  for (const [a, b] of (sc.lockout || [])) {
+    if (b < lo || a > hi) continue;
+    marks.push(`<rect x="${x(a)}%" width="${Math.max(0.4, x(b) - x(a))}%" y="0" height="100%" fill="#2a3147"><title>locked out ${mhz(a)}-${mhz(b)}</title></rect>`);
+  }
+  for (const t of (sc.temp_lockouts || [])) {
+    marks.push(`<rect x="${x(t.freq_hz) - 0.3}%" width="0.6%" y="0" height="100%" fill="#3b4261"><title>skipped ${mhz(t.freq_hz)} for ${fmtAge(Math.round(t.remaining_s))}</title></rect>`);
+  }
+  for (const p of (sc.peaks || [])) {
+    const h = Math.max(15, Math.min(100, p.snr_db * 2.5));
+    marks.push(`<rect x="${x(p.freq_hz) - 0.4}%" width="0.8%" y="${100 - h}%" height="${h}%" fill="#e0af68"><title>${mhz(p.freq_hz)} MHz, ${p.snr_db.toFixed(0)} dB</title></rect>`);
+  }
+  for (const c of (sc.channels || [])) {
+    marks.push(`<rect x="${x(c.freq_hz) - 0.35}%" width="0.7%" y="0" height="100%" fill="#9ece6a"><title>decoding ${mhz(c.freq_hz)} MHz</title></rect>`);
+  }
+  const rows = (sc.channels || []).map(c => {
+    const last = c.last_frame_s == null ? 'listening' : `${fmtAge(Math.round(c.last_frame_s))} ago`;
+    const cls = c.last_frame_s == null ? 'stale' : (c.last_frame_s < 10 ? 'live' : 'stale');
+    return `<tr><td class="freq">${mhz(c.freq_hz)}</td><td>${escapeHtml(c.serial || '')}</td>` +
+      `<td>${escapeHtml((c.kind || '').toUpperCase())}</td><td>${c.frames} fr</td><td class="${cls}">${last}</td></tr>`;
+  }).join('');
+  return `<div class="sdrhead">Sonde scan <span class="sub">${mhz(lo)}–${mhz(hi)} MHz · floor ${sc.noise_floor_db.toFixed(0)} dB · ` +
+    `${(sc.channels || []).length} decoding</span></div>` +
+    `<svg class="sscan" width="100%" height="22" preserveAspectRatio="none"><rect width="100%" height="100%" fill="#11141c"/>${marks.join('')}</svg>` +
+    `<div class="sscan-ax"><span>${mhz(lo)}</span><span>${mhz(hi)}</span></div>` +
+    (rows ? `<table class="sdrtab">${rows}</table>` : '<span class="sub">no sondes heard</span>');
 }
 
 // msgs/min per mode over the last 60 s of samples.

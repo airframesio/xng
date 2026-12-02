@@ -224,6 +224,60 @@ These are external published vectors, never an encode→decode loopback.
   asset (`bench-fixtures-v1`), not vendored. Summarized in
   [docs/notes/BENCHMARKS.md](BENCHMARKS.md).
 
+## Band scanning (`scanner.rs`, `src/sonde_scan.rs`)
+
+A sonde session scans by default: the detector watches the part of the
+400–406 MHz band the capture holds and opens a decoder on every sonde it
+finds, without retuning the radio, so it shares the radio with other modes
+and needs no separate scan radio.
+
+- Every 0.5 s it averages the power spectra of 24 FFT frames (Hann window,
+  bins about 1.2 kHz). The noise floor is the median bin inside the band and
+  the usable 80% of the capture.
+- A signal is a run of bins 8 dB (`threshold-db`) over the floor. It counts
+  as a sonde when its bins within 6 dB of its top span at least 3 kHz
+  (carriers and spurs stay about two bins wide however strong they are) and
+  the run spans at most 40 kHz.
+- A signal seen in two spectra opens a decoder at its center (snapped to the
+  10 kHz step it sits next to), strongest first, up to `max-channels` (6).
+  A sonde therefore gets a decoder about a second after it is first heard.
+- A decoder that decodes nothing in 30 s is closed and its frequency skipped
+  for 10 minutes. One that has decoded closes when it has had no frame for
+  60 s and no signal for 10 s, or no frame for 5 minutes. An encrypted sonde
+  (`details.encrypted`, RS41-SGM) is closed and skipped for 3 hours.
+- `lockout` frequencies or ranges are never opened; channels listed for the
+  session keep their own always-on decoders and the scanner leaves them
+  alone. Channels that came only from the built-in plan are dropped when
+  scanning.
+- Status (watched range, floor, signals, open decoders, lockouts) is at
+  `GET /api/sonde/scan` and in the dashboard's SDR status panel.
+- With nothing tuned by hand, a sonde session on a fast radio (anything but
+  an RTL-SDR) asks for 6 MS/s centered on 403 MHz: an Airspy Mini watches
+  400.6–405.4 MHz, an Airspy R2 (10 MS/s) the whole band. An RTL-SDR keeps
+  the plan's 2.4 MS/s.
+
+Station file:
+
+```toml
+[[session]]
+sdr = "driver=airspy"
+mode = "sonde"
+
+[session.sonde]
+scan = true                                 # default
+lockout = ["403.500", "401.100-401.200"]    # MHz; one frequency covers ±5 kHz
+threshold-db = 8
+max-channels = 6
+band = "400-406"
+```
+
+Command line: `--sonde-scan false`, `--sonde-lockout 403.5,401.1-401.2`,
+`--sonde-threshold`, `--sonde-max-channels`, `--sonde-band`.
+
+Tests: `crates/xng-mode-sonde/tests/scanner_synth.rs` runs the detector on
+self-generated captures (an RS41 burst once a second plus noise and a
+carrier, a random-data FSK signal that never decodes, an encrypted sonde).
+
 ## Known limitations / intentional gaps
 
 - **Calibrated PTU deferred** — raw 24-bit channels + per-frame calibration

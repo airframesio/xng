@@ -111,6 +111,8 @@ pub struct SessionConfig {
     pub demod_effort: DemodEffort,
     /// VDL2 CFO reject (ppm); `None` disables it (VDL2-7).
     pub max_ppm: Option<f64>,
+    /// Radiosonde band scanning (sonde sessions only).
+    pub sonde: crate::sonde_scan::SondeScanSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -411,6 +413,11 @@ pub(crate) enum ModeChannel {
     Flex(FlexChannelDecoder),
     Vdes(VdesChannelDecoder),
     Sonde(SondeChannelDecoder),
+    /// Radiosonde band scanner: finds sondes anywhere in the capture's part
+    /// of 400–406 MHz and runs a decoder on each while it is heard. Serves
+    /// one stats row (the watched band's middle); the messages carry their
+    /// own channel.
+    SondeScan(Box<xng_mode_sonde::scanner::SondeScanner>),
     Adsl(AdslChannelDecoder),
     Atcs(AtcsChannelDecoder),
     Time(TimeChannelDecoder),
@@ -586,7 +593,7 @@ impl ModeChannel {
             Self::Sarsat(_) => xng_mode_sarsat::CHANNEL_RATE,
             Self::Dsc(_) => xng_mode_dsc::CHANNEL_RATE,
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
-            Self::Sonde(_) => xng_mode_sonde::CHANNEL_RATE,
+            Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
             Self::Adsl(_) => xng_mode_adsl::CHANNEL_RATE,
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
@@ -628,6 +635,7 @@ impl ModeChannel {
             Self::Dsc(d) => d.level_dbfs(),
             Self::Navtex(d) => d.level_dbfs(),
             Self::Sonde(d) => d.level_dbfs(),
+            Self::SondeScan(s) => s.level_dbfs(),
             Self::Adsl(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
@@ -651,7 +659,9 @@ impl ModeChannel {
         match self {
             // Shared ACARS/VDL2 spans many channels and cannot be tagged with one
             // freq/provenance; `run` drives it directly and never gets here.
-            Self::AcarsShared(_) | Self::Vdl2Shared(_) | Self::AirbandSet(_) | Self::AirbandPending => (Vec::new(), 0, 0),
+            Self::AcarsShared(_) | Self::Vdl2Shared(_) | Self::AirbandSet(_) | Self::AirbandPending | Self::SondeScan(_) => {
+                (Vec::new(), 0, 0)
+            }
             Self::Acars(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -972,6 +982,26 @@ impl ModeChannel {
             for (_k, freq, level, msgs, seen, ok) in results {
                 out.push(ChannelOut { freq, level, msgs, seen, ok });
             }
+            return;
+        }
+        if let Self::SondeScan(scan) = self {
+            let freq = freqs[0];
+            let mut msgs = Vec::new();
+            for f in scan.process(iq) {
+                let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
+                let m = xng_mode_sonde::to_message(&f.decoded, f.freq_hz, f.level_dbfs, prov);
+                if let MessageBody::Sonde { kind, details } = &m.body {
+                    let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
+                    scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
+                }
+                msgs.push(m);
+            }
+            for e in scan.take_events() {
+                crate::sonde_scan::log_event(&e);
+            }
+            crate::sonde_scan::publish_status(freq, scan.status());
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level: scan.level_dbfs(), msgs, seen, ok: seen });
             return;
         }
         if let Self::AcarsShared(dec) = self {
@@ -1403,6 +1433,7 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
     let n_channels = decoders.len();
     decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
     decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)?;
+    decoders = add_sonde_scanner(decoders, sample_rate, capture_center, &cfg)?;
     tracing::info!(
         "{} session: {} channel(s) from a {:.0} S/s capture centered at {:.3} MHz",
         cfg.mode,
@@ -1733,6 +1764,13 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
         decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
         decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)
             .map_err(|e| anyhow::anyhow!("[{}] {e}", cfg.mode))?;
+        decoders = match add_sonde_scanner(decoders, sample_rate, capture_center, &cfg) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("[{}] {e}; leaving this session out", cfg.mode);
+                continue;
+            }
+        };
         tracing::info!(
             "station session: {} with {} channel(s) at {:.0} S/s centered {:.3} MHz",
             cfg.mode,
@@ -2026,7 +2064,57 @@ pub(crate) fn build_decoders(
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
-    collapse_airband(decoders, sample_rate, capture_center, cfg)
+    let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg)?;
+    add_sonde_scanner(decoders, sample_rate, capture_center, cfg)
+}
+
+/// Sonde sessions: add the band scanner (on unless turned off). Channels the
+/// user listed keep their own decoders and the scanner leaves them alone;
+/// channels that only came from the built-in plan are dropped, since the
+/// scanner finds whatever transmits there.
+fn add_sonde_scanner(
+    mut groups: Vec<ChannelGroup>,
+    sample_rate: f64,
+    capture_center: u64,
+    cfg: &SessionConfig,
+) -> anyhow::Result<Vec<ChannelGroup>> {
+    if cfg.mode != Mode::Sonde {
+        return Ok(groups);
+    }
+    if !cfg.sonde.scan {
+        anyhow::ensure!(!groups.is_empty(), "sonde scanning is off and no channels are listed");
+        return Ok(groups);
+    }
+    let pinned: Vec<u64> = if cfg.sonde.channels_listed { cfg.channels_hz.clone() } else { Vec::new() };
+    if !cfg.sonde.channels_listed {
+        groups.clear();
+    }
+    let scan_cfg = cfg.sonde.scan_config(&pinned).map_err(|e| anyhow::anyhow!(e))?;
+    match xng_mode_sonde::scanner::SondeScanner::new(sample_rate, capture_center, scan_cfg) {
+        Ok(scanner) => {
+            let st = scanner.status();
+            let freq = (st.watch_lo_hz + st.watch_hi_hz) / 2;
+            tracing::info!(
+                "sonde scan: watching {:.3} to {:.3} MHz for sondes{}",
+                st.watch_lo_hz as f64 / 1e6,
+                st.watch_hi_hz as f64 / 1e6,
+                if pinned.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} listed channel(s) decoded all the time)", pinned.len())
+                }
+            );
+            let base_index = groups.iter().map(|g| g.freqs.len()).sum();
+            crate::sonde_scan::publish_status(freq, st);
+            groups.push(ChannelGroup { freqs: vec![freq], base_index, dec: ModeChannel::SondeScan(Box::new(scanner)) });
+            Ok(groups)
+        }
+        Err(e) if !groups.is_empty() => {
+            tracing::warn!("sonde scan off: {e}");
+            Ok(groups)
+        }
+        Err(e) => Err(anyhow::anyhow!("sonde scan: {e}")),
+    }
 }
 
 /// Fold an airband session's per-channel placeholders into one

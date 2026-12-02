@@ -1326,6 +1326,10 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "started": d.started,
         "sessions": d.sessions,
+        "sonde_scan": serde_json::from_str::<Value>(&crate::sonde_scan::status_json())
+            .ok()
+            .and_then(|v| v.get("scanners").cloned())
+            .unwrap_or_else(|| json!([])),
         "receiver_estimate": d.receiver_estimate,
         "aircraft": d.aircraft.values().collect::<Vec<_>>(),
         "vessels": d.vessels.values().collect::<Vec<_>>(),
@@ -1696,6 +1700,8 @@ pub async fn run(
                     ("application/json", crate::outputs::airband_web::state_json())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
+                } else if path.starts_with("/api/sonde/scan") {
+                    ("application/json", crate::sonde_scan::status_json())
                 } else if path.starts_with("/api/radios") {
                     ("application/json", crate::radio_stats::radios_json())
                 } else if path.starts_with("/api/messages") {
