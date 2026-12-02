@@ -1,6 +1,6 @@
 # Radiosondes — implementation notes
 
-**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17 and Meteomodem M10/M20.
+**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17, Meteomodem M10/M20 and InterMet iMet-4.
 Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
 `serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
 course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
@@ -18,6 +18,12 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 119/119 frames |
 | DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 94 reports, serial 637797 |
 | M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
+| iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
+
+iMet-4 sends calibrated temperature, humidity and pressure in its PTU
+packets, so its reports carry `temp_c`, `humidity_pct` and `pressure_hpa`
+directly. It sends no serial and its GPS time has no date (completed with
+the day nearest the receive time).
 
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least

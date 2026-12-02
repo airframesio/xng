@@ -10,6 +10,7 @@
   "sonde_dfm_offair": 90,
   "sonde_m10_offair": 115,
   "sonde_m20_offair": 115,
+  "sonde_imet4_offair": 114,
   "navtex_offair": 25,
   "adsb_quiet_max": 4
 }

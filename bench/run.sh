@@ -117,9 +117,10 @@ else
   echo "skip: bench/data/sonde_dfm09_96k.cf32 not present (release asset)"
 fi
 
-# Radiosonde M10 / M20: the radiosonde_auto_rx samples (release assets), 120
-# checksummed frames each (the M10 has no GPS fix yet).
-for t in m10 m20; do
+# Radiosonde M10 / M20 / iMet-4: the radiosonde_auto_rx samples (release
+# assets): 120 checksummed frames each for M10 (no GPS fix yet) and M20,
+# 119 GPS packets for iMet-4.
+for t in m10 m20 imet4; do
   if [ -f bench/data/sonde_${t}_96k.cf32 ]; then
     n=$(count bench/data/sonde_${t}_96k.cf32 cf32 sonde 96000 403000000 403M)
     check sonde_${t}_offair "$n"

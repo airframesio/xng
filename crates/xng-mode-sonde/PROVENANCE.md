@@ -208,3 +208,25 @@ Verified:
   sample is published as 120 packets), **M20 120/120** (120 s at one frame a
   second). No other sample yields an M10/M20 frame; RS41 119/119 and DFM 94
   unchanged.
+
+## InterMet iMet-1-RS / iMet-4 (`imet/`)
+
+Facts: InterMet's "Appendix A - Binary Radiosonde Packet Definition"
+(published with rs1729/RS as `imet/imet1rs-binary.pdf`: packet ids
+0x01-0x05, offsets, scales, little-endian fields, IEEE floats, altitude
+offset 5000 m); Bell 202 tones (1200 Hz mark, 2200 Hz space) at 1200 baud
+with 8N1 bytes, and the CRC (CCITT polynomial 0x1021, initial 0x1D0F, sent
+big-endian), from the iMet-1-RS notes in rs1729/RS.
+
+Verified:
+- `imet::tests`: the CRC gives the standard CRC-16/AUG-CCITT check value
+  (`"123456789"` -> 0xE5CC); a synthetic Bell 202 PTU packet goes through
+  the tone detector, UART and packetizer byte for byte and its fields
+  decode to the values encoded.
+- `tests/imet_packets.rs`: the last 60 packets of the auto_rx
+  `imet4_96k_float.bin` sample all pass the CRC; 30 GPS reports one second
+  apart, the 9 with a fix at the Adelaide launch site; PTU values checked by
+  hand from the packet bytes.
+- Full sample: **119 GPS + 119 PTU packets** (published as 119 packets),
+  119 reports. No other sample yields an iMet report; the other types'
+  counts are unchanged.

@@ -73,6 +73,17 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 20_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "imet4",
+        models: "InterMet iMet-1-RS, iMet-4",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Afsk,
+        // Bell 202 tones carry UART bytes; a packet starts with SOH 0x01
+        // (start bit, 1000 0000, stop bit).
+        sync: "0100000001",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.
