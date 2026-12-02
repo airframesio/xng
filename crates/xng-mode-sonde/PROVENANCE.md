@@ -169,3 +169,24 @@ capture), and the `to_message` → `MessageBody::Sonde` emission.
 This modulate→demod path is self-consistent **by construction**; the DECODE
 core (whitening / RS / sub-block parse) stays oracle-anchored by its existing
 byte-level tests against the rs1729/RS published frames.
+
+## Soft-decision live path (`soft.rs`, `softdec.rs`, `rs.rs` errata)
+
+Designed here, no reference code. The demodulator (carrier estimate from
+the averaged spectrum, soft sync correlation, three-symbol pattern detection
+against waveforms from this crate's own `modulate.rs`, early-late timing
+loop) and the decoder (erasure retries through xng-dsp's errors-and-erasures
+Reed-Solomon decoder, hints from earlier frames) follow textbook methods.
+`rs::decode_errata` maps the RS41 codeword onto `xng_dsp::rs::ReedSolomon`
+(same field, 24 roots from alpha^0); it is tested to the `2v + e <= 24`
+bound on random codewords and agrees with the oracle-anchored hard decoder
+(`rs::errata_tests`).
+
+### Weak-signal benchmark
+
+`examples/ebno_sweep.rs` adds noise to the real auto_rx RS41 capture the way
+radiosonde_auto_rx's test scripts describe (a formula from their notes,
+re-implemented). radiosonde_auto_rx's own decoders (GPL) were only built
+outside this repository and run as external programs on the same noisy
+files (`bench/sonde-weak.sh`, which needs their paths); nothing of theirs is
+vendored or copied.

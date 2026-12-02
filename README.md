@@ -135,6 +135,10 @@ hypothesis](docs/notes/BENCHMARKS.md); fenced in CI by
 | AIS | AIS-catcher | 53 | **48** | 91 % | 0 |
 | Radiosonde (RS41) | rs1729 `rs41mod` | 119 | **119** | **100 %** | — |
 
+On weak signals, RS41 frames decode down to 6.5 dB Eb/N0 at 50% frame loss
+against 9.1 dB for radiosonde_auto_rx on the same noisy files
+([weak-signal benchmark](docs/notes/BENCHMARKS.md#weak-signal-rs41)).
+
 CI-gated fixtures also cover NAVTEX (decodes a real USCG message through the
 narrow-passband DDC) and the false-positive ceilings; UAT is validated on a
 live 978 MHz capture (879 CRC-OK frames) but the capture is not vendored.
@@ -514,6 +518,33 @@ own message format for modes with no native Airframes format (STD-C, SARSAT,
 NAVTEX, ...), so new modes start flowing as Airframes adds them, with no xng
 update. `xng airframes ingests` shows the list and how each mode would go. The protocol is in
 aggregation-server `gateway/docs/PROTOCOL.md`.
+
+**Radiosonde station.** Sessions in `sonde` mode keep every flight they
+hear: the track, launch, burst and landing (or where the signal was lost),
+a landing prediction that needs no internet (winds measured by the sonde's
+own ascent, parachute fall rate fitted to its descent), distance, bearing
+and elevation from the station, and a history on disk
+(`<state dir>/sondes`, 365 days by default). The dashboard serves them under
+`/api/sondes` (list, one flight, `/skewt` sounding, `/export.kml`,
+`/export.csv`). Uploads are off until configured: SondeHub (telemetry,
+station position for the tracker map, and its landing predictions shown
+next to xng's) and APRS-IS (each sonde as an object, plus a station beacon).
+SondeHub data is CC BY-SA; credit SondeHub where it is shown.
+
+```toml
+[outputs.sonde]
+callsign = "KE7ABC"
+position = [47.6, -122.3, 120]   # default: the session's receiver-pos
+antenna = "1/4 wave ground plane"
+
+[outputs.sonde.sondehub]
+contact-email = "me@example.com" # optional, lets SondeHub admins reach you
+
+[outputs.sonde.aprs]
+callsign = "KE7ABC-11"           # passcode computed unless `passcode` is set
+```
+
+On the command line: `--sondehub CALLSIGN` and `--aprs CALLSIGN`.
 
 **Dashboard basemap.** The web dashboard (`http =`) draws
 [OpenFreeMap](https://openfreemap.org) vector tiles by default: OpenStreetMap

@@ -88,6 +88,8 @@ pub struct OutputConfig {
     /// Airband audio outputs (recordings, UDP PCM, Icecast, scan stream, ATC
     /// feeder).
     pub airband: crate::airband::AirbandOutputs,
+    /// Radiosonde tracking, history and uploads (`[outputs.sonde]`).
+    pub sonde: crate::outputs::sonde::SondeOutputs,
 }
 
 pub struct SessionConfig {
@@ -1199,6 +1201,13 @@ pub(crate) fn spawn_outputs(
         let (id, ident) = (station.id.to_string(), station.ident.clone());
         output_tasks.push(tokio::spawn(crate::outputs::asf2_quic::run(rx, target, trust, id, ident)));
     }
+    // Sonde tracker (dashboard flights, history) and SondeHub/APRS uploads.
+    let sonde_session = sessions.iter().any(|s| s["mode"] == "sonde");
+    let receiver = sessions.iter().find_map(|s| {
+        let p = s.get("receiver_pos")?.as_array()?;
+        Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?))
+    });
+    crate::outputs::sonde::spawn(bus, &outputs.sonde, sonde_session, receiver, &mut output_tasks);
     spawn_airband_outputs(bus, &outputs.airband, station, sessions, &mut output_tasks);
     output_tasks
 }

@@ -7,6 +7,7 @@
   "vdl2_offair2": 12,
   "hfdl_offair": 34,
   "sonde_offair": 110,
+  "sonde_weak_7db": 105,
   "navtex_offair": 25,
   "adsb_quiet_max": 4
 }

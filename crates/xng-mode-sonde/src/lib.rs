@@ -41,6 +41,8 @@ pub mod modulate;
 pub mod ptu;
 pub mod rs;
 pub mod session;
+pub mod soft;
+pub mod softdec;
 pub mod track;
 pub mod whitening;
 pub mod xdata;
@@ -114,17 +116,16 @@ pub fn decode_on_air(on_air: &[u8]) -> Result<Decoded, DecodeError> {
 /// channel-rate) capture.
 ///
 /// Pipeline: wideband IQ → [`Ddc`] (mix by `freq_offset_hz`, decimate to
-/// [`CHANNEL_RATE`]) → [`demod::GfskDemod`] (frequency discriminator + offset
-/// tracking + integrate-and-dump → hard NRZ bits) → [`framer::Framer`] (sync
-/// correlation + LSB-first byte packing → on-air whitened frame) →
-/// [`decode_on_air`] (de-whiten + interleaved RS(255,231) + sub-block parse).
+/// [`CHANNEL_RATE`]) → [`soft::Rs41SoftDemod`] (carrier estimate, per-tone
+/// matched filters, soft sync correlation → soft bits per frame) →
+/// [`softdec::SoftDecoder`] (de-whiten, Reed-Solomon with erasure retries
+/// and hints from earlier frames, sub-block parse).
 pub struct SondeChannelDecoder {
     ddc: Option<Ddc>,
-    demod: demod::GfskDemod,
-    framer: framer::Framer,
+    demod: soft::Rs41SoftDemod,
+    decoder: softdec::SoftDecoder,
     channel_buf: Vec<Complex<f32>>,
-    bit_buf: Vec<u8>,
-    frame_buf: Vec<Vec<u8>>,
+    frame_buf: Vec<soft::SoftFrame>,
     session: Rs41Session,
     started: std::time::Instant,
 }
@@ -135,6 +136,19 @@ impl SondeChannelDecoder {
     /// center relative to the capture center (e.g. a 404.0 MHz sonde in a
     /// capture centered elsewhere in the ~400–406 MHz sonde band).
     pub fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        Self::with_options(
+            input_rate,
+            freq_offset_hz,
+            softdec::DecodeOptions::default(),
+        )
+    }
+
+    /// [`Self::new`] with a choice of soft-decision stages (benchmarks).
+    pub fn with_options(
+        input_rate: f64,
+        freq_offset_hz: f64,
+        options: softdec::DecodeOptions,
+    ) -> Result<Self, String> {
         let ddc = if (input_rate - CHANNEL_RATE).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
         } else {
@@ -147,10 +161,9 @@ impl SondeChannelDecoder {
         };
         Ok(Self {
             ddc,
-            demod: demod::GfskDemod::new(),
-            framer: framer::Framer::new(),
+            demod: soft::Rs41SoftDemod::new(),
+            decoder: softdec::SoftDecoder::with_options(options),
             channel_buf: Vec::new(),
-            bit_buf: Vec::new(),
             frame_buf: Vec::new(),
             session: Rs41Session::new(),
             started: std::time::Instant::now(),
@@ -158,9 +171,9 @@ impl SondeChannelDecoder {
     }
 
     /// Feed wideband IQ; returns every RS41 frame whose STATUS sub-block
-    /// decodes (after de-whitening + RS correction), with the calibrated
-    /// and derived fields filled from this channel's [`Rs41Session`].
-    /// Encrypted (RS41-SGM) sondes are returned once a minute.
+    /// decodes (after soft-decision Reed-Solomon correction), with the
+    /// calibrated and derived fields filled from this channel's
+    /// [`Rs41Session`]. Encrypted (RS41-SGM) sondes are returned once a minute.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Decoded> {
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
@@ -171,21 +184,11 @@ impl SondeChannelDecoder {
             None => input,
         };
 
-        self.bit_buf.clear();
-        self.demod.process(channel, &mut self.bit_buf);
-
         self.frame_buf.clear();
-        self.framer.process(&self.bit_buf, &mut self.frame_buf);
-
+        self.demod.process(channel, &mut self.frame_buf);
         let mut out = Vec::new();
-        for on_air in self.frame_buf.drain(..) {
-            // The framer yields the on-air *whitened* frame (header
-            // `10 B6 CA 11 …`). `decode_on_air` expects the header already
-            // de-whitened, so de-whiten the 8 header bytes here, then hand the
-            // header-de-whitened / body-whitened buffer to the decode core.
-            let mut buf = on_air;
-            whitening::xor_mask(&mut buf[..whitening::HEADER.len()], 0);
-            if let Ok(mut d) = decode_on_air(&buf) {
+        for sf in self.frame_buf.drain(..) {
+            if let Some(mut d) = self.decoder.decode(&sf) {
                 let now = self.started.elapsed().as_secs_f64();
                 if self.session.enrich(&mut d.frame, now) {
                     out.push(d);
