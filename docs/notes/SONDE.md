@@ -25,6 +25,7 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 53/54 frames, serial 10010365 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
 | Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 981 positions (auto_rx 584); iMS-100 1019 (auto_rx 1035) |
+| LMS6-1680 | `lms6/l1680.rs` | 9616 bit/s wide FSK (±50 kHz), UART 8N1 | CRC-16 (0x1021, init 0) | 122/122 GPS subframes, serial 7336976 |
 
 iMet-4 sends calibrated temperature, humidity and pressure in its PTU
 packets, so its reports carry `temp_c`, `humidity_pct` and `pressure_hpa`
@@ -67,6 +68,13 @@ that needed corrections are used only when they follow on from the previous
 fix. The two models' tones differ (about 3.6 and 2.4 kHz from the carrier),
 so the decoder runs at both and keeps the copy that needed fewer
 corrections. Weather sensors are not decoded yet.
+
+LMS6-1680 channels (1680 MHz) use their own path: the runtime opens a
+channel above 1 GHz with `SondeChannelDecoder::new_l_band`, which needs a
+capture of at least 192 kS/s (the tones sit about ±50 kHz from the carrier)
+and runs only the 1680 MHz types. Its GPS fields sit where the LMS6-403
+frame has them; the full serial comes from the status subframe, so the
+first report of a reception may have none.
 
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least

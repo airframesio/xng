@@ -505,6 +505,10 @@ impl ModeChannel {
             Mode::Sarsat => Ok(Self::Sarsat(SarsatChannelDecoder::new(sample_rate, offset)?)),
             Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::new(sample_rate, offset)?)),
             Mode::Navtex => Ok(Self::Navtex(NavtexChannelDecoder::new(sample_rate, offset)?)),
+            // 1680 MHz sondes (LMS6-1680) need their own wide channel.
+            Mode::Sonde if freq >= 1_000_000_000 => {
+                Ok(Self::Sonde(SondeChannelDecoder::new_l_band(sample_rate, offset)?))
+            }
             Mode::Sonde => Ok(Self::Sonde(SondeChannelDecoder::new(sample_rate, offset)?)),
             Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::new(sample_rate, offset)?)),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
@@ -559,6 +563,8 @@ impl ModeChannel {
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
             Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            // 1680 MHz sondes (LMS6-1680) swing about ±50 kHz.
+            Mode::Sonde if freq >= 1_000_000_000 => xng_mode_sonde::LBAND_PASSBAND_HZ,
             _ => Self::passband_hz(mode),
         }
     }

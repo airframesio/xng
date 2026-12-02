@@ -3,7 +3,8 @@
 //! `cargo run --release -p xng-mode-sonde --example sonde_file -- <file.cf32> [rate] [offset_hz]`
 //! Set `HEX=1` to print the frame bytes of checksummed types (fixture dumps).
 //! (cf32 = interleaved little-endian f32 I/Q, the radiosonde_auto_rx sample format).
-//! Set `CS16=1` for interleaved little-endian i16 I/Q.
+//! Set `CS16=1` for interleaved little-endian i16 I/Q, `LBAND=1` for a
+//! 1680 MHz capture (LMS6-1680).
 
 use num_complex::Complex;
 use std::io::Read;
@@ -20,7 +21,11 @@ fn main() {
     let hex = std::env::var("HEX").is_ok();
     let cs16 = std::env::var("CS16").is_ok();
     let mut f = std::fs::File::open(path).unwrap();
-    let mut dec = SondeChannelDecoder::new(rate, offset).unwrap();
+    let mut dec = if std::env::var("LBAND").is_ok() {
+        SondeChannelDecoder::new_l_band(rate, offset).unwrap()
+    } else {
+        SondeChannelDecoder::new(rate, offset).unwrap()
+    };
     let mut buf = vec![0u8; 8 * 65536];
     let mut n = 0;
     loop {
