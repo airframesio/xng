@@ -104,6 +104,13 @@ fi
 if [ -f bench/data/sonde_96k.cf32 ]; then
   sonde=$(count bench/data/sonde_96k.cf32 cf32 sonde 96000 404000000 404M)
   check sonde_offair "$sonde"
+  # Weak-signal gate: the same capture with noise added to 7.0 dB Eb/N0
+  # (radiosonde_auto_rx's method, fixed seed). auto_rx decodes none at this
+  # level (its 50% point is 9.1 dB); see docs/notes/BENCHMARKS.md.
+  sonde_weak=$(cargo run --release -q -p xng-mode-sonde --example ebno_sweep -- \
+    --input bench/data/sonde_96k.cf32 --from 7 --to 7 --seeds 1 --ref 119 --json |
+    python3 -c "import json,sys;print(round(json.loads(sys.stdin.read())['frames']))")
+  check sonde_weak_7db "$sonde_weak"
 else
   echo "skip: bench/data/sonde_96k.cf32 not present (release asset)"
 fi

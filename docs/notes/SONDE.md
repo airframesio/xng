@@ -53,13 +53,14 @@ Source: `crates/xng-mode-sonde/src/`.
 ## Pipeline
 
 wideband (or already channel-rate) IQ → `Ddc` (mix by `freq_offset_hz`,
-decimate to `CHANNEL_RATE` = 48 kHz, 10 samples/symbol) → `demod::GfskDemod`
-(frequency discriminator + slow DC/offset tracker + integrate-and-dump with
-zero-crossing timing → hard NRZ bits) → `framer::Framer` (64-bit sync
-correlation, polarity-agnostic, LSB-first byte packing → on-air whitened
-frame) → `decode_on_air` (de-whiten + RS(255,231) + sub-block parse). Driven
-by `SondeChannelDecoder::process` in `lib.rs`; `to_message` maps a
-`Decoded` to `MessageBody::Sonde`.
+decimate to `CHANNEL_RATE` = 48 kHz, 10 samples/symbol) → `soft::Rs41SoftDemod`
+(carrier estimate, soft sync correlation, per-bit pattern detection with
+symbol timing tracking → soft bits per frame) → `softdec::SoftDecoder`
+(de-whiten, RS(255,231) with erasure retries and hints from earlier frames,
+sub-block parse). Driven by `SondeChannelDecoder::process` in `lib.rs`;
+`to_message` maps a `Decoded` to `MessageBody::Sonde`. See "Weak-signal
+decoding" below. The older hard-decision front end (`demod.rs` +
+`framer.rs`) is kept in the crate but no longer on the live path.
 
 The byte-domain decode core has two direct entry points in `lib.rs`:
 
@@ -73,7 +74,45 @@ Both return `Decoded { rs: RsResult, frame: Rs41Frame, wire_bytes: Vec<u8> }`
 (standard) or up to 518 (extended / aux-xdata); a frame below 320 bytes is
 rejected (`DecodeError::TooShort`).
 
-## GFSK demodulator front-end (`demod.rs`, `framer.rs`)
+## Weak-signal decoding (`soft.rs`, `softdec.rs`)
+
+The live path decodes RS41 frames down to **6.5 dB Eb/N0** at 50% frame
+loss, against **9.1 dB for radiosonde_auto_rx** (fsk_demod + `rs41mod
+--softin`) and 13.0 dB for the old hard-decision path, on the same noisy
+copies of the bench capture (table and method in
+[BENCHMARKS.md](BENCHMARKS.md#weak-signal-rs41)). Stages and what each was
+worth on that benchmark:
+
+- **Demodulator** (`soft.rs`, 13.0 → 6.9 dB). A spectrum-averaged carrier
+  estimate (both tones at carrier ± 2.4 kHz must be strong; once locked it
+  tracks within ± 500 Hz, so the alternating preamble's lines cannot pull it
+  2.4 kHz off) mixes the channel to 0 Hz. One-symbol tone correlators feed a
+  soft 64-bit sync correlation (cosine similarity, threshold 0.55; noise
+  alone gives a capture or two a minute), whose parabolic peak gives frame
+  start, polarity and fractional timing. Each bit is then detected over the
+  three symbols around it against the waveforms of all eight patterns of the
+  bit and its neighbors (the Gaussian BT 0.5 filter spills each tone into
+  the next symbol), giving a soft value. An early-late loop on the tone
+  correlator follows the symbol clock (sonde and receiver clocks differ by
+  tens of ppm; without it most errors piled up at the end of the frame).
+  Frame length (320 or 518) comes from the type byte at 0x38.
+- **Erasures** (`softdec.rs`, `rs::decode_errata` on xng-dsp's errata
+  decoder, ~0.05 dB). A failing
+  codeword is decoded again with its 2, 4, … 24 least confident bytes erased
+  (`2v + e ≤ 24`). Candidates are ranked by sub-block CRCs.
+- **Hints from earlier frames** (`softdec.rs`, ~0.4 dB). Bytes that held the
+  same value in the last two good frames (block headers, serial, padding,
+  GPS week), the predicted frame number, GPS time of week and calibration
+  sub-frame are filled in for a second round when the first fails. A
+  different serial resets them, and RS plus the CRCs still decide, so hints
+  never force wrong data (`tests/soft_decode.rs`).
+
+The demod costs about 230× realtime per channel on one x86 core (the old
+path ran about 1000×). `examples/ebno_sweep.rs` and `bench/sonde-weak.sh`
+reproduce the curve; `bench/run.sh` gates 7.0 dB (113 of 119 frames, floor
+105; auto_rx decodes none there).
+
+## Hard-decision GFSK front end (`demod.rs`, `framer.rs`; no longer on the live path)
 
 The RS41 air interface is GFSK at 4800 baud (modulation index ≈ 1,
 Gaussian-shaped, BT ≈ 0.5), NRZ data (the bit value maps straight to the FSK
