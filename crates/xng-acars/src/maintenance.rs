@@ -422,7 +422,11 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
         b'B' | b'A' if text.starts_with("B03A") || text.starts_with("APM ") => parse_apm(text),
         b'A' if text.starts_with("ACMF") || text.starts_with("APM_REPORT") => parse_acmf(text),
         b'A' if text.starts_with("ACM") => parse_boeing_acms(text),
-        b'A' if text.starts_with("A3800") => parse_a380(text).or_else(|| parse_airbus(text)),
+        b'A' if text.starts_with("A38")
+            && text.as_bytes().get(3).is_some_and(u8::is_ascii_digit) =>
+        {
+            parse_a380(text).or_else(|| parse_airbus(text))
+        }
         b'A' if text.starts_with("A3") => parse_airbus(text),
         b'A' | b'B'
             if text.starts_with("A53A")
@@ -1107,7 +1111,11 @@ fn parse_a380(text: &str) -> Option<MaintenanceReport> {
                 if A380_FLIGHT.is_match(flight) {
                     r.departure = Some(c[1].to_string());
                     r.arrival = Some(c[2].to_string());
-                    r.flight = (!flight.is_empty()).then(|| flight.to_string());
+                    // An all-zero flight is a blank field, not a flight.
+                    r.flight = flight
+                        .bytes()
+                        .any(|b| b != b'0')
+                        .then(|| flight.to_string());
                 }
             }
             let sw = block[22..].trim();
@@ -3266,6 +3274,10 @@ mod tests {
         let r = parse("A380000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSSUAE1234AB1S0586S0785T900200101;H03;:").unwrap();
         assert_eq!(r.flight.as_deref(), Some("UAE1234AB1"));
         assert_eq!(r.software.as_deref(), Some("S0586S0785T900200101"));
+        // Other A38x types, and an all-zero flight.
+        let r = parse("A388000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSS0000000000S0586S0785T900200101;H03;:").unwrap();
+        assert_eq!(r.departure.as_deref(), Some("YSSY"));
+        assert_eq!(r.flight, None);
     }
 
     #[test]
