@@ -22,7 +22,7 @@ fn main() {
     let mut buf = vec![0u8; 8 * 65536];
     let mut n = 0;
     loop {
-        let got = f.read(&mut buf).unwrap();
+        let got = read_full(&mut f, &mut buf);
         if got == 0 {
             break;
         }
@@ -52,4 +52,17 @@ fn main() {
         }
     }
     eprintln!("{n} frames");
+}
+
+/// Fill `buf` unless the file ends first, so a read never splits a sample
+/// except at the end of the file.
+fn read_full(f: &mut impl Read, buf: &mut [u8]) -> usize {
+    let mut got = 0;
+    while got < buf.len() {
+        match f.read(&mut buf[got..]).unwrap() {
+            0 => break,
+            n => got += n,
+        }
+    }
+    got
 }

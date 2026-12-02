@@ -114,7 +114,6 @@ pub struct MrzDecoder {
     window: Vec<f32>,
     captures: Vec<(Vec<f32>, bool)>,
     seen: u64,
-    hold_until: u64,
     /// Configuration values by slot.
     cfg: [Option<u32>; 16],
     last_time: Option<[u8; 3]>,
@@ -140,7 +139,6 @@ impl MrzDecoder {
             window: Vec::new(),
             captures: Vec::new(),
             seen: 0,
-            hold_until: 0,
             cfg: [None; 16],
             last_time: None,
             combos: Vec::new(),
@@ -180,7 +178,7 @@ impl MrzDecoder {
                 self.window.remove(0);
             }
             self.window.push(s);
-            if self.window.len() < hl || self.seen < self.hold_until {
+            if self.window.len() < hl {
                 continue;
             }
             let d = hamming_to_pattern(&self.window, &self.header, false);
@@ -190,8 +188,7 @@ impl MrzDecoder {
                 buf.extend_from_slice(&self.window[FRAME_START..]);
                 self.captures.push((buf, di < d));
                 // The preamble repeats every 2 bits, so a match 2 bits early is
-                // common: keep looking, and let the CRC pick.
-                self.hold_until = self.seen + 1;
+                // common: keep every alignment, and let the CRC pick.
             }
         }
         out

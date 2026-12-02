@@ -215,7 +215,7 @@ pub fn decode(frame: &[u8]) -> Option<SondeReport> {
         ..r
     };
     match f[1] {
-        0x20 if n >= 0x26 => Some(fec(decode_m20(f))),
+        0x20 if n >= 0x26 => decode_m20(f).map(fec),
         0x9F | 0x8F if n >= 0x63 => decode_m10_trimble(f).map(fec),
         0xAF if n >= 0x63 => decode_m10_gtop(f).map(fec),
         _ => None,
@@ -353,8 +353,12 @@ fn m20_serial(f: &[u8]) -> Option<String> {
     ))
 }
 
-fn decode_m20(f: &[u8]) -> SondeReport {
+fn decode_m20(f: &[u8]) -> Option<SondeReport> {
     let tow_s = be(&f[0x0F..0x12]);
+    // A time of week past the end of the week is a corrupt frame.
+    if tow_s >= 7 * 86_400 {
+        return None;
+    }
     let mut week = be(&f[0x1A..0x1C]);
     if week < 1304 {
         week += 1024;
@@ -368,7 +372,7 @@ fn decode_m20(f: &[u8]) -> SondeReport {
         vel(&f[0x18..], 100.0),
     );
     let (speed, course) = speed_course(ve, vn);
-    SondeReport {
+    Some(SondeReport {
         kind: "m20",
         serial: m20_serial(f),
         subtype: Some("M20".into()),
@@ -386,7 +390,7 @@ fn decode_m20(f: &[u8]) -> SondeReport {
         datetime: gps_time(week, tow_s * 1000, 18),
         extra: Some(json!({"gps_time": {"week": week, "tow_ms": tow_s * 1000}})),
         ..Default::default()
-    }
+    })
 }
 
 #[cfg(test)]
