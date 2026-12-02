@@ -2369,6 +2369,25 @@ function render() {
         cn0: n.cn0 != null ? Number(n.cn0).toFixed(0) : '', msgs: n.msgs ?? '' },
     });
   }
+  for (const t of (s.time_stations || [])) {
+    const freq = Number(t.freq_mhz || 0).toFixed(Number(t.freq_mhz || 0) < 1 ? 4 : 3);
+    const id = String(t.station || '');
+    const time = t.kind === 'minute_sync' ? 'minute mark'
+      : t.utc ? String(t.utc).replace('T', ' ').replace(/:00(\+00:00|Z)$/, '') : '';
+    const off = t.clock_offset_ms;
+    const clock = off != null ? `${off >= 0 ? '+' : ''}${Number(off).toFixed(1)} ms` : '';
+    const prop = t.propagation_ms != null && t.propagation_model !== 'unknown'
+      ? `${Number(t.propagation_ms).toFixed(1)} ms ${escapeHtml(String(t.propagation_model || ''))}` : '';
+    const color = t.valid_seen ? '#7aa2f7' : '#565f89';
+    ents.push({
+      k: 't' + id + ':' + freq, id, type: 'time', lat: null, lon: null, srcs: [], expandable: false,
+      color, name: `${ic('🕰️')}${escapeHtml(id)}`, seen: t.seen,
+      sv: { id, flight: '', icao: '', reg: freq, type: 'time', alt: undefined, kt: undefined, msgs: t.frames, seen: t.seen || 0 },
+      cols: ['', '', freq, 'time', '', '', t.frames ?? ''],
+      f: { freq, time: escapeHtml(time), clock, prop, snr: t.snr_db != null ? Number(t.snr_db).toFixed(0) : '',
+        sync: t.sync_strength != null ? Number(t.sync_strength).toFixed(1) : '', msgs: t.frames ?? 0 },
+    });
+  }
   // --- Entity-type tabs: All (everything, generic columns) + one tab per
   // present type, each with its own column set. Only tabs with ≥1 entity show.
   const TABS = [
@@ -2392,6 +2411,8 @@ function render() {
       cols: [['net', 'network'], ['node', 'node'], ['hw', 'type'], ['batt', 'batt %', 1], ['snr', 'snr', 1], ['hops', 'hops', 1], ['text', 'last text'], ['msgs', 'msgs', 1]] },
     { key: 'navaids', label: '🧭 Navaids', types: ['navaid'],
       cols: [['freq', 'MHz', 1], ['kind', 'type'], ['status', 'status'], ['reading', 'radial / DDM'], ['spread', 'spread'], ['cn0', 'C/N0 dB-Hz', 1], ['msgs', 'msgs', 1]] },
+    { key: 'time', label: '🕰️ Time', types: ['time'],
+      cols: [['freq', 'MHz'], ['time', 'last time (UTC)'], ['clock', 'clock vs station', 1], ['prop', 'path delay'], ['snr', 'snr dB', 1], ['sync', 'sync', 1], ['msgs', 'frames', 1]] },
     { key: 'sats', label: '🛰 Sats', types: ['sat'], cols: [['type', 'type'], ['alt', 'alt']] },
   ];
   const inTab = (t, e) => (!t.types || t.types.includes(e.type)) && (!t.pred || t.pred(e));
@@ -2408,7 +2429,7 @@ function render() {
   // Sort. `name`/`seen` always valid; otherwise the active tab's column key.
   const colKeys = tab.cols.map(c => c[0]);
   if (sortCol !== 'seen' && sortCol !== 'name' && !colKeys.includes(sortCol)) sortCol = 'seen';
-  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0']);
+  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0', 'sync']);
   const numCol = NUM.has(sortCol);
   const dirMul = sortDir === 'asc' ? 1 : -1;
   const sval = e => sortCol === 'seen' ? (e.seen || 0)

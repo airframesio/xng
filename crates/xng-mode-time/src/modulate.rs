@@ -224,6 +224,105 @@ pub fn wwv_iq(
     am_modulate(&audio, sample_rate, freq_offset_hz, 0.8, amplitude)
 }
 
+
+// ---------------------------------------------------------------------------
+// Keyed stations (WWVB, DCF77, MSF, JJY, RWM carriers; BPM / CHU ticks).
+// ---------------------------------------------------------------------------
+
+/// Carrier amplitude while keyed / unkeyed for each carrier-keyed family:
+/// WWVB drops 17 dB, DCF77 to 15 %, MSF and RWM switch the carrier off and
+/// on, JJY sends full power for the pulse and 10 % otherwise.
+pub fn carrier_levels(family: crate::keyed::Family) -> (f32, f32) {
+    use crate::keyed::Family;
+    match family {
+        Family::Wwvb => (10f32.powf(-17.0 / 20.0), 1.0),
+        Family::Dcf77 => (0.15, 1.0),
+        Family::Msf => (0.0, 1.0),
+        Family::Jjy => (1.0, 0.1),
+        Family::Rwm => (1.0, 0.0),
+        _ => (0.0, 1.0),
+    }
+}
+
+fn keyed_def(layout: &crate::keyed::Layout, code: u8) -> &'static [(f32, f32)] {
+    layout
+        .symbols
+        .iter()
+        .find(|s| s.code == code)
+        .map(|s| s.keyed)
+        .unwrap_or(&[])
+}
+
+/// Carrier-keyed IQ for a run of symbol codes, starting `lead_s` seconds
+/// before the first second (the capture starts mid-second). `freq_offset_hz`
+/// puts the carrier off channel center.
+pub fn keyed_carrier_iq(
+    layout: &crate::keyed::Layout,
+    codes: &[u8],
+    lead_s: f64,
+    sample_rate: f64,
+    freq_offset_hz: f64,
+    amplitude: f32,
+) -> Vec<Complex<f32>> {
+    let (k_lvl, u_lvl) = carrier_levels(layout.family);
+    let n_lead = (lead_s * sample_rate).round() as usize;
+    let per = sample_rate.round() as usize;
+    let total = n_lead + codes.len() * per;
+    let dp = TAU * freq_offset_hz / sample_rate;
+    let mut out = Vec::with_capacity(total);
+    // The lead-in is the unkeyed tail of the previous second.
+    for i in 0..total {
+        let a = if i < n_lead {
+            u_lvl
+        } else {
+            let k = (i - n_lead) / per;
+            let t = ((i - n_lead) % per) as f32 / sample_rate as f32;
+            let keyed = keyed_def(layout, codes[k]).iter().any(|&(a, b)| t >= a && t < b);
+            if keyed {
+                k_lvl
+            } else {
+                u_lvl
+            }
+        };
+        let ph = dp * i as f64;
+        let v = amplitude * a;
+        out.push(Complex::new(v * ph.cos() as f32, v * ph.sin() as f32));
+    }
+    out
+}
+
+/// AM audio of 1 kHz ticks (BPM, CHU pulses) for a run of tick codes.
+pub fn tick_audio(layout: &crate::keyed::Layout, codes: &[u8], lead_s: f64, tone_hz: f64, sample_rate: f64) -> Vec<f32> {
+    let n_lead = (lead_s * sample_rate).round() as usize;
+    let per = sample_rate.round() as usize;
+    let mut out = vec![0.0f32; n_lead];
+    for &c in codes {
+        let keyed = keyed_def(layout, c);
+        for j in 0..per {
+            let t = j as f32 / sample_rate as f32;
+            let on = keyed.iter().any(|&(a, b)| t >= a && t < b);
+            out.push(if on { (TAU * tone_hz * j as f64 / sample_rate).sin() as f32 } else { 0.0 });
+        }
+    }
+    out
+}
+
+/// WWV/WWVH audio for minutes of keyed codes (`keyed::{ZERO, ONE, MARK,
+/// HOLE}`), with a lead-in of silence.
+pub fn wwv_codes_audio(codes: &[u8], tick_hz: f64, lead_s: f64, sample_rate: f64) -> Vec<f32> {
+    let mut out = vec![0.0f32; (lead_s * sample_rate).round() as usize];
+    for &c in codes {
+        let sym = match c {
+            crate::keyed::ZERO => Symbol::Zero,
+            crate::keyed::ONE => Symbol::One,
+            crate::keyed::MARK => Symbol::Marker,
+            _ => Symbol::Hole,
+        };
+        out.extend(wwv_second_audio(sym, tick_hz, sample_rate, 1.0));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
