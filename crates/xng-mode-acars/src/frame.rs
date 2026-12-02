@@ -16,6 +16,16 @@
 //! residue 0. If the body is parity-clean but the CRC fails, the error may
 //! be in the parity-less BCS bytes themselves; those 16 single-bit flips
 //! are tried too.
+//!
+//! Tone errors: the demod decides a tone per bit and integrates it (1200 Hz =
+//! the data bit changes), so one wrong tone decision inverts every data bit
+//! after it until the next wrong one. On a weak signal that is the common
+//! failure: a stretch of the text comes out inverted (spaces read `_`,
+//! `GENERAL` reads `8:1:->3`). An inverted character keeps its odd parity, so
+//! the parity search can't see the stretch, only its two ends. When the
+//! demod passes its per-bit tone reliability, the corrector also tries
+//! undoing one such stretch between two of the least reliable tone decisions
+//! and accepts it only when the CRC and every character's parity then check.
 
 use crate::fec;
 use xng_dsp::checksum::acars_crc;
@@ -95,6 +105,9 @@ pub struct Deframer {
     chars: Vec<u8>,
     /// Indices (into `chars`) of characters that failed odd parity.
     parity_bad: Vec<usize>,
+    /// Tone reliability of every bit collected into `chars` (8 per char,
+    /// LSB first), from [`Self::push_bit_soft`]; infinite when unknown.
+    soft: Vec<f32>,
 }
 
 impl Deframer {
@@ -107,6 +120,7 @@ impl Deframer {
             nbits: 0,
             chars: Vec::with_capacity(MAX_CHARS),
             parity_bad: Vec::new(),
+            soft: Vec::new(),
         }
     }
 
@@ -122,6 +136,13 @@ impl Deframer {
 
     /// Push one demodulated bit; returns a frame when one completes.
     pub fn push_bit(&mut self, bit: u8) -> Option<AcarsFrame> {
+        self.push_bit_soft(bit, f32::INFINITY)
+    }
+
+    /// [`Self::push_bit`] with the demod's tone reliability for this bit
+    /// (small = the tone decision was close), used to repair inverted
+    /// stretches left by a wrong tone decision.
+    pub fn push_bit_soft(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
         self.shift = (self.shift >> 1) | ((bit as u32) << 23);
 
         match self.state {
@@ -137,6 +158,7 @@ impl Deframer {
             }
             State::Collect { suffix_seen, bcs_remaining } => {
                 self.cur |= (bit ^ self.invert) << self.nbits;
+                self.soft.push(soft);
                 self.nbits += 1;
                 if self.nbits < 8 {
                     return None;
@@ -183,6 +205,7 @@ impl Deframer {
         self.nbits = 0;
         self.chars.clear();
         self.parity_bad.clear();
+        self.soft.clear();
     }
 
     fn finish(&mut self) -> Option<AcarsFrame> {
@@ -197,6 +220,10 @@ impl Deframer {
         let mut crc_ok = acars_crc(&chars) == 0;
         if !crc_ok {
             if let Some(fixed) = correct_errors(&mut chars, &self.parity_bad) {
+                fixed_bits = fixed;
+                parity_errors = 0;
+                crc_ok = true;
+            } else if let Some(fixed) = correct_tone_errors(&mut chars, &self.soft, self.parity_bad.len()) {
                 fixed_bits = fixed;
                 parity_errors = 0;
                 crc_ok = true;
@@ -279,8 +306,23 @@ impl Deframer {
 fn correct_errors(chars: &mut [u8], suspects: &[usize]) -> Option<u32> {
     // O(1) single-bit lookup first: covers a lone error in the body or in a
     // parity-less BCS byte without any search.
-    if fec::correct_single_bit(chars).is_some() {
-        return Some(1);
+    //
+    // A lone flipped bit in a body character always breaks that character's
+    // odd parity, and one in a BCS byte breaks none. So the lookup is only
+    // believed when the parity errors agree with it: none (error in the BCS)
+    // or exactly the corrected character. Otherwise the residue is a
+    // multi-bit error that happens to share a single-bit syndrome, and
+    // flipping that bit would pass noise off as a good frame (about 1 in 32
+    // garbled blocks of typical length would match some entry).
+    let mut trial = chars.to_vec();
+    if let Some(locus) = fec::correct_single_bit(&mut trial) {
+        let idx = chars.len() - 1 - locus.dist_from_end;
+        let in_bcs = locus.dist_from_end < 2;
+        let agrees = if in_bcs { suspects.is_empty() } else { suspects == [idx] };
+        if agrees {
+            chars.copy_from_slice(&trial);
+            return Some(1);
+        }
     }
     if suspects.is_empty() {
         // Parity-clean body and not a single-bit error: nothing the
@@ -318,6 +360,65 @@ fn correct_errors(chars: &mut [u8], suspects: &[usize]) -> Option<u32> {
             i += 1;
         }
     }
+}
+
+/// Least reliable tone decisions tried as the ends of an inverted stretch.
+const TONE_CANDIDATES: usize = 16;
+
+/// Undo one inverted stretch left by two wrong tone decisions (see the
+/// module docs). `soft` holds each bit's tone reliability. The stretch runs
+/// from one of the [`TONE_CANDIDATES`] least reliable bits up to another (or
+/// to the end of the block, for an error inside the BCS); each is tried and
+/// the first that leaves CRC residue 0, odd parity on every character, and
+/// the block's STX/ETX/ETB framing where it was, wins. Its two ends break at
+/// most two characters' parity, so blocks with more parity errors are not
+/// tried. Returns the number of bits inverted.
+///
+/// 136 stretches per failed block: a block with errors this can't explain
+/// passes the CRC by chance for about 1 in 480 of them, and the parity of the
+/// stretch's end characters must check too, so roughly 1 in 1000 such blocks
+/// could come out wrong (the parity-guided search above has a similar rate).
+fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> Option<u32> {
+    let nbits = chars.len() * 8;
+    if parity_errors > 2 || soft.len() != nbits {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..nbits).filter(|&i| soft[i].is_finite()).collect();
+    if order.len() < 2 {
+        return None;
+    }
+    let k = TONE_CANDIDATES.min(order.len());
+    order.select_nth_unstable_by(k - 1, |&a, &b| soft[a].total_cmp(&soft[b]));
+    let mut ends: Vec<usize> = order[..k].to_vec();
+    ends.sort_unstable();
+    ends.push(nbits); // a stretch may run to the end of the block
+
+    let n = chars.len();
+    let structure_ok = |c: &[u8]| {
+        // Characters before the BCS keep odd parity, and the framing the
+        // deframer found still reads the same.
+        c[..n - 2].iter().all(|o| o.count_ones() % 2 == 1)
+            && matches!(c[HEADER_LEN] & 0x7F, STX | ETX)
+            && matches!(c[n - 3] & 0x7F, ETX | ETB)
+            && !c[HEADER_LEN + 1..n - 3].iter().any(|o| matches!(o & 0x7F, ETX | ETB))
+    };
+    let invert = |c: &mut [u8], from: usize, to: usize| {
+        for i in from..to {
+            c[i / 8] ^= 1 << (i % 8);
+        }
+    };
+    let mut trial = chars.to_vec();
+    for (a, &from) in ends.iter().enumerate() {
+        for &to in &ends[a + 1..] {
+            invert(&mut trial, from, to);
+            if acars_crc(&trial) == 0 && structure_ok(&trial) {
+                chars.copy_from_slice(&trial);
+                return Some((to - from) as u32);
+            }
+            invert(&mut trial, from, to);
+        }
+    }
+    None
 }
 
 impl Default for Deframer {
@@ -499,5 +600,80 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert!(frames[0].crc_ok);
         assert!(frames[0].more_to_come);
+    }
+    /// Three flipped bits (two in one character, so only one parity error
+    /// shows) are beyond the corrector. Its residue sometimes equals a
+    /// single-bit syndrome elsewhere in the block; that lookup must not be
+    /// believed, or a garbled block would be reported as a good one.
+    #[test]
+    fn never_miscorrects_three_bit_errors() {
+        let clean = frame_octets(&downlink_spec());
+        let n = clean.len();
+        // Body characters that don't change the framing (not STX, suffix).
+        let body: Vec<usize> = (1..n - 3).filter(|&i| i != HEADER_LEN).collect();
+        let mut tried = 0;
+        for &a in &body {
+            for &b in &body {
+                if a == b {
+                    continue;
+                }
+                for (x, y, z) in [(0u8, 1u8, 2u8), (2, 5, 0), (3, 4, 6), (1, 6, 5)] {
+                    let mut octets = clean.clone();
+                    octets[a] ^= (1 << x) | (1 << y); // parity unchanged
+                    octets[b] ^= 1 << z; // parity broken
+                    let mut bits = vec![1u8; 40];
+                    bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+                    bits.extend(bits_lsb_first(&octets));
+                    tried += 1;
+                    for f in run(&bits) {
+                        if f.crc_ok {
+                            assert_eq!(f.raw, clean, "miscorrected: a={a} b={b} bits {x},{y},{z}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(tried > 1000);
+    }
+    /// One wrong tone decision inverts the data bits after it until the next
+    /// one: a stretch of text comes out inverted with valid parity. With the
+    /// demod's tone reliabilities the stretch is found and undone.
+    #[test]
+    fn repairs_stretch_inverted_by_two_tone_errors() {
+        let clean = frame_octets(&FrameSpec { text: "SW1 42 GPM GENERAL OPS SMX41-5567-5311", ..downlink_spec() });
+        let mut octets = clean.clone();
+        // Bits 8*20+3 ..= 8*31+5: two partial characters at the ends, whole
+        // (parity-valid) inverted characters between.
+        let (from, to) = (8 * 20 + 3, 8 * 31 + 6);
+        for i in from..to {
+            octets[i / 8] ^= 1 << (i % 8);
+        }
+        let data = bits_lsb_first(&octets);
+        let mut soft = vec![5.0f32; data.len()];
+        soft[from] = 0.1;
+        soft[to] = 0.2;
+        // A few other close calls that are not errors.
+        for i in [17, 90, 260, 301] {
+            soft[i] = 0.3;
+        }
+
+        let mut lead = vec![1u8; 40];
+        lead.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut d = Deframer::new();
+        let mut frames: Vec<AcarsFrame> = lead.iter().filter_map(|&b| d.push_bit(b)).collect();
+        frames.extend(data.iter().zip(&soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)));
+        assert_eq!(frames.len(), 1);
+        let f = &frames[0];
+        assert!(f.crc_ok, "inverted stretch should be repaired");
+        assert_eq!(f.raw, clean);
+        assert_eq!(f.text, "SW1 42 GPM GENERAL OPS SMX41-5567-5311");
+        assert_eq!(f.fixed_bits, (to - from) as u32);
+
+        // Without reliabilities the same block stays bad.
+        let mut bits = lead.clone();
+        bits.extend(&data);
+        let frames = run(&bits);
+        assert_eq!(frames.len(), 1);
+        assert!(!frames[0].crc_ok);
     }
 }
