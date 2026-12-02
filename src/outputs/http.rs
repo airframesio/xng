@@ -1640,7 +1640,15 @@ pub async fn run(
                     return;
                 }
                 let mut status = 200u16;
-                let (ctype, body) = if path.starts_with("/api/airband/scan") {
+                let mut extra_headers = String::new();
+                let (ctype, body) = if path.starts_with("/api/sondes") {
+                    let r = crate::outputs::sonde::web::route(path);
+                    status = r.status;
+                    for (k, v) in &r.headers {
+                        extra_headers.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    (r.ctype, r.body)
+                } else if path.starts_with("/api/airband/scan") {
                     if method == "POST" {
                         let (code, body) = crate::outputs::airband_web::scan_control(path);
                         status = code;
@@ -1651,6 +1659,8 @@ pub async fn run(
                     }
                 } else if path.starts_with("/api/airband") {
                     ("application/json", crate::outputs::airband_web::state_json())
+                } else if path == "/sondes" || path.starts_with("/sondes?") || path.starts_with("/sondes/") || path.starts_with("/sondes#") {
+                    ("text/html; charset=utf-8", crate::outputs::sonde::web::PAGE.to_string())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
                 } else if path.starts_with("/api/radios") {
@@ -1678,11 +1688,12 @@ pub async fn run(
                 let reason = match status {
                     200 => "OK",
                     400 => "Bad Request",
+                    404 => "Not Found",
                     405 => "Method Not Allowed",
                     _ => "Conflict",
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n{extra_headers}Cache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
