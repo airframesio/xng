@@ -1110,10 +1110,53 @@ fn update(d: &mut Dash, m: &Message) {
                 merge_aircraft(d, "hfdl", AcIds { icao: Some(icao), flight, reg: None }, c, pos);
             }
         }
-        // Position-bearing beacons (radiosonde / ADS-L / COSPAS-SARSAT / DSC):
+        // Radiosondes: the RS41 fix is nested under `gps_pos`, so read it
+        // with the same helper the feed uses (balloons never reached the map
+        // while this read top-level lat/lon).
+        MessageBody::Sonde { kind, details } => {
+            if let Some(fix) = super::sonde_summary::sonde_fix(details) {
+                let id = details
+                    .get("serial")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("?")
+                    .to_string();
+                let e = d.beacons.entry(format!("{mode}:{id}")).or_insert_with(|| json!({}));
+                let o = e.as_object_mut().unwrap();
+                o.insert("mode".into(), json!(mode));
+                o.insert("id".into(), json!(id));
+                o.insert("kind".into(), json!(kind));
+                o.insert("lat".into(), json!(fix.lat));
+                o.insert("lon".into(), json!(fix.lon));
+                let mut put = |k: &str, v: Option<Value>| {
+                    if let Some(v) = v {
+                        o.insert(k.into(), v);
+                    }
+                };
+                put("alt", fix.alt_m.map(|a| json!(a)));
+                put("speed_ms", fix.speed_ms.map(|v| json!(v)));
+                put("course", fix.course_deg.map(|v| json!(v)));
+                put("climb_ms", fix.climb_ms.map(|v| json!(v)));
+                put("sats", fix.num_sv.map(|v| json!(v)));
+                put("subtype", details.get("subtype").cloned());
+                put("frame", details.get("frame_num").cloned());
+                put("battery_v", details.get("battery_v").cloned());
+                if m.frequency_hz > 0 {
+                    o.insert("freq_hz".into(), json!(m.frequency_hz));
+                }
+                if let Some(r) = m.signal.rssi_db {
+                    o.insert("rssi".into(), json!(r));
+                }
+                o.insert("seen".into(), json!(now_s()));
+                let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+                o.insert("msgs".into(), json!(msgs + 1));
+                push_trail(o, fix.lat, fix.lon);
+            }
+        }
+        // Other position-bearing beacons (ADS-L / COSPAS-SARSAT / DSC):
         // surface them on the map as their own layer (was silently dropped).
-        MessageBody::Sonde { details, .. }
-        | MessageBody::AdsL { details, .. }
+        MessageBody::AdsL { details, .. }
         | MessageBody::Sarsat { details, .. }
         | MessageBody::Dsc { details, .. } => {
             let lat = details
@@ -1640,7 +1683,15 @@ pub async fn run(
                     return;
                 }
                 let mut status = 200u16;
-                let (ctype, body) = if path.starts_with("/api/airband/scan") {
+                let mut extra_headers = String::new();
+                let (ctype, body) = if path.starts_with("/api/sondes") {
+                    let r = crate::outputs::sonde::web::route(path);
+                    status = r.status;
+                    for (k, v) in &r.headers {
+                        extra_headers.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    (r.ctype, r.body)
+                } else if path.starts_with("/api/airband/scan") {
                     if method == "POST" {
                         let (code, body) = crate::outputs::airband_web::scan_control(path);
                         status = code;
@@ -1651,6 +1702,8 @@ pub async fn run(
                     }
                 } else if path.starts_with("/api/airband") {
                     ("application/json", crate::outputs::airband_web::state_json())
+                } else if path == "/sondes" || path.starts_with("/sondes?") || path.starts_with("/sondes/") || path.starts_with("/sondes#") {
+                    ("text/html; charset=utf-8", crate::outputs::sonde::web::PAGE.to_string())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
                 } else if path.starts_with("/api/radios") {
@@ -1678,11 +1731,12 @@ pub async fn run(
                 let reason = match status {
                     200 => "OK",
                     400 => "Bad Request",
+                    404 => "Not Found",
                     405 => "Method Not Allowed",
                     _ => "Conflict",
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n{extra_headers}Cache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -2304,18 +2358,65 @@ mod tests {
     }
 
     #[test]
+    fn decoded_rs41_frame_reaches_the_map_and_console() {
+        // The rs1729/RS rs41.txt example frame (sonde K1930293, near Zagreb),
+        // through the real decoder: its fix is nested under gps_pos.
+        const RS41_FRAME: &str = "8635f44093df1a602c87e0fa0521e8943d9cef4c7a67393f6d39fb546461f2111b6447ab79a746c80350cda5344157f8c0c12234f46902220f792816174b313933303239331a00000300000a00002f0007322ce53e31991abf12dada3eb68468c16755d51c7a2a15310216060245f302000d08a31607821e08bb210219060243f302000000000000000000000000000000220d7c1e0807d03cdc071fd81ddb19d70a8d0eb602b60cb518d40692ff00ff00ff001c277d59b8d83301ff0f881f0f38f4fe18b283038735ff000000003eb8ff4947201e6e3aff55415f13fc6e005440440cf100009e9f7406f85800832b631719d70010bebc172a8b00000000000000000000000000000000000000000000a48b7b15366181193ef05d07e1245b1be0f721f801f60804107b0b76110000000000000000000000000000000000ecc7";
+        let bytes: Vec<u8> = (0..RS41_FRAME.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&RS41_FRAME[i..i + 2], 16).unwrap())
+            .collect();
+        let decoded = xng_mode_sonde::decode_dewhitened(&bytes).unwrap();
+        let m = xng_mode_sonde::to_message(&decoded, 403_000_000, -30.0, msg(Mode::Sonde, MessageBody::Sonde {
+            kind: String::new(),
+            details: Value::Null,
+        }).source);
+        let mut d = Dash::default();
+        update(&mut d, &m);
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let b = &snap["beacons"][0];
+        assert_eq!(b["id"], "K1930293");
+        assert_eq!(b["kind"], "rs41");
+        assert_eq!(b["freq_hz"], 403_000_000);
+        let (lat, lon) = (b["lat"].as_f64().unwrap(), b["lon"].as_f64().unwrap());
+        assert!((45.0..47.0).contains(&lat) && (15.0..17.0).contains(&lon), "near Zagreb: {lat},{lon}");
+        assert!(b["alt"].as_f64().unwrap() > 0.0);
+        let line = crate::outputs::console::summary(&m);
+        assert!(line.contains("id=\"K1930293\""), "{line}");
+        assert!(line.contains(&format!("pos={lat:.4},{lon:.4}")), "{line}");
+    }
+
+    #[test]
     fn sonde_creates_a_map_beacon() {
         let mut d = Dash::default();
         update(&mut d, &msg(Mode::Sonde, MessageBody::Sonde {
             kind: "rs41".into(),
-            details: json!({"serial": "R1234567", "lat": -34.72, "lon": 138.69, "alt_m": 12000.0}),
+            // The shape the RS41 decoder really emits: the fix under gps_pos.
+            details: json!({"serial": "R1234567", "frame_num": 4321, "battery_v": 2.9,
+                "gps_pos": {"lat": -34.72, "lon": 138.69, "alt_m": 12000.0, "speed_ms": 8.0,
+                    "course_deg": 90.0, "climb_ms": 5.1, "num_sv": 9}}),
         }));
         assert_eq!(d.beacons.len(), 1, "radiosonde becomes a beacon entity");
+        // No GPS fix yet (CRC failed / no satellites): nothing on the map.
+        update(&mut d, &msg(Mode::Sonde, MessageBody::Sonde {
+            kind: "rs41".into(),
+            details: json!({"serial": "S7654321", "gps_pos": null}),
+        }));
+        update(&mut d, &msg(Mode::Sonde, MessageBody::Sonde {
+            kind: "rs41".into(),
+            details: json!({"serial": "S7654321", "gps_pos": {"lat": 180.0, "lon": 0.0, "num_sv": 0}}),
+        }));
+        assert_eq!(d.beacons.len(), 1, "a sonde without a fix plots nothing");
         let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
         let b = &snap["beacons"][0];
         assert_eq!(b["mode"], "sonde");
         assert_eq!(b["id"], "R1234567");
-        assert!(b["lat"].is_number() && b["lon"].is_number());
+        assert_eq!(b["lat"], -34.72);
+        assert_eq!(b["lon"], 138.69);
+        assert_eq!(b["alt"], 12000.0);
+        assert_eq!(b["climb_ms"], 5.1);
+        assert_eq!(b["sats"], 9);
+        assert_eq!(b["frame"], 4321);
         // A beacon with no position (e.g. a DSC routine call) creates nothing.
         update(&mut d, &msg(Mode::Dsc, MessageBody::Dsc { kind: "individual".into(), details: json!({"from": 1234}) }));
         assert_eq!(d.beacons.len(), 1, "no-position message plots no beacon");

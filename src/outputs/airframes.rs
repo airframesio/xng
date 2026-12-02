@@ -248,13 +248,12 @@ fn serialize(msg: &Message, mode: Mode, station_id: &str, station_uuid: Option<&
 }
 
 /// Add `station_uuid` next to the field the ingest reads the station ident
-/// from. The sonde intake matches stations its own way and gets none.
+/// from (the sonde payload summary: next to `station`).
 fn stamp_station_uuid(v: &mut serde_json::Value, mode: Mode, uuid: &str) {
     let obj = match mode {
         Mode::Vdl2 => v.get_mut("vdl2"),
         Mode::Hfdl => v.get_mut("hfdl"),
         Mode::Iridium => v.get_mut("source"),
-        Mode::Sonde => None,
         _ => Some(v),
     };
     if let Some(serde_json::Value::Object(o)) = obj {
@@ -557,13 +556,18 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
         let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return false };
         b
     };
+    // xng extern feeds are named for the decoder they wrap, so one instance
+    // running xng and acarsdec on the same mode keeps two feeds.
+    let app = &msg.source.app;
+    let decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
     let spec = FeedSpec {
-        key: format!("{}:{}:{}", sdr_id.unwrap_or("any"), msg.mode.as_str(), target.station_id),
+        key: format!("{}:{}:{}{}", sdr_id.unwrap_or("any"), msg.mode.as_str(), target.station_id, decoder_tag),
         mode: msg.mode,
         format,
         station_ident: target.station_id.clone(),
         station_uuid: target.station_uuid.clone(),
         sdr_id: sdr_id.map(str::to_string),
+        decoder: (app.name.clone(), app.version.clone()),
     };
     let capture_us = msg.timestamp.timestamp_micros().max(0) as u64;
     up.send(&spec, capture_us, bytes, hold)
@@ -984,6 +988,6 @@ mod tests {
         assert_eq!(iridium["source"]["station_uuid"], u);
         let mut sonde = json!({ "station": "XX" });
         stamp_station_uuid(&mut sonde, Mode::Sonde, u);
-        assert!(sonde.get("station_uuid").is_none());
+        assert_eq!(sonde["station_uuid"], u, "the sonde payload summary carries it next to `station`");
     }
 }
