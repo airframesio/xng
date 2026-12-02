@@ -24,7 +24,7 @@
 //! | 701 engine reports | `<701>IEG` / ` CC-BMETAM8165   ER 155301126231834KBOSSBGR...` |
 //! | 747-8 CMC real-time pages | `/BLVBOCR.` / ` A RPT15 PG1  L-ELECTRICAL REAL` / ` B OE-LRI 30NOV26 2359 ...` |
 //! | 717 fault lists | `/BLVBOCR.` / `ACARS FAULT LIST (CURRENT LIST) PG 1` |
-//! | Headerless MDC parameter pages | `R OB L/E TEMP             -0.5 C` ([`parse_mdc_continuation`]) |
+//! | Headerless MDC blocks (parameters, engine trend with `LEG:`, fault rows) | `R OB L/E TEMP             -0.5 C` ([`parse_mdc_continuation`]) |
 //!
 //! `#DFB`/`#CFB` sublabels repeated mid-text where blocks were joined are
 //! removed first.
@@ -137,6 +137,9 @@ pub struct MaintenanceReport {
     /// The unit a configuration report (787 CFG) is about.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lru: Option<Lru>,
+    /// MDC leg number (`LEG:05651`) of a headerless engine trend block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leg: Option<String>,
 }
 
 /// One unit and its part numbers, from a Boeing 787 CFG report.
@@ -1775,30 +1778,56 @@ fn parse_downlink(text: &str) -> Option<MaintenanceReport> {
     Some(r)
 }
 
-// --- Headerless MDC parameter pages ----------------------------------------
+// --- Headerless MDC pages ----------------------------------------------------
 
 re!(
     COLUMN_LINE,
     r"^\s*[A-Z][A-Z0-9 /().+,=-]*?[A-Z0-9)]\s{2,}\S"
 );
+re!(MDC_LEG_LINE, r"^LEG:\s*([0-9]+)\s*(.*?)\s*$");
+// A block boundary rarely falls on a line start, so a first row that looks
+// complete is often the tail of a longer name (`AL AIR TEMP` from `TOTAL AIR
+// TEMP`). It counts only when it starts the way MDC names do: an engine or
+// wheel side, or APU.
+re!(
+    MDC_NAME_START,
+    r"^\s*(L|R|LA|RA|LB|RB|LOB|LIB|ROB|RIB|APU) "
+);
+re!(DASHES, r"^-{3,}\s*$");
 
-/// The later ACARS blocks of a long MDC parameter page, sent without the
-/// page header. They have no preamble, so the caller tries this last. Read
-/// with five or more `NAME   value` lines (numeric or not), three of them
-/// numeric with a unit, and at least 80% of the lines in that layout.
+/// The later ACARS blocks of a long MDC parameter page (SYSTEM PARAMETERS,
+/// ENGINE TREND, engine exceedance), sent without the page header. They have
+/// no preamble, so the caller tries this last. Read when at least 80% of the
+/// lines are laid out as `NAME   value` (numeric or not) and either four or
+/// more such lines after the first, three of them numeric with a unit, or
+/// three or more numeric lines named for an engine or wheel side (`L N1`,
+/// `RA FLEX DELTA 4`), two of them with a unit; or two with units when every
+/// line is laid out that way; or four such lines without units (FLEX DELTA
+/// counters). A `LEG:05651  DATE:01DEC26 TIME:00:00` line and the dashes
+/// under it count as part of the page. Same rules as acars-decoder-typescript
+/// `parseMdcContinuation`.
 pub fn parse_mdc_continuation(text: &str) -> Option<MaintenanceReport> {
+    parse_mdc_parameter_continuation(text).or_else(|| parse_mdc_fault_continuation(text))
+}
+
+fn parse_mdc_parameter_continuation(text: &str) -> Option<MaintenanceReport> {
     let ls = lines(text);
-    // The first line is usually the cut end of the previous block's last
-    // row; a complete row counts like the others.
     let first = ls.first()?;
-    let start = usize::from(!MDC_PARAM.is_match(first) && !COLUMN_LINE.is_match(first));
+    let whole_first = MDC_LEG_LINE.is_match(first)
+        || ((MDC_PARAM.is_match(first) || COLUMN_LINE.is_match(first))
+            && MDC_NAME_START.is_match(first));
+    let start = usize::from(!whole_first);
     let cut = !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']);
     let end = if cut { ls.len() - 1 } else { ls.len() };
     let mut r = MaintenanceReport::new("mdc", "");
     r.name = Some("MDC Report (continued)".to_string());
-    let (mut count, mut columns, mut with_unit) = (0, 0, 0);
+    let (mut count, mut columns) = (0usize, 0usize);
     for line in ls.get(start..end)? {
-        if line.trim().is_empty() {
+        if line.trim().is_empty() || DASHES.is_match(line) {
+            continue;
+        }
+        if let Some(l) = MDC_LEG_LINE.captures(line) {
+            r.leg = Some(l[1].to_string());
             continue;
         }
         count += 1;
@@ -1806,16 +1835,211 @@ pub fn parse_mdc_continuation(text: &str) -> Option<MaintenanceReport> {
             columns += 1;
         }
         if let Some(p) = MDC_PARAM.captures(line) {
-            let unit = p.get(3).map(|u| u.as_str());
-            with_unit += usize::from(unit.is_some());
             r.param(
                 &p[1].split_whitespace().collect::<Vec<_>>().join(" "),
                 num(&p[2]),
-                unit,
+                p.get(3).map(|u| u.as_str()),
             );
         }
     }
-    (with_unit >= 3 && columns >= 5 && columns * 10 >= count * 8).then_some(r)
+    // MDC pages give a unit on nearly every value; Airbus ACMS pages, which
+    // look alike, give none.
+    let with_unit = r.parameters.iter().filter(|p| p.unit.is_some()).count();
+    let sided: Vec<&Parameter> = r
+        .parameters
+        .iter()
+        .filter(|p| MDC_NAME_START.is_match(&p.name) && !p.name.starts_with("APU "))
+        .collect();
+    let sided_with_unit = sided.iter().filter(|p| p.unit.is_some()).count();
+    let laid_out = columns > 0 && columns * 10 >= count * 8;
+    let general = with_unit >= 3 && columns >= 4;
+    let engine_sides = (sided.len() >= 3 && sided_with_unit >= 2)
+        || (sided_with_unit >= 2 && columns == count)
+        || sided.len() >= 4;
+    (laid_out && (general || engine_sides)).then_some(r)
+}
+
+re!(
+    MDC_FAULT_LRU,
+    r"^\s+(\S.*?)\s{2,}([A-Z0-9-]+)\s+([0-9][0-9][A-Za-z]{3}[0-9]{4})\s*$"
+);
+re!(
+    MDC_FAULT_STATUS,
+    r"^\s+(\S.*?)\s{2,}([0-9]{4,5})\s+([0-9][0-9]:[0-9][0-9])\s*$"
+);
+re!(MDC_INTERMITTENT, r"^\s*INTERMITNT:\s*[0-9]+");
+re!(MDC_EQUATION, r"^\s*Equation ID:\s*(\S+)\s*$");
+re!(
+    MDC_DIAG_TITLE,
+    r"^\s*(LRU DIAGNOSTIC DATA|LRU NAME\s+DATA|DATA USED TO DETERMINE MESSAGE|ATA/LRU/STATUS/.*|FAULT MESSAGE/STORAGE.*)\s*$"
+);
+// `  350A  ACSC 1               100000`: label, LRU and the raw word.
+re!(
+    MDC_DIAG_ROW,
+    r"^\s+[0-9]{3}[A-Z]?\s+\S.*?\s{2,}[0-9A-F]{6}\s*$"
+);
+// The end of an ATA line cut at the block start: `1-61 TEMPERATURE CONTROL`.
+re!(
+    MDC_CUT_ATA,
+    r"^(?:A?TA ?)?[0-9]{0,2}-[0-9]{2}\s+([A-Z][A-Z0-9 /().,&-]*?)\s*$"
+);
+re!(BLANK_OR_DASHES, r"^[-\s]+$");
+
+/// The later ACARS blocks of a Bombardier MDC fault page (fault history,
+/// current faults), sent without the page header. Faults are read as on a
+/// whole page; one that started in the previous block keeps only what this
+/// block shows. Only read with two or more lines that only MDC fault pages
+/// carry (ATA, LRU with date, status with leg and time, INTERMITNT, Equation
+/// ID, diagnostic titles; every two diagnostic rows count as one, up to two),
+/// and at least 60% of the lines recognised. Same rules as
+/// acars-decoder-typescript `parseMdcFaultContinuation`.
+fn parse_mdc_fault_continuation(text: &str) -> Option<MaintenanceReport> {
+    let ls = lines(text);
+    let strong = |line: &str| {
+        MDC_ATA.is_match(line)
+            || MDC_INTERMITTENT.is_match(line)
+            || MDC_EQUATION.is_match(line)
+            || MDC_DIAG_TITLE.is_match(line)
+    };
+    let first = *ls.first()?;
+    let start = usize::from(!strong(first));
+    let cut = !text.trim_end_matches([' ', '\t']).ends_with(['\r', '\n']);
+    let end = if cut { ls.len() - 1 } else { ls.len() };
+    let mut faults: Vec<Fault> = Vec::new();
+    // Next line expected after the ATA line: 1 LRU, 2 status, 3 message.
+    let mut fault_line = 0u8;
+    if start == 1 {
+        // A cut ATA line still names the system; its chapter is lost.
+        if let Some(c) = MDC_CUT_ATA.captures(first) {
+            faults.push(Fault {
+                kind: "fault",
+                system: Some(c[1].to_string()),
+                ..Default::default()
+            });
+            fault_line = 1;
+        }
+    }
+    let (mut in_diag, mut count, mut known, mut marks, mut diag_rows) =
+        (false, 0usize, 0usize, 0usize, 0usize);
+    fn orphan(faults: &mut Vec<Fault>) -> &mut Fault {
+        if faults.is_empty() {
+            faults.push(Fault {
+                kind: "fault",
+                ..Default::default()
+            });
+        }
+        faults.last_mut().unwrap()
+    }
+    let body = ls.get(start..end)?;
+    for (i, line) in body.iter().enumerate() {
+        let line = *line;
+        if line.trim().is_empty() || BLANK_OR_DASHES.is_match(line) {
+            continue;
+        }
+        count += 1;
+        if let Some(a) = MDC_ATA.captures(line) {
+            faults.push(Fault {
+                kind: "fault",
+                ata_chapter: Some(a[1].to_string()),
+                ata: Some(format!("{}-{}", &a[1], &a[2])),
+                system: Some(a[3].to_string()),
+                ..Default::default()
+            });
+            fault_line = 1;
+            in_diag = false;
+            known += 1;
+            marks += 1;
+            continue;
+        }
+        if MDC_DIAG_TITLE.is_match(line) {
+            if line.contains("LRU") || line.contains("DATA USED") {
+                in_diag = true;
+            }
+            known += 1;
+            marks += 1;
+            continue;
+        }
+        if let Some(e) = MDC_EQUATION.captures(line) {
+            orphan(&mut faults).code = Some(e[1].to_string());
+            in_diag = true;
+            fault_line = 0;
+            known += 1;
+            marks += 1;
+            continue;
+        }
+        if MDC_INTERMITTENT.is_match(line) {
+            orphan(&mut faults);
+            fault_line = 0;
+            known += 1;
+            marks += 1;
+            continue;
+        }
+        if MDC_DIAG_ROW.is_match(line) && (in_diag || fault_line == 0) {
+            diag_rows += 1;
+            known += 1;
+            continue;
+        }
+        if in_diag {
+            continue;
+        }
+        // Right after the ATA line the component id and date may be
+        // missing; elsewhere the date must be there.
+        let dated = MDC_FAULT_LRU.captures(line);
+        let is_dated = dated.is_some();
+        let lru = dated.or_else(|| (fault_line == 1).then(|| MDC_LRU.captures(line)).flatten());
+        if let Some(l) = lru.filter(|_| fault_line == 1 || faults.is_empty()) {
+            let f = orphan(&mut faults);
+            f.lru = Some(l[1].to_string());
+            f.date = l.get(3).map(|d| d.as_str().to_string());
+            fault_line = 2;
+            known += 1;
+            marks += usize::from(is_dated);
+            continue;
+        }
+        let timed = MDC_FAULT_STATUS.captures(line);
+        let is_timed = timed.is_some();
+        let status = timed.or_else(|| {
+            (fault_line == 2)
+                .then(|| MDC_STATUS.captures(line))
+                .flatten()
+        });
+        if let Some(st) = status.filter(|_| fault_line <= 2) {
+            let f = orphan(&mut faults);
+            f.status = Some(st[1].to_string());
+            f.time = st.get(3).map(|t| t.as_str().to_string());
+            fault_line = 3;
+            known += 1;
+            marks += usize::from(is_timed);
+            continue;
+        }
+        // The fault message follows the status line, or comes right before
+        // the INTERMITNT line on a fault whose status was in the previous
+        // block.
+        let next = body[i + 1..]
+            .iter()
+            .chain(ls.get(end..).unwrap_or_default())
+            .find(|l| !l.trim().is_empty())
+            .copied()
+            .unwrap_or("");
+        let indented = line.starts_with([' ', '\t']) && !line.trim().is_empty();
+        if indented && (fault_line == 3 || (fault_line == 0 && MDC_INTERMITTENT.is_match(next))) {
+            let f = orphan(&mut faults);
+            if f.description.is_none() {
+                f.description = Some(line.trim().to_string());
+                fault_line = 4;
+                known += 1;
+                continue;
+            }
+        }
+    }
+    marks += (diag_rows / 2).min(2);
+    if marks < 2 || known * 10 < count * 6 {
+        return None;
+    }
+    let mut r = MaintenanceReport::new("mdc", "");
+    r.name = Some("MDC Report (continued)".to_string());
+    r.faults = faults;
+    Some(r)
 }
 
 #[cfg(test)]
@@ -2447,5 +2671,182 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.parameters[0].name, "R OB L/E TEMP");
+    }
+
+    // Headerless MDC blocks: the cases of acars-decoder-typescript
+    // Label_H1_MDC_Continuation.test.ts.
+    fn params(r: &MaintenanceReport) -> Vec<(String, f64, Option<String>)> {
+        r.parameters
+            .iter()
+            .map(|p| (p.name.clone(), p.value, p.unit.clone()))
+            .collect()
+    }
+
+    fn p(name: &str, value: f64, unit: Option<&str>) -> (String, f64, Option<String>) {
+        (name.to_string(), value, unit.map(str::to_string))
+    }
+
+    #[test]
+    fn mdc_block_leg_header_and_engine_trend() {
+        let r = parse_mdc_continuation(
+            "LEG:05651  DATE:01DEC26 TIME:00:00  \r\n\n------------------------------------\r\n\
+             L N1                      83.3 %    \r\nR N1                      83.3 %    \r\n\
+             L N2                      86.9 %    \r\nR N2           ",
+        )
+        .unwrap();
+        assert_eq!(r.leg.as_deref(), Some("05651"));
+        assert_eq!(
+            params(&r),
+            vec![
+                p("L N1", 83.3, Some("%")),
+                p("R N1", 83.3, Some("%")),
+                p("L N2", 86.9, Some("%"))
+            ]
+        );
+    }
+
+    #[test]
+    fn mdc_block_flex_delta_counters() {
+        let r = parse_mdc_continuation(
+            "TA 3            117      \r\nRA FLEX DELTA 4            434      \r\n\
+             RA FLEX DELTA 5           2974      \r\nRA FLEX DELTA 6            165      \r\n\
+             RA FLEX DELTA 7              0      \r\nLA FLEX AV DELTA N1       5",
+        )
+        .unwrap();
+        assert_eq!(
+            params(&r),
+            vec![
+                p("RA FLEX DELTA 4", 434.0, None),
+                p("RA FLEX DELTA 5", 2974.0, None),
+                p("RA FLEX DELTA 6", 165.0, None),
+                p("RA FLEX DELTA 7", 0.0, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn mdc_block_cut_first_row_is_not_named() {
+        let r = parse_mdc_continuation(
+            "AL AIR TEMP           -16.8 C    \r\nL FADEC BLEED STATUS      1040 INT  \r\n\
+             R FADEC BLEED STATUS      1048 INT  \r\n",
+        )
+        .unwrap();
+        assert_eq!(
+            params(&r),
+            vec![
+                p("L FADEC BLEED STATUS", 1040.0, Some("INT")),
+                p("R FADEC BLEED STATUS", 1048.0, Some("INT"))
+            ]
+        );
+    }
+
+    #[test]
+    fn mdc_block_sides_lb_rb() {
+        let r = parse_mdc_continuation(
+            "B MCT DURATION              0 MIN  \r\nRB HI-POWER                  0 CNT  \r\n\
+             LA FLEX                   4069 CNT  \r\nLB FLEX                   4069 CNT  \r\n\
+             LA FLEX DELTA 1            861      \r\nLA FLEX DELTA 2  ",
+        )
+        .unwrap();
+        assert_eq!(
+            params(&r),
+            vec![
+                p("RB HI-POWER", 0.0, Some("CNT")),
+                p("LA FLEX", 4069.0, Some("CNT")),
+                p("LB FLEX", 4069.0, Some("CNT")),
+                p("LA FLEX DELTA 1", 861.0, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn mdc_block_fault_started_in_previous_block() {
+        let r = parse_mdc_continuation(
+            " 08797  15:38\r\n  NO CONTROL/POS DISAGREE           \r\n\
+             \x20 INTERMITNT: 0   FN5647     AIR   \r\nEquation ID: B1-006170   \r\n\n\
+             \x20       LRU DIAGNOSTIC DATA\r\n       LRU NAME              DATA\r\n\
+             \x20  DATA USED TO DETERMIN",
+        )
+        .unwrap();
+        assert!(r.parameters.is_empty());
+        assert_eq!(
+            r.faults,
+            vec![Fault {
+                kind: "fault",
+                description: Some("NO CONTROL/POS DISAGREE".into()),
+                code: Some("B1-006170".into()),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn mdc_block_fault_after_diagnostic_data() {
+        let r = parse_mdc_continuation(
+            "O DETERMINE MESSAGE\r\n       LRU NAME              DATA\r\n\
+             \x20 350  CPC 1                100001\n\r\n\n\
+             ATA31-30 CREW FORCE MEAS SYS       \r\n R AIL FDR CFS     MT238   30Nov2026  \r\n\
+             \x20 FAILED/WIRING       07974  23:50\r",
+        )
+        .unwrap();
+        assert_eq!(
+            r.faults,
+            vec![Fault {
+                kind: "fault",
+                ata_chapter: Some("31".into()),
+                ata: Some("31-30".into()),
+                system: Some("CREW FORCE MEAS SYS".into()),
+                lru: Some("R AIL FDR CFS".into()),
+                date: Some("30Nov2026".into()),
+                status: Some("FAILED/WIRING".into()),
+                time: Some("23:50".into()),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn mdc_block_cut_ata_line_keeps_system() {
+        let r = parse_mdc_continuation(
+            "1-61 TEMPERATURE CONTROL       \r\n LAVATORY FAN       B04    \r\n\
+             \x20 FAILED/WIRING      \r\n  LOW FAN SPEED                     \r\n\
+             Equation ID: B1-007306   \r\n\n        LRU DIAGNOSTIC DATA\r\n       LRU NAME           ",
+        )
+        .unwrap();
+        assert_eq!(
+            r.faults,
+            vec![Fault {
+                kind: "fault",
+                system: Some("TEMPERATURE CONTROL".into()),
+                lru: Some("LAVATORY FAN".into()),
+                status: Some("FAILED/WIRING".into()),
+                description: Some("LOW FAN SPEED".into()),
+                code: Some("B1-007306".into()),
+                ..Default::default()
+            }]
+        );
+    }
+
+    #[test]
+    fn mdc_block_only_diagnostic_data() {
+        let r = parse_mdc_continuation(
+            "#CFB             000000\r\n\n  271B  ACSC 1               000001\r\n\n\
+             \x20 350A  ACSC 1               100000\r\n\n  350B  ACSC 1               100001\r\n\n\
+             \x20 351A  ACSC 1               0E0000\r\n\n  351B  ACSC 1               000",
+        )
+        .unwrap();
+        assert!(r.faults.is_empty() && r.parameters.is_empty());
+    }
+
+    #[test]
+    fn mdc_block_leaves_lookalikes_alone() {
+        for text in [
+            "#CFB2       NORM         NORM   \n\t 3       NORM         NORM   \n\t 4   NORM  NORM\n\t 5  NORM\n\t 6  NORM NORM\n\t 7  30NOV26 16:32:40\n\t 8   ",
+            "L GEAR   DOWN\r\nR GEAR   DOWN\r\n",
+            "PLS CALL OPS\r\nGATE 12 AT 1530\r\nTHANKS",
+            "MACH             0804\r\nCAS              2730\r\nTAT              -210\r\nALT              35012\r\nGS FMC           4899\r\nINIT GW         291200\r\n",
+        ] {
+            assert!(parse_mdc_continuation(text).is_none(), "{text:?}");
+        }
     }
 }
