@@ -12,7 +12,12 @@
 //! 3. **Sub-block parsing** ([`frame`]): the `ID | LEN | DATA | CRC16`
 //!    chain — STATUS (serial, frame#, battery), GPS-INFO (week, TOW),
 //!    GPS-POS (ECEF -> lat/lon/alt + velocity), PTU (raw T/H/P + this
-//!    frame's calibration sub-frame).
+//!    frame's calibration sub-frame), GPS raw measurements, XDATA
+//!    ([`xdata`]) and the encrypted blocks of the RS41-SGM.
+//! 4. **Per-sonde state** ([`session`]): the 51-fragment calibration table
+//!    ([`calib`]) turns raw PTU counts into temperature, humidity and
+//!    pressure ([`ptu`]); the flight tracker ([`track`]) adds a smoothed
+//!    ascent rate, flight phase and burst detection.
 //!
 //! The GFSK demodulator front-end (wideband IQ -> on-air frame bytes) lives
 //! in [`demod`] + [`framer`] and is wired through [`SondeChannelDecoder`];
@@ -26,6 +31,7 @@
 //! verified in tests against that project's published worked example and
 //! sample frames (`rs41.txt`).
 
+pub mod calib;
 pub mod crc;
 pub mod demod;
 pub mod dfm;
@@ -42,24 +48,32 @@ pub mod modulate;
 pub mod mrz;
 pub mod mts01;
 pub mod narrow;
+pub mod ptu;
 pub mod report;
 pub mod rs;
+pub mod scanner;
+pub mod session;
 pub mod soft;
 pub mod softdec;
 pub mod softfec;
+pub mod track;
 pub mod types;
 pub mod whitening;
+pub mod xdata;
 
 use chrono::Utc;
 use num_complex::Complex;
 use xng_dsp::Ddc;
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
+pub use calib::CalibrationTable;
 pub use frame::{
     decode_frame, ecef_to_geodetic, CrcStatus, DecodeError, GpsPos, GpsTime, Ptu, Rs41Frame,
+    StatusInfo,
 };
 pub use report::{GpsFix, SondeReport};
 pub use rs::{Rs41Rs, RsResult};
+pub use session::Rs41Session;
 
 /// Internal demod sample rate: 10 samples/symbol at 4800 bd.
 pub const CHANNEL_RATE: f64 = 48_000.0;
@@ -128,6 +142,8 @@ pub struct SondeChannelDecoder {
     channel_buf: Vec<Complex<f32>>,
     frame_buf: Vec<soft::SoftFrame>,
     others: OtherTypes,
+    session: Rs41Session,
+    started: std::time::Instant,
 }
 
 /// One decoded frame of any sonde type.
@@ -451,11 +467,15 @@ impl SondeChannelDecoder {
             channel_buf: Vec::new(),
             frame_buf: Vec::new(),
             others: OtherTypes::new(input_rate, freq_offset_hz)?,
+            session: Rs41Session::new(),
+            started: std::time::Instant::now(),
         })
     }
 
     /// Feed wideband IQ; returns every RS41 frame whose STATUS sub-block
-    /// decodes (after soft-decision Reed-Solomon correction).
+    /// decodes (after soft-decision Reed-Solomon correction), with the
+    /// calibrated and derived fields filled from this channel's
+    /// [`Rs41Session`]. Encrypted (RS41-SGM) sondes are returned once a minute.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Decoded> {
         self.process_frames(input)
             .into_iter()
@@ -484,11 +504,26 @@ impl SondeChannelDecoder {
         let mut out = Vec::new();
         self.others.process(input, channel, &mut out);
         for sf in self.frame_buf.drain(..) {
-            if let Some(d) = self.decoder.decode(&sf) {
-                out.push(SondeFrame::Rs41(d));
+            if let Some(mut d) = self.decoder.decode(&sf) {
+                let now = self.started.elapsed().as_secs_f64();
+                if self.session.enrich(&mut d.frame, now) {
+                    out.push(SondeFrame::Rs41(d));
+                }
             }
         }
         out
+    }
+
+    /// Per-sonde state of this channel (calibration tables, encrypted
+    /// serials).
+    pub fn session(&self) -> &Rs41Session {
+        &self.session
+    }
+
+    /// True when a sonde heard on this channel sends encrypted frames
+    /// (RS41-SGM), so a band scanner can move on.
+    pub fn encrypted(&self) -> bool {
+        self.session.encrypted_serials().next().is_some()
     }
 
     /// Smoothed channel power level in dBFS.

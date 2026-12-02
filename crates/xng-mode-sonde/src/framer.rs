@@ -15,19 +15,23 @@
 //! The recovered bytes are the **on-air whitened** frame; the caller
 //! de-whitens + RS-corrects + parses via [`crate::decode_on_air`].
 
-use crate::frame::STD_FRAME_LEN;
+use crate::frame::{
+    FRAME_TYPE_EXTENDED, FRAME_TYPE_STANDARD, MAX_FRAME_LEN, POS_FRAME_TYPE, STD_FRAME_LEN,
+};
 
 /// On-air whitened sync header (rs1729/RS rs41.txt).
 pub const SYNC_BYTES: [u8; 8] = [0x10, 0xB6, 0xCA, 0x11, 0x22, 0x96, 0x12, 0xF8];
 
-/// Bytes to capture per frame once the sync is located (header included).
+/// Bytes to capture per standard frame (header included).
 ///
-/// We capture the standard 320-byte frame. All decoded sub-blocks (STATUS,
-/// PTU, GPS-INFO, GPS-POS) live within the first 320 bytes; the extended
-/// (aux-xdata) frame's trailing bytes are not parsed by the decode core, and
-/// requiring the full extended length would stall on the far more common
-/// standard frame (whose air-burst is only ~320 bytes long).
+/// Byte 0x038 (the frame type, after the Reed-Solomon parity) says whether
+/// the frame is standard (0x0F, 320 bytes) or extended (0xF0, 518 bytes,
+/// carrying XDATA or GPS raw blocks). The framer reads it once 57 bytes
+/// are in and keeps capturing to 518 bytes only for extended frames, so a
+/// standard frame is handed on as soon as its 320 bytes arrive.
 pub const CAPTURE_LEN: usize = STD_FRAME_LEN;
+/// Bytes to capture per extended frame.
+pub const EXTENDED_CAPTURE_LEN: usize = MAX_FRAME_LEN;
 
 /// Allowed Hamming-distance slack on the 64-bit sync correlation.
 const SYNC_TOL: u32 = 6;
@@ -49,6 +53,16 @@ fn sync_u64() -> u64 {
 struct Pending {
     inverted: bool,
     bits: Vec<u8>,
+    /// Frame length in bits, settled once the frame type byte is in.
+    target_bits: usize,
+}
+
+/// Whether a captured frame is extended, from its on-air (whitened) frame
+/// type byte. A damaged byte counts as the nearer of the two values.
+fn is_extended(on_air_type: u8) -> bool {
+    let mut b = [on_air_type];
+    crate::whitening::xor_mask(&mut b, POS_FRAME_TYPE);
+    (b[0] ^ FRAME_TYPE_EXTENDED).count_ones() < (b[0] ^ FRAME_TYPE_STANDARD).count_ones()
 }
 
 /// Streaming sync hunter + byte assembler.
@@ -85,12 +99,23 @@ impl Framer {
 
             // Extend any in-flight captures with this bit (polarity-adjusted),
             // completing those that have reached a full frame.
-            let cap_bits = CAPTURE_LEN * 8;
+            let type_bits = (POS_FRAME_TYPE + 1) * 8;
             let mut i = 0;
             while i < self.pending.len() {
-                let b = if self.pending[i].inverted { bit ^ 1 } else { bit };
-                self.pending[i].bits.push(b);
-                if self.pending[i].bits.len() >= cap_bits {
+                let b = if self.pending[i].inverted {
+                    bit ^ 1
+                } else {
+                    bit
+                };
+                let p = &mut self.pending[i];
+                p.bits.push(b);
+                if p.bits.len() == type_bits {
+                    let t = pack_lsb(&p.bits[POS_FRAME_TYPE * 8..type_bits])[0];
+                    if is_extended(t) {
+                        p.target_bits = EXTENDED_CAPTURE_LEN * 8;
+                    }
+                }
+                if p.bits.len() >= p.target_bits {
                     let done = self.pending.swap_remove(i);
                     frames.push(pack_lsb(&done.bits));
                 } else {
@@ -121,7 +146,8 @@ impl Framer {
                 // RS-protected); body bits stream in on subsequent iterations.
                 let mut p = Pending {
                     inverted,
-                    bits: Vec::with_capacity(CAPTURE_LEN * 8),
+                    bits: Vec::with_capacity(EXTENDED_CAPTURE_LEN * 8),
+                    target_bits: CAPTURE_LEN * 8,
                 };
                 for &byte in &SYNC_BYTES {
                     for i in 0..8 {
@@ -139,7 +165,11 @@ impl Framer {
 /// Pack a bit slice (LSB-first per octet) into bytes.
 fn pack_lsb(bits: &[u8]) -> Vec<u8> {
     bits.chunks_exact(8)
-        .map(|c| c.iter().enumerate().fold(0u8, |b, (i, &v)| b | ((v & 1) << i)))
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u8, |b, (i, &v)| b | ((v & 1) << i))
+        })
         .collect()
 }
 
@@ -164,5 +194,17 @@ mod tests {
             }
         }
         assert_eq!(pack_lsb(&bits), SYNC_BYTES);
+    }
+
+    #[test]
+    fn frame_type_byte_sets_capture_length() {
+        let mut std_b = [FRAME_TYPE_STANDARD];
+        crate::whitening::xor_mask(&mut std_b, POS_FRAME_TYPE);
+        let mut ext_b = [FRAME_TYPE_EXTENDED];
+        crate::whitening::xor_mask(&mut ext_b, POS_FRAME_TYPE);
+        assert!(!is_extended(std_b[0]));
+        assert!(is_extended(ext_b[0]));
+        // Two flipped bits still read as extended.
+        assert!(is_extended(ext_b[0] ^ 0x81));
     }
 }

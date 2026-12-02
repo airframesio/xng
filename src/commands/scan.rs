@@ -681,6 +681,8 @@ pub(crate) fn scan_group(
         ais_filter: Default::default(),
         demod_effort: runtime::DemodEffort::Live,
         max_ppm: None,
+        // Surveys score the plan channels one by one.
+        sonde: crate::sonde_scan::SondeScanSettings { scan: false, ..Default::default() },
         airband: Default::default(),
         outputs: runtime::OutputConfig {
             console: crate::outputs::console::ConsoleFormat::Pretty,

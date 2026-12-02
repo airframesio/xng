@@ -131,6 +131,8 @@
   #sdrbody .dead, #sdrbody .none { color: #565f89; }
   /* Compact per-receiver table: one row each, status dot for liveness. */
   #sdrbody table.sdrtab td { padding: 2px 10px 2px 0; }
+  #sdrbody svg.sscan { display: block; margin-top: 4px; border: 1px solid #1c2230; border-radius: 3px; }
+  #sdrbody .sscan-ax { display: flex; justify-content: space-between; color: #565f89; font-size: 10px; }
   #sdrbody .sdrtab th { text-align: left; font-weight: 400; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: #565f89; padding: 0 10px 3px 0; }
   #sdrbody .sdrtab td.rx { color: #c8ccd4; }
   #sdrbody .sdrtab td.mode { color: #7dcfff; }
@@ -2072,7 +2074,8 @@ function renderSdr(s) {
   const sess = s.sessions || [];
   const n = sess.length;
   document.getElementById('sdrsum').textContent =
-    n ? `${n} receiver${n > 1 ? 's' : ''} · ${[...new Set(sess.map(x => x.mode).filter(Boolean))].join(', ')}` : 'none';
+    (n ? `${n} receiver${n > 1 ? 's' : ''} · ${[...new Set(sess.map(x => x.mode).filter(Boolean))].join(', ')}` : 'none') +
+    ((s.sonde_scan || []).length ? ` · ${(s.sonde_scan || []).reduce((a, sc) => a + (sc.channels || []).length, 0)} sonde(s) decoding` : '');
   const body = document.getElementById('sdrbody');
   if (body.hidden) return; // skip the table build while collapsed
   if (!n) { body.innerHTML = '<span class="sub">no active receivers</span>'; return; }
@@ -2093,12 +2096,46 @@ function renderSdr(s) {
       `<td class="rx"><span class="dot ${cls}"></span>${escapeHtml(serial)}</td>` +
       `<td class="mode">${escapeHtml(mode)}</td>` +
       `<td class="freq">${freq}</td>` +
-      `<td class="ch">${ch}ch</td>` +
+      `<td class="ch">${!ch && mode === 'sonde' && (s.sonde_scan || []).length ? 'scan' : ch + 'ch'}</td>` +
       `<td class="${cls}">${last}</td></tr>`;
   }).join('');
   body.innerHTML = `<table class="sdrtab">` +
     `<tr class="sdrhdr-row"><th>rx</th><th>mode</th><th>freq MHz</th><th>ch</th><th>last msg</th></tr>` +
-    `${rows}</table>`;
+    `${rows}</table>` + (s.sonde_scan || []).map(sondeScanHtml).join('');
+}
+
+// Sonde band scanner: the watched part of 400-406 MHz as a strip (signals
+// amber, decoding sondes green, lockouts gray), then the sondes it decodes.
+function sondeScanHtml(sc) {
+  const lo = sc.watch_lo_hz, hi = sc.watch_hi_hz, span = Math.max(1, hi - lo);
+  const x = f => Math.max(0, Math.min(100, (f - lo) / span * 100));
+  const mhz = f => (f / 1e6).toFixed(3);
+  const marks = [];
+  for (const [a, b] of (sc.lockout || [])) {
+    if (b < lo || a > hi) continue;
+    marks.push(`<rect x="${x(a)}%" width="${Math.max(0.4, x(b) - x(a))}%" y="0" height="100%" fill="#2a3147"><title>locked out ${mhz(a)}-${mhz(b)}</title></rect>`);
+  }
+  for (const t of (sc.temp_lockouts || [])) {
+    marks.push(`<rect x="${x(t.freq_hz) - 0.3}%" width="0.6%" y="0" height="100%" fill="#3b4261"><title>skipped ${mhz(t.freq_hz)} for ${fmtAge(Math.round(t.remaining_s))}</title></rect>`);
+  }
+  for (const p of (sc.peaks || [])) {
+    const h = Math.max(15, Math.min(100, p.snr_db * 2.5));
+    marks.push(`<rect x="${x(p.freq_hz) - 0.4}%" width="0.8%" y="${100 - h}%" height="${h}%" fill="#e0af68"><title>${mhz(p.freq_hz)} MHz, ${p.snr_db.toFixed(0)} dB</title></rect>`);
+  }
+  for (const c of (sc.channels || [])) {
+    marks.push(`<rect x="${x(c.freq_hz) - 0.35}%" width="0.7%" y="0" height="100%" fill="#9ece6a"><title>decoding ${mhz(c.freq_hz)} MHz</title></rect>`);
+  }
+  const rows = (sc.channels || []).map(c => {
+    const last = c.last_frame_s == null ? 'listening' : `${fmtAge(Math.round(c.last_frame_s))} ago`;
+    const cls = c.last_frame_s == null ? 'stale' : (c.last_frame_s < 10 ? 'live' : 'stale');
+    return `<tr><td class="freq">${mhz(c.freq_hz)}</td><td>${escapeHtml(c.serial || '')}</td>` +
+      `<td>${escapeHtml((c.kind || '').toUpperCase())}</td><td>${c.frames} fr</td><td class="${cls}">${last}</td></tr>`;
+  }).join('');
+  return `<div class="sdrhead">Sonde scan <span class="sub">${mhz(lo)}–${mhz(hi)} MHz · floor ${sc.noise_floor_db.toFixed(0)} dB · ` +
+    `${(sc.channels || []).length} decoding</span></div>` +
+    `<svg class="sscan" width="100%" height="22" preserveAspectRatio="none"><rect width="100%" height="100%" fill="#11141c"/>${marks.join('')}</svg>` +
+    `<div class="sscan-ax"><span>${mhz(lo)}</span><span>${mhz(hi)}</span></div>` +
+    (rows ? `<table class="sdrtab">${rows}</table>` : '<span class="sub">no sondes heard</span>');
 }
 
 // msgs/min per mode over the last 60 s of samples.
@@ -2369,6 +2406,25 @@ function render() {
         cn0: n.cn0 != null ? Number(n.cn0).toFixed(0) : '', msgs: n.msgs ?? '' },
     });
   }
+  for (const t of (s.time_stations || [])) {
+    const freq = Number(t.freq_mhz || 0).toFixed(Number(t.freq_mhz || 0) < 1 ? 4 : 3);
+    const id = String(t.station || '');
+    const time = t.kind === 'minute_sync' ? 'minute mark'
+      : t.utc ? String(t.utc).replace('T', ' ').replace(/:00(\+00:00|Z)$/, '') : '';
+    const off = t.clock_offset_ms;
+    const clock = off != null ? `${off >= 0 ? '+' : ''}${Number(off).toFixed(1)} ms` : '';
+    const prop = t.propagation_ms != null && t.propagation_model !== 'unknown'
+      ? `${Number(t.propagation_ms).toFixed(1)} ms ${escapeHtml(String(t.propagation_model || ''))}` : '';
+    const color = t.valid_seen ? '#7aa2f7' : '#565f89';
+    ents.push({
+      k: 't' + id + ':' + freq, id, type: 'time', lat: null, lon: null, srcs: [], expandable: false,
+      color, name: `${ic('🕰️')}${escapeHtml(id)}`, seen: t.seen,
+      sv: { id, flight: '', icao: '', reg: freq, type: 'time', alt: undefined, kt: undefined, msgs: t.frames, seen: t.seen || 0 },
+      cols: ['', '', freq, 'time', '', '', t.frames ?? ''],
+      f: { freq, time: escapeHtml(time), clock, prop, snr: t.snr_db != null ? Number(t.snr_db).toFixed(0) : '',
+        sync: t.sync_strength != null ? Number(t.sync_strength).toFixed(1) : '', msgs: t.frames ?? 0 },
+    });
+  }
   // --- Entity-type tabs: All (everything, generic columns) + one tab per
   // present type, each with its own column set. Only tabs with ≥1 entity show.
   const TABS = [
@@ -2392,6 +2448,8 @@ function render() {
       cols: [['net', 'network'], ['node', 'node'], ['hw', 'type'], ['batt', 'batt %', 1], ['snr', 'snr', 1], ['hops', 'hops', 1], ['text', 'last text'], ['msgs', 'msgs', 1]] },
     { key: 'navaids', label: '🧭 Navaids', types: ['navaid'],
       cols: [['freq', 'MHz', 1], ['kind', 'type'], ['status', 'status'], ['reading', 'radial / DDM'], ['spread', 'spread'], ['cn0', 'C/N0 dB-Hz', 1], ['msgs', 'msgs', 1]] },
+    { key: 'time', label: '🕰️ Time', types: ['time'],
+      cols: [['freq', 'MHz'], ['time', 'last time (UTC)'], ['clock', 'clock vs station', 1], ['prop', 'path delay'], ['snr', 'snr dB', 1], ['sync', 'sync', 1], ['msgs', 'frames', 1]] },
     { key: 'sats', label: '🛰 Sats', types: ['sat'], cols: [['type', 'type'], ['alt', 'alt']] },
   ];
   const inTab = (t, e) => (!t.types || t.types.includes(e.type)) && (!t.pred || t.pred(e));
@@ -2408,7 +2466,7 @@ function render() {
   // Sort. `name`/`seen` always valid; otherwise the active tab's column key.
   const colKeys = tab.cols.map(c => c[0]);
   if (sortCol !== 'seen' && sortCol !== 'name' && !colKeys.includes(sortCol)) sortCol = 'seen';
-  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0']);
+  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0', 'sync']);
   const numCol = NUM.has(sortCol);
   const dirMul = sortDir === 'asc' ? 1 : -1;
   const sval = e => sortCol === 'seen' ? (e.seen || 0)

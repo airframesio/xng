@@ -66,18 +66,69 @@ The asserted scalar values are computed directly from the published oracle
 frame bytes via the documented offsets and formulas (independently
 reproduced), so the test pins the decode of a real frame.
 
-## Calibrated PTU — documented scope boundary
+## Calibrated PTU and the other RS41 blocks (`calib.rs`, `ptu.rs`, `session.rs`, `track.rs`, `xdata.rs`)
 
-The RS41 transmits its temperature/humidity/pressure **calibration table**
-spread across 51 sub-frames (calibration counter 0x00..0x32), one 16-byte
-sub-frame per radio frame. Converting the raw PTU channels into calibrated
-°C / %RH / hPa therefore requires reassembling ~51 consecutive frames'
-sub-frames before the coefficients are complete. A single-frame decoder
-cannot produce calibrated physical values from one frame, so this crate
-emits the **raw 24-bit PTU channels** plus the **calibration sub-frame**
-carried in each frame. Calibrated-value reconstruction (the `get_T` /
-`get_RH` / `get_P` polynomials in `rs41mod.c`, which consume the assembled
-calibration table) is a documented follow-up, not silently faked.
+The RS41 sends its 816-byte calibration and configuration table one 16-byte
+fragment per frame (index 0x00..0x32). `calib::CalibrationTable` collects the
+fragments per serial (inside `session::Rs41Session`, one per channel
+decoder), checks the table CRC once fragments 0..49 are in (bytes 0..2 hold
+CRC-16/CCITT-FALSE over 0x002..0x31F; a mismatch drops the table and
+collection starts again) and reads coefficients only from fragments that are
+present, so temperature appears as soon as fragments 3..7 are in.
+
+Sources for the table layout and the conversion, all permissively licensed:
+
+- **ra-firmware** (einergehtnochrein, BSD-3-Clause):
+  `src/rs41/rs41private.h` (calibration table field offsets, STATUS flags,
+  GPS raw block, SGM crypto modes, subframe types) and
+  `src/rs41/rs41metrology.c` (temperature, humidity with its pressure
+  correction, pressure polynomial, saturation vapor pressure). The formulas
+  were re-written in Rust in `ptu.rs`. BSD-3-Clause notice:
+  "Copyright (c) 2017, einergehtnochrein. All rights reserved.
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the conditions of the
+  BSD-3-Clause license are met." (full text:
+  https://github.com/einergehtnochrein/ra-firmware/blob/master/LICENSE)
+- **sondedump** (dbdexter-dev, MIT): `sonde/rs41/protocol.h` (the same table
+  offsets, independently found, and the frame type flag), `sonde/rs41/parser.c`
+  and `xdata/xdata.c` (OIF411 ozone field layout).
+- Published standards: the ICAO standard atmosphere (pressure from altitude),
+  the Magnus formula with Alduchov and Eskridge coefficients (dew and frost
+  point), the ozone sonde partial pressure equation.
+
+radiosonde_auto_rx and rs1729/RS are GPL: no code from either was used for
+this part (rs1729/RS stays the oracle for the frame layer above, as before).
+
+### Validation
+
+- **Real capture**: the bench capture `sonde_96k.cf32` (RS41-SG N3920808 on the
+  ground near Adelaide, 2019-02-10 05:17 UTC) decodes 119 frames; the table
+  CRC passes after 51 of them and every later frame reports 26.0-26.5 C and
+  38-39 % humidity (dew point 11.0 C), firmware 2.02.13, mainboard RSM412,
+  402.50 MHz. `tests/calibration.rs` pins the collected table and three
+  frames.
+- **Independent implementation**: a separate script written from sondedump's
+  formulas computes the same frames' temperature within 0.005 C and humidity
+  within 0.07 % (sondedump has no pressure correction, which is that
+  difference at 1004 hPa).
+- Unit tests anchor the standard atmosphere, saturation vapor pressure, dew
+  and frost point to published table values.
+
+### What a frame carries now
+
+Calibrated `temp_c`, `humidity_pct`, `pressure_hpa` (`pressure_source`
+"sensor" on RS41-SGP, else "computed" from GPS altitude), `dewpoint_c`,
+`frostpoint_c`, `humidity_sensor_temp_c`, `pressure_sensor_temp_c`,
+`pressure_altitude_m`; identity (`subtype`, `mainboard`, `firmware`,
+`tx_frequency_mhz`), `burst_timer_s` (kill countdown, 0x320), `cal_progress`
+/ `cal_complete`; STATUS flags, board temperature, heater PWM, TX power;
+GPS PDOP, satellites with PRN and, from the GPS raw block (0x7D),
+pseudorange and Doppler plus jamming / AGC indicators; XDATA packets
+(OIF411 ozone decoded with partial pressure and mixing ratio estimates;
+other instruments by name and raw text); `ascent_rate_ms` (10 s
+least-squares), `flight_phase`, `burst`, `max_alt_m`; `encrypted` for
+RS41-SGM crypto blocks (0x78, 0x80, crypto mode 3..4), which are reported
+once a minute instead of every second.
 
 ## GFSK demodulator front-end (`demod.rs`, `framer.rs`, `lib.rs`)
 

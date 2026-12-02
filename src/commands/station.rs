@@ -233,6 +233,9 @@ pub struct SessionToml {
     /// Airband channel defaults, per-channel overrides and the mix stream.
     #[serde(default)]
     pub airband: crate::airband::AirbandConfig,
+    /// Sonde band scanning (`[session.sonde]`).
+    #[serde(default)]
+    pub sonde: crate::sonde_scan::SondeScanSettings,
 }
 
 pub fn load(path: &Path) -> anyhow::Result<StationFile> {
@@ -399,6 +402,10 @@ pub fn build(
             demod_effort: tune.demod_effort.unwrap_or(crate::runtime::DemodEffort::Live),
             max_ppm: tune.max_ppm,
             airband: sess.airband.clone(),
+            sonde: crate::sonde_scan::SondeScanSettings {
+                channels_listed: !sess.channels.is_empty(),
+                ..sess.sonde.clone()
+            },
         })
     };
 
