@@ -75,6 +75,9 @@ struct Dash {
     /// VOR / localizer / glideslope channels, keyed by "kind:frequency_hz":
     /// the latest radial or DDM, ident, status and C/N0 (no position).
     navaids: HashMap<String, Value>,
+    /// Time stations (WWV, DCF77, ...), keyed by "station:frequency_hz": the
+    /// last time decoded, reception quality and the local clock check.
+    time_stations: HashMap<String, Value>,
     /// Cross-mode distress/emergency alerting surface (XM-6): ADS-B emergency
     /// squawks + TC28, AIS-SART/MOB/EPIRB-AIS, STD-C distress EGC, DSC distress
     /// alerts, and every COSPAS-SARSAT 406 beacon, keyed by "mode:entity".
@@ -201,6 +204,31 @@ fn navaid_update(d: &mut Dash, freq: u64, kind: &str, ident: Option<&str>, det: 
     o.insert("seen".into(), json!(now_s()));
     let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
     o.insert("msgs".into(), json!(msgs + 1));
+}
+
+/// Fold one time station frame into its station's entity. Valid frames set
+/// the time and clock check; unverified ones only refresh reception.
+fn time_update(d: &mut Dash, freq: u64, station: &str, det: &Value) {
+    let e = d.time_stations.entry(format!("{station}:{freq}")).or_insert_with(|| json!({}));
+    let o = e.as_object_mut().unwrap();
+    o.insert("station".into(), json!(station));
+    o.insert("freq_mhz".into(), json!(freq as f64 / 1e6));
+    for k in ["decoder", "snr_db", "sync_strength"] {
+        if let Some(v) = det.get(k).filter(|v| !v.is_null()) {
+            o.insert(k.into(), v.clone());
+        }
+    }
+    if det.get("valid").and_then(Value::as_bool) == Some(true) {
+        o.insert("kind".into(), det.get("kind").cloned().unwrap_or(Value::Null));
+        o.insert("utc".into(), det.get("utc").cloned().unwrap_or(Value::Null));
+        for k in ["dut1_s", "clock_offset_ms", "propagation_ms", "propagation_model", "clock_reference"] {
+            o.insert(k.into(), det.get(k).cloned().unwrap_or(Value::Null));
+        }
+        o.insert("valid_seen".into(), json!(now_s()));
+        let n = o.get("frames").and_then(Value::as_u64).unwrap_or(0);
+        o.insert("frames".into(), json!(n + 1));
+    }
+    o.insert("seen".into(), json!(now_s()));
 }
 
 /// Fold one Meshtastic / MeshCore packet into the mesh node table. The
@@ -649,6 +677,10 @@ fn update(d: &mut Dash, m: &Message) {
     if !m.decode.crc_ok {
         if let MessageBody::Navaid { kind, ident, details } = &m.body {
             navaid_update(d, m.frequency_hz, kind, ident.as_deref(), details);
+        }
+        // An unverified time frame still shows the station is heard.
+        if let MessageBody::Time { station, details } = &m.body {
+            time_update(d, m.frequency_hz, station, details);
         }
     }
 
@@ -1154,6 +1186,10 @@ fn update(d: &mut Dash, m: &Message) {
         MessageBody::Navaid { kind, ident, details } => {
             navaid_update(d, m.frequency_hz, kind, ident.as_deref(), details);
         }
+        // Time stations → one entity per station and frequency.
+        MessageBody::Time { station, details } => {
+            time_update(d, m.frequency_hz, station, details);
+        }
         // Meshtastic / MeshCore → a mesh node entity.
         MessageBody::Meshtastic { kind, details } | MessageBody::MeshCore { kind, details } => {
             mesh_update(d, m.mode.as_str(), kind, details);
@@ -1270,6 +1306,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     d.pagers.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.mesh_nodes.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.navaids.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.time_stations.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let alert_cut = now_s().saturating_sub(ALERT_EXPIRE_S);
     d.alerts.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= alert_cut);
     // Persist the accumulated beam pattern occasionally so it survives
@@ -1291,6 +1328,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "pagers": d.pagers.values().collect::<Vec<_>>(),
         "mesh_nodes": d.mesh_nodes.values().collect::<Vec<_>>(),
         "navaids": d.navaids.values().collect::<Vec<_>>(),
+        "time_stations": d.time_stations.values().collect::<Vec<_>>(),
         "alerts": d.alerts.values().collect::<Vec<_>>(),
         "iridium_sats": d.iridium_sats.values().collect::<Vec<_>>(),
         "iridium_rings": d.iridium_rings.values().collect::<Vec<_>>(),
@@ -2351,6 +2389,29 @@ mod tests {
         assert_eq!(n["status"], "no_signal");
         assert!(n.get("radial").is_none() && n.get("cn0").is_none());
         assert_eq!(n["msgs"], 3);
+    }
+
+    #[test]
+    fn time_frames_update_one_station_entity() {
+        let mut d = Dash::default();
+        let body = |utc: &str, valid: bool| MessageBody::Time {
+            station: "DCF77".into(),
+            details: json!({"kind": "time", "utc": utc, "valid": valid, "snr_db": 35.2,
+                "sync_strength": 21.6, "clock_offset_ms": -1.06, "propagation_ms": 1.4,
+                "propagation_model": "ground-wave", "clock_reference": "live"}),
+        };
+        update(&mut d, &msg(Mode::Time, body("2026-12-02T08:45:00+00:00", true)));
+        // An unverified frame refreshes reception but not the time.
+        let mut m = msg(Mode::Time, body("2026-12-02T09:99:00+00:00", false));
+        m.decode.crc_ok = false;
+        update(&mut d, &m);
+        assert_eq!(d.time_stations.len(), 1);
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let t = &snap["time_stations"][0];
+        assert_eq!(t["station"], "DCF77");
+        assert_eq!(t["utc"], "2026-12-02T08:45:00+00:00");
+        assert_eq!(t["clock_offset_ms"], -1.06);
+        assert_eq!(t["frames"], 1);
     }
 
     #[test]

@@ -180,17 +180,29 @@ fn wwv_minute(year: u16, doy: u16, hour: u8, minute: u8, dut1_tenths: i8) -> Vec
     s
 }
 
+/// Four consecutive minutes ending one after `minute`: the decoder needs a
+/// few seconds to lock and confirms a WWV minute with the one before it.
+fn wwv_run(year: u16, doy: u16, hour: u8, minute: u8, dut1_tenths: i8) -> Vec<Symbol> {
+    (0..4u8)
+        .flat_map(|k| wwv_minute(year, doy, hour, minute + k - 2, dut1_tenths))
+        .collect()
+}
+
+fn find_minute(frames: &[xng_mode_time::TimeFrame], minute: u8) -> Option<&xng_mode_time::TimeFrame> {
+    frames.iter().find(|f| f.valid && f.minute == Some(minute))
+}
+
 #[test]
 fn wwv_loopback_synth() {
     // 2026, day 159, 12:34 UTC, DUT1 +0.3 s, WWV (1000 Hz tick).
-    let symbols = wwv_minute(2026, 159, 12, 34, 3);
+    let symbols = wwv_run(2026, 159, 12, 34, 3);
     let iq = modulate::wwv_iq(&symbols, 1000.0, CHANNEL_RATE, 0.0, 0.9);
 
     let mut dec = TimeChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
     dec.set_decoder(TimeDecoder::Wwv);
     let frames = dec.process(&iq);
 
-    let f = frames.iter().find(|f| f.valid).expect("a synced WWV frame");
+    let f = find_minute(&frames, 34).expect("a synced WWV frame");
     assert_eq!(f.year, Some(2026));
     assert_eq!(f.day_of_year, Some(159));
     assert_eq!(f.hour, Some(12));
@@ -207,13 +219,13 @@ fn wwv_loopback_synth() {
 #[test]
 fn wwvh_station_labelled_from_tick() {
     // Identical time code, but a 1200 Hz tick → WWVH.
-    let symbols = wwv_minute(2025, 1, 0, 0, 0);
+    let symbols = wwv_run(2025, 1, 0, 3, 0);
     let iq = modulate::wwv_iq(&symbols, 1200.0, CHANNEL_RATE, 0.0, 0.9);
 
     let mut dec = TimeChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
     dec.set_decoder(TimeDecoder::Wwv);
     let frames = dec.process(&iq);
-    let f = frames.iter().find(|f| f.valid).expect("synced WWVH frame");
+    let f = find_minute(&frames, 3).expect("synced WWVH frame");
     assert_eq!(f.station, "WWVH");
     assert_eq!(f.year, Some(2025));
     assert_eq!(f.day_of_year, Some(1));
@@ -224,7 +236,7 @@ fn wwv_synthetic_awgn_recovery() {
     // SYNTHETIC demod metric for the 100 Hz BCD path: modulate a full minute,
     // add complex AWGN, and require the synced UTC back. Frame sync (the marker
     // grid + sec-0 hole) plus the field range checks gate this.
-    let symbols = wwv_minute(2024, 300, 18, 45, -2);
+    let symbols = wwv_run(2024, 300, 18, 45, -2);
     let amp = 0.9f32;
     let sigma = 0.10f32;
 
@@ -236,7 +248,7 @@ fn wwv_synthetic_awgn_recovery() {
         let mut dec = TimeChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
         dec.set_decoder(TimeDecoder::Wwv);
         let frames = dec.process(&iq);
-        if let Some(f) = frames.iter().find(|f| f.valid) {
+        if let Some(f) = find_minute(&frames, 45) {
             if f.year == Some(2024)
                 && f.day_of_year == Some(300)
                 && f.hour == Some(18)
@@ -260,12 +272,12 @@ fn wwv_synthetic_awgn_recovery() {
 fn to_message_emits_time_body_synth() {
     use xng_types::{AppInfo, MessageBody, Mode, Provenance, StationIdentity};
 
-    let symbols = wwv_minute(2026, 159, 12, 34, 3);
+    let symbols = wwv_run(2026, 159, 12, 34, 3);
     let iq = modulate::wwv_iq(&symbols, 1000.0, CHANNEL_RATE, 0.0, 0.9);
     let mut dec = TimeChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
     dec.set_decoder(TimeDecoder::Wwv);
     let frames = dec.process(&iq);
-    let f = frames.iter().find(|f| f.valid).expect("synced frame");
+    let f = find_minute(&frames, 34).expect("synced frame");
 
     let source = Provenance {
         station: StationIdentity::new("TEST-TIME"),

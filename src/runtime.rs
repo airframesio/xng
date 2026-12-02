@@ -429,6 +429,19 @@ pub(crate) enum ModeChannel {
 }
 
 impl ModeChannel {
+    /// Give decoders that use the receiver's position (ADS-B CPR, time
+    /// station propagation delay) the configured position.
+    fn set_receiver_position(&mut self, pos: Option<(f64, f64)>) {
+        let Some((lat, lon)) = pos else {
+            return;
+        };
+        match self {
+            ModeChannel::Adsb(d) => d.set_receiver_position(lat, lon),
+            ModeChannel::Time(d) => d.set_receiver_position(lat, lon),
+            _ => {}
+        }
+    }
+
     fn new(
         mode: Mode,
         sample_rate: f64,
@@ -1395,9 +1408,7 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
         let offset = freq as f64 - capture_center as f64;
         let mut dec = ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
             .map_err(|e| anyhow::anyhow!("channel {:.3} MHz: {e}", freq as f64 / 1e6))?;
-        if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
-            d.set_receiver_position(lat, lon);
-        }
+        dec.set_receiver_position(cfg.receiver_pos);
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let n_channels = decoders.len();
@@ -1724,9 +1735,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
             let mut dec =
                 ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
                     .map_err(|e| anyhow::anyhow!("[{}] {:.3} MHz: {e}", cfg.mode, freq as f64 / 1e6))?;
-            if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
-                d.set_receiver_position(lat, lon);
-            }
+            dec.set_receiver_position(cfg.receiver_pos);
             decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
         }
         let n_channels = decoders.len();
@@ -2020,9 +2029,7 @@ pub(crate) fn build_decoders(
         let offset = freq as f64 - capture_center as f64;
         let mut dec = ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
             .map_err(|e| anyhow::anyhow!("channel {:.3} MHz: {e}", freq as f64 / 1e6))?;
-        if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
-            d.set_receiver_position(lat, lon);
-        }
+        dec.set_receiver_position(cfg.receiver_pos);
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);

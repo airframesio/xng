@@ -701,7 +701,9 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Time { station, details } => {
             let mut s = format!("TIME {station}");
-            if let Some(utc) = details.get("utc").and_then(|v| v.as_str()) {
+            if details.get("kind").and_then(|v| v.as_str()) == Some("minute_sync") {
+                s.push_str(" minute mark");
+            } else if let Some(utc) = details.get("utc").and_then(|v| v.as_str()) {
                 s.push_str(&format!(" {utc}"));
             } else {
                 // Format-B / partial: surface whatever fields decoded.
@@ -716,6 +718,13 @@ pub fn summary(msg: &Message) -> String {
             }
             if details.get("leap_pending").and_then(|v| v.as_bool()) == Some(true) {
                 s.push_str(" LEAP");
+            }
+            if let Some(snr) = details.get("snr_db").and_then(|v| v.as_f64()) {
+                s.push_str(&format!(" SNR {snr:.0} dB"));
+            }
+            if let Some(off) = details.get("clock_offset_ms").and_then(|v| v.as_f64()) {
+                // Positive: the local clock is ahead of the station.
+                s.push_str(&format!(" clock {off:+.1} ms"));
             }
             if details.get("valid").and_then(|v| v.as_bool()) == Some(false) {
                 s.push_str(" [unverified]");
