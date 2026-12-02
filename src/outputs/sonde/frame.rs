@@ -53,6 +53,9 @@ pub struct SondeFrame {
     pub rssi: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub encrypted: bool,
+    /// The serial is xng's own (iMet-4 sends none), so it is not uploaded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_id: bool,
 }
 
 /// SondeHub's manufacturer and model names for a decoder family. `None` for
@@ -89,6 +92,26 @@ pub fn display_model(kind: &str, subtype: Option<&str>) -> String {
     }
 }
 
+/// The serial as SondeHub keys it: decoders send the plain value (`803-2-10732`,
+/// `8097164`, `5667-39155`), but a family prefix (`M10-`, `LMS6-`, `MRZ-`,
+/// `DFM-`) some tools add is removed.
+fn plain_serial<'a>(kind: &str, serial: &'a str) -> &'a str {
+    let prefix = match kind {
+        "dfm" => "DFM-",
+        "m10" => "M10-",
+        "m20" => "M20-",
+        "lms6" => "LMS6-",
+        "mrz" => "MRZ-",
+        "imet54" => "IMET54-",
+        "mts01" => "MTS01-",
+        _ => return serial,
+    };
+    match serial.get(..prefix.len()) {
+        Some(p) if p.eq_ignore_ascii_case(prefix) => &serial[prefix.len()..],
+        _ => serial,
+    }
+}
+
 fn num(v: &Value, key: &str) -> Option<f64> {
     v.get(key).and_then(Value::as_f64).filter(|x| x.is_finite())
 }
@@ -99,10 +122,18 @@ impl SondeFrame {
         let MessageBody::Sonde { kind, details } = &msg.body else {
             return None;
         };
-        let serial = details.get("serial")?.as_str()?.trim();
-        if serial.is_empty() {
+        let kind_lc = kind.to_ascii_lowercase();
+        let sent = details.get("serial").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        // iMet-4 sends no serial: name it by its frequency (one sonde per
+        // channel), like a receiver would on the air.
+        let local_id = sent.is_empty() && matches!(kind_lc.as_str(), "imet4" | "imet1");
+        let serial = if local_id {
+            format!("IMET-{:.0}", msg.frequency_hz as f64 / 1e3)
+        } else if sent.is_empty() {
             return None;
-        }
+        } else {
+            plain_serial(&kind_lc, sent).to_string()
+        };
         let pos = details.get("gps_pos")?;
         let lat = num(pos, "lat")?;
         let lon = num(pos, "lon")?;
@@ -129,8 +160,8 @@ impl SondeFrame {
         let humidity = num(details, "humidity_pct");
         let dewpoint = num(details, "dewpoint_c").or_else(|| Some(dewpoint_c(temp?, humidity?)));
         Some(Self {
-            serial: serial.to_string(),
-            kind: kind.to_ascii_lowercase(),
+            serial,
+            kind: kind_lc,
             subtype: details.get("subtype").and_then(Value::as_str).map(str::to_string),
             frame: details.get("frame_num").and_then(Value::as_u64),
             time,
@@ -154,6 +185,7 @@ impl SondeFrame {
             snr: msg.signal.snr_db.map(f64::from),
             rssi: msg.signal.rssi_db.map(f64::from),
             encrypted: details.get("encrypted").and_then(Value::as_bool).unwrap_or(false),
+            local_id,
         })
     }
 
@@ -216,6 +248,26 @@ pub(crate) mod tests {
         assert!((f.freq_mhz - 403.0).abs() < 1e-9);
         assert!(f.dewpoint.unwrap() < f.temp.unwrap());
         assert_eq!(f.model(), "RS41");
+    }
+
+    #[test]
+    fn serials_without_family_prefix() {
+        assert_eq!(plain_serial("m10", "M10-803-2-10732"), "803-2-10732");
+        assert_eq!(plain_serial("lms6", "8097164"), "8097164");
+        assert_eq!(plain_serial("rs41", "S1234567"), "S1234567");
+    }
+
+    #[test]
+    fn imet4_without_serial_gets_a_local_id() {
+        let t = Utc::now();
+        let mut m = msg("x", t, 47.1, 8.5, 1200.0, 5.2);
+        if let MessageBody::Sonde { kind, details } = &mut m.body {
+            *kind = "imet4".into();
+            details.as_object_mut().unwrap().remove("serial");
+        }
+        let f = SondeFrame::from_message(&m).unwrap();
+        assert_eq!(f.serial, "IMET-403000");
+        assert!(f.local_id);
     }
 
     #[test]

@@ -36,9 +36,10 @@ fn user_agent() -> String {
 }
 
 /// One telemetry object (`telemetry_format`), or `None` when SondeHub has
-/// no name for the model, the sonde is encrypted, or the time is off.
+/// no name for the model, the sonde is encrypted, its id is xng's own, or
+/// the time is off.
 pub fn telemetry(f: &SondeFrame, s: &SondeHubSettings) -> Option<Value> {
-    if f.encrypted {
+    if f.encrypted || f.local_id {
         return None;
     }
     let (manufacturer, model) = sondehub_model(&f.kind, f.subtype.as_deref())?;

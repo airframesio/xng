@@ -424,6 +424,7 @@ mod tests {
                 snr: Some(14.0 + (a / 3000.0).sin() * 4.0),
                 rssi: None,
                 encrypted: false,
+                local_id: false,
             }
         };
         let earth = 6_371_000.0f64;

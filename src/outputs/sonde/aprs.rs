@@ -175,7 +175,7 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, s: AprsSettings) {
                 m = rx.recv() => match m {
                     Ok(m) => {
                         let Some(f) = SondeFrame::from_message(&m) else { continue };
-                        if f.encrypted {
+                        if f.encrypted || f.local_id {
                             continue;
                         }
                         let due = last_sent.get(&f.serial).is_none_or(|t| (f.received - *t).num_seconds() >= s.object_interval.as_secs() as i64);
