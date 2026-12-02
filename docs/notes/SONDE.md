@@ -270,3 +270,13 @@ These are external published vectors, never an encode→decode loopback.
 - Vaisala RS41-SG / RS41-SGP radiosonde.
 - `crates/xng-mode-sonde/PROVENANCE.md` — sourcing policy and per-component
   oracle notes.
+
+## Payload summary extras
+
+The UDP payload summary xng feeds to Airframes (port 5573, auto_rx's layout) also carries,
+when known: `dewpoint`, `firmware`, `mainboard`, `pressure_source`,
+`frostpoint`, `humidity_sensor_temp`, `ascent_rate`, `flight_phase`, `burst`
+(true once the burst is seen), `xdata` (each packet as type, chain and
+fields, `#` between, as auto_rx sends it) and `ozone_ppbv`. Airframes'
+sonde importer stores them with the frame (`sonde_messages.details`),
+the firmware with the sonde and the burst point with the flight.

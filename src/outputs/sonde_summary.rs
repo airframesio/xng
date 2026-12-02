@@ -94,6 +94,47 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
     if let Some(d) = details.get("dewpoint_c").and_then(Value::as_f64) {
         v["dewpoint"] = json!(d);
     }
+    // Extras auto_rx does not send; Airframes keeps them with the frame.
+    for (from, to) in [
+        ("firmware", "firmware"),
+        ("mainboard", "mainboard"),
+        ("pressure_source", "pressure_source"),
+        ("frostpoint_c", "frostpoint"),
+        ("humidity_sensor_temp_c", "humidity_sensor_temp"),
+        ("ascent_rate_ms", "ascent_rate"),
+        ("flight_phase", "flight_phase"),
+    ] {
+        if let Some(value) = details.get(from).filter(|x| !x.is_null()) {
+            v[to] = value.clone();
+        }
+    }
+    if details.get("burst").and_then(Value::as_bool) == Some(true) {
+        v["burst"] = json!(true);
+    }
+    if let Some(packets) = details.get("xdata").and_then(Value::as_array) {
+        // auto_rx's form: each packet as sent (type, chain, fields), '#' between.
+        let text: Vec<String> = packets
+            .iter()
+            .filter_map(|p| {
+                Some(format!(
+                    "{:02X}{:02X}{}",
+                    p.get("instrument_id")?.as_u64()?,
+                    p.get("chain")?.as_u64()?,
+                    p.get("raw")?.as_str()?
+                ))
+            })
+            .collect();
+        if !text.is_empty() {
+            v["xdata"] = json!(text.join("#"));
+        }
+        if let Some(ppbv) = packets.iter().find_map(|p| {
+            p.get("ozone")?
+                .get("mixing_ratio_ppbv")
+                .and_then(Value::as_f64)
+        }) {
+            v["ozone_ppbv"] = json!(ppbv);
+        }
+    }
     if let Some(snr) = msg.signal.snr_db {
         v["snr"] = json!(snr);
     }
@@ -144,7 +185,10 @@ mod tests {
                 kind: "rs41".into(),
                 details: json!({"serial": "S1", "gps_pos": {"lat": 47.0, "lon": 0.5, "alt_m": 9000.0, "num_sv": 8},
                     "temp_c": -31.5, "humidity_pct": 42.0, "pressure_hpa": 300.2, "pressure_source": "computed",
-                    "subtype": "RS41-SG", "burst_timer_s": 7200}),
+                    "subtype": "RS41-SG", "burst_timer_s": 7200, "firmware": "2.02.13", "burst": true,
+                    "flight_phase": "descent", "ascent_rate_ms": -14.2, "frostpoint_c": -38.0,
+                    "xdata": [{"instrument_id": 5, "chain": 1, "raw": "R20234850000006EI",
+                               "ozone": {"mixing_ratio_ppbv": 61.5}}]}),
             },
             raw: None,
             source: xng_types::Provenance {
@@ -160,6 +204,14 @@ mod tests {
         assert_eq!(v["pressure"], json!(-1.0), "computed pressure is not sent");
         assert_eq!(v["subtype"], json!("RS41-SG"));
         assert_eq!(v["bt"], json!(7200));
+        assert_eq!(v["firmware"], json!("2.02.13"));
+        assert_eq!(v["burst"], json!(true));
+        assert_eq!(v["flight_phase"], json!("descent"));
+        assert_eq!(v["ascent_rate"], json!(-14.2));
+        assert_eq!(v["frostpoint"], json!(-38.0));
+        assert_eq!(v["pressure_source"], json!("computed"));
+        assert_eq!(v["xdata"], json!("0501R20234850000006EI"));
+        assert_eq!(v["ozone_ppbv"], json!(61.5));
         if let MessageBody::Sonde { details, .. } = &mut msg.body {
             details["pressure_source"] = json!("sensor");
         }
