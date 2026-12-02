@@ -250,6 +250,14 @@ struct OutputOpts {
     /// or ipc:///tmp/xng.sock); prefix with connect: to connect to a collector
     #[arg(long)]
     zmq: Vec<String>,
+    /// Upload decoded radiosondes (and the station's receiver-pos) to
+    /// SondeHub under this callsign
+    #[arg(long, value_name = "CALLSIGN")]
+    sondehub: Option<String>,
+    /// Send radiosondes to APRS-IS as objects under this amateur callsign
+    /// (e.g. KE7ABC-11; the passcode is computed)
+    #[arg(long, value_name = "CALLSIGN")]
+    aprs: Option<String>,
 }
 
 impl OutputOpts {
@@ -276,6 +284,36 @@ impl OutputOpts {
             }
         }
         Ok(r)
+    }
+
+    /// `--sondehub` / `--aprs` as an `[outputs.sonde]` block.
+    fn sonde_outputs(&self) -> anyhow::Result<outputs::sonde::SondeOutputs> {
+        let o = outputs::sonde::SondeOutputs {
+            sondehub: self.sondehub.as_ref().map(|c| outputs::sonde::SondeHubToml {
+                enabled: true,
+                callsign: Some(c.clone()),
+                contact_email: None,
+                share_position: true,
+                upload_interval_s: None,
+                station_interval_s: None,
+                predictions: true,
+                dev: false,
+                url: None,
+            }),
+            aprs: self.aprs.as_ref().map(|c| outputs::sonde::AprsToml {
+                enabled: true,
+                callsign: Some(c.clone()),
+                passcode: None,
+                server: None,
+                object_interval_s: None,
+                beacon: true,
+                beacon_interval_s: None,
+                comment: String::new(),
+            }),
+            ..Default::default()
+        };
+        o.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Ok(o)
     }
 
     /// Turn the CLI output flags into an output config (default basemap) and
@@ -343,6 +381,7 @@ impl OutputOpts {
                 // Set per-session by the caller once the mode is known.
                 airframes: None,
                 own_ship_mmsi: None,
+                sonde: self.sonde_outputs()?,
                 airband: Default::default(),
             },
             ident,
@@ -771,6 +810,7 @@ fn main() -> anyhow::Result<()> {
                         zmq: Vec::new(),
                         airframes: None,
                         own_ship_mmsi: None,
+                        sonde: Default::default(),
                         airband: Default::default(),
                     },
                 },
