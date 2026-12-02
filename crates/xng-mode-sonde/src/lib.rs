@@ -33,11 +33,19 @@ pub mod frame;
 pub mod framer;
 pub mod fsk;
 pub mod gf256;
+pub mod imet;
+pub mod imet54;
+pub mod lms6;
+pub mod m10;
 pub mod modulate;
+pub mod mrz;
+pub mod mts01;
+pub mod narrow;
 pub mod report;
 pub mod rs;
 pub mod soft;
 pub mod softdec;
+pub mod softfec;
 pub mod types;
 pub mod whitening;
 
@@ -140,36 +148,233 @@ impl SondeFrame {
     }
 }
 
-/// The non-RS41 decoders, all fed from one shared FM discriminator.
-struct OtherTypes {
-    disc: fsk::Discriminator,
-    freq: Vec<f32>,
-    soft: Vec<f32>,
-    dfm_slicer: fsk::SymbolSlicer,
-    dfm: dfm::DfmDecoder,
+/// Sample rate the non-RS41 decoders run at (10 samples per M10 symbol).
+pub const OTHER_RATE: f64 = 96_000.0;
+/// One-sided passband for the non-RS41 decoders: M10/M20 at 9.6 kBd need
+/// more than RS41's 7 kHz.
+pub const OTHER_PASSBAND_HZ: f64 = 12_000.0;
+
+/// One type's tone detector and symbol slicer.
+struct Tones {
+    det: narrow::ToneDetector,
+    slicer: fsk::SymbolSlicer,
 }
 
-impl OtherTypes {
-    fn new() -> Self {
+impl Tones {
+    fn new(rate: f64, dev_hz: f64, baud: f64) -> Self {
         Self {
-            disc: fsk::Discriminator::new(),
-            freq: Vec::new(),
-            soft: Vec::new(),
-            dfm_slicer: fsk::SymbolSlicer::new(CHANNEL_RATE, dfm::BAUD),
-            dfm: dfm::DfmDecoder::new(),
+            det: narrow::ToneDetector::new(rate, dev_hz, baud),
+            slicer: fsk::SymbolSlicer::new(rate, baud),
         }
     }
 
-    fn process(&mut self, channel: &[Complex<f32>], out: &mut Vec<SondeFrame>) {
-        self.disc.process(channel, &mut self.freq);
-        self.soft.clear();
-        self.dfm_slicer.process(&self.freq, &mut self.soft);
-        out.extend(
-            self.dfm
-                .process(&self.soft)
-                .into_iter()
-                .map(SondeFrame::Report),
+    /// Filtered IQ in; soft symbols out (`scratch` is scratch).
+    fn symbols(&mut self, iq: &[Complex<f32>], scratch: &mut Vec<f32>, soft: &mut Vec<f32>) {
+        scratch.clear();
+        self.det.process(iq, scratch);
+        soft.clear();
+        self.slicer.process(scratch, soft);
+    }
+}
+
+/// The non-RS41 decoders. M10/M20 (9.6 kBd, wide deviation) use the shared
+/// discriminator over the whole channel. Every other type gets a filter as
+/// narrow as its signal around the tracked carrier and a detector matched
+/// to its tones ([`narrow`]): the 4800 Bd types share one filter, the
+/// slower ones have their own.
+struct OtherTypes {
+    /// Own channel filter when the capture is wide enough, else the RS41
+    /// channel is reused.
+    ddc: Option<Ddc>,
+    iq: Vec<Complex<f32>>,
+    disc: fsk::Discriminator,
+    freq: Vec<f32>,
+    soft: Vec<f32>,
+    /// M10 (9615 bd) and M20 / newer M10 (9600 bd).
+    m10_slicers: [fsk::SymbolSlicer; 2],
+    m10: [m10::M10Decoder; 2],
+    /// Recent M10/M20 frames, so a frame both rates found is reported once.
+    recent_m10: std::collections::VecDeque<Vec<u8>>,
+    tracker: narrow::CarrierTracker,
+    mixer: narrow::Mixer,
+    mixed: Vec<Complex<f32>>,
+    /// Mixed channel at about 48 kS/s, and the narrow streams from it.
+    pre: narrow::Fir,
+    narrow: Vec<Complex<f32>>,
+    band: Vec<Complex<f32>>,
+    slow: Vec<Complex<f32>>,
+    c4800: narrow::Fir,
+    imet54_tones: Tones,
+    imet54: imet54::Imet54Decoder,
+    lms6_tones: Tones,
+    lms6: lms6::Lms6Decoder,
+    mrz_tones: Tones,
+    mrz: mrz::MrzDecoder,
+    dfm_fir: narrow::Fir,
+    dfm_tones: Tones,
+    dfm: dfm::DfmDecoder,
+    mts01_fir: narrow::Fir,
+    mts01_tones: narrow::ToneDetector,
+    mts01: mts01::Mts01Decoder,
+    imet_fir: narrow::Fir,
+    imet_fm: narrow::FmDemod,
+    imet: imet::ImetDecoder,
+}
+
+/// Narrow filter cutoffs (one-sided, Hz): about the deviation plus half
+/// the symbol rate (Carson), with room for the carrier estimate. iMet-4's
+/// was tuned on its sample recording.
+const PRE_CUTOFF_HZ: f64 = 8_000.0;
+const C4800_CUTOFF_HZ: f64 = 5_200.0;
+const DFM_CUTOFF_HZ: f64 = 4_000.0;
+const MTS01_CUTOFF_HZ: f64 = 1_700.0;
+const IMET4_CUTOFF_HZ: f64 = 4_200.0;
+/// Tone offsets from the carrier (half the shift), measured on the
+/// radiosonde_auto_rx sample recordings.
+const DFM_DEV_HZ: f64 = 2_700.0;
+const IMET54_DEV_HZ: f64 = 2_350.0;
+const LMS6_DEV_HZ: f64 = 2_500.0;
+const MRZ_DEV_HZ: f64 = 2_000.0;
+const MTS01_DEV_HZ: f64 = 550.0;
+
+impl OtherTypes {
+    fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        let (ddc, rate) = if input_rate >= OTHER_RATE - 1e-6 {
+            let ddc = Ddc::new(input_rate, OTHER_RATE, freq_offset_hz, OTHER_PASSBAND_HZ)?;
+            (Some(ddc), OTHER_RATE)
+        } else {
+            (None, CHANNEL_RATE)
+        };
+        let dec = |from: f64, to: f64| ((from / to).round() as usize).max(1);
+        let pre = narrow::Fir::new(rate, PRE_CUTOFF_HZ, dec(rate, 48_000.0));
+        let r48 = pre.rate();
+        let c4800 = narrow::Fir::new(r48, C4800_CUTOFF_HZ, 1);
+        let dfm_fir = narrow::Fir::new(r48, DFM_CUTOFF_HZ, dec(r48, 24_000.0));
+        let mts01_fir = narrow::Fir::new(
+            dfm_fir.rate(),
+            MTS01_CUTOFF_HZ,
+            dec(dfm_fir.rate(), 12_000.0),
         );
+        let imet_fir = narrow::Fir::new(r48, IMET4_CUTOFF_HZ, dec(r48, 24_000.0));
+        Ok(Self {
+            ddc,
+            iq: Vec::new(),
+            disc: fsk::Discriminator::new(),
+            freq: Vec::new(),
+            soft: Vec::new(),
+            m10_slicers: [
+                fsk::SymbolSlicer::new(rate, m10::BAUD_M10),
+                fsk::SymbolSlicer::new(rate, m10::BAUD_M20),
+            ],
+            m10: [m10::M10Decoder::new(), m10::M10Decoder::new()],
+            recent_m10: Default::default(),
+            tracker: narrow::CarrierTracker::new(rate),
+            mixer: narrow::Mixer::new(rate),
+            mixed: Vec::new(),
+            pre,
+            narrow: Vec::new(),
+            band: Vec::new(),
+            slow: Vec::new(),
+            imet54_tones: Tones::new(r48, IMET54_DEV_HZ, imet54::BAUD),
+            imet54: imet54::Imet54Decoder::new(),
+            lms6_tones: Tones::new(r48, LMS6_DEV_HZ, lms6::BAUD),
+            lms6: lms6::Lms6Decoder::new(),
+            mrz_tones: Tones::new(r48, MRZ_DEV_HZ, mrz::BAUD),
+            mrz: mrz::MrzDecoder::new(),
+            c4800,
+            dfm_tones: Tones::new(dfm_fir.rate(), DFM_DEV_HZ, dfm::BAUD),
+            dfm_fir,
+            dfm: dfm::DfmDecoder::new(),
+            mts01_tones: narrow::ToneDetector::new(mts01_fir.rate(), MTS01_DEV_HZ, mts01::BAUD),
+            mts01: mts01::Mts01Decoder::new(mts01_fir.rate()),
+            mts01_fir,
+            imet_fm: narrow::FmDemod::new(imet_fir.rate()),
+            imet: imet::ImetDecoder::new(imet_fir.rate()),
+            imet_fir,
+        })
+    }
+
+    /// `input` is the capture as given; `channel` the RS41 channel, used
+    /// when this decoder has no filter of its own.
+    fn process(
+        &mut self,
+        input: &[Complex<f32>],
+        channel: &[Complex<f32>],
+        out: &mut Vec<SondeFrame>,
+    ) {
+        let iq = match &mut self.ddc {
+            Some(ddc) => {
+                self.iq.clear();
+                ddc.process(input, &mut self.iq);
+                &self.iq
+            }
+            None => channel,
+        };
+        self.disc.process(iq, &mut self.freq);
+        for i in 0..2 {
+            self.soft.clear();
+            self.m10_slicers[i].process(&self.freq, &mut self.soft);
+            for f in self.m10[i].process(&self.soft) {
+                // Both rates can lock on one frame: report it once.
+                if self.recent_m10.contains(&f) {
+                    continue;
+                }
+                if let Some(r) = m10::decode(&f) {
+                    out.push(SondeFrame::Report(r));
+                }
+                if self.recent_m10.len() == 8 {
+                    self.recent_m10.pop_front();
+                }
+                self.recent_m10.push_back(f);
+            }
+        }
+
+        // Narrow paths: mix the tracked carrier to 0 Hz once for all.
+        self.mixed.clear();
+        self.mixed.reserve(iq.len());
+        for &x in iq {
+            self.tracker.push(x);
+            self.mixed.push(self.mixer.mix(x));
+        }
+        self.mixer.set(self.tracker.carrier_hz());
+        self.narrow.clear();
+        self.pre.process(&self.mixed, &mut self.narrow);
+        let narrow = &self.narrow;
+        let report = |r: Vec<SondeReport>, out: &mut Vec<SondeFrame>| {
+            out.extend(r.into_iter().map(SondeFrame::Report))
+        };
+
+        // 4800 Bd: iMet-54, LMS6 and MRZ (Manchester chips).
+        self.band.clear();
+        self.c4800.process(narrow, &mut self.band);
+        self.imet54_tones
+            .symbols(&self.band, &mut self.freq, &mut self.soft);
+        report(self.imet54.process(&self.soft), out);
+        self.lms6_tones
+            .symbols(&self.band, &mut self.freq, &mut self.soft);
+        report(self.lms6.process(&self.soft), out);
+        self.mrz_tones
+            .symbols(&self.band, &mut self.freq, &mut self.soft);
+        report(self.mrz.process(&self.soft), out);
+
+        self.band.clear();
+        self.dfm_fir.process(narrow, &mut self.band);
+        self.dfm_tones
+            .symbols(&self.band, &mut self.freq, &mut self.soft);
+        report(self.dfm.process(&self.soft), out);
+
+        // MTS01 (1200 Bd) from the DFM band.
+        self.slow.clear();
+        self.mts01_fir.process(&self.band, &mut self.slow);
+        self.freq.clear();
+        self.mts01_tones.process(&self.slow, &mut self.freq);
+        report(self.mts01.process(&self.freq), out);
+
+        self.band.clear();
+        self.imet_fir.process(narrow, &mut self.band);
+        self.freq.clear();
+        self.imet_fm.process(&self.band, &mut self.freq);
+        report(self.imet.process(&self.freq), out);
     }
 }
 
@@ -208,7 +413,7 @@ impl SondeChannelDecoder {
             decoder: softdec::SoftDecoder::with_options(options),
             channel_buf: Vec::new(),
             frame_buf: Vec::new(),
-            others: OtherTypes::new(),
+            others: OtherTypes::new(input_rate, freq_offset_hz)?,
         })
     }
 
@@ -240,7 +445,7 @@ impl SondeChannelDecoder {
         self.frame_buf.clear();
         self.demod.process(channel, &mut self.frame_buf);
         let mut out = Vec::new();
-        self.others.process(channel, &mut out);
+        self.others.process(input, channel, &mut out);
         for sf in self.frame_buf.drain(..) {
             if let Some(d) = self.decoder.decode(&sf) {
                 out.push(SondeFrame::Rs41(d));

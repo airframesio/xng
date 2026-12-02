@@ -61,17 +61,6 @@ impl Block {
     }
 }
 
-/// Undo the column interleaving of one block of `rows` codewords.
-fn deinterleave(bits: &[u8], rows: usize) -> Vec<u8> {
-    let mut out = vec![0u8; rows * 8];
-    for j in 0..8 {
-        for i in 0..rows {
-            out[8 * i + j] = bits[rows * j + i];
-        }
-    }
-    out
-}
-
 /// Correct one codeword in place. Returns 0 (clean), 1 (one bit fixed) or
 /// -1 (uncorrectable).
 fn correct(code: &mut [u8]) -> i32 {
@@ -97,17 +86,70 @@ fn correct(code: &mut [u8]) -> i32 {
     -1
 }
 
+/// The 16 codewords (bit 0 = first bit sent), indexed by data nibble.
+fn codebook() -> [u8; 16] {
+    std::array::from_fn(|n| {
+        let d: Vec<u8> = (0..4).map(|k| ((n >> (3 - k)) & 1) as u8).collect();
+        let mut cw = d.iter().enumerate().fold(0u8, |c, (k, &b)| c | (b << k));
+        for (i, row) in H.iter().enumerate() {
+            let p = (0..4).fold(0u8, |a, k| a ^ (row[k] & d[k]));
+            cw |= p << (4 + i);
+        }
+        cw
+    })
+}
+
+/// A two-bit error is accepted from the soft values only when the best
+/// codeword beats the next by this many average-bit confidences. DFM has
+/// no frame checksum, so this margin is all that keeps noise out.
+const SOFT_MARGIN: f32 = 1.5;
+
 fn decode_block(bits: &[u8], rows: usize) -> Block {
-    let mut code = deinterleave(bits, rows);
+    let soft: Vec<f32> = bits
+        .iter()
+        .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+        .collect();
+    decode_block_soft(&soft, rows)
+}
+
+/// Decode one block from soft bits (positive = 1). Codewords hard decoding
+/// corrects keep that result; a two-bit error is resolved to the nearest
+/// codeword by the soft values when that choice is clear (see
+/// [`SOFT_MARGIN`]), and otherwise counts as failed.
+fn decode_block_soft(soft: &[f32], rows: usize) -> Block {
+    let mut code = vec![0f32; rows * 8];
+    for j in 0..8 {
+        for i in 0..rows {
+            code[8 * i + j] = soft[rows * j + i];
+        }
+    }
+    let scale = (code.iter().map(|v| v.abs()).sum::<f32>() / code.len() as f32).max(1e-9);
+    let book = codebook();
     let mut out = Vec::with_capacity(rows * 4);
     let (mut corrected, mut failed) = (0, 0);
-    for cw in code.chunks_mut(8) {
-        match correct(cw) {
+    for cw in code.chunks(8) {
+        let mut hard: Vec<u8> = cw.iter().map(|&v| (v >= 0.0) as u8).collect();
+        match correct(&mut hard) {
             0 => {}
             1 => corrected += 1,
-            _ => failed += 1,
+            _ => {
+                let metric = |c: u8| -> f32 {
+                    cw.iter()
+                        .enumerate()
+                        .map(|(j, &v)| if (c >> j) & 1 == 1 { v } else { -v })
+                        .sum()
+                };
+                let mut m: Vec<(f32, u8)> = book.iter().map(|&c| (metric(c), c)).collect();
+                m.sort_by(|a, b| b.0.total_cmp(&a.0));
+                if m[0].0 - m[1].0 >= SOFT_MARGIN * scale {
+                    hard = (0..8).map(|j| (m[0].1 >> j) & 1).collect();
+                    corrected += 1;
+                } else {
+                    failed += 1;
+                }
+            }
         }
-        out.extend_from_slice(&cw[..4]);
+        out.extend_from_slice(&hard[..4]);
     }
     Block {
         bits: out,
@@ -122,6 +164,19 @@ pub struct RawFrame {
     pub conf: Block,
     pub dat1: Block,
     pub dat2: Block,
+}
+
+/// Decode the three blocks of a 280-bit frame from soft bits (header
+/// included; positive = 1).
+pub fn decode_soft(soft: &[f32]) -> Option<RawFrame> {
+    if soft.len() < FRAME_BITS {
+        return None;
+    }
+    Some(RawFrame {
+        conf: decode_block_soft(&soft[CONF..CONF + 56], 7),
+        dat1: decode_block_soft(&soft[DAT1..DAT1 + 104], 13),
+        dat2: decode_block_soft(&soft[DAT2..DAT2 + 104], 13),
+    })
 }
 
 /// Decode the three blocks of a 280-bit frame (header included).
@@ -175,6 +230,33 @@ mod tests {
             assert_eq!(blk.hex(), "AC00070");
             assert_eq!((blk.corrected, blk.failed), (1, 0));
         }
+    }
+
+    #[test]
+    fn codebook_matches_the_encoder() {
+        for n in 0..16u8 {
+            let bits = encode_block(&[n]);
+            let c = bits.iter().enumerate().fold(0u8, |c, (j, &b)| c | (b << j));
+            assert_eq!(codebook()[n as usize], c);
+        }
+    }
+
+    #[test]
+    fn clear_two_bit_errors_are_resolved_from_soft_values() {
+        let bits = encode_block(&[0x1, 0x2, 0x3, 0x4, 0x5, 0x6, 0x7]);
+        let mut soft: Vec<f32> = bits
+            .iter()
+            .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+            .collect();
+        // Two weak wrong bits in codeword 0: the strong ones decide.
+        soft[0] *= -0.1;
+        soft[7] *= -0.1;
+        let blk = decode_block_soft(&soft, 7);
+        assert_eq!((blk.hex().as_str(), blk.failed), ("1234567", 0));
+        // Two confident wrong bits stay a failure.
+        soft[0] *= 10.0;
+        soft[7] *= 10.0;
+        assert_eq!(decode_block_soft(&soft, 7).failed, 1);
     }
 
     #[test]
