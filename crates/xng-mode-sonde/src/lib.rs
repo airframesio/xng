@@ -39,6 +39,7 @@ pub mod lms6;
 pub mod m10;
 pub mod modulate;
 pub mod mrz;
+pub mod mts01;
 pub mod report;
 pub mod rs;
 pub mod types;
@@ -158,6 +159,8 @@ struct OtherTypes {
     iq: Vec<Complex<f32>>,
     disc: fsk::Discriminator,
     freq: Vec<f32>,
+    /// Frequency before DC removal (MTS01).
+    raw_freq: Vec<f32>,
     soft: Vec<f32>,
     dfm_slicer: fsk::SymbolSlicer,
     dfm: dfm::DfmDecoder,
@@ -173,6 +176,7 @@ struct OtherTypes {
     lms6: lms6::Lms6Decoder,
     mrz_slicer: fsk::SymbolSlicer,
     mrz: mrz::MrzDecoder,
+    mts01: mts01::Mts01Decoder,
 }
 
 impl OtherTypes {
@@ -188,6 +192,7 @@ impl OtherTypes {
             iq: Vec::new(),
             disc: fsk::Discriminator::new(),
             freq: Vec::new(),
+            raw_freq: Vec::new(),
             soft: Vec::new(),
             dfm_slicer: fsk::SymbolSlicer::new(rate, dfm::BAUD),
             dfm: dfm::DfmDecoder::new(),
@@ -204,6 +209,7 @@ impl OtherTypes {
             lms6: lms6::Lms6Decoder::new(),
             mrz_slicer: fsk::SymbolSlicer::new(rate, mrz::BAUD),
             mrz: mrz::MrzDecoder::new(),
+            mts01: mts01::Mts01Decoder::new(rate),
         })
     }
 
@@ -223,7 +229,8 @@ impl OtherTypes {
             }
             None => channel,
         };
-        self.disc.process(iq, &mut self.freq);
+        self.disc
+            .process_with_raw(iq, &mut self.freq, &mut self.raw_freq);
         for i in 0..2 {
             self.soft.clear();
             self.m10_slicers[i].process(&self.freq, &mut self.soft);
@@ -268,6 +275,12 @@ impl OtherTypes {
         out.extend(
             self.mrz
                 .process(&self.soft)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+        out.extend(
+            self.mts01
+                .process(&self.freq, &self.raw_freq)
                 .into_iter()
                 .map(SondeFrame::Report),
         );

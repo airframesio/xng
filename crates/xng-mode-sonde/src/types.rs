@@ -114,6 +114,16 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 12_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "mts01",
+        models: "Meteosis MTS01",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Nrz,
+        // AA AA B4 2B.
+        sync: crate::mts01::RAW_HEADER,
+        bandwidth_hz: 6_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.

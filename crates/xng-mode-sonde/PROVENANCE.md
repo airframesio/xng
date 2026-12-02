@@ -324,3 +324,33 @@ Verified:
   30 frames**; the frames of 12:18:00 and 12:18:02 are not found at all
   while the signal fades. Without combining, 23. No other sample yields an
   MRZ report; the other types' counts are unchanged.
+
+## Meteosis MTS01 (`mts01/`)
+
+Facts, from rs1729/RS (`demod/mod/mts01mod.c`, used as a reference only):
+1200 bd NRZ, MSB-first bytes; header `AA AA B4 2B`, then a `80` byte, 128
+bytes of comma-separated ASCII and a CRC-16 (polynomial 0x8005, initial
+value 0xFFFF, MSB first, result bit-reversed, sent little-endian); the field
+order (id, counter, `YYMMDDhhmmss`, battery mV, latitude, longitude,
+altitude, heading, speed, raw temperatures and humidity).
+
+Our own: slicing each frame again from the raw frequency with the tone
+center from its levels and the symbol period and phase fitted to all of its
+transitions. With the shared front end alone (running DC removal, tracking
+symbol clock) no frame of the sample passed the CRC: the ~300-bit NUL
+padding before the CRC pulled the DC estimate toward the low tone and the
+clock slipped half a bit. rs1729's thermistor estimate (B = 3000 K) is not
+used: temperature and humidity stay raw under `details.mts01`.
+
+Verified:
+- `mts01::tests`: the CRC equals CRC-16/MODBUS on bit-reversed bytes; a text
+  frame decodes field by field and fails with a flipped bit; a synthetic
+  frame sent 0.2 % slow with a carrier offset, through the same drifting DC
+  removal as the channel decoder, decodes byte for byte.
+- `tests/mts01_frames.rs`: the first 20 frames of the auto_rx
+  `mts01_96k_float.bin` sample pass the CRC and fail it with a flipped bit;
+  serial 10010365, counters 1251.., a frame every 2 s from
+  2022-11-10 20:12:27 UTC, 40.9232, 29.3021, 125 m, battery 4.8 V.
+- Full sample (110 s): **54 frames, counters 1251 to 1304 with none
+  missing**. No other sample yields an MTS01 report; the other types'
+  counts are unchanged.
