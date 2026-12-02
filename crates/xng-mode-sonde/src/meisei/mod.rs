@@ -635,8 +635,12 @@ impl MeiseiDecoder {
         let time = self.time_at(cnt);
         let date = match date {
             Some(d) if sure(fixed[date_block]) || self.date.is_none_or(|p| p == d) => {
+                // Keep the old reference for the same date when this frame
+                // has no GPS time.
+                if time.is_some() || self.date != Some(d) {
+                    self.date_at = time;
+                }
                 self.date = Some(d);
-                self.date_at = time;
                 Some(d)
             }
             // A date from an earlier frame: move it on if the time has
