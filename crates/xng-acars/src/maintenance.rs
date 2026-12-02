@@ -858,15 +858,15 @@ fn parse_boeing_acms(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     AHM_CLIMB_CRUISE,
-    r"^(B31B|B43C)(?:\r?\n)?(.{11})(.{4})([A-Z0-9]{4})([A-Z0-9]{4})([A-Z]{2})([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9]{6})"
+    r"^(B31B|B43C)(?:\r\n|\n|\r)?(.{11})(.{4})([A-Z0-9]{4})([A-Z0-9]{4})([A-Z]{2})([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9]{6})"
 );
 re!(
     AHM_A53A,
-    r"^A53A\r?\n(.{7})([0-9][0-9])([0-9][0-9])([0-9]{4}).{8}\r?\n(.{4})[0-9]([A-Z0-9]{4})([A-Z0-9]{4})([A-Z]{2})([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})"
+    r"^A53A(?:\r\n|\n|\r)(.{7})([0-9][0-9])([0-9][0-9])([0-9]{4}).{8}(?:\r\n|\n|\r)(.{4})[0-9]([A-Z0-9]{4})([A-Z0-9]{4})([A-Z]{2})([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})"
 );
 re!(
     AHM_A86B,
-    r"^A86B([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})\r?\n(.{7})([0-9][0-9])([0-9][0-9])([0-9]{4}).{8}\r?\n(.{4})[0-9]([A-Z]{2})([A-Z0-9]{4})([A-Z0-9]{4})"
+    r"^A86B([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})(?:\r\n|\n|\r)(.{7})([0-9][0-9])([0-9][0-9])([0-9]{4}).{8}(?:\r\n|\n|\r)(.{4})[0-9]([A-Z]{2})([A-Z0-9]{4})([A-Z0-9]{4})"
 );
 re!(
     AHM_SOFTWARE,
@@ -880,9 +880,18 @@ fn ahm_tail(field: &str) -> Option<String> {
     (t.len() >= 4 && AHM_TAIL.is_match(t)).then(|| t.to_string())
 }
 
+/// A flight field without leading zeros; None when blank or zero.
 fn ahm_flight(field: &str) -> Option<String> {
-    let f = field.trim();
-    (AHM_FLIGHT.is_match(f) && !f.bytes().all(|b| b == b'0')).then(|| f.to_string())
+    let f = field.trim().trim_start_matches('0');
+    AHM_FLIGHT.is_match(f).then(|| f.to_string())
+}
+
+/// Day and month when they are a real calendar day; the year is not sent,
+/// so 29 February is allowed.
+fn day_month(day: &str, month: &str) -> Option<(u32, u32)> {
+    let (d, m): (u32, u32) = (num(day)?, num(month)?);
+    let max = *[31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31].get(m.checked_sub(1)? as usize)?;
+    (d >= 1 && d <= max).then_some((d, m))
 }
 
 fn acms_phase_name(code: &str) -> Option<&'static str> {
@@ -946,8 +955,10 @@ fn parse_boeing_ahm(text: &str) -> Option<MaintenanceReport> {
     };
     let mut r = MaintenanceReport::new("boeing_ahm", report);
     r.tail = ahm_tail(&g[0]);
-    r.day = num(&g[1]);
-    r.month = num(&g[2]);
+    if let Some((d, m)) = day_month(&g[1], &g[2]) {
+        r.day = Some(d);
+        r.month = Some(m);
+    }
     let clock = format!("{}00", g[3]);
     r.time = is_hhmmss(&clock).then(|| hhmmss(&clock)).flatten();
     r.flight = ahm_flight(&g[4]);
@@ -970,11 +981,11 @@ fn parse_boeing_ahm(text: &str) -> Option<MaintenanceReport> {
 
 re!(
     CRZN_UA,
-    r"^CRZN([0-9A-Z]{5})([A-Z]{4})([A-Z]{4})([0-9][0-9])([0-9][0-9])([0-9]{4})"
+    r"^CRZN([1-9](?:[0-9]{4}|[0-9]{3}[A-HJ-NP-Z]|[0-9]{2}[A-HJ-NP-Z]{2}))([A-Z]{4})([A-Z]{4})([0-9][0-9])([0-9][0-9])([0-9]{4})"
 );
 re!(
     CRZN_AA,
-    r"^CRZN([0-9A-Z]{5}).{4}([A-Z]{3}) ([A-Z]{3}) ([0-9][0-9])([0-9][0-9])([0-9]{4})"
+    r"^CRZN([1-9](?:[0-9]{4}|[0-9]{3}[A-HJ-NP-Z]|[0-9]{2}[A-HJ-NP-Z]{2})).{4}([A-Z]{3}) ([A-Z]{3}) ([0-9][0-9])([0-9][0-9])([0-9]{4})"
 );
 re!(CRZN_UA_FLIGHT, r"([0-9]{4})[0-9]SCR[0-9A-Z]*\s*$");
 re!(CRZN_AA_FLIGHT, r"([0-9]{4})\s*$");
@@ -987,12 +998,13 @@ fn parse_cruise(text: &str) -> Option<MaintenanceReport> {
     };
     let mut r = MaintenanceReport::new("cruise_report", "CRZN");
     r.name = Some("Cruise Report".into());
-    r.phase = Some("ER".into());
     r.tail = Some(format!("N{}", &c[1]));
     r.departure = Some(c[2].to_string());
     r.arrival = Some(c[3].to_string());
-    r.day = num(&c[4]);
-    r.month = num(&c[5]);
+    if let Some((d, m)) = day_month(&c[4], &c[5]) {
+        r.day = Some(d);
+        r.month = Some(m);
+    }
     let clock = format!("{}00", &c[6]);
     r.time = is_hhmmss(&clock).then(|| hhmmss(&clock)).flatten();
     let rest = &line[c.get(0)?.end()..];
@@ -1001,20 +1013,15 @@ fn parse_cruise(text: &str) -> Option<MaintenanceReport> {
     } else {
         CRZN_AA_FLIGHT.captures(rest)
     };
-    if let Some(f) = flight {
-        let digits = f[1].trim_start_matches('0');
-        if !digits.is_empty() {
-            r.flight = Some(digits.to_string());
-        }
-    }
+    r.flight = flight.and_then(|f| ahm_flight(&f[1]));
     Some(r)
 }
 
 // --- 777 SB01 snapshots ---------------------------------------------------------
 //
 // `SB016BA_ 23030-193  3112   30001\r\n030-193 ...\r\nER001620  02 ...`: the
-// third line starts with the phase and the HHMMSS time. AMDAR (`SB0122BA_`
-// with a tail) is read by wxobs.
+// third line starts with a phase code (ER, DC, ...) and the HHMMSS time.
+// AMDAR (`SB0122BA_` with a tail) does not match.
 
 re!(SB01_HEAD, r"^SB01[0-9][A-Z]{2}_");
 re!(SB01_PHASE, r"^([A-Z]{2})([0-9]{6})");
@@ -1054,8 +1061,8 @@ pub fn parse_ei_command(body: &str) -> Option<MaintenanceReport> {
 //   A380000064,1,1,TB000000;REP520,44;H0152044500300014.D-AIMK10301126152938080;
 //   H02KSFO EDDMDLH459    S0586S0685A1ACC11C02;H03OIQ Consumption Exceedance Engine 3 ;
 // H01: report, counter, 9 digits, `.`, tail, 2 digits, DDMMYYhhmmss, 3 digits.
-// H02: route and flight (19 dashes before they are entered), then the ACMS
-// software. H03: the trigger, used as the name. REP511 (takeoff path) starts
+// H02: 19 columns of route and flight (19 dashes before they are entered),
+// then the ACMS software. H03: the trigger, used as the name. REP511 (takeoff path) starts
 // `02P010346OMDB GMMN...`. `PRM` and `MODA` messages have no REP block.
 
 re!(
@@ -1066,10 +1073,8 @@ re!(
     A380_H01,
     r"^H01[0-9]{3}[0-9]{2}[0-9]{9}\.(.+?)[0-9]{2}([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})[0-9]{3}$"
 );
-re!(
-    A380_H02,
-    r"^H02(?:([A-Z]{4}) ([A-Z]{4})([A-Z0-9]+)\s*|-{19})(.*)$"
-);
+re!(A380_ROUTE, r"^([A-Z]{4}) ([A-Z]{4})$");
+re!(A380_FLIGHT, r"^[A-Z0-9]*$");
 re!(A380_PATH, r"^[0-9]{2}[A-Z][0-9]{6}([A-Z]{4}) ([A-Z]{4})");
 re!(A380_TAIL, r"^[A-Z0-9-]{3,8}$");
 
@@ -1094,13 +1099,18 @@ fn parse_a380(text: &str) -> Option<MaintenanceReport> {
             }
             let n = |i: usize| num::<u32>(&c[i]);
             r.timestamp = (|| utc_epoch(num(&c[4])?, n(3)?, n(2)?, n(5)?, n(6)?, n(7)?))();
-        } else if let Some(c) = A380_H02.captures(block) {
-            if let Some(dep) = c.get(1) {
-                r.departure = Some(dep.as_str().to_string());
-                r.arrival = Some(c[2].to_string());
-                r.flight = Some(c[3].to_string());
+        } else if block.starts_with("H02") && block.len() >= 22 && block.is_char_boundary(22) {
+            // 19 columns: `DEPT ARRV` and the flight (10, padded), or dashes.
+            let field = &block[3..22];
+            let flight = field[9..].trim();
+            if let Some(c) = A380_ROUTE.captures(&field[..9]) {
+                if A380_FLIGHT.is_match(flight) {
+                    r.departure = Some(c[1].to_string());
+                    r.arrival = Some(c[2].to_string());
+                    r.flight = (!flight.is_empty()).then(|| flight.to_string());
+                }
             }
-            let sw = c[4].trim();
+            let sw = block[22..].trim();
             if !sw.is_empty() {
                 r.software = Some(sw.to_string());
             }
@@ -3233,6 +3243,29 @@ mod tests {
         assert_eq!(r.time.as_deref(), Some("00:16:20"));
         // AMDAR keeps going to wxobs.
         assert!(parse("SB0122BA_F-GZNT  LFPGKLAX 73\r\n 55218-0032221046").is_none());
+    }
+
+    #[test]
+    fn review_edge_cases() {
+        // Bare CR line breaks.
+        let r = parse("A53A\rN77578 3011223636942492\r563 1KBOSKORDESBSM25-H200-0003\r60B558\r")
+            .unwrap();
+        assert_eq!(r.flight.as_deref(), Some("563"));
+        assert_eq!(r.time.as_deref(), Some("22:36:00"));
+        // An impossible day is not stored; CRZN claims no phase.
+        let r =
+            parse("CRZN69885KEWRKFLL311100013861-1975-470 34001077515768016421SCR24G3").unwrap();
+        assert_eq!((r.day, r.month), (None, None));
+        assert_eq!(r.phase, None);
+        assert!(parse("CRZNABCDEKEWRKFLL011200013861").is_none());
+        // A380 H02 by column: blank flight, and a flight with no padding.
+        let r = parse("A380000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSS          S0586S0785T900200101;H03;:").unwrap();
+        assert_eq!(r.departure.as_deref(), Some("YSSY"));
+        assert_eq!(r.flight, None);
+        assert_eq!(r.software.as_deref(), Some("S0586S0785T900200101"));
+        let r = parse("A380000282,1,1,TB000000;REP212,81;H0121281602200303.VH-OQG10011226013752020;H02YSSY WSSSUAE1234AB1S0586S0785T900200101;H03;:").unwrap();
+        assert_eq!(r.flight.as_deref(), Some("UAE1234AB1"));
+        assert_eq!(r.software.as_deref(), Some("S0586S0785T900200101"));
     }
 
     #[test]
