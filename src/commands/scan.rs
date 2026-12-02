@@ -704,6 +704,7 @@ pub(crate) fn scan_group(
             zmq: Vec::new(),
             airframes: None,
             own_ship_mmsi: None,
+            sonde: Default::default(),
             airband: Default::default(),
         },
     };

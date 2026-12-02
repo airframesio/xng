@@ -243,6 +243,28 @@ release asset). xng `-m sonde` decodes **119 frames / 119 CRC-OK**; the rs1729/R
 **exact parity**, serial + GPS frame-by-frame identical (sub-meter). CI floor 110.
 First real off-air IQ for this mode (was synthetic + byte-oracle only).
 
+### Weak signal (RS41)
+
+Same capture with calibrated white noise added at falling Eb/N0, the method
+of radiosonde_auto_rx's `auto_rx/test/generate_lowsnr.py` (variance of the
+samples above -20 dB, noise variance = var · fs / (baud · Eb/N0), normalized
+to peak 1). auto_rx was measured, not quoted: its current RS41 chain
+(`fsk_demod --cs16 -b -10000 -u 10000 -s --nsym=300 -p 5 --mask 5000 2 48000
+4800` into `rs41mod --ecc --ptu --crc --softin -i`, built from a
+radiosonde_auto_rx checkout) ran on the very same noisy files at 48 kS/s.
+Frames of 119, 3 noise seeds per point (`bench/sonde-weak.sh`, 2026-12-02):
+
+| Eb/N0 (dB) | 6.0 | 6.5 | 7.0 | 7.5 | 8.5 | 9.0 | 9.5 | 10.0 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| xng | 0.3 | 68.7 | 113.7 | 119 | 119 | 119 | 119 | 119 |
+| auto_rx | 0 | 0 | 0 | 0 | 2.3 | 42.7 | 105.7 | 117.0 |
+
+50% frame loss: **xng 6.45 dB, auto_rx 9.1 dB, old xng (hard decisions)
+13.05 dB**. With the signal 3 kHz off center: xng 6.7 dB, auto_rx 9.1 dB.
+Stage gains (xng with each stage off): demodulator alone 6.85 dB, erasure
+retries 0.05 dB, hints from earlier frames 0.4 dB. CI gates 7.0 dB (seed 1:
+113 frames, floor 105). Details in [SONDE.md](SONDE.md).
+
 ## NAVTEX
 
 Capture: SDRplay's official `navtex.zip` IQ demo (`bench/data/navtex_62500.cs16`,
