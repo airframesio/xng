@@ -413,6 +413,43 @@ Verified:
   at the very start of the file, is cut before the receiver settles). No other sample yields an MTS01 report; the other types'
   counts are unchanged.
 
+## Meisei iMS-100 / RS-11G (`meisei/`)
+
+Facts, from rs1729/RS (`meisei/meisei-rs.txt`, read as a reference only):
+2400 chip/s biphase-S FSK, two 600-bit frames a second split into 300-bit
+subframes with headers `04 9D CE` / `FB 62 30`; six 46-bit blocks per
+subframe, each the (63,51) BCH code with g(x) = x^12+x^10+x^8+x^5+x^4+x^3+1
+shortened to (46,34) with 16+1+16+1 data and parity bits; the half-second
+counter, `30xx`/`31xx` with the model byte, the configuration float slot
+`cnt % 64` (serial in slots 0, 16, 32, 48), GPS time, and the GPS fields of
+both layouts (iMS-100 `ddmm.mmmm`, RS-11G degrees x 10^7).
+
+Found on the recordings (sonde-samples-v2, auto_rx logs as ground truth):
+a 1 is two equal chips; the RS-11G's configuration floats are Microsoft
+binary format (serial 7136399 = `1E C9 59 97`), the iMS-100's IEEE with the
+16-bit halves swapped; the iMS-100 time is big-endian on even counters and
+belongs to the same frame's position, the RS-11G's little-endian on odd
+counters for the previous frame's position; the iMS-100 speed is knots x
+100; the RS-11G date bytes are year (low byte), month, day; the RS-11G's
+tones sit about 2.4 kHz from the carrier, the iMS-100's about 3.6 kHz.
+
+Our own: soft chip pairs (|a+b| - |a-b|), BCH by syndrome table plus Chase
+flips of the 5 weakest bits checked by the parity bits; values from blocks
+that needed corrections are used only when they follow on from the previous
+fix (position, altitude, speed), counter (chips counted) or time.
+
+Verified:
+- `meisei::tests`: two-error BCH correction, four weak errors through
+  Chase, both float formats on the sample serials, NMEA conversion.
+- `tests/meisei_frames.rs`: one minute of each recording's subframes
+  reproduces auto_rx's logged position, altitude, speed, course, climb,
+  time and serial (iMS-100 2104772 frame 10646, RS-11G 7136399 frame 6388).
+- Full recordings (38 and 32 min, 48 kS/s cs16) against auto_rx's logs:
+  RS-11G **981 positions vs auto_rx 584, every one of auto_rx's matched**;
+  iMS-100 1019 vs 1035 (961 in both, 1 altitude 1.3 m off).
+  Temperature and humidity (odd-counter second subframes) are not decoded
+  yet.
+
 ## Weak-signal decoding (`narrow.rs`, `softfec.rs`, `examples/types_sweep.rs`)
 
 Our own; the noise method is radiosonde_auto_rx's (`generate_lowsnr.py`:

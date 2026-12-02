@@ -24,6 +24,7 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 30/30 frames, serial 5667-39155 |
 | MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 53/54 frames, serial 10010365 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
+| Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 981 positions (auto_rx 584); iMS-100 1019 (auto_rx 1035) |
 
 iMet-4 sends calibrated temperature, humidity and pressure in its PTU
 packets, so its reports carry `temp_c`, `humidity_pct` and `pressure_hpa`
@@ -57,6 +58,15 @@ frame's levels, the symbol period and phase from a fit to all of its
 transitions.
 Its temperature and humidity are raw readings with no published
 calibration, so they go under `details.mts01` only.
+
+Meisei sondes send their serial in rotating configuration slots (one slot
+every half second, the serial slot every 8 s), so the first reports of a
+reception have no serial. The iMS-100 sends no climb rate: it is taken from
+the previous position when one is at most 5 s old. Values from BCH blocks
+that needed corrections are used only when they follow on from the previous
+fix. The two models' tones differ (about 3.6 and 2.4 kHz from the carrier),
+so the decoder runs at both and keeps the copy that needed fewer
+corrections. Weather sensors are not decoded yet.
 
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least

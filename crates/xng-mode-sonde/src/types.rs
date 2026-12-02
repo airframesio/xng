@@ -124,6 +124,26 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 6_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "ims100",
+        models: "Meisei iMS-100",
+        symbol_rate: 2400.0,
+        // Biphase-S: a 1 is two equal chips, a 0 two different ones.
+        coding: LineCoding::Manchester,
+        // Header 04 9D CE as bits (chips depend on the previous bit).
+        sync: crate::meisei::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "rs11g",
+        models: "Meisei RS-11G",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Manchester,
+        sync: crate::meisei::RAW_HEADER,
+        bandwidth_hz: 8_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.

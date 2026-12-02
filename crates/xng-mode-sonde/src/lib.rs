@@ -43,6 +43,7 @@ pub mod imet;
 pub mod imet54;
 pub mod lms6;
 pub mod m10;
+pub mod meisei;
 pub mod modulate;
 pub mod mrz;
 pub mod mts01;
@@ -226,6 +227,11 @@ struct OtherTypes {
     lms6: lms6::Lms6Decoder,
     mrz_tones: Tones,
     mrz: mrz::MrzDecoder,
+    /// Meisei at both models' deviations (the RS-11G's tones are
+    /// narrower), and the recent reports so a frame both find is sent once.
+    meisei_tones: [Tones; 2],
+    meisei: [meisei::MeiseiDecoder; 2],
+    recent_meisei: std::collections::VecDeque<(&'static str, u32)>,
     dfm_fir: narrow::Fir,
     dfm_tones: Tones,
     dfm: dfm::DfmDecoder,
@@ -252,6 +258,7 @@ const IMET54_DEV_HZ: f64 = 2_350.0;
 const LMS6_DEV_HZ: f64 = 2_500.0;
 const MRZ_DEV_HZ: f64 = 2_000.0;
 const MTS01_DEV_HZ: f64 = 550.0;
+const MEISEI_DEV_HZ: [f64; 2] = [3_600.0, 2_400.0];
 
 impl OtherTypes {
     fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
@@ -297,6 +304,9 @@ impl OtherTypes {
             lms6: lms6::Lms6Decoder::new(),
             mrz_tones: Tones::new(r48, MRZ_DEV_HZ, mrz::BAUD),
             mrz: mrz::MrzDecoder::new(),
+            meisei_tones: MEISEI_DEV_HZ.map(|dev| Tones::new(r48, dev, meisei::BAUD)),
+            meisei: [meisei::MeiseiDecoder::new(), meisei::MeiseiDecoder::new()],
+            recent_meisei: Default::default(),
             c4800,
             dfm_tones: Tones::new(dfm_fir.rate(), DFM_DEV_HZ, dfm::BAUD),
             dfm_fir,
@@ -372,6 +382,33 @@ impl OtherTypes {
         self.mrz_tones
             .symbols(&self.band, &mut self.freq, &mut self.soft);
         report(self.mrz.process(&self.soft), out);
+        let mut found: Vec<SondeReport> = Vec::new();
+        for i in 0..2 {
+            self.meisei_tones[i].symbols(&self.band, &mut self.freq, &mut self.soft);
+            for r in self.meisei[i].process(&self.soft) {
+                // Both paths found it: keep the copy that needed fewer
+                // corrections.
+                match found
+                    .iter_mut()
+                    .find(|f| (f.kind, f.frame_num) == (r.kind, r.frame_num))
+                {
+                    Some(f) if r.fec_corrected < f.fec_corrected => *f = r,
+                    Some(_) => {}
+                    None => found.push(r),
+                }
+            }
+        }
+        for r in found {
+            let key = (r.kind, r.frame_num.unwrap_or(0));
+            if self.recent_meisei.contains(&key) {
+                continue;
+            }
+            if self.recent_meisei.len() == 16 {
+                self.recent_meisei.pop_front();
+            }
+            self.recent_meisei.push_back(key);
+            out.push(SondeFrame::Report(r));
+        }
 
         self.band.clear();
         self.dfm_fir.process(narrow, &mut self.band);
