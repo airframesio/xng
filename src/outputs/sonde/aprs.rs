@@ -36,11 +36,15 @@ pub fn passcode(callsign: &str) -> u16 {
 
 /// Callsigns that can never log in with a passcode.
 pub fn usable_callsign(c: &str) -> bool {
-    let base = c.split('-').next().unwrap_or("").to_ascii_uppercase();
+    // APRS-IS takes CALL or CALL-SSID, the SSID one or two letters or digits.
+    let c = c.to_ascii_uppercase();
+    let (base, ssid) = c.split_once('-').unwrap_or((&c, "A"));
     (3..=6).contains(&base.len())
+        && (1..=2).contains(&ssid.len())
+        && ssid.chars().all(|ch| ch.is_ascii_alphanumeric())
         && base.chars().all(|ch| ch.is_ascii_alphanumeric())
         && base.chars().any(|ch| ch.is_ascii_digit())
-        && !matches!(base.as_str(), "N0CALL" | "NOCALL" | "MYCALL" | "CHANGE")
+        && !matches!(base, "N0CALL" | "NOCALL" | "MYCALL" | "CHANGE")
 }
 
 fn lat_str(lat: f64) -> String {
@@ -230,6 +234,9 @@ mod tests {
         assert!(!usable_callsign("N0CALL"));
         assert!(!usable_callsign("STATION"));
         assert!(!usable_callsign(""));
+        assert!(!usable_callsign("KE7ABC-123"));
+        assert!(!usable_callsign("KE7ABC-"));
+        assert!(usable_callsign("ke7abc"));
     }
 
     #[test]
