@@ -1,6 +1,7 @@
 //! Decode a sonde IQ recording and print one line per frame.
 //!
 //! `cargo run --release -p xng-mode-sonde --example sonde_file -- <file.cf32> [rate] [offset_hz]`
+//! Set `HEX=1` to print the frame bytes of checksummed types (fixture dumps).
 //! (cf32 = interleaved little-endian f32 I/Q, the radiosonde_auto_rx sample format).
 
 use num_complex::Complex;
@@ -14,6 +15,8 @@ fn main() {
         .expect("usage: sonde_file <file.cf32> [rate] [offset_hz]");
     let rate: f64 = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(96_000.0);
     let offset: f64 = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(0.0);
+    // `HEX=1`: print each non-RS41 frame's bytes instead (fixture dumps).
+    let hex = std::env::var("HEX").is_ok();
     let mut f = std::fs::File::open(path).unwrap();
     let mut dec = SondeChannelDecoder::new(rate, offset).unwrap();
     let mut buf = vec![0u8; 8 * 65536];
@@ -37,6 +40,12 @@ fn main() {
             match fr {
                 SondeFrame::Rs41(d) => {
                     println!("rs41 {} frame {}", d.frame.serial, d.frame.frame_num)
+                }
+                SondeFrame::Report(r) if hex => {
+                    println!(
+                        "{}",
+                        r.raw.iter().map(|b| format!("{b:02X}")).collect::<String>()
+                    )
                 }
                 SondeFrame::Report(r) => println!("{} {}", r.kind, r.details()),
             }

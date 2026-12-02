@@ -117,6 +117,17 @@ else
   echo "skip: bench/data/sonde_dfm09_96k.cf32 not present (release asset)"
 fi
 
+# Radiosonde M10 / M20: the radiosonde_auto_rx samples (release assets), 120
+# checksummed frames each (the M10 has no GPS fix yet).
+for t in m10 m20; do
+  if [ -f bench/data/sonde_${t}_96k.cf32 ]; then
+    n=$(count bench/data/sonde_${t}_96k.cf32 cf32 sonde 96000 403000000 403M)
+    check sonde_${t}_offair "$n"
+  else
+    echo "skip: bench/data/sonde_${t}_96k.cf32 not present (release asset)"
+  fi
+done
+
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,
 # center 516 kHz, NAVTEX channel at 518 kHz — exercises the narrow-passband DDC.
 if [ -f bench/data/navtex_62500.cs16 ]; then

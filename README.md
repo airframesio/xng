@@ -82,7 +82,7 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 | Mode | `--mode` | Decodes | Demod validation | Notes |
 |---|---|---|---|---|
 | UAT 978 MHz (DO-282B) | `uat` | ADS-B downlink (state vector) + FIS-B uplink (DLAC products), RS-FEC | **live off-air** (879 CRC-OK frames, real GA aircraft) + dump978 vectors | [UAT.md](docs/notes/UAT.md) |
-| Radiosondes (RS41, DFM-06/09/17) | `sonde` | RS41: de-whiten + RS(255,231) + STATUS/PTU/GPS; DFM: Manchester + Hamming [8,4] + CFG/GPS packets | **real off-air, CI-gated** (RS41 119/119 vs rs1729 `rs41mod`; DFM-09 94 reports) | [SONDE.md](docs/notes/SONDE.md) |
+| Radiosondes (RS41, DFM-06/09/17, M10, M20) | `sonde` | RS41: de-whiten + RS(255,231) + STATUS/PTU/GPS; DFM: Manchester + Hamming [8,4] + CFG/GPS packets; M10/M20: differential Manchester + checksum | **real off-air, CI-gated** (RS41 119/119 vs rs1729 `rs41mod`; DFM-09 94 reports; M10 and M20 120/120) | [SONDE.md](docs/notes/SONDE.md) |
 | NAVTEX (CCIR 476) | `navtex` | 4-of-7 + FEC-B time diversity + ZCZC framing | **real off-air, CI-gated** (decodes a real USCG message) | [NAVTEX.md](docs/notes/NAVTEX.md) |
 | COSPAS-SARSAT 406 | `sarsat` | first-gen beacon (C/S T.001) + BCH; ELT/EPIRB/PLB ID + position | oracle vectors; real EPIRB IQ vendored (full decode pending a carrier PLL) | [SARSAT.md](docs/notes/SARSAT.md) |
 | DSC (GMDSS, ITU-R M.493) | `dsc` | distress/all-ships/individual/area, DX/RX diversity + ECC | oracle vectors; demod synthetic (no public IQ) | [DSC.md](docs/notes/DSC.md) |

@@ -176,3 +176,35 @@ Verified:
 
 Temperature: computed when the sonde sends the three thermistor channels
 (this DFM-09 sends only channels 0-2 and 5-A, so none is reported here).
+
+## Meteomodem M10 / M20 (`m10/`)
+
+Facts, from the public M10/M20 format notes in rs1729/RS (`m10/` and the
+frame layout comments of its M10/M20 decoder) and Trimble's Copernicus II
+manual (packet 0x8F-20): Manchester symbols at about 9615/s (M10) and
+9600/s (M20, 2025+ M10), differentially coded (a bit is 1 when two
+successive Manchester bits are equal); frame byte 0 = length (0x64 M10,
+0x45 M20), byte 1 = type (0x9F Trimble M10, 0xAF GTop M10+, 0x20 M20, 0x49
+satellite levels); a 16-bit linear checksum over the frame before its last
+two bytes (state update: rotate the byte right by one, xor with itself
+shifted right by two, xor with the low state byte with parity bits in
+positions 6 and 7 and with the state shifted right by 7 and xored with itself
+shifted by 2; the old low byte becomes the high byte); M10 Trimble fields
+(velocities in 0.005 m/s, TOW ms, lat/lon in 2^32/360 units, altitude in mm
+above the ellipsoid, fix flags, satellites, GPS-UTC offset, week; serial
+bytes 0x5D-0x61, counter 0x62); M10+ GTop fields (1e-6 deg, cm, hhmmss,
+ddmmyy); M20 fields (altitude 24-bit cm, velocities cm/s, TOW s, week,
+lat/lon 1e-6 deg, 24-bit little-endian serial at 0x12, counter 0x15).
+
+Verified:
+- `m10::tests`: the checksum is linear (g(a^b) = g(a)^g(b)).
+- `tests/m10_frames.rs`: the first 40 frames of each auto_rx sample pass the
+  checksum byte for byte (a strong check of the checksum algorithm: a wrong
+  one passes no real frame), a flipped bit fails it; the M10 serial is
+  stable on every frame and its no-fix frames report no position; the M20
+  reports the Adelaide launch site on 2022-07-23 (the sample's date), with
+  frame counter and GPS seconds stepping together.
+- Full samples through the channel decoder: **M10 120/120** frames (the
+  sample is published as 120 packets), **M20 120/120** (120 s at one frame a
+  second). No other sample yields an M10/M20 frame; RS41 119/119 and DFM 94
+  unchanged.

@@ -55,6 +55,24 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 12_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "m10",
+        models: "Meteomodem M10 (Trimble and GTop GPS)",
+        symbol_rate: 9615.0,
+        coding: LineCoding::Manchester,
+        sync: crate::m10::RAW_HEADER,
+        bandwidth_hz: 20_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "m20",
+        models: "Meteomodem M20",
+        symbol_rate: 9600.0,
+        coding: LineCoding::Manchester,
+        sync: crate::m10::RAW_HEADER,
+        bandwidth_hz: 20_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.

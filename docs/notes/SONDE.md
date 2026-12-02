@@ -1,6 +1,6 @@
 # Radiosondes — implementation notes
 
-**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17.
+**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17 and Meteomodem M10/M20.
 Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
 `serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
 course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
@@ -17,6 +17,12 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 |---|---|---|---|---|
 | RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 119/119 frames |
 | DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 94 reports, serial 637797 |
+| M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
+
+The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
+own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least
+that wide: M10/M20 need the room (31 of 120 M10 frames at RS41's 48 kS/s /
+7 kHz).
 
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →

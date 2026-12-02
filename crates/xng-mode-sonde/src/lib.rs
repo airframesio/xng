@@ -33,6 +33,7 @@ pub mod frame;
 pub mod framer;
 pub mod fsk;
 pub mod gf256;
+pub mod m10;
 pub mod modulate;
 pub mod report;
 pub mod rs;
@@ -139,28 +140,89 @@ impl SondeFrame {
     }
 }
 
+/// Sample rate the non-RS41 decoders run at (10 samples per M10 symbol).
+pub const OTHER_RATE: f64 = 96_000.0;
+/// One-sided passband for the non-RS41 decoders: M10/M20 at 9.6 kBd need
+/// more than RS41's 7 kHz.
+pub const OTHER_PASSBAND_HZ: f64 = 12_000.0;
+
 /// The non-RS41 decoders, all fed from one shared FM discriminator.
 struct OtherTypes {
+    /// Own channel filter when the capture is wide enough, else the RS41
+    /// channel is reused.
+    ddc: Option<Ddc>,
+    iq: Vec<Complex<f32>>,
     disc: fsk::Discriminator,
     freq: Vec<f32>,
     soft: Vec<f32>,
     dfm_slicer: fsk::SymbolSlicer,
     dfm: dfm::DfmDecoder,
+    /// M10 (9615 bd) and M20 / newer M10 (9600 bd).
+    m10_slicers: [fsk::SymbolSlicer; 2],
+    m10: [m10::M10Decoder; 2],
+    /// Recent M10/M20 frames, so a frame both rates found is reported once.
+    recent_m10: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl OtherTypes {
-    fn new() -> Self {
-        Self {
+    fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        let (ddc, rate) = if input_rate >= OTHER_RATE - 1e-6 {
+            let ddc = Ddc::new(input_rate, OTHER_RATE, freq_offset_hz, OTHER_PASSBAND_HZ)?;
+            (Some(ddc), OTHER_RATE)
+        } else {
+            (None, CHANNEL_RATE)
+        };
+        Ok(Self {
+            ddc,
+            iq: Vec::new(),
             disc: fsk::Discriminator::new(),
             freq: Vec::new(),
             soft: Vec::new(),
-            dfm_slicer: fsk::SymbolSlicer::new(CHANNEL_RATE, dfm::BAUD),
+            dfm_slicer: fsk::SymbolSlicer::new(rate, dfm::BAUD),
             dfm: dfm::DfmDecoder::new(),
-        }
+            m10_slicers: [
+                fsk::SymbolSlicer::new(rate, m10::BAUD_M10),
+                fsk::SymbolSlicer::new(rate, m10::BAUD_M20),
+            ],
+            m10: [m10::M10Decoder::new(), m10::M10Decoder::new()],
+            recent_m10: Default::default(),
+        })
     }
 
-    fn process(&mut self, channel: &[Complex<f32>], out: &mut Vec<SondeFrame>) {
-        self.disc.process(channel, &mut self.freq);
+    /// `input` is the capture as given; `channel` the RS41 channel, used
+    /// when this decoder has no filter of its own.
+    fn process(
+        &mut self,
+        input: &[Complex<f32>],
+        channel: &[Complex<f32>],
+        out: &mut Vec<SondeFrame>,
+    ) {
+        let iq = match &mut self.ddc {
+            Some(ddc) => {
+                self.iq.clear();
+                ddc.process(input, &mut self.iq);
+                &self.iq
+            }
+            None => channel,
+        };
+        self.disc.process(iq, &mut self.freq);
+        for i in 0..2 {
+            self.soft.clear();
+            self.m10_slicers[i].process(&self.freq, &mut self.soft);
+            for f in self.m10[i].process(&self.soft) {
+                // Both rates can lock on one frame: report it once.
+                if self.recent_m10.contains(&f) {
+                    continue;
+                }
+                if let Some(r) = m10::decode(&f) {
+                    out.push(SondeFrame::Report(r));
+                }
+                if self.recent_m10.len() == 8 {
+                    self.recent_m10.pop_front();
+                }
+                self.recent_m10.push_back(f);
+            }
+        }
         self.soft.clear();
         self.dfm_slicer.process(&self.freq, &mut self.soft);
         out.extend(
@@ -195,7 +257,7 @@ impl SondeChannelDecoder {
             channel_buf: Vec::new(),
             bit_buf: Vec::new(),
             frame_buf: Vec::new(),
-            others: OtherTypes::new(),
+            others: OtherTypes::new(input_rate, freq_offset_hz)?,
         })
     }
 
@@ -231,7 +293,7 @@ impl SondeChannelDecoder {
         self.framer.process(&self.bit_buf, &mut self.frame_buf);
 
         let mut out = Vec::new();
-        self.others.process(channel, &mut out);
+        self.others.process(input, channel, &mut out);
         for on_air in self.frame_buf.drain(..) {
             // The framer yields the on-air *whitened* frame (header
             // `10 B6 CA 11 …`). `decode_on_air` expects the header already
