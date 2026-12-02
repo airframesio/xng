@@ -135,6 +135,10 @@ hypothesis](docs/notes/BENCHMARKS.md); fenced in CI by
 | AIS | AIS-catcher | 53 | **48** | 91 % | 0 |
 | Radiosonde (RS41) | rs1729 `rs41mod` | 119 | **119** | **100 %** | — |
 
+On weak signals, RS41 frames decode down to 6.5 dB Eb/N0 at 50% frame loss
+against 9.1 dB for radiosonde_auto_rx on the same noisy files
+([weak-signal benchmark](docs/notes/BENCHMARKS.md#weak-signal-rs41)).
+
 CI-gated fixtures also cover NAVTEX (decodes a real USCG message through the
 narrow-passband DDC) and the false-positive ceilings; UAT is validated on a
 live 978 MHz capture (879 CRC-OK frames) but the capture is not vendored.
