@@ -140,16 +140,21 @@ impl DfmDecoder {
     }
 
     fn frame_from_symbols(&mut self, sym: &[f32], inverted: bool) -> Option<SondeReport> {
-        let mut bits = HEADER.to_vec();
+        let mut soft: Vec<f32> = HEADER
+            .iter()
+            .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+            .collect();
         for pair in sym.chunks_exact(2) {
             let v = pair[1] - pair[0];
-            bits.push(((v > 0.0) ^ inverted) as u8);
+            soft.push(if inverted { -v } else { v });
         }
         if let Some(tap) = &mut self.tap {
-            tap.push(bits.clone());
+            tap.push(soft.iter().map(|&v| (v > 0.0) as u8).collect());
         }
         let index = self.symbols_seen / (2 * FRAME_BITS as u64);
-        self.feed_frame_bits(&bits, index)
+        let raw = frame::decode_soft(&soft)?;
+        self.frames = index;
+        self.handle_frame(&raw)
     }
 
     /// Decode one 280-bit frame (header included). `index` is the frame's
@@ -163,15 +168,21 @@ impl DfmDecoder {
     /// Process one deinterleaved, FEC-corrected frame.
     pub fn handle_frame(&mut self, raw: &RawFrame) -> Option<SondeReport> {
         // A random bit pattern passes one 7-codeword block's Hamming check
-        // about 2% of the time, but all 33 codewords almost never: only
-        // trust a frame whose three blocks all decode.
-        if !(raw.conf.ok() && raw.dat1.ok() && raw.dat2.ok()) {
+        // about 2% of the time, but a 13-codeword data block with at most
+        // MAX_CORRECTED corrections almost never. Each data block counts on
+        // its own (one bad block must not cost the other, and a report
+        // needs about five frames in a row); the configuration block only
+        // alongside a good data block.
+        let dat_ok = |b: &Block| b.ok() && b.corrected <= MAX_CORRECTED;
+        if !(dat_ok(&raw.dat1) || dat_ok(&raw.dat2)) {
             return None;
         }
-        self.handle_conf(&raw.conf);
+        if raw.conf.ok() {
+            self.handle_conf(&raw.conf);
+        }
         let mut report = None;
         for dat in [&raw.dat1, &raw.dat2] {
-            if dat.corrected > MAX_CORRECTED {
+            if !dat_ok(dat) {
                 continue;
             }
             let id = dat.val(48, 4) as usize;
