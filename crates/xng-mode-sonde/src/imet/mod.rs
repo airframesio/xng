@@ -56,47 +56,50 @@ fn packet_len(id: u8, n: u8) -> Option<usize> {
     }
 }
 
-/// Bell 202 tone detector on FM-demodulated audio: per sample, the
-/// smoothed mark energy minus space energy (positive = mark = 1).
+/// Bell 202 tone detector on FM-demodulated audio: per sample, the mark
+/// tone's magnitude over the last bit minus the space tone's (positive =
+/// mark = 1). A one-bit window is the matched filter for each tone; its
+/// output crosses zero half a bit after a tone change and peaks a whole
+/// bit after it, which is where [`Uart`] samples.
 struct ToneDemod {
-    mark: Complex<f32>,
-    space: Complex<f32>,
-    mark_step: Complex<f32>,
-    space_step: Complex<f32>,
-    mark_lp: Complex<f32>,
-    space_lp: Complex<f32>,
-    alpha: f32,
-    n: u32,
+    mark: Vec<Complex<f32>>,
+    space: Vec<Complex<f32>>,
+    /// Doubled ring of the last bit's audio.
+    ring: Vec<f32>,
+    pos: usize,
 }
 
 impl ToneDemod {
     fn new(rate: f64) -> Self {
-        let step = |hz: f32| Complex::from_polar(1.0, -TAU * hz / rate as f32);
+        let len = ((rate / BAUD).round() as usize).max(2);
+        let tone = |hz: f32| -> Vec<Complex<f32>> {
+            (0..len)
+                .map(|k| Complex::from_polar(1.0, -TAU * hz * k as f32 / rate as f32))
+                .collect()
+        };
         Self {
-            mark: Complex::new(1.0, 0.0),
-            space: Complex::new(1.0, 0.0),
-            mark_step: step(MARK_HZ),
-            space_step: step(SPACE_HZ),
-            mark_lp: Complex::new(0.0, 0.0),
-            space_lp: Complex::new(0.0, 0.0),
-            // Time constant about a third of a bit.
-            alpha: (3.0 * BAUD / rate) as f32,
-            n: 0,
+            mark: tone(MARK_HZ),
+            space: tone(SPACE_HZ),
+            ring: vec![0.0; 2 * len],
+            pos: 0,
         }
     }
 
     fn step(&mut self, x: f32) -> f32 {
-        self.mark_lp += (self.mark * x - self.mark_lp) * self.alpha;
-        self.space_lp += (self.space * x - self.space_lp) * self.alpha;
-        self.mark *= self.mark_step;
-        self.space *= self.space_step;
-        self.n += 1;
-        if self.n.is_multiple_of(1024) {
-            // Keep the oscillators on the unit circle.
-            self.mark /= self.mark.norm();
-            self.space /= self.space.norm();
+        let len = self.mark.len();
+        self.ring[self.pos] = x;
+        self.ring[self.pos + len] = x;
+        self.pos += 1;
+        if self.pos == len {
+            self.pos = 0;
         }
-        self.mark_lp.norm() - self.space_lp.norm()
+        let w = &self.ring[self.pos..self.pos + len];
+        let (mut m, mut s) = (Complex::new(0f32, 0f32), Complex::new(0f32, 0f32));
+        for ((&v, a), b) in w.iter().zip(&self.mark).zip(&self.space) {
+            m += a * v;
+            s += b * v;
+        }
+        m.norm() - s.norm()
     }
 }
 
@@ -226,7 +229,7 @@ fn parse_ptu(p: &[u8]) -> Ptu {
 }
 
 /// UTC time on the day nearest `now` for a time of day.
-fn nearest_day(t: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn nearest_day(t: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
     let today = Utc.from_utc_datetime(&now.date_naive().and_time(t));
     [today - Duration::days(1), today, today + Duration::days(1)]
         .into_iter()
