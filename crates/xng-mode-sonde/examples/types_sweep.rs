@@ -65,6 +65,7 @@ fn parse_args() -> Args {
         !a.input.is_empty() && !a.kind.is_empty(),
         "--input and --kind are required"
     );
+    assert!(a.step.is_finite() && a.step > 0.0, "--step must be above 0");
     a
 }
 
@@ -111,7 +112,11 @@ impl Gauss {
 }
 
 fn read_cf32(path: &str, max: Option<usize>) -> Vec<Complex<f32>> {
-    let raw = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut raw = Vec::new();
+    let f = std::fs::File::open(path).unwrap_or_else(|e| panic!("open {path}: {e}"));
+    let limit = max.map_or(u64::MAX, |m| (m as u64).saturating_mul(8));
+    std::io::Read::read_to_end(&mut std::io::Read::take(f, limit), &mut raw)
+        .unwrap_or_else(|e| panic!("read {path}: {e}"));
     raw.chunks_exact(8)
         .take(max.unwrap_or(usize::MAX))
         .map(|c| {
@@ -130,9 +135,12 @@ fn signal_variance(x: &[Complex<f32>], threshold_db: f32) -> f64 {
         .filter(|v| v.norm() > thr)
         .map(|v| Complex::new(v.re as f64, v.im as f64))
         .collect();
-    let n = sel.len().max(1) as f64;
+    assert!(!sel.is_empty(), "no samples above --threshold-db {threshold_db}; lower it");
+    let n = sel.len() as f64;
     let mean = sel.iter().sum::<Complex<f64>>() / n;
-    sel.iter().map(|v| (v - mean).norm_sqr()).sum::<f64>() / n
+    let var = sel.iter().map(|v| (v - mean).norm_sqr()).sum::<f64>() / n;
+    assert!(var.is_finite() && var > 0.0, "signal variance {var}; adjust --threshold-db");
+    var
 }
 
 fn add_noise(
