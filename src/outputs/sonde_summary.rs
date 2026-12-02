@@ -18,6 +18,56 @@ pub fn gps_to_utc(week: u64, tow_ms: u64) -> Option<DateTime<Utc>> {
     Some(epoch + Duration::milliseconds(ms) - Duration::seconds(GPS_UTC_LEAP_SECONDS))
 }
 
+/// A radiosonde's GPS fix, read from a SONDE message's `details`.
+///
+/// Decoders nest it under `gps_pos` (RS41: `{"gps_pos": {"lat", "lon",
+/// "alt_m", "speed_ms", "course_deg", "climb_ms", "num_sv"}}`); flat
+/// `lat`/`lon` at the top level (or `latitude`/`longitude`) are read too, so a
+/// decoder that sends them that way still reaches the map, the console and the
+/// feed. A fix with no satellites (an all-zero ECEF block decodes to lat 180),
+/// out of range, or at 0,0 is no fix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SondeFix {
+    pub lat: f64,
+    pub lon: f64,
+    pub alt_m: Option<f64>,
+    pub speed_ms: Option<f64>,
+    pub course_deg: Option<f64>,
+    pub climb_ms: Option<f64>,
+    pub num_sv: Option<u64>,
+}
+
+pub fn sonde_fix(details: &Value) -> Option<SondeFix> {
+    let pos = details
+        .get("gps_pos")
+        .filter(|p| p.is_object())
+        .unwrap_or(details);
+    let f = |keys: &[&str]| keys.iter().find_map(|k| pos.get(*k).and_then(Value::as_f64));
+    let lat = f(&["lat", "latitude"])?;
+    let lon = f(&["lon", "longitude"])?;
+    if !lat.is_finite()
+        || !lon.is_finite()
+        || !(-90.0..=90.0).contains(&lat)
+        || !(-180.0..=180.0).contains(&lon)
+        || (lat == 0.0 && lon == 0.0)
+    {
+        return None;
+    }
+    let num_sv = pos.get("num_sv").or_else(|| pos.get("sats")).and_then(Value::as_u64);
+    if num_sv == Some(0) {
+        return None;
+    }
+    Some(SondeFix {
+        lat,
+        lon,
+        alt_m: f(&["alt_m", "altitude", "alt"]),
+        speed_ms: f(&["speed_ms"]),
+        course_deg: f(&["course_deg", "heading"]),
+        climb_ms: f(&["climb_ms", "vel_v"]),
+        num_sv,
+    })
+}
+
 /// One payload summary for a sonde message with a GPS fix, else `None`.
 pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> {
     let MessageBody::Sonde { kind, details } = &msg.body else {
@@ -27,21 +77,10 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
     if serial.is_empty() {
         return None;
     }
-    let pos = details.get("gps_pos")?;
-    let lat = pos.get("lat")?.as_f64()?;
-    let lon = pos.get("lon")?.as_f64()?;
-    if !(-90.0..=90.0).contains(&lat)
-        || !(-180.0..=180.0).contains(&lon)
-        || (lat == 0.0 && lon == 0.0)
-    {
-        return None;
-    }
-    // No navigation solution: an all-zero ECEF block decodes to lat 180.
-    if pos.get("num_sv").and_then(Value::as_u64) == Some(0) {
-        return None;
-    }
-    let alt = pos.get("alt_m").and_then(Value::as_f64);
-    let speed = pos.get("speed_ms").and_then(Value::as_f64);
+    let fix = sonde_fix(details)?;
+    let (lat, lon) = (fix.lat, fix.lon);
+    let alt = fix.alt_m;
+    let speed = fix.speed_ms;
     // The frame's own GPS time when it decoded; otherwise when xng heard it.
     let when = details
         .get("gps_time")
@@ -59,7 +98,7 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         "longitude": lon,
         "altitude": alt,
         "speed": speed.map(|s| s * 3.6).unwrap_or(-1.0),
-        "heading": pos.get("course_deg").and_then(Value::as_f64).unwrap_or(-1.0),
+        "heading": fix.course_deg.unwrap_or(-1.0),
         "time": when.format("%H:%M:%S").to_string(),
         "datetime": when.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
         "comment": "Radiosonde",
@@ -68,8 +107,8 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         "f_centre": msg.frequency_hz as f64,
         "frame": details.get("frame_num").and_then(Value::as_u64),
         "vel_h": speed,
-        "vel_v": pos.get("climb_ms").and_then(Value::as_f64),
-        "sats": pos.get("num_sv").and_then(Value::as_u64),
+        "vel_v": fix.climb_ms,
+        "sats": fix.num_sv,
         "batt": details.get("battery_v").and_then(Value::as_f64),
         // RS41 temperature/humidity/pressure need the full calibration table
         // (51 frames); single-frame decodes have none, sent as auto_rx does.
