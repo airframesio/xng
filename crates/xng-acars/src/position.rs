@@ -20,6 +20,13 @@
 //! Airways; degrees then decimals, five or six latitude digits and seven
 //! longitude digits), label 5Z `OS <station> /POS` (American; `N037385` =
 //! 37° 38.5′) and the Southwest H1 `72740` snapshot (`N4128.0,W07416.0`).
+//!
+//! Also ported from acars-decoder-typescript: the Southwest `82740` and
+//! `74302` snapshots (same second line as `72740`), Jetstar label 3L
+//! (`S 33.984/E151.553 /UTC 0004`), Cathay label 32 `APR,V03`/`APR,V04`,
+//! JetBlue label 36 `28,E,`, label 16 `POS02` and label 12 `ETR01`
+//! (`Label_3L_POS`, `Label_32_APR`, `Label_36_JBU_POS`, `Label_16_POS02`,
+//! `Label_12_ETR`).
 
 use serde::Serialize;
 
@@ -192,7 +199,12 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
             decode_scaled(first)
         }
         // H1 POS: "POS" preamble, comma-separated, field 0 decimal-minutes.
-        "H1" if text.starts_with("72740,") => decode_swa_snapshot(text),
+        "H1" if ["72740,", "82740,", "74302,"]
+            .iter()
+            .any(|p| text.starts_with(p)) =>
+        {
+            decode_swa_snapshot(text)
+        }
         "H1" => {
             let body = text.strip_prefix("POS")?;
             let first = body.split(',').next()?;
@@ -212,6 +224,11 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
         }
         "15" => decode_fst01(text),
         "5Z" => decode_5z_os(text),
+        "3L" => decode_3l(text),
+        "32" => decode_apr(text),
+        "36" => decode_jbu(text),
+        "16" => decode_pos02(text),
+        "12" => decode_etr(text),
         _ => None,
     }
 }
@@ -318,6 +335,187 @@ fn decode_swa_snapshot(text: &str) -> Option<Position> {
         latitude: deg_decimal_minutes(f[8], true)?,
         longitude: deg_decimal_minutes(f[9], false)?,
     })
+}
+
+/// `N47442W122183`: hemisphere, degrees, minutes and tenths of a minute,
+/// exactly 13 characters (label 16 `POS02`, label 12 `ETR01`).
+fn packed_dmm(s: &str) -> Option<Position> {
+    let b = s.as_bytes();
+    if b.len() != 13
+        || !b[1..6].iter().all(u8::is_ascii_digit)
+        || !b[7..].iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    let part = |d: &str, deg_digits: usize| -> Option<f64> {
+        let deg: f64 = d[..deg_digits].parse().ok()?;
+        let min: f64 = d[deg_digits..].parse::<f64>().ok()? / 10.0;
+        (min < 60.0).then_some(deg + min / 60.0)
+    };
+    let lat_sign = match b[0] {
+        b'N' => 1.0,
+        b'S' => -1.0,
+        _ => return None,
+    };
+    let lon_sign = match b[6] {
+        b'E' => 1.0,
+        b'W' => -1.0,
+        _ => return None,
+    };
+    valid(Position {
+        latitude: lat_sign * part(&s[1..6], 2)?,
+        longitude: lon_sign * part(&s[7..13], 3)?,
+    })
+}
+
+/// `N 36.589` / `S33.984`: hemisphere, optional space, decimal degrees with
+/// three decimals.
+fn signed_decimal(field: &str, lat: bool) -> Option<f64> {
+    let b = field.as_bytes();
+    let sign = match (*b.first()?, lat) {
+        (b'N', true) | (b'E', false) => 1.0,
+        (b'S', true) | (b'W', false) => -1.0,
+        _ => return None,
+    };
+    let num = field[1..].strip_prefix(' ').unwrap_or(&field[1..]);
+    let (deg, dec) = num.split_once('.')?;
+    let max_deg = if lat { 2 } else { 3 };
+    if deg.is_empty()
+        || deg.len() > max_deg
+        || dec.len() != 3
+        || !deg.bytes().chain(dec.bytes()).all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    Some(sign * num.parse::<f64>().ok()?)
+}
+
+/// Jetstar label 3L: `S 33.984/E151.553 /UTC 0004`.
+fn decode_3l(text: &str) -> Option<Position> {
+    let (lat, rest) = text.trim_end().split_once('/')?;
+    let (lon, time) = rest.split_once(" /UTC ")?;
+    if time.len() != 4 || !time.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    valid(Position {
+        latitude: signed_decimal(lat, true)?,
+        longitude: signed_decimal(lon, false)?,
+    })
+}
+
+/// Cathay label 32 `APR,V03,CX 327320261130 1,KMIA,PANC,N050.028,W113.507,
+/// 34001, 545` and `APR,V04,CX 105 20261201 1,0-37.841,+144.784,038,009500`.
+fn decode_apr(text: &str) -> Option<Position> {
+    let f: Vec<&str> = text.trim().split(',').collect();
+    if f.first() != Some(&"APR") {
+        return None;
+    }
+    let head = f.get(2)?.as_bytes();
+    // seven characters of flight, YYYYMMDD, space, digit
+    if head.len() != 17
+        || !head[7..15].iter().all(u8::is_ascii_digit)
+        || head[15] != b' '
+        || !head[16].is_ascii_digit()
+    {
+        return None;
+    }
+    let sign_dec = |v: &str, max_deg: usize| -> Option<f64> {
+        let (sign, num) = match v.as_bytes().first()? {
+            b'+' => (1.0, &v[1..]),
+            b'-' => (-1.0, &v[1..]),
+            _ => return None,
+        };
+        let (deg, dec) = num.split_once('.')?;
+        if deg.is_empty() || deg.len() > max_deg || dec.len() != 3 {
+            return None;
+        }
+        Some(sign * num.parse::<f64>().ok()?)
+    };
+    match (f[1], f.len()) {
+        ("V03", 9) => {
+            let fixed = |v: &str, lat: bool| -> Option<f64> {
+                let b = v.as_bytes();
+                let sign = match (*b.first()?, lat) {
+                    (b'N', true) | (b'E', false) => 1.0,
+                    (b'S', true) | (b'W', false) => -1.0,
+                    _ => return None,
+                };
+                if b.len() != 8 || b[4] != b'.' {
+                    return None;
+                }
+                Some(sign * v[1..].parse::<f64>().ok()?)
+            };
+            valid(Position {
+                latitude: fixed(f[5], true)?,
+                longitude: fixed(f[6], false)?,
+            })
+        }
+        ("V04", 7) => {
+            let lat = f[3];
+            if !lat.as_bytes().first()?.is_ascii_digit() {
+                return None;
+            }
+            valid(Position {
+                latitude: sign_dec(&lat[1..], 2)?,
+                longitude: sign_dec(f[4], 3)?,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// JetBlue label 36 `28,E,01DEC26,010824,N 36.589,W 78.066,36030,...` (also
+/// `N3826.2,W07632.5`, degrees and decimal minutes).
+fn decode_jbu(text: &str) -> Option<Position> {
+    let f: Vec<&str> = text.trim().split(',').collect();
+    if f.len() < 10 || f[0] != "28" || f[1] != "E" {
+        return None;
+    }
+    let lat = signed_decimal(f[4], true).or_else(|| deg_decimal_minutes(f[4], true))?;
+    let lon = signed_decimal(f[5], false).or_else(|| deg_decimal_minutes(f[5], false))?;
+    valid(Position {
+        latitude: lat,
+        longitude: lon,
+    })
+}
+
+/// `<flight>/30DDhhmm<orig><dest>`: returns what follows the destination.
+fn packed_header(text: &str) -> Option<&str> {
+    let (flight, rest) = text.split_once('/')?;
+    let b = rest.as_bytes();
+    if !(3..=8).contains(&flight.len())
+        || b.len() < 16
+        || !b[..8].iter().all(u8::is_ascii_digit)
+        || !b[8..16].iter().all(u8::is_ascii_uppercase)
+    {
+        return None;
+    }
+    Some(&rest[16..])
+}
+
+/// Label 16 `POS02    ASA101/30010013EGLLKSEA` then
+/// `N47442W122183,5372,001300,...`.
+fn decode_pos02(text: &str) -> Option<Position> {
+    let mut lines = text.trim().split(['\r', '\n']).filter(|l| !l.is_empty());
+    let head = lines.next()?.strip_prefix("POS02")?.trim_start();
+    if !packed_header(head)?.is_empty() {
+        return None;
+    }
+    let body = lines.next()?;
+    if body.split(',').count() != 13 {
+        return None;
+    }
+    packed_dmm(body.split(',').next()?)
+}
+
+/// GoJet label 12 `ETR01G74403/30010000KCAEKORD0043N39561W085244714`: ETA
+/// (hhmm), then the position.
+fn decode_etr(text: &str) -> Option<Position> {
+    let rest = packed_header(text.trim().strip_prefix("ETR01")?)?;
+    if rest.len() < 17 || !rest.as_bytes()[..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    packed_dmm(rest.get(4..17)?)
 }
 
 /// 4J carries the position in a `/PS` or `/POS ` IEI field.
@@ -473,6 +671,49 @@ mod tests {
         let bare_cr = t.replace("\r\n", "\r");
         let p = decode("H1", &bare_cr).unwrap();
         assert!(close(p.latitude, 40.245) && close(p.longitude, -82.2617));
+    }
+
+    #[test]
+    fn swa_82740_and_74302_snapshots() {
+        let t = "82740,8906,B737-8MAX,261201,WN3138,KMSY,KAUS,1870,SM2502\r\n00.13.32,AP,2570,00626,151.0,.230,+014.8,0018.0,N3012.7,W09739.8,142880\r\n  90.35,FHP,AIR";
+        let p = decode("H1", t).unwrap();
+        assert!(close(p.latitude, 30.2117) && close(p.longitude, -97.6633));
+        let t = "74302,0948,B737-700,261201,WN0320,KDAL,KMCO,1406,SW2501\r\n00.01.01,TO,0500,02240,190.7,.299,009.3,014.3,N3248.9,W09649.2,126040\r\n1959,021.6";
+        let p = decode("H1", t).unwrap();
+        assert!(close(p.latitude, 32.815) && close(p.longitude, -96.82));
+    }
+
+    #[test]
+    fn jetstar_3l() {
+        let p = decode("3L", "S 33.984/E151.553 /UTC 0004").unwrap();
+        assert!(close(p.latitude, -33.984) && close(p.longitude, 151.553));
+        assert!(decode("3L", "S 93.984/E151.553 /UTC 0004").is_none());
+    }
+
+    #[test]
+    fn cathay_apr() {
+        let p = decode("32", "APR,V04,CX 105 20261201 1,0-37.841,+144.784,038,009500").unwrap();
+        assert!(close(p.latitude, -37.841) && close(p.longitude, 144.784));
+        let p = decode("32", "APR,V03,CX 327320261130 1,KMIA,PANC,N050.028,W113.507,34001, 545").unwrap();
+        assert!(close(p.latitude, 50.028) && close(p.longitude, -113.507));
+        assert!(decode("32", "APR,V09,CX 105 20261201 1,0-37.841,+144.784").is_none());
+    }
+
+    #[test]
+    fn jetblue_36() {
+        let p = decode("36", "28,E,01DEC26,010824,N 36.589,W 78.066,36030, 12320,KMCO,KLGA,KLGA,31/,/").unwrap();
+        assert!(close(p.latitude, 36.589) && close(p.longitude, -78.066));
+        let p = decode("36", "28,E,01DEC26,003330,N3826.2,W07632.5,36997,8000,KTPA,KBOS,KBOS,27/,/").unwrap();
+        assert!(close(p.latitude, 38.437) && close(p.longitude, -76.5417));
+    }
+
+    #[test]
+    fn pos02_and_etr01() {
+        let p = decode("16", "POS02    ASA101/30010013EGLLKSEA\r\nN47442W122183,5372,001300,+176,-145,36,195,0019,-536,207,0.348,+3,24.0").unwrap();
+        assert!(close(p.latitude, 47.7367) && close(p.longitude, -122.305));
+        let p = decode("12", "ETR01G74403/30010000KCAEKORD0043N39561W085244714").unwrap();
+        assert!(close(p.latitude, 39.935) && close(p.longitude, -85.4067));
+        assert!(decode("12", "ETR01G74403/30010000KCAEKORD0043N39961W085244714").is_none());
     }
 
     #[test]
