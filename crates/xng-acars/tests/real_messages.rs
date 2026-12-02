@@ -482,3 +482,37 @@ fn label_5z_gate_request_is_not_a_gate() {
     let d = decode("5Z", "/C3 GATE REQ       / KAUS KIAH\r\n", true);
     assert!(!matches!(d.app, Some(AcarsApp::Gate(_))), "{:?}", d.app);
 }
+
+// Headerless CRJ MDC blocks (continuation pages without the PAGE/MDC header).
+const MDC_BLOCK: &str =
+    "LEG:05651  DATE:01DEC26 TIME:00:00  \r\n\n------------------------------------\r\n\
+L N1                      83.3 %    \r\nR N1                      83.3 %    \r\n\
+L N2                      86.9 %    \r\nR N2           ";
+
+#[test]
+fn h1_headerless_mdc_block_decodes_as_maintenance() {
+    let d = decode("H1", MDC_BLOCK, true);
+    let Some(AcarsApp::Maintenance(m)) = d.app else {
+        panic!("expected maintenance: {:?}", d.app)
+    };
+    assert_eq!(m.leg.as_deref(), Some("05651"));
+}
+
+#[test]
+fn h1_headerless_mdc_block_behind_bare_cfb_is_not_generic_cfb() {
+    let d = decode("H1", &format!("#CFB{MDC_BLOCK}"), true);
+    let Some(AcarsApp::Maintenance(m)) = d.app else {
+        panic!("expected maintenance: {:?}", d.app)
+    };
+    assert_eq!(m.leg.as_deref(), Some("05651"));
+}
+
+#[test]
+fn h1_bare_cfb_without_mdc_block_stays_generic() {
+    use xng_acars::cfb::CfbKind;
+    let d = decode("H1", "#CFBHELLO WORLD", true);
+    let Some(AcarsApp::Cfb(c)) = d.app else {
+        panic!("expected CFB: {:?}", d.app)
+    };
+    assert_eq!(c.kind, CfbKind::Generic);
+}

@@ -1802,7 +1802,7 @@ re!(DASHES, r"^-{3,}\s*$");
 /// more such lines after the first, three of them numeric with a unit, or
 /// three or more numeric lines named for an engine or wheel side (`L N1`,
 /// `RA FLEX DELTA 4`), two of them with a unit; or two with units when every
-/// line is a parameter; or four such lines without units (FLEX DELTA
+/// line is laid out that way; or four such lines without units (FLEX DELTA
 /// counters). A `LEG:05651  DATE:01DEC26 TIME:00:00` line and the dashes
 /// under it count as part of the page. Same rules as acars-decoder-typescript
 /// `parseMdcContinuation`.

@@ -207,7 +207,17 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| wxobs::parse(body).map(AcarsApp::WeatherObs))
-            .or_else(|| cfb::classify(text).map(AcarsApp::Cfb))
+            .or_else(|| {
+                // A headerless MDC block behind a bare `#CFB` sublabel is
+                // decoded rather than labeled a generic CFB message.
+                let cfb = cfb::classify(text);
+                match cfb {
+                    Some(c) if c.kind != cfb::CfbKind::Generic => Some(AcarsApp::Cfb(c)),
+                    _ => maintenance::parse_mdc_continuation(body)
+                        .map(|m| AcarsApp::Maintenance(Box::new(m)))
+                        .or_else(|| cfb.map(AcarsApp::Cfb)),
+                }
+            })
             .or_else(|| ohma::parse(body).map(|message| AcarsApp::Ohma { message }))
             .or_else(|| {
                 maintenance::parse_mdc_continuation(body)
