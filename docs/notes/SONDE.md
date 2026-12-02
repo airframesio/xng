@@ -196,17 +196,20 @@ Note the standard frame also carries a **GPS2 sub-block (pkt 0x7D @0x0B5)**
 between GPS-INFO and GPS-POS — its CRC is asserted in the FEC oracle test
 but the crate does not yet break out its fields.
 
-## Calibrated PTU — documented scope boundary
+## Calibrated PTU, identity and flight values
 
-The RS41 transmits its temperature/humidity/pressure **calibration table**
-spread across 51 sub-frames (calibration counter 0x00..0x32), one 16-byte
-sub-frame per radio frame. Producing calibrated °C / %RH / hPa therefore
-requires reassembling ~51 consecutive frames before the coefficients are
-complete — impossible from a single frame. This crate emits the **raw
-24-bit PTU channels** plus the **one calibration sub-frame** carried in each
-frame; calibrated-value reconstruction (the `get_T` / `get_RH` / `get_P`
-polynomials in `rs41mod.c`, which consume the assembled table) is a
-documented follow-up, **not silently faked**.
+`session::Rs41Session` (one per channel decoder) collects each sonde's
+51-fragment calibration table, checks its CRC and fills calibrated
+temperature, humidity (with the low-pressure correction) and pressure
+(measured on RS41-SGP, else computed from GPS altitude), dew and frost
+point, the sonde's variant, firmware, mainboard, transmit frequency and burst
+timer, and a smoothed ascent rate, flight phase and burst detection. Extended
+frames (518 bytes) are captured on the live path when byte 0x038 says so,
+and the decoder walks every sub-block: GPS raw (0x7D), XDATA (0x7E), the
+short metrology block (0x7F) and the RS41-SGM encrypted blocks (0x78, 0x80,
+reported once a minute with `encrypted: true`). Sources (ra-firmware
+BSD-3-Clause, sondedump MIT; no GPL code) and validation on a real capture:
+[crates/xng-mode-sonde/PROVENANCE.md](../../crates/xng-mode-sonde/PROVENANCE.md).
 
 ## Validation / oracles
 
@@ -319,19 +322,16 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
 
 ## Known limitations / intentional gaps
 
-- **Calibrated PTU deferred** — raw 24-bit channels + per-frame calibration
-  sub-frame only; physical °C/%RH/hPa needs the 51-sub-frame table assembled
-  across frames (see above).
 - **RS41 only.** Other operational sonde types — **RS92, DFM (Graw),
   M10/M20 (Meteomodem), iMet, MRZ, …** — are not implemented. Each has its
   own modulation, framing and FEC; a follow-up.
-- **Standard frame only on the live path.** The framer captures the 320-byte
-  standard frame; the extended (518-byte aux-xdata) frame's trailing bytes
-  are not captured live and not parsed beyond the standard sub-blocks (the
-  byte-level oracle test still decodes the 518-byte sample after RS
-  correction).
-- **GPS2 sub-block (0x7D) not decoded** — CRC-verified in tests, fields not
-  yet broken out.
+- **XDATA beyond ozone is raw.** OIF411 ozone packets are decoded (the
+  partial pressure assumes a 28.5 s/100 ml pump flow time and no background
+  current); CFH, COBALD and other instruments are named and passed on as
+  their raw text.
+- **Calibrated values checked on one ground capture.** The flight-level
+  humidity pressure correction and the RS41-SGP pressure polynomial follow
+  the published method but have no in-flight recording in the repo yet.
 - **No carrier/AGC sophistication.** The demod relies on a slow DC tracker
   for residual carrier offset and a smoothed level estimate; there is no
   AFC search or per-burst gain control beyond that. Validated at the
@@ -358,6 +358,18 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
   `demod/mod/rs41mod.c` + `rs41/rs41.c` (offsets, packet IDs, whitening
   `mask[]`, `crc16()`, `ecef2elli()`), `demod/mod/bch_ecc_mod.c`
   (`GF256RS = { f: 0x11D, alpha: 0x02 }`).
+- **ra-firmware** (einergehtnochrein, BSD-3-Clause) and **sondedump**
+  (dbdexter-dev, MIT): calibration table layout and the PTU conversion.
 - Vaisala RS41-SG / RS41-SGP radiosonde.
 - `crates/xng-mode-sonde/PROVENANCE.md` — sourcing policy and per-component
   oracle notes.
+
+## Payload summary extras
+
+The UDP payload summary xng feeds to Airframes (port 5573, auto_rx's layout) also carries,
+when known: `dewpoint`, `firmware`, `mainboard`, `pressure_source`,
+`frostpoint`, `humidity_sensor_temp`, `ascent_rate`, `flight_phase`, `burst`
+(true once the burst is seen), `xdata` (each packet as type, chain and
+fields, `#` between, as auto_rx sends it) and `ozone_ppbv`. Airframes'
+sonde importer stores them with the frame (`sonde_messages.details`),
+the firmware with the sonde and the burst point with the flight.
