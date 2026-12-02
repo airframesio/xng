@@ -248,13 +248,12 @@ fn serialize(msg: &Message, mode: Mode, station_id: &str, station_uuid: Option<&
 }
 
 /// Add `station_uuid` next to the field the ingest reads the station ident
-/// from. The sonde intake matches stations its own way and gets none.
+/// from (the sonde payload summary: next to `station`).
 fn stamp_station_uuid(v: &mut serde_json::Value, mode: Mode, uuid: &str) {
     let obj = match mode {
         Mode::Vdl2 => v.get_mut("vdl2"),
         Mode::Hfdl => v.get_mut("hfdl"),
         Mode::Iridium => v.get_mut("source"),
-        Mode::Sonde => None,
         _ => Some(v),
     };
     if let Some(serde_json::Value::Object(o)) = obj {
@@ -984,6 +983,6 @@ mod tests {
         assert_eq!(iridium["source"]["station_uuid"], u);
         let mut sonde = json!({ "station": "XX" });
         stamp_station_uuid(&mut sonde, Mode::Sonde, u);
-        assert!(sonde.get("station_uuid").is_none());
+        assert_eq!(sonde["station_uuid"], u, "the sonde payload summary carries it next to `station`");
     }
 }
