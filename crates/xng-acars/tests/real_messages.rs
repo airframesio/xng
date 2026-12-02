@@ -516,3 +516,14 @@ fn h1_bare_cfb_without_mdc_block_stays_generic() {
     };
     assert_eq!(c.kind, CfbKind::Generic);
 }
+
+#[test]
+fn h1_787_ei_uplink_decodes_as_maintenance() {
+    let d = decode("H1", "- #EIEM07R0", false);
+    assert_eq!(d.sublabel.as_deref(), Some("EI"));
+    let Some(AcarsApp::Maintenance(m)) = d.app else {
+        panic!("expected maintenance: {:?}", d.app)
+    };
+    assert_eq!(m.family, "ei_command");
+    assert_eq!(m.report, "EM07");
+}
