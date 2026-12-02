@@ -2183,10 +2183,18 @@ function render() {
   }
   for (const b of (s.beacons || [])) {
     const label = escapeHtml(String(b.id || b.mode || ''));
+    const sonde = b.mode === 'sonde';
     const popup = entityPopup('', label, [
       ['mode', escapeHtml(String(b.mode || ''))],
       ['id', escapeHtml(String(b.id || ''))],
+      ['type', sonde && (b.subtype || b.kind) ? escapeHtml(String(b.subtype || b.kind).toUpperCase()) : null],
+      ['frequency', sonde && b.freq_hz ? (b.freq_hz / 1e6).toFixed(3) + ' MHz' : null],
       ['altitude', b.alt != null ? fmtAlt(mToFt(b.alt), true) : null],
+      ['climb', sonde && b.climb_ms != null ? (b.climb_ms > 0 ? '+' : '') + Number(b.climb_ms).toFixed(1) + ' m/s' : null],
+      ['speed', sonde && b.speed_ms != null ? Math.round(b.speed_ms * 3.6) + ' km/h' + (b.course != null ? ' @ ' + Math.round(b.course) + '°' : '') : null],
+      ['satellites', sonde ? b.sats : null],
+      ['battery', sonde && b.battery_v != null ? Number(b.battery_v).toFixed(1) + ' V' : null],
+      ['frame', sonde ? b.frame : null],
       ['msgs', b.msgs],
       ['seen', `${fmtAge(s.now - b.seen)} ago`],
     ]);
