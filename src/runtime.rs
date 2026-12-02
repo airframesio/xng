@@ -1009,7 +1009,7 @@ impl ModeChannel {
             let mut msgs = Vec::new();
             for f in scan.process(iq) {
                 let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
-                let m = xng_mode_sonde::to_message(&f.decoded, f.freq_hz, f.level_dbfs, prov);
+                let m = f.decoded.to_message(f.freq_hz, f.level_dbfs, prov);
                 if let MessageBody::Sonde { kind, details } = &m.body {
                     let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
                     scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
