@@ -143,7 +143,8 @@ impl Mts01Decoder {
         let mut out = Vec::new();
         let hl = self.header.len();
         let head_samples = ((hl + 8) as f64 * self.sps) as usize + 256;
-        let need = ((hl + 8 * FRAME_LEN + 8) as f64 * self.sps) as usize;
+        // Room for the +0.5 % slow clock that `slice` searches.
+        let need = ((hl + 8 * FRAME_LEN + 8) as f64 * self.sps * 1.01) as usize;
         for chunk in samples.chunks(256) {
             for &x in chunk {
                 if self.history.len() == head_samples {
