@@ -162,30 +162,51 @@ fn be32(b: &[u8]) -> u32 {
 }
 
 /// Frame bytes from the hard bits after the header (UART framing included).
-/// Returns the bytes and the corrected-bit count, or None if a codeword in
-/// the CRC-covered part could not be corrected.
+/// Returns the bytes and the corrected-codeword count.
 pub fn frame_from_bits(raw: &[u8]) -> Option<(Vec<u8>, u32)> {
-    let data: Vec<u8> = raw
+    let soft: Vec<f32> = raw
+        .iter()
+        .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+        .collect();
+    frame_from_soft(&soft)
+}
+
+/// Every codeword as sent (bit j = j-th bit), indexed by its nibble.
+fn codebook() -> [u8; 16] {
+    let mut book = [0u8; 16];
+    for c in 0..=255u8 {
+        if let Some((n, false)) = hamming_decode(c) {
+            book[n as usize] = c;
+        }
+    }
+    book
+}
+
+/// Frame bytes from soft bits after the header (positive = 1, magnitude =
+/// confidence, UART framing included). Each codeword is decoded to the
+/// nearest of the 16 (soft maximum likelihood), which also corrects the
+/// double errors hard decoding cannot; the frame's CRC-32 catches a wrong
+/// choice. Returns the bytes and the codewords that differ from the hard
+/// decisions.
+pub fn frame_from_soft(raw: &[f32]) -> Option<(Vec<u8>, u32)> {
+    let data: Vec<f32> = raw
         .iter()
         .enumerate()
         .filter(|(n, _)| (1..=8).contains(&(n % 10)))
         .map(|(_, &b)| b)
         .collect();
     let data = data.get(SKIP_BITS..SKIP_BITS + BLOCKS * 64)?;
+    let book = codebook();
     let mut nibbles = Vec::with_capacity(BLOCKS * 8);
     let mut fixed = 0;
-    for (k, block) in data.chunks_exact(64).enumerate() {
+    for block in data.chunks_exact(64) {
         for i in 0..8 {
             // Codeword i is column i of the 8x8 block.
-            let c = (0..8).fold(0u8, |c, j| c | (block[8 * j + i] << j));
-            match hamming_decode(c) {
-                Some((n, f)) => {
-                    nibbles.push(n);
-                    fixed += f as u32;
-                }
-                None if 8 * k + i < 2 * (CRC_POS + 4) => return None,
-                None => nibbles.push(0),
-            }
+            let soft: [f32; 8] = std::array::from_fn(|j| block[8 * j + i]);
+            let hard = (0..8).fold(0u8, |c, j| c | (((soft[j] >= 0.0) as u8) << j));
+            let (n, c) = crate::softfec::nearest(&soft, &book);
+            fixed += (c != hard) as u32;
+            nibbles.push(n as u8);
         }
     }
     let bytes = nibbles
@@ -344,8 +365,8 @@ impl Imet54Decoder {
                 }
             });
             for (buf, inv) in done {
-                let bits: Vec<u8> = buf.iter().map(|&x| ((x >= 0.0) ^ inv) as u8).collect();
-                let Some((frame, fixed)) = frame_from_bits(&bits) else {
+                let soft: Vec<f32> = buf.iter().map(|&x| if inv { -x } else { x }).collect();
+                let Some((frame, fixed)) = frame_from_soft(&soft) else {
                     continue;
                 };
                 if frame == self.last || !crc_ok(&frame) {
