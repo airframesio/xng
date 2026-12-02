@@ -540,6 +540,7 @@ fn dwell(
             zmq: Vec::new(),
             airframes: None,
             own_ship_mmsi: None,
+            sonde: Default::default(),
             airband: Default::default(),
         },
     };

@@ -1,0 +1,453 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xng radiosondes</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=" crossorigin="anonymous">
+<style>
+  :root { color-scheme: dark; --bg: #0b0e14; --panel: #11151f; --line: #1c2230; --line2: #2a2f41; --fg: #c8ccd4; --dim: #565f89; --mid: #8a91b4;
+    --blue: #7aa2f7; --amber: #e0af68; --green: #9ece6a; --red: #f7768e; --cyan: #7dcfff; --violet: #bb9af7; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; display: flex; flex-direction: column; font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--fg); }
+  a { color: var(--blue); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  header { display: flex; align-items: center; gap: 12px; padding: 8px 14px; border-bottom: 1px solid var(--line); flex: none; flex-wrap: wrap; }
+  header h1 { font-size: 15px; margin: 0; color: var(--blue); white-space: nowrap; }
+  header .sub { color: var(--dim); font-size: 12px; }
+  header .sp { flex: 1; }
+  .ctl { background: #16161e; border: 1px solid var(--line2); border-radius: 4px; color: var(--fg); padding: 3px 6px; font: inherit; font-size: 12px; outline: none; }
+  .ctl:focus { border-color: var(--blue); }
+  #main { flex: 1; display: flex; min-height: 0; }
+  #side { flex: 0 0 360px; display: flex; flex-direction: column; border-right: 1px solid var(--line); min-width: 0; }
+  #filters { padding: 8px 10px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 7px; }
+  #filters .row { display: flex; gap: 6px; align-items: center; }
+  #q { flex: 1; }
+  .chips { display: flex; gap: 5px; flex-wrap: wrap; }
+  .chip { border: 1px solid var(--line2); border-radius: 10px; padding: 1px 9px; cursor: pointer; user-select: none; font-size: 12px; color: var(--mid); }
+  .chip.on { border-color: var(--blue); color: var(--fg); background: #16203a; }
+  .chip .n { color: var(--dim); margin-left: 4px; }
+  #list { flex: 1; overflow-y: auto; }
+  .fl { padding: 8px 10px; border-bottom: 1px solid var(--line); cursor: pointer; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; }
+  .fl:hover { background: #141a27; }
+  .fl.sel { background: #16203a; box-shadow: inset 3px 0 0 var(--blue); }
+  .fl .ser { font-weight: 600; color: var(--fg); }
+  .fl .meta { color: var(--dim); font-size: 12px; }
+  .fl .r { text-align: right; }
+  .badge { display: inline-block; border-radius: 3px; padding: 0 5px; font-size: 11px; font-weight: 600; letter-spacing: .02em; }
+  .b-ascent { background: #1f3326; color: var(--green); }
+  .b-descent { background: #3a2b1a; color: var(--amber); }
+  .b-landed { background: #2a2033; color: var(--violet); }
+  .b-waiting { background: #1c2230; color: var(--mid); }
+  .live { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; margin-right: 5px; box-shadow: 0 0 6px var(--green); }
+  .empty { padding: 24px 14px; color: var(--dim); line-height: 1.6; }
+  #mapwrap { flex: 1; position: relative; min-width: 0; }
+  #map { position: absolute; inset: 0; background: #0e1320; }
+  #detail { flex: 0 0 440px; border-left: 1px solid var(--line); overflow-y: auto; display: none; }
+  body.has-sel #detail { display: block; }
+  #detail section { padding: 10px 12px; border-bottom: 1px solid var(--line); }
+  #detail h2 { font-size: 14px; margin: 0 0 2px; display: flex; align-items: center; gap: 8px; }
+  #detail h3 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 8px; font-weight: 600; }
+  .close { margin-left: auto; cursor: pointer; color: var(--dim); font-size: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px 10px; }
+  .kv .k { color: var(--dim); font-size: 11px; }
+  .kv .v { font-size: 14px; color: var(--fg); }
+  .kv .v small { color: var(--dim); font-size: 11px; }
+  .events { list-style: none; margin: 0; padding: 0; }
+  .events li { display: grid; grid-template-columns: 16px 90px 1fr auto; gap: 6px; padding: 3px 0; align-items: baseline; }
+  .events .t { color: var(--dim); }
+  .events .a { color: var(--mid); text-align: right; }
+  .pred { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; }
+  .pred .src { font-weight: 600; }
+  .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .btn { border: 1px solid var(--line2); border-radius: 4px; padding: 3px 9px; color: var(--fg); background: #16161e; font-size: 12px; cursor: pointer; }
+  .btn:hover { border-color: var(--blue); text-decoration: none; }
+  svg text { font: 10px ui-monospace, SFMono-Regular, Menlo, monospace; fill: var(--dim); }
+  .credit { color: var(--dim); font-size: 11px; }
+  .lnd-ic { font-size: 16px; line-height: 16px; text-align: center; text-shadow: 0 0 3px #000; }
+  .sonde-ic { font-size: 18px; line-height: 18px; text-align: center; filter: drop-shadow(0 0 2px #000); }
+  .leaflet-container { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip { background: var(--panel); color: var(--fg); }
+  .legend { position: absolute; z-index: 500; left: 10px; bottom: 22px; background: rgba(17, 21, 31, .9); border: 1px solid var(--line2); border-radius: 4px; padding: 6px 9px; font-size: 11px; color: var(--mid); }
+  .legend i { display: inline-block; width: 18px; height: 0; border-top: 3px solid; vertical-align: middle; margin-right: 6px; }
+  @media (max-width: 900px) {
+    #main { flex-direction: column; }
+    #side { flex: 0 0 auto; max-height: 38vh; border-right: 0; border-bottom: 1px solid var(--line); }
+    #mapwrap { flex: 1 0 300px; }
+    #detail { flex: none; border-left: 0; border-top: 1px solid var(--line); }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>🎈 Radiosondes</h1>
+  <span class="sub" id="station"></span>
+  <span class="sp"></span>
+  <select id="units" class="ctl" title="Units" aria-label="Units"><option value="m">Meters</option><option value="ft">Feet</option></select>
+  <a href="/">← Station dashboard</a>
+</header>
+<div id="main">
+  <div id="side">
+    <div id="filters">
+      <div class="row">
+        <input id="q" class="ctl" type="search" placeholder="Filter: serial, type, frequency…" spellcheck="false" aria-label="Filter flights">
+        <select id="days" class="ctl" title="History" aria-label="History range">
+          <option value="1">24 h</option><option value="7" selected>7 days</option><option value="30">30 days</option><option value="365">1 year</option><option value="0">All</option>
+        </select>
+      </div>
+      <div class="chips" id="phases"></div>
+    </div>
+    <div id="list"></div>
+  </div>
+  <div id="mapwrap">
+    <div id="map"></div>
+    <div class="legend"><div><i style="border-color:#e0af68"></i>Track</div><div><i style="border-color:#7aa2f7;border-top-style:dashed"></i>xng prediction</div><div><i style="border-color:#9ece6a;border-top-style:dashed"></i>SondeHub prediction</div></div>
+  </div>
+  <div id="detail"></div>
+</div>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const store = (k, v) => { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } };
+
+// ---- state ----
+let flights = [], station = null, selected = null, detail = null, sounding = null;
+let phase = store('xng.sondes.phase') || 'all';
+let units = store('xng.sondes.units') || ((navigator.language || '').endsWith('-US') ? 'ft' : 'm');
+$('units').value = units;
+const savedDays = store('xng.sondes.days'); if (savedDays) $('days').value = savedDays;
+const fitted = new Set();
+
+// ---- formatting ----
+const alt = m => m == null ? '–' : units === 'ft' ? `${Math.round(m * 3.28084).toLocaleString()} ft` : `${Math.round(m).toLocaleString()} m`;
+const rate = v => v == null ? '–' : units === 'ft' ? `${(v * 196.85).toFixed(0)} ft/min` : `${v > 0 ? '+' : ''}${v.toFixed(1)} m/s`;
+const speed = v => v == null ? '–' : units === 'ft' ? `${(v * 1.94384).toFixed(0)} kn` : `${(v * 3.6).toFixed(0)} km/h`;
+const dist = km => km == null ? '–' : units === 'ft' ? `${(km * 0.621371).toFixed(1)} mi` : `${km.toFixed(1)} km`;
+const num = (v, d, u) => v == null ? '–' : `${Number(v).toFixed(d)}${u ? `<small> ${u}</small>` : ''}`;
+const ago = t => {
+  const s = Math.max(0, (Date.now() - Date.parse(t)) / 1000);
+  if (s < 60) return `${Math.round(s)} s ago`;
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
+};
+const clock = t => t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '–';
+const day = t => t ? new Date(t).toLocaleDateString([], { month: 'short', day: 'numeric' }) : '';
+const PHASE_LABEL = { ascent: 'Ascent', descent: 'Descent', landed: 'Landed', waiting: 'On ground' };
+const badge = p => `<span class="badge b-${esc(p)}">${esc(PHASE_LABEL[p] || p)}</span>`;
+const EVENT = { first_heard: ['📻', 'First heard'], launch: ['🚀', 'Launch'], burst: ['💥', 'Burst'], landing: ['🪂', 'Landing'], signal_lost: ['📡', 'Signal lost'] };
+function haversine(a, b) {
+  const R = 6371, r = Math.PI / 180, dl = (b[0] - a[0]) * r, dn = (b[1] - a[1]) * r;
+  const h = Math.sin(dl / 2) ** 2 + Math.cos(a[0] * r) * Math.cos(b[0] * r) * Math.sin(dn / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+
+// ---- map ----
+const map = L.map('map', { zoomControl: true, worldCopyJump: true }).setView([30, 0], 2);
+fetch('/map/config.json').then(r => r.json()).catch(() => ({})).then(cfg => {
+  const fb = (cfg && cfg.fallback) || { tiles: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png', attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors', maxZoom: 19 };
+  L.tileLayer(fb.tiles, { attribution: fb.attribution, maxZoom: fb.maxZoom || 19 }).addTo(map);
+});
+const layers = new Map();   // flight id -> L.LayerGroup
+let stationMarker = null;
+const balloon = (sel, live) => L.divIcon({ className: 'sonde-ic', html: `<span style="opacity:${live ? 1 : .55}">${sel ? '🎈' : '🎈'}</span>`, iconSize: [18, 18], iconAnchor: [9, 14] });
+const landingIcon = (color, glyph) => L.divIcon({ className: 'lnd-ic', html: `<span style="color:${color}">${glyph}</span>`, iconSize: [16, 16], iconAnchor: [8, 8] });
+
+function drawFlight(f, full) {
+  let g = layers.get(f.id);
+  if (!g) { g = L.layerGroup().addTo(map); layers.set(f.id, g); }
+  g.clearLayers();
+  const sel = f.id === selected;
+  const pts = full && full.points ? full.points.map(p => [p.lat, p.lon]) : null;
+  if (pts && pts.length > 1) {
+    L.polyline(pts, { color: '#e0af68', weight: sel ? 3 : 2, opacity: sel ? 1 : .7 }).addTo(g);
+  }
+  for (const [p, color] of [[f.prediction, '#7aa2f7'], [f.sondehub_prediction, '#9ece6a']]) {
+    if (!p || f.phase === 'landed') continue;
+    if (sel && p.path && p.path.length > 1) L.polyline(p.path.map(q => [q[0], q[1]]), { color, weight: 2, dashArray: '6 6', opacity: .9 }).addTo(g);
+    L.marker([p.landing_lat, p.landing_lon], { icon: landingIcon(color, '✕'), interactive: true })
+      .bindTooltip(`${esc(f.serial)} ${p.source === 'sondehub' ? 'SondeHub' : 'xng'} landing ${p.landing_time ? clock(p.landing_time) : ''}`).addTo(g);
+    if (sel && p.burst_lat != null) L.marker([p.burst_lat, p.burst_lon], { icon: landingIcon(color, '✱') }).bindTooltip(`Predicted burst ${alt(p.burst_alt)}`).addTo(g);
+  }
+  for (const e of f.events || []) {
+    if (!sel || e.kind === 'first_heard') continue;
+    const [glyph, label] = EVENT[e.kind] || ['•', e.kind];
+    L.marker([e.lat, e.lon], { icon: landingIcon('#fff', glyph) }).bindTooltip(`${label} ${clock(e.t)} · ${alt(e.alt)}`).addTo(g);
+  }
+  if (f.last) {
+    L.marker([f.last.lat, f.last.lon], { icon: balloon(sel, f.active), zIndexOffset: sel ? 1000 : 0 })
+      .bindTooltip(`${esc(f.serial)} · ${alt(f.last.alt)} · ${rate(f.climb_rate)}`)
+      .on('click', () => select(f.id)).addTo(g);
+  }
+}
+
+function drawStation() {
+  if (!station || stationMarker) return;
+  stationMarker = L.circleMarker([station[0], station[1]], { radius: 6, color: '#7dcfff', weight: 2, fillOpacity: .3 }).bindTooltip('Station').addTo(map);
+}
+
+// ---- list ----
+function visible() {
+  const q = $('q').value.trim().toLowerCase();
+  return flights.filter(f => {
+    if (phase === 'live' && !f.active) return false;
+    if (['ascent', 'descent', 'landed'].includes(phase) && f.phase !== phase) return false;
+    if (!q) return true;
+    return [f.serial, f.model, f.kind, f.subtype, f.freq_mhz?.toFixed(3)].some(v => v && String(v).toLowerCase().includes(q));
+  });
+}
+
+function renderPhases() {
+  const n = k => flights.filter(f => k === 'all' ? true : k === 'live' ? f.active : f.phase === k).length;
+  const opts = [['all', 'All'], ['live', 'Live'], ['ascent', 'Ascent'], ['descent', 'Descent'], ['landed', 'Landed']];
+  $('phases').innerHTML = opts.map(([k, l]) => `<span class="chip${phase === k ? ' on' : ''}" data-p="${k}">${l}<span class="n">${n(k)}</span></span>`).join('');
+}
+
+function renderList() {
+  renderPhases();
+  const v = visible();
+  if (!flights.length) {
+    $('list').innerHTML = `<div class="empty">No radiosondes heard yet.<br>Flights show up here live, with their track, landing prediction and soundings, and stay in the history${''}.</div>`;
+    return;
+  }
+  if (!v.length) { $('list').innerHTML = '<div class="empty">No flights match the filter.</div>'; return; }
+  $('list').innerHTML = v.map(f => {
+    const l = f.last || {};
+    const land = f.phase !== 'landed' && (f.sondehub_prediction || f.prediction);
+    const landTxt = land && station ? ` · lands ${dist(haversine(station, [land.landing_lat, land.landing_lon]))} away` : land ? ' · landing predicted' : '';
+    return `<div class="fl${f.id === selected ? ' sel' : ''}" data-id="${esc(f.id)}">
+      <div><span class="ser">${f.active ? '<span class="live" title="Live"></span>' : ''}${esc(f.serial)}</span> <span class="meta">${esc(f.model)} · ${f.freq_mhz.toFixed(3)} MHz</span></div>
+      <div class="r">${badge(f.phase)}</div>
+      <div class="meta">${alt(l.alt)} · ${rate(f.climb_rate)}${f.look ? ` · ${dist(f.look.distance_km)} ${Math.round(f.look.bearing)}°` : ''}${landTxt}</div>
+      <div class="meta r">${f.active ? 'now' : `${day(f.last_heard)} ${ago(f.last_heard)}`}</div>
+    </div>`;
+  }).join('');
+}
+
+// ---- detail ----
+function kv(k, v) { return `<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`; }
+
+function predRows(p, label) {
+  if (!p) return '';
+  const toStation = station ? haversine(station, [p.landing_lat, p.landing_lon]) : null;
+  return `<div class="src" style="color:${p.source === 'sondehub' ? 'var(--green)' : 'var(--blue)'}">${label}</div>
+    <div>${p.landing_lat.toFixed(4)}, ${p.landing_lon.toFixed(4)} · ${p.landing_time ? `at ${clock(p.landing_time)}` : ''}${toStation != null ? ` · ${dist(toStation)} from station` : ''}${p.burst_alt ? ` · burst ${alt(p.burst_alt)}` : ''}${p.descent_rate ? ` · ${p.descent_rate} m/s at sea level` : ''}</div>`;
+}
+
+function renderDetail() {
+  const el = $('detail');
+  const f = detail;
+  if (!f) { el.innerHTML = ''; return; }
+  const l = f.last || {};
+  const evs = (f.events || []).map(e => {
+    const [g, label] = EVENT[e.kind] || ['•', e.kind];
+    return `<li><span>${g}</span><span class="t">${clock(e.t)}</span><span>${label}</span><span class="a">${alt(e.alt)}</span></li>`;
+  }).join('');
+  const preds = f.phase === 'landed' ? '' : predRows(f.prediction, 'xng') + predRows(f.sondehub_prediction, 'SondeHub');
+  el.innerHTML = `
+  <section>
+    <h2>${f.active ? '<span class="live"></span>' : ''}${esc(f.serial)} ${badge(f.phase)}<span class="close" id="closeD" title="Close">✕</span></h2>
+    <div class="meta" style="color:var(--dim)">${esc(f.model)} · ${f.freq_mhz.toFixed(3)} MHz · ${f.frames.toLocaleString()} frames · first heard ${day(f.first_heard)} ${clock(f.first_heard)}${f.encrypted ? ' · encrypted' : ''}</div>
+  </section>
+  <section>
+    <h3>Now</h3>
+    <div class="grid">
+      ${kv('Altitude', alt(l.alt))}${kv('Climb', rate(f.climb_rate ?? l.vel_v))}${kv('Highest', alt(f.max_alt))}
+      ${kv('Speed', speed(l.vel_h))}${kv('Heading', num(l.heading, 0, '°'))}${kv('Satellites', num(l.sats, 0))}
+      ${kv('Temperature', num(l.temp, 1, '°C'))}${kv('Humidity', num(l.humidity, 0, '%'))}${kv('Pressure', num(l.pressure, 1, 'hPa'))}
+      ${kv('Dew point', num(l.dewpoint, 1, '°C'))}${kv('Battery', num(l.batt, 1, 'V'))}${kv('SNR', num(l.snr, 1, 'dB'))}
+      ${f.look ? kv('Distance', dist(f.look.distance_km)) + kv('Bearing', num(f.look.bearing, 0, '°')) + kv('Elevation', num(f.look.elevation, 1, '°')) : ''}
+    </div>
+  </section>
+  ${preds ? `<section><h3>Landing prediction</h3><div class="pred">${preds}</div>${f.sondehub_prediction ? '<div class="credit" style="margin-top:6px">SondeHub prediction: <a href="https://sondehub.org" target="_blank" rel="noopener">SondeHub</a>, CC BY-SA 2.0</div>' : ''}</section>` : ''}
+  <section><h3>Events</h3><ul class="events">${evs || '<li><span></span><span class="t">–</span><span>none yet</span></li>'}</ul></section>
+  <section><h3>Altitude</h3><div id="altChart"></div></section>
+  <section><h3>Skew-T</h3><div id="skewt"></div></section>
+  <section>
+    <h3>Export</h3>
+    <div class="btns">
+      <a class="btn" href="/api/sondes/${encodeURIComponent(f.id)}/export.kml" download>KML (Google Earth)</a>
+      <a class="btn" href="/api/sondes/${encodeURIComponent(f.id)}/export.csv" download>CSV</a>
+      <a class="btn" href="/api/sondes/${encodeURIComponent(f.id)}/skewt" target="_blank">Sounding JSON</a>
+      <a class="btn" href="https://sondehub.org/${encodeURIComponent(f.serial)}" target="_blank" rel="noopener">SondeHub ↗</a>
+    </div>
+  </section>`;
+  $('closeD').onclick = () => select(null);
+  drawAltChart(f);
+  drawSkewT(sounding);
+}
+
+// Altitude over time, with the predicted descent continuing it.
+function drawAltChart(f) {
+  const pts = (f.points || []).filter(p => p.alt != null);
+  const el = $('altChart');
+  if (pts.length < 2) { el.innerHTML = '<div class="credit">Not enough track yet.</div>'; return; }
+  const W = 410, H = 150, L0 = 46, B = 18, T = 6, R = 6;
+  const t0 = Date.parse(pts[0].t);
+  const pred = f.phase !== 'landed' && f.prediction && f.prediction.landing_time ? f.prediction : null;
+  const tEnd = pred ? Math.max(Date.parse(pred.landing_time), Date.parse(pts[pts.length - 1].t)) : Date.parse(pts[pts.length - 1].t);
+  const aMax = Math.max(...pts.map(p => p.alt), pred && pred.burst_alt ? pred.burst_alt : 0) * 1.05 || 1;
+  const conv = units === 'ft' ? 3.28084 : 1;
+  const x = t => L0 + (t - t0) / Math.max(1, tEnd - t0) * (W - L0 - R);
+  const y = a => H - B - a / aMax * (H - B - T);
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="100%">`;
+  for (let i = 0; i <= 4; i++) {
+    const a = aMax * i / 4, yy = y(a);
+    s += `<line x1="${L0}" x2="${W - R}" y1="${yy}" y2="${yy}" stroke="#1c2230"/><text x="${L0 - 4}" y="${yy + 3}" text-anchor="end">${Math.round(a * conv / 1000)}k</text>`;
+  }
+  const mins = (tEnd - t0) / 60000, stepMin = mins > 240 ? 60 : mins > 90 ? 30 : mins > 30 ? 10 : 5;
+  for (let m = 0; m <= mins; m += stepMin) {
+    const xx = x(t0 + m * 60000);
+    s += `<text x="${xx}" y="${H - 4}" text-anchor="middle">${new Date(t0 + m * 60000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</text>`;
+  }
+  s += `<polyline fill="none" stroke="#e0af68" stroke-width="1.6" points="${pts.map(p => `${x(Date.parse(p.t)).toFixed(1)},${y(p.alt).toFixed(1)}`).join(' ')}"/>`;
+  if (pred) {
+    const last = pts[pts.length - 1];
+    // Path points carry no times: spread them evenly to the landing time.
+    const path = pred.path || [], tl = Date.parse(last.t), te = Date.parse(pred.landing_time);
+    const ppts = path.map((q, i) => `${x(tl + (te - tl) * i / Math.max(1, path.length - 1)).toFixed(1)},${y(q[2]).toFixed(1)}`).join(' ');
+    s += `<polyline fill="none" stroke="#7aa2f7" stroke-dasharray="4 4" stroke-width="1.4" points="${ppts}"/>`;
+  }
+  s += `<text x="${L0 + 2}" y="${T + 8}">${units === 'ft' ? 'ft' : 'm'}</text></svg>`;
+  el.innerHTML = s;
+}
+
+// Skew-T log-p diagram: isotherms skewed 45°, dry adiabats, temperature
+// (red), dew point (green) and wind barbs.
+function drawSkewT(snd) {
+  const el = $('skewt');
+  if (!el) return;
+  const lv = snd && snd.levels ? snd.levels.filter(r => r.p) : [];
+  if (!lv.some(r => r.t != null)) {
+    el.innerHTML = `<div class="credit">${lv.length ? 'Waiting for calibrated temperature from the sonde (RS41 needs about a minute of frames).' : 'No sounding yet.'}</div>`;
+    return;
+  }
+  const W = 410, H = 380, L0 = 34, R = 40, T = 6, B = 18;
+  const pTop = Math.max(10, Math.min(100, Math.min(...lv.map(r => r.p)))), pBot = 1050;
+  const tMin = -40, tMax = 50, skew = 1.0;
+  const yP = p => H - B - (Math.log(pBot / p) / Math.log(pBot / pTop)) * (H - T - B);
+  const xT = (t, p) => L0 + ((t - tMin) / (tMax - tMin)) * (W - L0 - R) + skew * (H - B - yP(p));
+  let s = `<svg viewBox="0 0 ${W} ${H}" width="100%"><defs><clipPath id="sk"><rect x="${L0}" y="${T}" width="${W - L0 - R}" height="${H - T - B}"/></clipPath></defs><g clip-path="url(#sk)">`;
+  for (let t = -120; t <= 50; t += 10) {
+    s += `<line x1="${xT(t, pBot)}" y1="${yP(pBot)}" x2="${xT(t, pTop)}" y2="${yP(pTop)}" stroke="${t === 0 ? '#3b4261' : '#1f2433'}" stroke-width="${t === 0 ? 1.2 : 1}"/>`;
+  }
+  // Dry adiabats: T = theta * (p / 1000)^0.2857.
+  for (let th = -30; th <= 200; th += 10) {
+    const pts = [];
+    for (let p = pBot; p >= pTop; p *= 0.96) pts.push(`${xT((th + 273.15) * Math.pow(p / 1000, 0.2857) - 273.15, p).toFixed(1)},${yP(p).toFixed(1)}`);
+    s += `<polyline fill="none" stroke="#2a2235" stroke-dasharray="3 3" points="${pts.join(' ')}"/>`;
+  }
+  const line = (key, color) => {
+    const pts = lv.filter(r => r[key] != null).map(r => `${xT(r[key], r.p).toFixed(1)},${yP(r.p).toFixed(1)}`);
+    return pts.length > 1 ? `<polyline fill="none" stroke="${color}" stroke-width="2" points="${pts.join(' ')}"/>` : '';
+  };
+  s += line('td', '#9ece6a') + line('t', '#f7768e') + '</g>';
+  for (const p of [1000, 850, 700, 500, 400, 300, 250, 200, 150, 100, 70, 50, 30, 20, 10]) {
+    if (p < pTop || p > pBot) continue;
+    s += `<line x1="${L0}" x2="${W - R}" y1="${yP(p)}" y2="${yP(p)}" stroke="#262c3d"/><text x="${L0 - 3}" y="${yP(p) + 3}" text-anchor="end">${p}</text>`;
+  }
+  for (let t = -40; t <= 40; t += 20) s += `<text x="${xT(t, pBot)}" y="${H - 4}" text-anchor="middle">${t}°</text>`;
+  // Wind barbs on the right, about every 40 px.
+  let lastY = -99;
+  const bx = W - R / 2;
+  for (const r of lv) {
+    if (r.wind_ms == null) continue;
+    const yy = yP(r.p);
+    if (Math.abs(yy - lastY) < 26) continue;
+    lastY = yy;
+    s += barb(bx, yy, r.wind_dir, r.wind_ms * 1.94384);
+  }
+  s += `<rect x="${L0}" y="${T}" width="${W - L0 - R}" height="${H - T - B}" fill="none" stroke="#2a2f41"/>`;
+  s += `<text x="${L0 + 4}" y="${T + 11}" style="fill:#f7768e">T</text><text x="${L0 + 16}" y="${T + 11}" style="fill:#9ece6a">Td</text>`;
+  s += `<text x="${L0 + 34}" y="${T + 11}">hPa${snd.pressure === 'computed' ? ' (from altitude)' : ''}</text></svg>`;
+  el.innerHTML = s;
+}
+
+// A wind barb at (x, y) pointing into the wind; kn rounded to 5.
+function barb(x, y, dir, kn) {
+  const len = 20, r = (dir ?? 0) * Math.PI / 180;
+  const ux = Math.sin(r), uy = -Math.cos(r);
+  const x2 = x + ux * len, y2 = y + uy * len;
+  let s = `<g stroke="#a9b1d6" stroke-width="1.2" fill="#a9b1d6"><circle cx="${x}" cy="${y}" r="1.5"/><line x1="${x}" y1="${y}" x2="${x2}" y2="${y2}"/>`;
+  let k = Math.round(kn / 5) * 5, pos = 0;
+  const px = -uy, py = ux; // perpendicular
+  const at = d => [x2 - ux * d, y2 - uy * d];
+  while (k >= 50) { const [ax, ay] = at(pos), [bx2, by2] = at(pos + 5); s += `<polygon points="${ax},${ay} ${ax + px * 8},${ay + py * 8} ${bx2},${by2}"/>`; pos += 6; k -= 50; }
+  while (k >= 10) { const [ax, ay] = at(pos); s += `<line x1="${ax}" y1="${ay}" x2="${ax + px * 8}" y2="${ay + py * 8}"/>`; pos += 3; k -= 10; }
+  if (k >= 5) { const [ax, ay] = at(pos + (pos ? 0 : 3)); s += `<line x1="${ax}" y1="${ay}" x2="${ax + px * 4}" y2="${ay + py * 4}"/>`; }
+  return s + '</g>';
+}
+
+// ---- data ----
+async function loadList() {
+  try {
+    const r = await fetch(`/api/sondes?days=${$('days').value}`, { cache: 'no-store' });
+    const d = await r.json();
+    flights = d.flights || [];
+    station = d.station;
+    $('station').textContent = `${d.active || 0} live · ${flights.length} in range${d.history ? '' : ' · history off'}`;
+  } catch (e) { $('station').textContent = 'xng not reachable'; return; }
+  drawStation();
+  const ids = new Set(flights.map(f => f.id));
+  for (const [id, g] of layers) if (!ids.has(id)) { map.removeLayer(g); layers.delete(id); }
+  for (const f of visible()) drawFlight(f, f.id === selected ? detail : null);
+  for (const f of flights.filter(x => !visible().includes(x))) { const g = layers.get(f.id); if (g) g.clearLayers(); }
+  if (!fitted.has('all') && flights.length) {
+    fitted.add('all');
+    const live = flights.filter(f => f.active && f.last);
+    const pick = (live.length ? live : flights.filter(f => f.last)).slice(0, 20).map(f => [f.last.lat, f.last.lon]);
+    if (station) pick.push([station[0], station[1]]);
+    if (pick.length) map.fitBounds(L.latLngBounds(pick).pad(0.3), { maxZoom: 9 });
+  }
+  renderList();
+}
+
+async function loadDetail() {
+  if (!selected) return;
+  try {
+    const [d, s] = await Promise.all([
+      fetch(`/api/sondes/${encodeURIComponent(selected)}?points=4000`, { cache: 'no-store' }).then(r => r.ok ? r.json() : null),
+      fetch(`/api/sondes/${encodeURIComponent(selected)}/skewt`, { cache: 'no-store' }).then(r => r.ok ? r.json() : null),
+    ]);
+    if (!d || d.id !== selected) return;
+    detail = d; sounding = s;
+    drawFlight(d, d);
+    if (!fitted.has(d.id) && d.points && d.points.length) {
+      fitted.add(d.id);
+      map.invalidateSize();
+      const b = L.latLngBounds(d.points.map(p => [p.lat, p.lon]));
+      for (const p of [d.prediction, d.sondehub_prediction]) if (p && d.phase !== 'landed') b.extend([p.landing_lat, p.landing_lon]);
+      map.fitBounds(b.pad(0.2));
+    }
+    renderDetail();
+  } catch (e) { /* keep the last view */ }
+}
+
+function select(id) {
+  selected = id;
+  detail = null; sounding = null;
+  document.body.classList.toggle('has-sel', !!id);
+  history.replaceState(null, '', id ? `#${encodeURIComponent(id)}` : location.pathname);
+  renderList();
+  renderDetail();
+  for (const f of flights) drawFlight(f, null);
+  setTimeout(() => map.invalidateSize(), 50);
+  loadDetail();
+}
+
+$('list').onclick = e => { const el = e.target.closest('.fl'); if (el) select(el.dataset.id === selected ? null : el.dataset.id); };
+$('phases').onclick = e => { const el = e.target.closest('.chip'); if (!el) return; phase = el.dataset.p; store('xng.sondes.phase', phase); renderList(); loadList(); };
+$('q').oninput = () => { renderList(); loadList(); };
+$('days').onchange = () => { store('xng.sondes.days', $('days').value); loadList(); };
+$('units').onchange = () => { units = $('units').value; store('xng.sondes.units', units); renderList(); renderDetail(); };
+
+if (location.hash.length > 1) { selected = decodeURIComponent(location.hash.slice(1)); document.body.classList.add('has-sel'); }
+loadList().then(loadDetail);
+setInterval(loadList, 3000);
+setInterval(loadDetail, 5000);
+</script>
+</body>
+</html>
