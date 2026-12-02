@@ -84,6 +84,16 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 12_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "imet54",
+        models: "InterMet iMet-54, iMet-50",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // UART characters 00 55 24 24 (start bit, LSB first, stop bit).
+        sync: crate::imet54::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.
@@ -94,6 +104,19 @@ pub fn by_kind(kind: &str) -> Option<&'static SondeType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imet54_sync_is_uart_00_55_24_24() {
+        let mut bits = String::new();
+        for b in [0x00u8, 0x55, 0x24, 0x24] {
+            bits.push('0');
+            for i in 0..8 {
+                bits.push(if (b >> i) & 1 == 1 { '1' } else { '0' });
+            }
+            bits.push('1');
+        }
+        assert_eq!(by_kind("imet54").unwrap().sync, bits);
+    }
 
     #[test]
     fn rs41_sync_matches_framer() {

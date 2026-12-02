@@ -34,6 +34,7 @@ pub mod framer;
 pub mod fsk;
 pub mod gf256;
 pub mod imet;
+pub mod imet54;
 pub mod m10;
 pub mod modulate;
 pub mod report;
@@ -164,6 +165,8 @@ struct OtherTypes {
     /// Recent M10/M20 frames, so a frame both rates found is reported once.
     recent_m10: std::collections::VecDeque<Vec<u8>>,
     imet: imet::ImetDecoder,
+    imet54_slicer: fsk::SymbolSlicer,
+    imet54: imet54::Imet54Decoder,
 }
 
 impl OtherTypes {
@@ -189,6 +192,8 @@ impl OtherTypes {
             m10: [m10::M10Decoder::new(), m10::M10Decoder::new()],
             recent_m10: Default::default(),
             imet: imet::ImetDecoder::new(rate),
+            imet54_slicer: fsk::SymbolSlicer::new(rate, imet54::BAUD),
+            imet54: imet54::Imet54Decoder::new(),
         })
     }
 
@@ -229,6 +234,14 @@ impl OtherTypes {
         out.extend(
             self.imet
                 .process(&self.freq)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+        self.soft.clear();
+        self.imet54_slicer.process(&self.freq, &mut self.soft);
+        out.extend(
+            self.imet54
+                .process(&self.soft)
                 .into_iter()
                 .map(SondeFrame::Report),
         );

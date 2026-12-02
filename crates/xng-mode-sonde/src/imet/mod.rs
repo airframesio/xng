@@ -226,7 +226,7 @@ fn parse_ptu(p: &[u8]) -> Ptu {
 }
 
 /// UTC time on the day nearest `now` for a time of day.
-fn nearest_day(t: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn nearest_day(t: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
     let today = Utc.from_utc_datetime(&now.date_naive().and_time(t));
     [today - Duration::days(1), today, today + Duration::days(1)]
         .into_iter()

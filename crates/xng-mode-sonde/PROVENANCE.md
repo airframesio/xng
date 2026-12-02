@@ -230,3 +230,40 @@ Verified:
 - Full sample: **119 GPS + 119 PTU packets** (published as 119 packets),
   119 reports. No other sample yields an iMet report; the other types'
   counts are unchanged.
+
+## InterMet iMet-54 / iMet-50 (`imet54/`)
+
+Facts, from rs1729/RS (`imet/imet54.txt`, `demod/mod/imet54mod.c`, used as a
+reference only): 4800 bd GFSK carrying UART 8N1 characters; the `00 AA`
+preamble (`00 55` as UART characters, LSB first) and `24 24 24 24 42` sync; the 8x8 bit interleaver over the
+character data bits; the extended Hamming [8,4] parity-check matrix and
+which codeword bits carry the nibble; field offsets, big-endian integers and
+floats, `ddmm.mmmm` x 10^4 coordinates, decimeter altitude above mean sea
+level, the `0x4E6E6B28` "no sensor" float, the Hyland and Wexler humidity
+correction; the continuous-frame CRC-32 (polynomial 0x04C11DB7, final XOR
+0x63D60875, word-swapped bytes); the iMet-50 test.
+
+The standard-frame check was worked out here: rs1729/RS checks it with a
+bitwise linear walk over the frame. Comparing frame pairs by linearity
+(CRC of the XOR of two frames against the XOR of their check bytes) showed
+it is a plain CRC-32 over the word-swapped frame with the check bytes
+zeroed, read 48 bits back (divided by x^48 modulo the polynomial), whose
+top 20 bits XOR the check bytes (106, 107, 100, 101) are the constant
+0x1DAD5. All 242 sample frames satisfy it; the low 12 bits vary and are not
+checked (as in rs1729/RS).
+
+Verified:
+- `imet54::tests`: the Hamming decoder corrects every single-bit error and
+  rejects every double error for all 16 codewords; a real frame encoded back
+  to UART bits (sync tail, interleaver, codewords) decodes byte for byte, and
+  with one flipped bit in each of 27 codewords decodes with 27 corrections;
+  coordinate conversion and saturation vapor pressure (about 2339 Pa at
+  20 °C).
+- `tests/imet54_frames.rs`: the first 60 frames of the auto_rx
+  `imet54_96k_float.bin` sample pass the frame check, and single-bit flips
+  across the covered bytes fail it; reports give serial 55064062 at
+  -25.9031, 28.3349, 1517.8 m (the Irene, Pretoria launch site, about
+  1520 m), one a second, temperatures 16-17.5 °C.
+- Full sample: **242 frames in 240 s, all passing the check**. No other
+  sample yields an iMet-54 report; RS41 119, DFM 94, M10 120, M20 120 and
+  iMet-4 119 unchanged.

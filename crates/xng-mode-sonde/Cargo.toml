@@ -1,6 +1,6 @@
 [package]
 name = "xng-mode-sonde"
-description = "Native radiosonde decoders for xng: Vaisala RS41 (whitening, RS(255,231), sub-blocks) and Graw DFM-06/09/17 (Manchester, Hamming [8,4]), behind one shared FSK front end"
+description = "Native radiosonde decoders for xng: Vaisala RS41, Graw DFM, Meteomodem M10/M20, InterMet iMet-4 and iMet-54, behind one shared FSK front end"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
