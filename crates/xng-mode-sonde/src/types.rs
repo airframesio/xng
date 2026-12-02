@@ -73,6 +73,57 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 20_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "imet4",
+        models: "InterMet iMet-1-RS, iMet-4",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Afsk,
+        // Bell 202 tones carry UART bytes; a packet starts with SOH 0x01
+        // (start bit, 1000 0000, stop bit).
+        sync: "0100000001",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "imet54",
+        models: "InterMet iMet-54, iMet-50",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // UART characters 00 55 24 24 (start bit, LSB first, stop bit).
+        sync: crate::imet54::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "lms6",
+        models: "Lockheed Martin LMS6-403",
+        symbol_rate: 4800.0,
+        // Convolutionally coded NRZ (K=7, rate 1/2).
+        coding: LineCoding::Nrz,
+        // Coded block sync 58 F3 3F B8 after a zero byte.
+        sync: crate::lms6::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "mrz",
+        models: "Meteo-Radiy MRZ-H1 (MP3-H1)",
+        symbol_rate: 2399.0,
+        coding: LineCoding::Manchester,
+        sync: crate::mrz::RAW_HEADER,
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "mts01",
+        models: "Meteosis MTS01",
+        symbol_rate: 1200.0,
+        coding: LineCoding::Nrz,
+        // AA AA B4 2B.
+        sync: crate::mts01::RAW_HEADER,
+        bandwidth_hz: 6_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.
@@ -83,6 +134,19 @@ pub fn by_kind(kind: &str) -> Option<&'static SondeType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imet54_sync_is_uart_00_55_24_24() {
+        let mut bits = String::new();
+        for b in [0x00u8, 0x55, 0x24, 0x24] {
+            bits.push('0');
+            for i in 0..8 {
+                bits.push(if (b >> i) & 1 == 1 { '1' } else { '0' });
+            }
+            bits.push('1');
+        }
+        assert_eq!(by_kind("imet54").unwrap().sync, bits);
+    }
 
     #[test]
     fn rs41_sync_matches_framer() {
