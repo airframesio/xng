@@ -821,12 +821,13 @@ impl ModeChannel {
                 (msgs, seen, seen)
             }
             Self::Sonde(dec) => {
-                let decoded = dec.process(iq);
+                // Every sonde type (RS41, DFM, ...) decodes on the channel.
+                let decoded = dec.process_frames(iq);
                 let seen = decoded.len() as u64;
                 let level = dec.level_dbfs();
                 let msgs = decoded
                     .iter()
-                    .map(|d| xng_mode_sonde::to_message(d, freq, level, prov.clone()))
+                    .map(|d| d.to_message(freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, seen)
             }

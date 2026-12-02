@@ -28,11 +28,15 @@
 
 pub mod crc;
 pub mod demod;
+pub mod dfm;
 pub mod frame;
 pub mod framer;
+pub mod fsk;
 pub mod gf256;
 pub mod modulate;
+pub mod report;
 pub mod rs;
+pub mod types;
 pub mod whitening;
 
 use chrono::Utc;
@@ -43,6 +47,7 @@ use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQua
 pub use frame::{
     decode_frame, ecef_to_geodetic, CrcStatus, DecodeError, GpsPos, GpsTime, Ptu, Rs41Frame,
 };
+pub use report::{GpsFix, SondeReport};
 pub use rs::{Rs41Rs, RsResult};
 
 /// Internal demod sample rate: 10 samples/symbol at 4800 bd.
@@ -112,6 +117,59 @@ pub struct SondeChannelDecoder {
     channel_buf: Vec<Complex<f32>>,
     bit_buf: Vec<u8>,
     frame_buf: Vec<Vec<u8>>,
+    others: OtherTypes,
+}
+
+/// One decoded frame of any sonde type.
+#[derive(Debug, Clone)]
+pub enum SondeFrame {
+    /// Vaisala RS41 (its own demodulator and frame decoder).
+    Rs41(Decoded),
+    /// Every other type, already in the shared report shape.
+    Report(SondeReport),
+}
+
+impl SondeFrame {
+    /// The normalized xng message for this frame.
+    pub fn to_message(&self, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
+        match self {
+            SondeFrame::Rs41(d) => to_message(d, frequency_hz, level_dbfs, source),
+            SondeFrame::Report(r) => r.to_message(frequency_hz, level_dbfs, source),
+        }
+    }
+}
+
+/// The non-RS41 decoders, all fed from one shared FM discriminator.
+struct OtherTypes {
+    disc: fsk::Discriminator,
+    freq: Vec<f32>,
+    soft: Vec<f32>,
+    dfm_slicer: fsk::SymbolSlicer,
+    dfm: dfm::DfmDecoder,
+}
+
+impl OtherTypes {
+    fn new() -> Self {
+        Self {
+            disc: fsk::Discriminator::new(),
+            freq: Vec::new(),
+            soft: Vec::new(),
+            dfm_slicer: fsk::SymbolSlicer::new(CHANNEL_RATE, dfm::BAUD),
+            dfm: dfm::DfmDecoder::new(),
+        }
+    }
+
+    fn process(&mut self, channel: &[Complex<f32>], out: &mut Vec<SondeFrame>) {
+        self.disc.process(channel, &mut self.freq);
+        self.soft.clear();
+        self.dfm_slicer.process(&self.freq, &mut self.soft);
+        out.extend(
+            self.dfm
+                .process(&self.soft)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+    }
 }
 
 impl SondeChannelDecoder {
@@ -137,12 +195,26 @@ impl SondeChannelDecoder {
             channel_buf: Vec::new(),
             bit_buf: Vec::new(),
             frame_buf: Vec::new(),
+            others: OtherTypes::new(),
         })
     }
 
     /// Feed wideband IQ; returns every RS41 frame whose STATUS sub-block
     /// decodes (after de-whitening + RS correction).
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Decoded> {
+        self.process_frames(input)
+            .into_iter()
+            .filter_map(|f| match f {
+                SondeFrame::Rs41(d) => Some(d),
+                SondeFrame::Report(_) => None,
+            })
+            .collect()
+    }
+
+    /// Feed wideband IQ; returns the frames of every sonde type heard
+    /// (RS41, DFM, ...). Every type's decoder runs on the channel at once,
+    /// so the channel needs no type setting.
+    pub fn process_frames(&mut self, input: &[Complex<f32>]) -> Vec<SondeFrame> {
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
                 self.channel_buf.clear();
@@ -159,6 +231,7 @@ impl SondeChannelDecoder {
         self.framer.process(&self.bit_buf, &mut self.frame_buf);
 
         let mut out = Vec::new();
+        self.others.process(channel, &mut out);
         for on_air in self.frame_buf.drain(..) {
             // The framer yields the on-air *whitened* frame (header
             // `10 B6 CA 11 …`). `decode_on_air` expects the header already
@@ -167,7 +240,7 @@ impl SondeChannelDecoder {
             let mut buf = on_air;
             whitening::xor_mask(&mut buf[..whitening::HEADER.len()], 0);
             if let Ok(d) = decode_on_air(&buf) {
-                out.push(d);
+                out.push(SondeFrame::Rs41(d));
             }
         }
         out
@@ -186,12 +259,7 @@ impl SondeChannelDecoder {
 /// (always true here, since a frame only reaches this point when STATUS
 /// decodes); `fec_corrected` carries the RS byte-correction count. `raw` is
 /// the de-whitened, RS-corrected wire frame.
-pub fn to_message(
-    d: &Decoded,
-    frequency_hz: u64,
-    level_dbfs: f32,
-    source: Provenance,
-) -> Message {
+pub fn to_message(d: &Decoded, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
     let fec = d.rs.total_corrected();
     Message {
         mode: Mode::Sonde,

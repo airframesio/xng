@@ -108,6 +108,15 @@ else
   echo "skip: bench/data/sonde_96k.cf32 not present (release asset)"
 fi
 
+# Radiosonde DFM-09: the radiosonde_auto_rx DFM09 test sample (release asset),
+# 96 kS/s cf32, serial 637797. One report per second with a full GPS set.
+if [ -f bench/data/sonde_dfm09_96k.cf32 ]; then
+  dfm=$(count bench/data/sonde_dfm09_96k.cf32 cf32 sonde 96000 403000000 403M)
+  check sonde_dfm_offair "$dfm"
+else
+  echo "skip: bench/data/sonde_dfm09_96k.cf32 not present (release asset)"
+fi
+
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,
 # center 516 kHz, NAVTEX channel at 518 kHz — exercises the narrow-passband DDC.
 if [ -f bench/data/navtex_62500.cs16 ]; then

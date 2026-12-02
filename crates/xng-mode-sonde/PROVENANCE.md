@@ -123,3 +123,56 @@ byte-level tests against the rs1729/RS published frames.
 
 The raw-PTU vs calibrated-value boundary above is unchanged: a single-frame
 decoder emits the raw 24-bit channels + that frame's calibration sub-frame.
+
+# Other sonde types (shared FSK front end)
+
+The types other than RS41 share one front end (`fsk.rs`): an FM
+discriminator with slow DC removal and, per symbol rate, an
+integrate-and-dump slicer with zero-crossing timing. Each type then finds
+its header in the soft symbols (either tone polarity) and applies its own
+line coding and FEC. `SondeChannelDecoder::process_frames` runs every type
+on the channel at once and returns `SondeFrame::Rs41` or
+`SondeFrame::Report` (the shared shape in `report.rs`).
+
+All non-RS41 decoders are clean-room: formats come from published notes and
+are checked against real recordings. rs1729/RS and radiosonde_auto_rx are
+GPL; they were read for protocol facts only and no code was copied.
+
+Recordings: the radiosonde_auto_rx demodulator test samples
+(`sonde_samples.tar.gz`, 96 kS/s float IQ, signal near DC; kept in the
+private airframesio/xng-corpus release `sonde-samples-v1`, with the bench
+copies as xng release assets).
+
+## Graw DFM-06 / DFM-09 / DFM-17 (`dfm/`)
+
+Facts, from rs1729/RS `dfm/dfm06.txt` (format notes): 2500 symbols/s
+Manchester (1250 bit/s); 280-bit frame with header `0x45CF`; blocks CFG
+(7 codewords), DAT1 and DAT2 (13 each), interleaved column-wise (L x 8);
+systematic extended Hamming [8,4] with data in the first 4 bits, big-endian;
+DAT packet id in the last nibble; packet 0 counter, 1 PRN bitmap and UTC
+milliseconds, 2 latitude (1e-7 deg) and ground speed (cm/s), 3 longitude and
+course (0.01 deg), 4 altitude (cm) and climb (cm/s, signed), 8 date and
+time; CFG serial in two 16-bit halves (`AC00070` + `ACDB131` ->
+0x0007DB13 = 514835, the worked example used in `dfm::tests`), DFM-06 BCD
+serial; float24 sensor values; the EPCOS B57540G0502 thermistor (R25 =
+5 kOhm). The parity-check matrix is the standard extended Hamming [8,4]
+matrix printed in those notes.
+
+Verified:
+- `dfm::frame::tests`: every single-bit error in every codeword is
+  corrected and two-bit errors are detected.
+- `tests/dfm_frames.rs`: 150 real frames (the first 34 s of the auto_rx
+  `dfm09_96k_float.bin` sample, dumped by `examples/dfm_frames.rs`): every
+  frame passes all 33 codewords; 25 reports, all at the Adelaide launch
+  site on 2019-02-10, serial **637797** (the serial the sample is published
+  with) and subtype DFM09 once both serial halves have been seen twice.
+- Full sample through `xng decode`: **94 reports** (one per second with a
+  full packet set; the sample is published as "96 packets"). The two
+  missing seconds are the first cycle (recording starts mid-cycle) and the
+  first full set, held back until the frame counter / GPS second offset is
+  confirmed, as auto_rx does. No other sample (RS41, M10, M20, iMet-4,
+  iMet-54, LMS6, MRZ, MTS01) produces a DFM report, and RS41 still decodes
+  119/119.
+
+Temperature: computed when the sonde sends the three thermistor channels
+(this DFM-09 sends only channels 0-2 and 5-A, so none is reported here).

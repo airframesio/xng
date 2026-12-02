@@ -1,0 +1,46 @@
+//! Decode a sonde IQ recording and print one line per frame.
+//!
+//! `cargo run --release -p xng-mode-sonde --example sonde_file -- <file.cf32> [rate] [offset_hz]`
+//! (cf32 = interleaved little-endian f32 I/Q, the radiosonde_auto_rx sample format).
+
+use num_complex::Complex;
+use std::io::Read;
+use xng_mode_sonde::{SondeChannelDecoder, SondeFrame};
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let path = args
+        .get(1)
+        .expect("usage: sonde_file <file.cf32> [rate] [offset_hz]");
+    let rate: f64 = args.get(2).map(|s| s.parse().unwrap()).unwrap_or(96_000.0);
+    let offset: f64 = args.get(3).map(|s| s.parse().unwrap()).unwrap_or(0.0);
+    let mut f = std::fs::File::open(path).unwrap();
+    let mut dec = SondeChannelDecoder::new(rate, offset).unwrap();
+    let mut buf = vec![0u8; 8 * 65536];
+    let mut n = 0;
+    loop {
+        let got = f.read(&mut buf).unwrap();
+        if got == 0 {
+            break;
+        }
+        let iq: Vec<Complex<f32>> = buf[..got - got % 8]
+            .chunks_exact(8)
+            .map(|c| {
+                Complex::new(
+                    f32::from_le_bytes(c[0..4].try_into().unwrap()),
+                    f32::from_le_bytes(c[4..8].try_into().unwrap()),
+                )
+            })
+            .collect();
+        for fr in dec.process_frames(&iq) {
+            n += 1;
+            match fr {
+                SondeFrame::Rs41(d) => {
+                    println!("rs41 {} frame {}", d.frame.serial, d.frame.frame_num)
+                }
+                SondeFrame::Report(r) => println!("{} {}", r.kind, r.details()),
+            }
+        }
+    }
+    eprintln!("{n} frames");
+}

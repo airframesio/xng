@@ -1,5 +1,23 @@
 # Radiosondes — implementation notes
 
+**Types:** RS41 (below) and, since the multi-type work, Graw DFM-06/09/17.
+Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
+`serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
+course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
+`battery_v`, `temp_c`/`humidity_pct`/`pressure_hpa`/`dewpoint_c`,
+`encrypted`, plus type-specific fields under `<kind>`).
+`SondeChannelDecoder::process_frames` runs every type on the channel at once,
+so a `sonde` channel needs no type setting. Types other than RS41 share one
+FM discriminator and per-rate symbol slicers (`fsk.rs`); each lives in its
+own module (`dfm/`, ...). `types::SONDE_TYPES` lists each type's symbol rate,
+line coding and sync pattern for detectors. Provenance and test evidence per
+type: `crates/xng-mode-sonde/PROVENANCE.md`.
+
+| Type | Module | Line coding | FEC | Real recording |
+|---|---|---|---|---|
+| RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 119/119 frames |
+| DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 94 reports, serial 637797 |
+
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →
 interleaved Reed-Solomon RS(255,231) FEC → `ID | LEN | DATA | CRC16`

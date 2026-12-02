@@ -1,0 +1,80 @@
+//! Air-interface summary of each sonde type, for detectors and scanners
+//! that want to classify a signal before opening a decoder.
+//!
+//! `SondeChannelDecoder` already runs every supported type on a channel, so
+//! this table is a hint, not a requirement.
+
+/// How data bits map to transmitted symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineCoding {
+    /// One symbol per bit.
+    Nrz,
+    /// Two symbols per bit.
+    Manchester,
+    /// Audio FSK on an FM carrier (bits are tones, not carrier shifts).
+    Afsk,
+}
+
+/// One sonde type's air interface.
+#[derive(Debug, Clone, Copy)]
+pub struct SondeType {
+    /// Lowercase family, the message `kind`.
+    pub kind: &'static str,
+    /// Models in this family.
+    pub models: &'static str,
+    /// Symbols per second on air (Manchester: half-bits).
+    pub symbol_rate: f64,
+    pub coding: LineCoding,
+    /// Sync/header as transmitted, one character per symbol ('0'/'1'),
+    /// either polarity.
+    pub sync: &'static str,
+    /// Approximate occupied bandwidth in Hz.
+    pub bandwidth_hz: f64,
+    /// Decoded by xng today.
+    pub supported: bool,
+}
+
+/// Every sonde type xng knows about.
+pub const SONDE_TYPES: &[SondeType] = &[
+    SondeType {
+        kind: "rs41",
+        models: "Vaisala RS41-SG, RS41-SGP, RS41-SGM",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // 10 B6 CA 11 22 96 12 F8, each byte LSB first.
+        sync: "0000100001101101010100111000100001000100011010010100100000011111",
+        bandwidth_hz: 9_600.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "dfm",
+        models: "Graw DFM-06, DFM-09, DFM-09P, DFM-17, PS-15",
+        symbol_rate: 2500.0,
+        coding: LineCoding::Manchester,
+        sync: crate::dfm::RAW_HEADER,
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+];
+
+/// Look up a type by `kind`.
+pub fn by_kind(kind: &str) -> Option<&'static SondeType> {
+    SONDE_TYPES.iter().find(|t| t.kind == kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rs41_sync_matches_framer() {
+        let t = by_kind("rs41").unwrap();
+        let mut bits = String::new();
+        for b in crate::framer::SYNC_BYTES {
+            for i in 0..8 {
+                bits.push(if (b >> i) & 1 == 1 { '1' } else { '0' });
+            }
+        }
+        assert_eq!(t.sync, bits);
+    }
+}
