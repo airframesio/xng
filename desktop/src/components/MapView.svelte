@@ -276,7 +276,7 @@
           props.hdg = marineIconRotates(key) && typeof hdg === "number" && hdg < 360 ? hdg : 0;
           props.scale = marineIconScale(key, e.length as number | undefined);
         } else if (k.key === "aircraft") {
-          const key: AircraftIconKey = aircraftIconKey({ type: e.actype as string | undefined, military: e.military as boolean | undefined });
+          const key: AircraftIconKey = aircraftIconKey({ type: e.actype as string | undefined, military: e.military as boolean | undefined, hex: e.icao as string | undefined });
           props.icon = `aircraft-${key}`;
           props.hdg = typeof hdg === "number" ? hdg : 0;
           props.scale = aircraftIconScale(key);
