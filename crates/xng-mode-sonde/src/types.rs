@@ -125,6 +125,16 @@ pub const SONDE_TYPES: &[SondeType] = &[
         supported: true,
     },
     SondeType {
+        kind: "lms6-1680",
+        models: "Lockheed Martin LMS6-1680 (1680 MHz; reported as kind lms6)",
+        symbol_rate: 9616.0,
+        // UART characters (8N1), tones about ±50 kHz.
+        coding: LineCoding::Nrz,
+        sync: crate::lms6::l1680::RAW_HEADER,
+        bandwidth_hz: 150_000.0,
+        supported: true,
+    },
+    SondeType {
         kind: "ims100",
         models: "Meisei iMS-100",
         symbol_rate: 2400.0,

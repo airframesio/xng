@@ -450,6 +450,29 @@ Verified:
   Temperature and humidity (odd-counter second subframes) are not decoded
   yet.
 
+## Lockheed Martin LMS6-1680 (`lms6/l1680.rs`)
+
+Facts, from rs1729/RS (`mk2a/mk2a.txt` and `mk2a/mk2a1680mod.c`, used as a
+reference only): 9616 bit/s FSK sent as 8N1 UART characters, LSB first;
+subframes `24 52 4D` and `24 52 54`; CRC-16 polynomial 0x1021, initial
+value 0, big-endian after the data; the ID, counter, GPS time of week,
+latitude/longitude (2^32 = 360°), altitude (mm) and east/north/up velocity
+(i24 mm/s) offsets; the full ID in the status subframe at 50..54.
+
+Found on the recording: the tones sit about ±50 kHz from the carrier (so
+the 96 kS/s / 12 kHz sonde channel cannot carry it); fill bytes `CA` and
+`4E` between subframes; each subframe sent twice (byte 3 `31`, `32`); the
+subframe length varies, so the CRC position is searched.
+
+Verified:
+- `tests/lms6_1680_frames.rs`: 32 subframes of the auto_rx sample
+  `lms6-1680_500k_float.bin` pass the CRC and fail it with a flipped bit;
+  the GPS ones decode once each, consecutive counters, serial 7336976, on
+  the ground near Adelaide (-34.7208, 138.6926, 83 m).
+- Full sample (121.6 s at 500 kS/s): **122 of 122 GPS subframes**, counters
+  292 to 413 with none missing; the 6.4 s `lms6-1680_307712_9616.c16`
+  capture gives all 6.
+
 ## Weak-signal decoding (`narrow.rs`, `softfec.rs`, `examples/types_sweep.rs`)
 
 Our own; the noise method is radiosonde_auto_rx's (`generate_lowsnr.py`:

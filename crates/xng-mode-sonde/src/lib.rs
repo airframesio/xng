@@ -142,6 +142,8 @@ pub struct SondeChannelDecoder {
     channel_buf: Vec<Complex<f32>>,
     frame_buf: Vec<soft::SoftFrame>,
     others: OtherTypes,
+    /// 1680 MHz channel: only the L-band types run.
+    lband: Option<LBand>,
     session: Rs41Session,
     started: std::time::Instant,
 }
@@ -431,7 +433,66 @@ impl OtherTypes {
     }
 }
 
+/// Sample rate of the 1680 MHz path: LMS6-1680 tones sit about ±50 kHz
+/// from the carrier.
+pub const LBAND_RATE: f64 = 192_000.0;
+const LBAND_PASSBAND_HZ: f64 = 90_000.0;
+
+/// The 1680 MHz types (LMS6-1680): a wide channel, FM discriminator and
+/// symbol slicer.
+struct LBand {
+    ddc: Ddc,
+    disc: fsk::Discriminator,
+    slicer: fsk::SymbolSlicer,
+    lms1680: lms6::l1680::L1680Decoder,
+    iq: Vec<Complex<f32>>,
+    freq: Vec<f32>,
+    soft: Vec<f32>,
+}
+
+impl LBand {
+    fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        if input_rate < LBAND_RATE {
+            return Err(format!(
+                "1680 MHz sondes need a capture of at least {} kS/s",
+                LBAND_RATE / 1000.0
+            ));
+        }
+        Ok(Self {
+            ddc: Ddc::new(input_rate, LBAND_RATE, freq_offset_hz, LBAND_PASSBAND_HZ)?,
+            disc: fsk::Discriminator::new(),
+            slicer: fsk::SymbolSlicer::new(LBAND_RATE, lms6::l1680::BAUD),
+            lms1680: lms6::l1680::L1680Decoder::new(),
+            iq: Vec::new(),
+            freq: Vec::new(),
+            soft: Vec::new(),
+        })
+    }
+
+    fn process(&mut self, input: &[Complex<f32>]) -> Vec<SondeFrame> {
+        self.iq.clear();
+        self.ddc.process(input, &mut self.iq);
+        self.disc.process(&self.iq, &mut self.freq);
+        self.soft.clear();
+        self.slicer.process(&self.freq, &mut self.soft);
+        self.lms1680
+            .process(&self.soft)
+            .into_iter()
+            .map(SondeFrame::Report)
+            .collect()
+    }
+}
+
 impl SondeChannelDecoder {
+    /// A channel in the 1680 MHz sonde band (LMS6-1680). The capture must
+    /// be at least [`LBAND_RATE`] wide.
+    pub fn new_l_band(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        let lband = LBand::new(input_rate, freq_offset_hz)?;
+        let mut d = Self::new(input_rate, freq_offset_hz)?;
+        d.lband = Some(lband);
+        Ok(d)
+    }
+
     /// `input_rate` is any capture rate ≥ [`CHANNEL_RATE`]; a non-integer
     /// multiple is resampled by the DDC. `freq_offset_hz` is the sonde channel
     /// center relative to the capture center (e.g. a 404.0 MHz sonde in a
@@ -467,6 +528,7 @@ impl SondeChannelDecoder {
             channel_buf: Vec::new(),
             frame_buf: Vec::new(),
             others: OtherTypes::new(input_rate, freq_offset_hz)?,
+            lband: None,
             session: Rs41Session::new(),
             started: std::time::Instant::now(),
         })
@@ -490,6 +552,9 @@ impl SondeChannelDecoder {
     /// (RS41, DFM, ...). Every type's decoder runs on the channel at once,
     /// so the channel needs no type setting.
     pub fn process_frames(&mut self, input: &[Complex<f32>]) -> Vec<SondeFrame> {
+        if let Some(l) = &mut self.lband {
+            return l.process(input);
+        }
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
                 self.channel_buf.clear();

@@ -33,6 +33,8 @@ use serde_json::json;
 use xng_dsp::rs::ReedSolomon;
 use xng_dsp::viterbi::Viterbi;
 
+pub mod l1680;
+
 /// Symbols per second on air.
 pub const BAUD: f64 = 4800.0;
 /// The coded block sync `58 F3 3F B8` (after a zero byte), one character
@@ -50,7 +52,7 @@ const BLOCK_BITS: usize = RS_N * 8 + 8;
 pub const FRAME_LEN: usize = 223;
 const CRC_POS: usize = 221;
 /// Semicircles: 2^31 = 180°.
-const SEMI: f64 = (1u64 << 30) as f64 / 90.0;
+pub(crate) const SEMI: f64 = (1u64 << 30) as f64 / 90.0;
 /// GPS - UTC.
 const LEAP_SECONDS: i64 = 18;
 
@@ -78,21 +80,21 @@ pub fn frame_ok(f: &[u8]) -> bool {
         && crc16(&f[..CRC_POS]) == u16::from_be_bytes([f[CRC_POS], f[CRC_POS + 1]])
 }
 
-fn be(b: &[u8]) -> u32 {
+pub(crate) fn be(b: &[u8]) -> u32 {
     b.iter().fold(0u32, |v, &x| (v << 8) | x as u32)
 }
 
-fn i24(b: &[u8]) -> f64 {
+pub(crate) fn i24(b: &[u8]) -> f64 {
     (((be(&b[..3]) << 8) as i32) >> 8) as f64
 }
 
-fn round(v: f64, digits: i32) -> f64 {
+pub(crate) fn round(v: f64, digits: i32) -> f64 {
     let p = 10f64.powi(digits);
     (v * p).round() / p
 }
 
 /// UTC time for a GPS time of week, in the GPS week nearest `now`.
-fn tow_to_utc(tow_ms: u32, now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn tow_to_utc(tow_ms: u32, now: DateTime<Utc>) -> DateTime<Utc> {
     let epoch = Utc.with_ymd_and_hms(1980, 1, 6, 0, 0, 0).unwrap();
     let gps_now = now + Duration::seconds(LEAP_SECONDS);
     let week = (gps_now - epoch).num_seconds().div_euclid(7 * 86_400);
