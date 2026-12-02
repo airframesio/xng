@@ -324,3 +324,23 @@ Verified:
   30 frames**; the frames of 12:18:00 and 12:18:02 are not found at all
   while the signal fades. Without combining, 23. No other sample yields an
   MRZ report; the other types' counts are unchanged.
+## Soft-decision live path (`soft.rs`, `softdec.rs`, `rs.rs` errata)
+
+Designed here, no reference code. The demodulator (carrier estimate from
+the averaged spectrum, soft sync correlation, three-symbol pattern detection
+against waveforms from this crate's own `modulate.rs`, early-late timing
+loop) and the decoder (erasure retries through xng-dsp's errors-and-erasures
+Reed-Solomon decoder, hints from earlier frames) follow textbook methods.
+`rs::decode_errata` maps the RS41 codeword onto `xng_dsp::rs::ReedSolomon`
+(same field, 24 roots from alpha^0); it is tested to the `2v + e <= 24`
+bound on random codewords and agrees with the oracle-anchored hard decoder
+(`rs::errata_tests`).
+
+### Weak-signal benchmark
+
+`examples/ebno_sweep.rs` adds noise to the real auto_rx RS41 capture the way
+radiosonde_auto_rx's test scripts describe (a formula from their notes,
+re-implemented). radiosonde_auto_rx's own decoders (GPL) were only built
+outside this repository and run as external programs on the same noisy
+files (`bench/sonde-weak.sh`, which needs their paths); nothing of theirs is
+vendored or copied.

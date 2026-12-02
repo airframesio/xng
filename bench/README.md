@@ -44,6 +44,11 @@ corpus repo's LFS bandwidth. When a fixture changes, update the release
 asset, the corpus file and its manifest, and `bench/fixtures.sha256`
 together.
 
+`sonde-weak.sh` measures RS41 frames decoded vs Eb/N0 on the sonde
+fixture with calibrated noise (radiosonde_auto_rx's method), and with
+`FSK_DEMOD`/`RS41MOD` pointing at auto_rx's binaries runs auto_rx on the
+same noisy files; `run.sh` gates the 7.0 dB point (`sonde_weak_7db`).
+
 `cpu.sh` measures decode speed (×-realtime) per mode on the same
 fixtures. Aero, STD-C, and Iridium are fenced separately: their
 vendored `tests/data` fixtures assert exact decode results in
