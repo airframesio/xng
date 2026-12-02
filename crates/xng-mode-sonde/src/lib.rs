@@ -40,6 +40,7 @@ pub mod gf256;
 pub mod modulate;
 pub mod ptu;
 pub mod rs;
+pub mod scanner;
 pub mod session;
 pub mod soft;
 pub mod softdec;

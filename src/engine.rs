@@ -374,6 +374,7 @@ mod tests {
             ais_filter: Default::default(),
             demod_effort: runtime::DemodEffort::Live,
             max_ppm: None,
+            sonde: Default::default(),
             airband: Default::default(),
         }
     }

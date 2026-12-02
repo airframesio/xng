@@ -93,6 +93,23 @@ struct TuneOpts {
     /// (repeatable; the Public channel is always tried)
     #[arg(long)]
     meshcore_channel: Vec<String>,
+    /// Sonde: scan the capture's part of 400-406 MHz and decode every sonde
+    /// found (default true; listed --channels are always decoded too)
+    #[arg(long)]
+    sonde_scan: Option<bool>,
+    /// Sonde: never decode these frequencies or ranges (comma separated MHz,
+    /// e.g. 403.500,401.100-401.200)
+    #[arg(long, value_delimiter = ',')]
+    sonde_lockout: Vec<String>,
+    /// Sonde: scan threshold over the noise floor in dB (default 8)
+    #[arg(long)]
+    sonde_threshold: Option<f32>,
+    /// Sonde: most sondes decoded at once by the scanner (default 6)
+    #[arg(long)]
+    sonde_max_channels: Option<usize>,
+    /// Sonde: band to scan, lo-hi in MHz (default 400-406)
+    #[arg(long)]
+    sonde_band: Option<String>,
 }
 
 impl TuneOpts {
@@ -130,6 +147,18 @@ impl TuneOpts {
             }
         }
         xng_mode_lora::set_config(cfg);
+    }
+
+    /// The sonde scanning settings these flags describe.
+    fn sonde(&self) -> xng::sonde_scan::SondeScanSettings {
+        xng::sonde_scan::SondeScanSettings {
+            scan: self.sonde_scan.unwrap_or(true),
+            lockout: self.sonde_lockout.clone(),
+            threshold_db: self.sonde_threshold,
+            max_channels: self.sonde_max_channels,
+            band: self.sonde_band.clone(),
+            channels_listed: !self.channels.is_empty(),
+        }
     }
 
     /// The library-level tune request these flags describe.
@@ -673,6 +702,7 @@ fn main() -> anyhow::Result<()> {
                     ais_filter: Default::default(),
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Max),
                     max_ppm: tune.max_ppm,
+                    sonde: tune.sonde(),
                     airband: airband_session,
                 },
             )
@@ -787,6 +817,7 @@ fn main() -> anyhow::Result<()> {
                     ais_filter: Default::default(),
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
+                    sonde: tune.sonde(),
                     airband: Default::default(),
                     outputs: runtime::OutputConfig {
                         console: ConsoleFormat::Pretty,
@@ -1034,6 +1065,7 @@ fn listen(
                     ais_filter: Default::default(),
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
+                    sonde: tune.sonde(),
                     airband: airband_session,
         },
     )
