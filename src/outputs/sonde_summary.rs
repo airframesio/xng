@@ -71,14 +71,29 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         "vel_v": pos.get("climb_ms").and_then(Value::as_f64),
         "sats": pos.get("num_sv").and_then(Value::as_u64),
         "batt": details.get("battery_v").and_then(Value::as_f64),
-        // RS41 temperature/humidity/pressure need the full calibration table
-        // (51 frames); single-frame decodes have none, sent as auto_rx does.
-        "temp": -273.0,
-        "humidity": -1.0,
-        "pressure": -1.0,
+        // Calibrated once the sonde's calibration table is in (about 51
+        // frames after first hearing it); until then auto_rx's "unknown"
+        // values. Pressure only when measured (RS41-SGP), not the value
+        // computed from GPS altitude.
+        "temp": details.get("temp_c").and_then(Value::as_f64).unwrap_or(-273.0),
+        "humidity": details.get("humidity_pct").and_then(Value::as_f64).unwrap_or(-1.0),
+        "pressure": details
+            .get("pressure_hpa")
+            .filter(|_| details.get("pressure_source").and_then(Value::as_str) == Some("sensor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(-1.0),
         "software_name": "xng",
         "software_version": env!("CARGO_PKG_VERSION"),
     });
+    if let Some(sub) = details.get("subtype").and_then(Value::as_str) {
+        v["subtype"] = json!(sub);
+    }
+    if let Some(bt) = details.get("burst_timer_s").and_then(Value::as_u64) {
+        v["bt"] = json!(bt);
+    }
+    if let Some(d) = details.get("dewpoint_c").and_then(Value::as_f64) {
+        v["dewpoint"] = json!(d);
+    }
     if let Some(snr) = msg.signal.snr_db {
         v["snr"] = json!(snr);
     }
@@ -115,6 +130,43 @@ mod tests {
         assert!(format_payload_summary(&msg(47.0, 8), "X").is_some());
         assert!(format_payload_summary(&msg(47.0, 0), "X").is_none());
         assert!(format_payload_summary(&msg(180.0, 8), "X").is_none());
+    }
+
+    #[test]
+    fn calibrated_weather_is_sent() {
+        let mut msg = Message {
+            mode: xng_types::Mode::Sonde,
+            timestamp: Utc::now(),
+            frequency_hz: 403_000_000,
+            signal: Default::default(),
+            decode: Default::default(),
+            body: MessageBody::Sonde {
+                kind: "rs41".into(),
+                details: json!({"serial": "S1", "gps_pos": {"lat": 47.0, "lon": 0.5, "alt_m": 9000.0, "num_sv": 8},
+                    "temp_c": -31.5, "humidity_pct": 42.0, "pressure_hpa": 300.2, "pressure_source": "computed",
+                    "subtype": "RS41-SG", "burst_timer_s": 7200}),
+            },
+            raw: None,
+            source: xng_types::Provenance {
+                station: xng_types::StationIdentity::new("XX-TEST"),
+                app: xng_types::AppInfo::xng(),
+                sdr: None,
+                channel: None,
+            },
+        };
+        let v = format_payload_summary(&msg, "X").unwrap();
+        assert_eq!(v["temp"], json!(-31.5));
+        assert_eq!(v["humidity"], json!(42.0));
+        assert_eq!(v["pressure"], json!(-1.0), "computed pressure is not sent");
+        assert_eq!(v["subtype"], json!("RS41-SG"));
+        assert_eq!(v["bt"], json!(7200));
+        if let MessageBody::Sonde { details, .. } = &mut msg.body {
+            details["pressure_source"] = json!("sensor");
+        }
+        assert_eq!(
+            format_payload_summary(&msg, "X").unwrap()["pressure"],
+            json!(300.2)
+        );
     }
 
     #[test]
