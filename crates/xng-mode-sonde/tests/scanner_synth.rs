@@ -5,7 +5,7 @@
 
 use num_complex::Complex;
 use xng_mode_sonde::scanner::{CloseReason, ScanConfig, ScanEvent, SondeScanner};
-use xng_mode_sonde::{modulate, whitening};
+use xng_mode_sonde::{modulate, whitening, SondeFrame};
 
 const FRAME_HEX: &str = "8635f44093df1a602c87e0fa0521e8943d9cef4c7a67393f6d39fb546461f2111b6447ab79a746c80350cda5344157f8c0c12234f46902220f792816174b313933303239331a00000300000a00002f0007322ce53e31991abf12dada3eb68468c16755d51c7a2a15310216060245f302000d08a31607821e08bb210219060243f302000000000000000000000000000000220d7c1e0807d03cdc071fd81ddb19d70a8d0eb602b60cb518d40692ff00ff00ff001c277d59b8d83301ff0f881f0f38f4fe18b283038735ff000000003eb8ff4947201e6e3aff55415f13fc6e005440440cf100009e9f7406f85800832b631719d70010bebc172a8b00000000000000000000000000000000000000000000a48b7b15366181193ef05d07e1245b1be0f721f801f60804107b0b76110000000000000000000000000000000000ecc7";
 
@@ -55,8 +55,9 @@ fn run(scanner: &mut SondeScanner, iq: &[Complex<f32>]) -> (Vec<u64>, Vec<ScanEv
     let mut events = Vec::new();
     for chunk in iq.chunks(65_536) {
         for f in scanner.process(chunk) {
-            assert_eq!(f.decoded.frame.serial, "K1930293");
-            scanner.note_frame(f.freq_hz, "rs41", Some(&f.decoded.frame.serial), false);
+            let SondeFrame::Rs41(d) = &f.decoded else { panic!("expected an RS41 frame") };
+            assert_eq!(d.frame.serial, "K1930293");
+            scanner.note_frame(f.freq_hz, "rs41", Some(&d.frame.serial), false);
             frames.push(f.freq_hz);
         }
         events.extend(scanner.take_events());
