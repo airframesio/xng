@@ -104,6 +104,8 @@ struct ChannelBack {
     demod: demod::MskDemod,
     deframer: frame::Deframer,
     bit_buf: Vec<u8>,
+    /// Tone reliability of each bit in `bit_buf`.
+    soft_buf: Vec<f32>,
     /// Squelch disabled for this channel (see
     /// [`AcarsMultiChannelDecoder::hold_squelch_open`]); keeps the per-chunk
     /// deframer interlock from clearing the hold underneath it.
@@ -116,6 +118,7 @@ impl ChannelBack {
             demod: demod::MskDemod::new(),
             deframer: frame::Deframer::new(),
             bit_buf: Vec::new(),
+            soft_buf: Vec::new(),
             hold: false,
         }
     }
@@ -129,9 +132,10 @@ impl ChannelBack {
         let mut frames = Vec::new();
         for block in channel.chunks(INTERLOCK_BLOCK) {
             self.bit_buf.clear();
-            self.demod.process(block, &mut self.bit_buf);
-            for &bit in &self.bit_buf {
-                if let Some(f) = self.deframer.push_bit(bit) {
+            self.soft_buf.clear();
+            self.demod.process_soft(block, &mut self.bit_buf, Some(&mut self.soft_buf));
+            for (&bit, &soft) in self.bit_buf.iter().zip(&self.soft_buf) {
+                if let Some(f) = self.deframer.push_bit_soft(bit, soft) {
                     frames.push(f);
                 }
             }

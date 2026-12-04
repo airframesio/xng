@@ -1317,6 +1317,12 @@ fn update(d: &mut Dash, m: &Message) {
         "mode": mode,
         "freq": m.frequency_hz,
         "text": line,
+        // An ACARS block that failed its CRC even after error correction:
+        // garbled, never fed anywhere. The log hides these unless asked.
+        // Other modes use crc_ok for things that are still worth reading
+        // (LoRa frames sent without a payload CRC, partial NAVTEX, navaid
+        // intervals with no carrier), so only ACARS is marked.
+        "bad": !m.decode.crc_ok && matches!(m.body, MessageBody::Acars(_)),
         "detail": serde_json::to_value(m).unwrap_or(Value::Null),
     }));
     while d.recent.len() > RECENT_CAP {
