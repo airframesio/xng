@@ -135,6 +135,9 @@ impl Deframer {
     }
 
     /// Push one demodulated bit; returns a frame when one completes.
+    ///
+    /// Without tone reliabilities the tone-stretch repair is skipped; callers
+    /// with a demod should use [`Self::push_bit_soft`] (as `ChannelBack` does).
     pub fn push_bit(&mut self, bit: u8) -> Option<AcarsFrame> {
         self.push_bit_soft(bit, f32::INFINITY)
     }
@@ -367,17 +370,19 @@ const TONE_CANDIDATES: usize = 16;
 
 /// Undo one inverted stretch left by two wrong tone decisions (see the
 /// module docs). `soft` holds each bit's tone reliability. The stretch runs
-/// from one of the [`TONE_CANDIDATES`] least reliable bits up to another (or
-/// to the end of the block, for an error inside the BCS); each is tried and
+/// from one of the [`TONE_CANDIDATES`] least reliable bits up to another
+/// (also from the first collected bit, when the first wrong tone fell in the
+/// sync, or to the end of the block, for one inside the BCS); each is tried and
 /// the first that leaves CRC residue 0, odd parity on every character, and
 /// the block's STX/ETX/ETB framing where it was, wins. Its two ends break at
 /// most two characters' parity, so blocks with more parity errors are not
 /// tried. Returns the number of bits inverted.
 ///
-/// 136 stretches per failed block: a block with errors this can't explain
-/// passes the CRC by chance for about 1 in 480 of them, and the parity of the
-/// stretch's end characters must check too, so roughly 1 in 1000 such blocks
-/// could come out wrong (the parity-guided search above has a similar rate).
+/// At most 153 stretches per failed block, and a stretch only changes the
+/// parity of its two end characters, so few survive to the CRC check. In
+/// `tone_repair_never_miscorrects_garbled_blocks` (20000 blocks with errors
+/// this can't explain) it fixed 98 and got none wrong; the parity-guided
+/// search above accepted 94 wrong ones on the same blocks.
 fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> Option<u32> {
     let nbits = chars.len() * 8;
     if parity_errors > 2 || soft.len() != nbits {
@@ -391,7 +396,12 @@ fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> 
     order.select_nth_unstable_by(k - 1, |&a, &b| soft[a].total_cmp(&soft[b]));
     let mut ends: Vec<usize> = order[..k].to_vec();
     ends.sort_unstable();
-    ends.push(nbits); // a stretch may run to the end of the block
+    // A stretch may start at the first collected bit (the first wrong tone
+    // fell in the sync) or run to the end of the block.
+    if ends.first() != Some(&0) {
+        ends.insert(0, 0);
+    }
+    ends.push(nbits);
 
     let n = chars.len();
     let structure_ok = |c: &[u8]| {
@@ -704,5 +714,73 @@ mod tests {
             assert!(frames[0].crc_ok, "etb={etb}");
             assert_eq!(frames[0].raw, clean);
         }
+    }
+    /// Garbled blocks with reliabilities: errors the tone repair can't
+    /// explain (two stretches plus stray bit flips), with the true stretch
+    /// ends and random other bits among the least reliable. A block the
+    /// tone repair accepts must be the block that was sent, since it gets
+    /// fed. Each block is also decoded without reliabilities, to tell the
+    /// tone repair's results from the parity-guided search's.
+    #[test]
+    fn tone_repair_never_miscorrects_garbled_blocks() {
+        let clean = frame_octets(&FrameSpec { text: "SW1 42 GPM GENERAL OPS SMX41-5567-5311", ..downlink_spec() });
+        let nbits = clean.len() * 8;
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = |m: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng % m as u64) as usize
+        };
+        let lead: Vec<u8> = [vec![1u8; 40], bits_lsb_first(&[SYN, SYN, SOH])].concat();
+        let decode = |data: &[u8], soft: &[f32]| {
+            let mut d = Deframer::new();
+            for &b in &lead {
+                d.push_bit(b);
+            }
+            data.iter().zip(soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)).next()
+        };
+        let (mut blocks, mut tone_fixed, mut tone_wrong, mut search_wrong) = (0u32, 0u32, 0u32, 0u32);
+        for _ in 0..20_000 {
+            let mut octets = clean.clone();
+            let mut soft = vec![5.0f32; nbits];
+            // Two inverted stretches in the text, ends marked unreliable.
+            for _ in 0..2 {
+                let a = 8 * (HEADER_LEN + 1) + next(8 * 30);
+                let b = (a + 1 + next(120)).min(8 * (clean.len() - 3) - 1);
+                for i in a..b {
+                    octets[i / 8] ^= 1 << (i % 8);
+                }
+                soft[a] = 0.1;
+                soft[b] = 0.1;
+            }
+            // Stray flips, and random close calls that are not errors.
+            for _ in 0..next(3) {
+                let i = 8 * (HEADER_LEN + 1) + next(8 * 35);
+                octets[i / 8] ^= 1 << (i % 8);
+            }
+            for _ in 0..12 {
+                soft[next(nbits)] = 0.2;
+            }
+            let data = bits_lsb_first(&octets);
+            let (Some(hard), Some(f)) = (decode(&data, &vec![f32::INFINITY; nbits]), decode(&data, &soft)) else {
+                continue;
+            };
+            blocks += 1;
+            if hard.crc_ok {
+                // Settled before the tone repair runs: the same frame either way.
+                assert_eq!(f.raw, hard.raw);
+                search_wrong += (hard.raw != clean) as u32;
+            } else if f.crc_ok {
+                tone_fixed += 1;
+                tone_wrong += (f.raw != clean) as u32;
+            }
+        }
+        // Seen: 20000 blocks, tone repair fixed 98 and got none wrong; the
+        // parity-guided search (up to 3 suspects, 512 tries) accepted 94
+        // wrong ones, about 1 in 210 of these blocks.
+        println!("blocks {blocks}, tone fixed {tone_fixed}, tone wrong {tone_wrong}, search wrong {search_wrong}");
+        assert!(blocks > 15_000 && tone_fixed > 0);
+        assert_eq!(tone_wrong, 0);
     }
 }
