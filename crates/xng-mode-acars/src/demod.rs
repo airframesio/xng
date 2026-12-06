@@ -143,6 +143,15 @@ impl MskDemod {
     /// when it opens; see [`crate::squelch`] for why that is belt-and-braces
     /// rather than load-bearing.
     pub fn process(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>) {
+        self.process_soft(input, bits, None);
+    }
+
+    /// [`Self::process`], also appending each bit's tone reliability to
+    /// `soft` when given: the magnitude of the bit's discriminator sum, so
+    /// small means the 1200/2400 Hz decision was close. The deframer uses it
+    /// to find the tone decisions most likely to be wrong (see
+    /// [`crate::frame`]).
+    pub fn process_soft(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>, mut soft: Option<&mut Vec<f32>>) {
         // AM envelope → DC block → complex, mixed down by the tone midpoint.
         self.mixed.clear();
         for x in input {
@@ -249,6 +258,9 @@ impl MskDemod {
                 self.timing -= SAMPLES_PER_BIT as f64;
                 // Mean frequency < 0 → 1200 Hz tone → bit change.
                 let change = (self.acc < 0.0) as u8;
+                if let Some(soft) = soft.as_deref_mut() {
+                    soft.push(self.acc.abs());
+                }
                 self.acc = 0.0;
                 self.prev_bit ^= change;
                 bits.push(self.prev_bit);

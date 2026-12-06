@@ -105,6 +105,8 @@
   #msgbar button { background: #16161e; border: 1px solid #2a2f41; border-radius: 4px; color: #c8ccd4; padding: 3px 10px; font: inherit; cursor: pointer; }
   #msgbar button.on { color: #e0af68; border-color: #e0af68; }
   #msgs { flex: 1; overflow-y: auto; padding: 4px 0; }
+  .msg.bad { opacity: 0.5; }
+  #badtoggle[hidden] { display: none; }
   .msg { padding: 3px 12px; border-bottom: 1px solid #11141c; white-space: pre-wrap; word-break: break-word; cursor: pointer; }
   .msg:hover { background: #11141c; }
   .msg .meta { color: #565f89; }
@@ -167,6 +169,7 @@
     <div id="msgbar">
       <button id="collapse" title="Minimize / restore the message log">▾</button>
       <button id="pause" title="Freeze the message stream">pause</button>
+      <button id="badtoggle" hidden title="Frames that failed their error check even after correction: too weak or noisy to read, and never fed anywhere. Hidden unless you show them."></button>
       <input id="search" type="text" placeholder="filter messages…" spellcheck="false">
     </div>
     <div id="msgs"></div>
@@ -2664,6 +2667,15 @@ document.getElementById('pause').onclick = function () {
   render();
 };
 document.getElementById('search').oninput = () => render();
+// Frames that failed their CRC/parity check are garbage text (weak signal or
+// noise) and are never fed, so the log hides them unless asked.
+let showBad = false;
+try { showBad = localStorage.getItem('xng.showbad') === '1'; } catch (e) {}
+document.getElementById('badtoggle').onclick = function () {
+  showBad = !showBad;
+  try { localStorage.setItem('xng.showbad', showBad ? '1' : '0'); } catch (e) {}
+  render();
+};
 
 // Minimize / restore the message-log pane (the entities table takes
 // the freed space). Leaflet must recompute the map size after any
@@ -3339,15 +3351,22 @@ function render() {
   // latest. The map, entities table and chips above keep updating live.
   if (!paused) logMsgs = s.messages;
   const q = document.getElementById('search').value.toLowerCase();
+  const matches = m => !q || m.text.toLowerCase().includes(q) || m.mode.includes(q);
+  const badCount = logMsgs.filter(m => m.bad && !hiddenModes.has(m.mode) && matches(m)).length;
+  const badBtn = document.getElementById('badtoggle');
+  badBtn.hidden = !badCount && !showBad;
+  badBtn.classList.toggle('on', showBad);
+  badBtn.textContent = (showBad ? 'hide' : 'show') + ` ${badCount} bad`;
   document.getElementById('msgs').innerHTML = logMsgs
     .filter(m => !hiddenModes.has(m.mode))
-    .filter(m => !q || m.text.toLowerCase().includes(q) || m.mode.includes(q))
+    .filter(m => showBad || !m.bad)
+    .filter(matches)
     .map(m => {
       const c = modeColor(m.mode);
       const det = expanded.has(m.id)
         ? `<pre onclick="event.stopPropagation()">${escapeHtml(JSON.stringify(m.detail, null, 1))}</pre>`
         : '';
-      return `<div class="msg" onclick="toggleMsg(${m.id})">` +
+      return `<div class="msg${m.bad ? ' bad' : ''}" onclick="toggleMsg(${m.id})">` +
         `<span class="meta">${m.t.slice(11, 19)}</span> ` +
         `<span class="tag" style="background:${c}">${escapeHtml(m.mode)}</span> ` +
         `<span class="meta">${(m.freq / 1e6).toFixed(3)}</span> ${escapeHtml(m.text)}${det}</div>`;
