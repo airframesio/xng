@@ -967,6 +967,10 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
     }
 }
 
+/// At shutdown, how long a gateway-only feed that holds messages may wait
+/// for its OPENED before they are dropped.
+const SHUTDOWN_OPEN_WAIT: Duration = Duration::from_secs(5);
+
 /// Session end reason when the last [`Uplink`] handle is gone.
 const SHUTDOWN: &str = "shutting down";
 
@@ -1051,10 +1055,25 @@ async fn session(
     stats.tick().await;
     let mut last_rx = Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+    // Set once the last Uplink handle is gone: gateway-only feeds may still
+    // hold messages until their OPENED, so wait for it (bounded).
+    let mut closing: Option<tokio::time::Instant> = None;
+    let mut recheck = tokio::time::interval(Duration::from_millis(50));
     loop {
+        if let Some(until) = closing {
+            let waiting = feeds.values().any(|f| {
+                f.state.load(Ordering::Relaxed) == PENDING && !f.held.lock().unwrap().is_empty()
+            });
+            if !waiting || tokio::time::Instant::now() >= until {
+                return SHUTDOWN.into();
+            }
+        }
         tokio::select! {
-            item = rx.recv() => {
-                let Some(item) = item else { return SHUTDOWN.into() };
+            item = rx.recv(), if closing.is_none() => {
+                let Some(item) = item else {
+                    closing = Some(tokio::time::Instant::now() + SHUTDOWN_OPEN_WAIT);
+                    continue;
+                };
                 let key = item.spec.key.clone();
                 let Some(feed) = shared.feeds.lock().unwrap().get(&key).cloned() else { continue };
                 if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, &feed)) {
@@ -1147,6 +1166,7 @@ async fn session(
                 let st = json!({ "feeds": list, "uptime_s": shared.started.elapsed().as_secs(), "clock": shared.clock() });
                 let _ = link.ctrl().try_send(frame(STATS, st.to_string().as_bytes()));
             }
+            _ = recheck.tick(), if closing.is_some() => {}
             _ = watchdog.tick() => {
                 // The gateway pings every 15 s: silence for 3 heartbeats is a dead link.
                 if last_rx.elapsed() > Duration::from_secs(50) {
