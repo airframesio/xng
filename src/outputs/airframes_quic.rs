@@ -388,6 +388,7 @@ pub struct LinkStatus {
 pub struct Uplink {
     tx: mpsc::Sender<Item>,
     shared: Arc<Shared>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 struct Shared {
@@ -401,6 +402,9 @@ struct Shared {
     /// Latest clock check (see [`spawn_clock_watch`]).
     clock: Mutex<Value>,
     started: Instant,
+    /// QUIC feed stream writers, awaited at shutdown so what they queued is
+    /// sent (and acknowledged) before the connection closes.
+    writers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Shared {
@@ -429,10 +433,23 @@ impl Uplink {
             ingests: Mutex::new(None),
             clock: Mutex::new(unknown_clock()),
             started: Instant::now(),
+            writers: Mutex::new(Vec::new()),
         });
         spawn_clock_watch(shared.clone());
-        tokio::spawn(run(settings, rx, shared.clone()));
-        Self { tx, shared }
+        let task = tokio::spawn(run(settings, rx, shared.clone()));
+        Self { tx, shared, task }
+    }
+
+    /// Ends the uplink: the feed streams send what they queued, then the
+    /// connection closes. Gives up (and drops the rest) at `deadline`.
+    pub async fn finish(self, deadline: tokio::time::Instant) {
+        let Self { tx, task, .. } = self;
+        drop(tx);
+        let mut task = task;
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            tracing::warn!("airframes quic: feed gateway uplink not drained at shutdown");
+        }
     }
 
     /// Writes one message to its feed. Returns true once the feed's writer
@@ -528,6 +545,8 @@ enum Link {
         /// The connection's reader, stopped on close (a peer that never
         /// closes would otherwise keep it, and the socket, forever).
         reader: tokio::task::AbortHandle,
+        /// The connection's writer, which ends once every sender is dropped.
+        writer: Option<tokio::task::JoinHandle<()>>,
     },
 }
 
@@ -596,11 +615,20 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
 }
 
 fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
-    mut w: W,
+    w: W,
     cap: usize,
 ) -> mpsc::Sender<Vec<u8>> {
+    spawn_writer_task(w, cap).0
+}
+
+/// [`spawn_writer`] with the writer task, which ends once every sender is
+/// dropped and the queue is written.
+fn spawn_writer_task<W: AsyncWrite + Unpin + Send + 'static>(
+    mut w: W,
+    cap: usize,
+) -> (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(cap);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         while let Some(b) = rx.recv().await {
             if w.write_all(&b).await.is_err() {
                 break;
@@ -608,6 +636,31 @@ fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
         }
         let _ = w.shutdown().await;
     });
+    (tx, task)
+}
+
+/// A feed's QUIC stream writer. Once every sender is dropped it finishes
+/// the stream and waits (bounded) for the gateway to acknowledge it, so a
+/// clean shutdown does not abandon queued messages.
+fn spawn_feed_writer(
+    mut send: quinn::SendStream,
+    cap: usize,
+    writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
+) -> mpsc::Sender<Vec<u8>> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(cap);
+    let task = tokio::spawn(async move {
+        while let Some(b) = rx.recv().await {
+            if send.write_all(&b).await.is_err() {
+                return;
+            }
+        }
+        if send.finish().is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+        }
+    });
+    let mut w = writers.lock().unwrap();
+    w.retain(|t| !t.is_finished());
+    w.push(task);
     tx
 }
 
@@ -670,8 +723,8 @@ async fn dial_addr(
         .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))??;
         let (r, w) = tokio::io::split(tls);
         let (rx, reader) = spawn_reader(r);
-        let out = spawn_writer(w, FEED_QUEUE * 4);
-        Ok((Link::Tcp { out, next_id: 0, reader }, rx))
+        let (out, writer) = spawn_writer_task(w, FEED_QUEUE * 4);
+        Ok((Link::Tcp { out, next_id: 0, reader, writer: Some(writer) }, rx))
     }
 }
 
@@ -872,12 +925,37 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
         let reason = session(&mut link, &mut incoming, &mut rx, &shared, stats_every, &s).await;
 
         shared.connected.store(false, Ordering::Relaxed);
-        shared.feeds.lock().unwrap().clear();
+        let feeds: Vec<Arc<Feed>> = shared.feeds.lock().unwrap().drain().map(|(_, f)| f).collect();
         shared.link.lock().unwrap().connected = false;
-        link.close();
         if reason == SHUTDOWN {
+            // Let each feed send what it queued before the connection
+            // closes (Uplink::finish bounds the wait).
+            for f in &feeds {
+                f.writer.lock().unwrap().take();
+            }
+            drop(feeds);
+            let mut tasks = std::mem::take(&mut *shared.writers.lock().unwrap());
+            if let Link::Tcp { writer, .. } = &mut link {
+                tasks.extend(writer.take());
+            }
+            if matches!(link, Link::Tcp { .. }) {
+                // The TCP writer ends once the link (its last sender) is gone.
+                link.close();
+                drop(link);
+                for t in tasks {
+                    let _ = t.await;
+                }
+            } else {
+                // QUIC: closing the connection abandons unsent stream data.
+                for t in tasks {
+                    let _ = t.await;
+                }
+                link.close();
+            }
             return;
         }
+        drop(feeds);
+        link.close();
         tracing::warn!(
             "airframes quic: disconnected ({reason}); per-port feeding until reconnected"
         );
@@ -982,7 +1060,7 @@ async fn session(
                 if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, &feed)) {
                     continue;
                 }
-                match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, &item.spec, &feed, &ended_tx)).await {
+                match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, &item.spec, &feed, &ended_tx, &shared.writers)).await {
                     Ok(Ok(tcp_id)) => {
                         if let Some(id) = tcp_id {
                             by_tcp_id.insert(id, (key.clone(), feed.clone()));
@@ -1112,6 +1190,7 @@ async fn open_feed(
     spec: &FeedSpec,
     feed: &Arc<Feed>,
     ended: &mpsc::UnboundedSender<(String, Arc<Feed>)>,
+    writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
 ) -> anyhow::Result<Option<u16>> {
     let open = json!({
         "key": spec.key,
@@ -1127,7 +1206,7 @@ async fn open_feed(
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&frame(OPEN, open.to_string().as_bytes()))
                 .await?;
-            *feed.writer.lock().unwrap() = Some((spawn_writer(send, FEED_QUEUE), None));
+            *feed.writer.lock().unwrap() = Some((spawn_feed_writer(send, FEED_QUEUE, writers), None));
             let (f, key, ended) = (feed.clone(), spec.key.clone(), ended.clone());
             tokio::spawn(async move {
                 while let Ok((t, p)) = read_frame(&mut recv).await {

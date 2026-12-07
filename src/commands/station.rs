@@ -144,7 +144,7 @@ pub struct AirframesToml {
     /// the feed gateway (TLS over TCP when UDP is blocked), per port while it
     /// is down; or `ports`: one UDP/TCP/HTTP ingest per mode only (modes
     /// with no per-port ingest are then not sent). Also `quic-only` and
-    /// `tls`. Sondes always go per port.
+    /// `tls`. A mode with its own `host` (not Airframes) stays per port.
     pub transport: Option<String>,
     /// Feed gateway `host:port` (default feed.airframes.io:5580).
     pub quic_endpoint: Option<String>,
