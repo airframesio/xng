@@ -1059,6 +1059,8 @@ async fn session(
     // hold messages until their OPENED, so wait for it (bounded).
     let mut closing: Option<tokio::time::Instant> = None;
     let mut recheck = tokio::time::interval(Duration::from_millis(50));
+    // Only polled while closing: never burst the ticks missed until then.
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         if let Some(until) = closing {
             let waiting = feeds.values().any(|f| {
@@ -1072,6 +1074,7 @@ async fn session(
             item = rx.recv(), if closing.is_none() => {
                 let Some(item) = item else {
                     closing = Some(tokio::time::Instant::now() + SHUTDOWN_OPEN_WAIT);
+                    recheck.reset();
                     continue;
                 };
                 let key = item.spec.key.clone();
