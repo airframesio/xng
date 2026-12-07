@@ -91,17 +91,18 @@ impl Default for QuicSettings {
 
 impl QuicSettings {
     /// Settings for an Airframes `transport` value, or `None` for the
-    /// per-port feeds (`ports`, the default). `quic`: QUIC, then TLS over
-    /// TCP when UDP is blocked; `quic-only`; `tls`: TLS over TCP only.
+    /// per-port feeds (`ports`). `quic` (the default): QUIC, then TLS over
+    /// TCP when UDP is blocked, per port while the gateway is down;
+    /// `quic-only`; `tls`: TLS over TCP only.
     pub fn for_transport(
         transport: Option<&str>,
         endpoint: Option<String>,
         ca: Option<PathBuf>,
         insecure: bool,
     ) -> anyhow::Result<Option<Self>> {
-        let t = match transport.unwrap_or("ports") {
-            "ports" | "" => return Ok(None),
-            "quic" => "auto",
+        let t = match transport.unwrap_or("quic") {
+            "ports" => return Ok(None),
+            "quic" | "" => "auto",
             "quic-only" => "quic",
             "tls" => "tcp",
             other => anyhow::bail!(
@@ -1271,9 +1272,14 @@ mod tests {
 
     #[test]
     fn transport_values() {
-        assert!(QuicSettings::for_transport(None, None, None, false)
+        // Default: the feed gateway (QUIC, then TLS), per port while it is down.
+        let d = QuicSettings::for_transport(None, None, None, false)
             .unwrap()
-            .is_none());
+            .expect("quic by default");
+        assert_eq!(
+            (d.transport.as_str(), d.endpoint.as_str()),
+            ("auto", DEFAULT_ENDPOINT)
+        );
         assert!(
             QuicSettings::for_transport(Some("ports"), None, None, false)
                 .unwrap()

@@ -501,8 +501,8 @@ slot, so a new `atc.json` (new feeder id) keeps the station. Point it at
 another ATC station of your account with `station-uuid` in the ATC settings,
 `--atc-station-uuid` or `XNG_ATC_STATION_UUID`.
 
-**One connection for every feed (preview).** `transport = "quic"` in
-`[outputs.airframes]` (or `--airframes-transport quic`) sends every feed
+**One connection for every feed.** By default (`transport = "quic"` in
+`[outputs.airframes]`, `--airframes-transport quic`) xng sends every feed
 above except sondes as its own stream on one QUIC connection to the
 Airframes feed gateway (`feed.airframes.io:5580`, ALPN `airframes-feed/1`),
 with TLS over TCP on the same port when UDP is blocked. The gateway sees
@@ -510,7 +510,9 @@ each feed's health and last message, measures the link's round trip (and
 each direction when the clock is NTP synced), and can ask xng read-only
 diagnostics (`status`, `clock`, `net`). Messages go to the per-port ingests
 while the connection is down or until the gateway accepts a feed, so
-nothing is lost by turning it on. `quic-only` and `tls` pin one transport;
+nothing is lost. `transport = "ports"` (`--airframes-transport ports`) goes
+back to the per-port ingests only; modes with no per-port ingest (STD-C,
+SARSAT, NAVTEX, ...) are then not sent. `quic-only` and `tls` pin one transport;
 `quic-endpoint`, `quic-ca` and `quic-insecure` (lab only) point it at a
 self-hosted gateway. A saved `xng atc login` sign-in links the connection
 to your account; without one it connects anonymously. The gateway lists the
