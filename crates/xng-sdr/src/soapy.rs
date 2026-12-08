@@ -53,6 +53,11 @@ pub struct SoapyIqSource {
     stream: soapysdr::RxStream<Complex<f32>>,
     sample_rate: f64,
     center_freq_hz: u64,
+    /// The stream starts on the first read, not at open: a station opens
+    /// every radio before any decode loop runs, and an RTL-SDR streaming
+    /// unread meanwhile fills its ~0.8 s of driver buffers and reports an
+    /// overflow as soon as decoding starts.
+    active: bool,
 }
 
 impl SoapyIqSource {
@@ -77,13 +82,10 @@ impl SoapyIqSource {
                 }
             }
         }
-        let mut stream = dev
+        let stream = dev
             .rx_stream::<Complex<f32>>(&[0])
             .map_err(|e| SdrError::Device(format!("rx_stream: {e}")))?;
-        stream
-            .activate(None)
-            .map_err(|e| SdrError::Device(format!("activate: {e}")))?;
-        Ok(Self { stream, sample_rate, center_freq_hz })
+        Ok(Self { stream, sample_rate, center_freq_hz, active: false })
     }
 }
 
@@ -92,7 +94,9 @@ impl Drop for SoapyIqSource {
         // Deactivate before the stream closes: skipping this leaves some
         // drivers (rtlsdr) wedged for the next open — observed as
         // stream-read timeouts when sequential dwells reuse one dongle.
-        let _ = self.stream.deactivate(None);
+        if self.active {
+            let _ = self.stream.deactivate(None);
+        }
     }
 }
 
@@ -106,6 +110,12 @@ impl IqSource for SoapyIqSource {
     }
 
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+        if !self.active {
+            self.stream
+                .activate(None)
+                .map_err(|e| SdrError::Device(format!("activate: {e}")))?;
+            self.active = true;
+        }
         self.stream
             .read(&mut [buf], 1_000_000)
             .map_err(|e| SdrError::Device(format!("stream read: {e}")))

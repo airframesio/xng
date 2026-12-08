@@ -145,7 +145,7 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
             let caps = crate::sdr_open::probe_rate_caps(&opts.sdr);
             let r = scan::choose_rate(&caps, mode, plan_rate);
             if r != plan_rate {
-                say!(rep, "using {} S/s (device does not offer the plan's {} S/s)", r as u64, plan_rate as u64);
+                say!(rep, "{}", scan::rate_change_reason(&caps, mode, r, plan_rate));
             }
             if let Some(hint) = scan::rate_choice_hint(mode, r, plan_rate) {
                 say!(rep, "note: {hint}");
