@@ -7,16 +7,18 @@ on:
     tags:
       - v*
 
-# A newer push to the same branch or pull request cancels the run it
-# replaces; tag (release) runs are never cancelled.
+# A newer push to master replaces an older image build still running; tag
+# builds always finish. Multi-arch QEMU builds take 2-3 h, so a build that
+# hangs is stopped at 4 h instead of holding a runner all day.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
   docker:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     steps:
       -
         name: Checkout
