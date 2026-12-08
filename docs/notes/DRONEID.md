@@ -26,7 +26,7 @@ Sources for every fact are in
 | OcuSync burst search, sync, demodulation | done, any capture rate from 10 MS/s |
 | LTE turbo code, rate matching, CRC-24A, scrambler | done, soft decision |
 | Telemetry record versions 1 and 2, flight purpose record | done |
-| Wi-Fi beacon element parser (`wifi.rs`, from 802.11 frame bytes) | done; needs an 802.11 frame source to feed it |
+| Wi-Fi beacon element (`wifi.rs`, `WifiDroneIdDecoder`) | done, fed by `xng wifi` (pcap/pcapng or a monitor-mode interface); tested on synthetic beacons only, no public DJI Wi-Fi capture found yet |
 | `MessageBody::Drone` output (`protocol = "dji_droneid"`), dashboard Drones layer | done |
 | Sighting of bursts that do not decode | done (`kind = "burst"`) |
 | Hopping across the thirteen channels with one SDR | not yet: one session watches the channels given |
@@ -52,6 +52,9 @@ Channels (MHz): 2399.5, 2414.5, 2429.5, 2444.5, 2459.5, 2474.5, 5741.5,
 moves now and then; it often sits in the band its video link is not
 using. A capture of 30.72 MS/s or more can hold two neighbouring
 channels.
+
+Wi-Fi drones need no SDR: `xng wifi --pcap capture.pcap` or
+`xng wifi --iface wlan1` reports DroneID elements alongside Remote ID.
 
 For a recording whose tuning is unknown:
 
@@ -148,8 +151,10 @@ real time; a 20 MS/s capture with an offset channel about 2× real time.
 
 ## Follow-ups
 
-- Feed `wifi::parse_frame` from the shared 802.11 frame input when it
-  lands, so Wi-Fi DroneID shows up next to Wi-Fi Remote ID.
+- Wi-Fi DroneID from SDR IQ: `xng wifi` feeds the decoder, the
+  `rid-wifi` SDR session does not yet. Note that "enhanced Wi-Fi" DJI
+  links use 5 and 10 MHz wide channels that an ordinary adapter (and a
+  20 MHz DSSS receiver) will not demodulate.
 - A hopping/scanning session that walks the thirteen channels and locks
   to the one in use, as the reference live receivers do.
 - More recordings: weak signals, 5.8 GHz, Mavic 2 (eight symbols),

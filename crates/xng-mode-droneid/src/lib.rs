@@ -18,7 +18,8 @@ pub mod scan;
 pub mod turbo;
 pub mod wifi;
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use std::collections::HashMap;
 use demod::{BurstDemod, BLOCK, HOP};
 use frame::{deframe, parse_record, FrameError, Record, Transport};
 use num_complex::Complex;
@@ -376,6 +377,7 @@ pub fn to_message(b: &Burst, frequency_hz: u64, source: Provenance) -> Message {
 /// message. `frequency_hz` is the Wi-Fi channel center, 0 if unknown.
 pub fn wifi_to_message(
     w: &wifi::WifiDroneId,
+    timestamp: DateTime<Utc>,
     frequency_hz: u64,
     rssi_db: Option<f32>,
     source: Provenance,
@@ -388,18 +390,85 @@ pub fn wifi_to_message(
         }
         o.insert("sender".into(), json!(sender));
     }
-    let signal = SignalQuality {
-        rssi_db,
-        ..Default::default()
-    };
-    message(
-        w.record.kind(),
-        details,
-        true,
-        None,
-        frequency_hz,
-        signal,
-        None,
-        source,
-    )
+    let signal = SignalQuality { rssi_db, ..Default::default() };
+    let mut m = message(w.record.kind(), details, true, None, frequency_hz, signal, None, source);
+    m.timestamp = timestamp;
+    m
+}
+
+/// Counters of a [`WifiDroneIdDecoder`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WifiStats {
+    /// DroneID elements found in beacons.
+    pub elements: u64,
+    /// Elements dropped as repeats of the one before from the same sender.
+    pub repeats: u64,
+    /// Messages produced.
+    pub messages: u64,
+}
+
+/// DroneID from 802.11 frames: finds the DroneID element in beacons and
+/// probe responses and turns each new record into a message. A drone
+/// repeats a record in many beacons before its sequence number moves, so
+/// repeats from the same transmitter are dropped unless asked for.
+pub struct WifiDroneIdDecoder {
+    last: HashMap<[u8; 6], Record>,
+    report_repeats: bool,
+    stats: WifiStats,
+}
+
+impl Default for WifiDroneIdDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WifiDroneIdDecoder {
+    pub fn new() -> Self {
+        Self { last: HashMap::new(), report_repeats: false, stats: WifiStats::default() }
+    }
+
+    /// Report every element, including unchanged repeats.
+    pub fn set_report_repeats(&mut self, on: bool) {
+        self.report_repeats = on;
+    }
+
+    pub fn stats(&self) -> WifiStats {
+        self.stats
+    }
+
+    /// Transmitters heard so far.
+    pub fn drones(&self) -> usize {
+        self.last.len()
+    }
+
+    /// Handle one 802.11 frame (from Frame Control, FCS removed).
+    /// `frequency_hz` is the channel center when the source knows it.
+    pub fn handle_frame(
+        &mut self,
+        frame: &[u8],
+        timestamp: DateTime<Utc>,
+        frequency_hz: Option<u64>,
+        rssi_dbm: Option<f32>,
+        source: &Provenance,
+    ) -> Vec<Message> {
+        let mut out = Vec::new();
+        for found in wifi::parse_frame(frame) {
+            self.stats.elements += 1;
+            if self.last.get(&found.sender) == Some(&found.record) {
+                self.stats.repeats += 1;
+                if !self.report_repeats {
+                    continue;
+                }
+            }
+            // Keep the table bounded against address-randomizing senders.
+            if self.last.len() >= 4096 && !self.last.contains_key(&found.sender) {
+                self.last.clear();
+            }
+            self.last.insert(found.sender, found.record.clone());
+            self.stats.messages += 1;
+            out.push(wifi_to_message(&found, timestamp, frequency_hz.unwrap_or(0), rssi_dbm, source.clone()));
+        }
+        out
+    }
 }

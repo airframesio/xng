@@ -111,3 +111,56 @@ fn ocusync_flight_purpose() {
     assert_eq!(j["id"], "1WNBH3900201N1");
     assert!(j.get("drone_name").is_none());
 }
+
+/// A beacon as a Wi-Fi-link DJI drone sends it, through the frame-level
+/// decoder: one message per new record, repeats dropped.
+#[test]
+fn wifi_decoder_reports_each_record_once() {
+    use xng_mode_droneid::frame::FlightInfoBuilder;
+    use xng_mode_droneid::WifiDroneIdDecoder;
+    use xng_types::{AppInfo, MessageBody, Mode, Provenance, StationIdentity};
+
+    let beacon = |seq: u16| {
+        let mut b = FlightInfoBuilder::default();
+        b.info.sequence = seq;
+        b.info.version = 1;
+        b.info.product_type = 21;
+        let mut f = vec![0x80, 0x00, 0x00, 0x00];
+        f.extend([0xff; 6]);
+        f.extend([0x60, 0x60, 0x1f, 0xaa, 0xbb, 0xcc]);
+        f.extend([0x60, 0x60, 0x1f, 0xaa, 0xbb, 0xcc]);
+        f.extend([0u8; 2 + 12]);
+        let mut body = vec![0x26, 0x37, 0x12, 0x58, 0x62, 0x13];
+        body.extend(b.typed_bytes());
+        f.extend([221, body.len() as u8]);
+        f.extend(body);
+        f
+    };
+    let source = Provenance {
+        station: StationIdentity::new("XX-TEST"),
+        app: AppInfo::xng(),
+        sdr: None,
+        channel: None,
+    };
+    let mut dec = WifiDroneIdDecoder::new();
+    let now = chrono::Utc::now();
+    let mut msgs = Vec::new();
+    for seq in [5, 5, 5, 6, 6] {
+        msgs.extend(dec.handle_frame(&beacon(seq), now, Some(2_437_000_000), Some(-61.0), &source));
+    }
+    assert_eq!(msgs.len(), 2);
+    assert_eq!(dec.stats().elements, 5);
+    assert_eq!(dec.stats().repeats, 3);
+    assert_eq!(dec.drones(), 1);
+    let m = &msgs[0];
+    assert_eq!(m.mode, Mode::DjiDroneid);
+    assert_eq!(m.frequency_hz, 2_437_000_000);
+    assert_eq!(m.signal.rssi_db, Some(-61.0));
+    let MessageBody::Drone { protocol, kind, details } = &m.body else { panic!("not a drone body") };
+    assert_eq!(protocol, "dji_droneid");
+    assert_eq!(kind, "flight_info");
+    assert_eq!(details["transport"], "wifi");
+    assert_eq!(details["sender"], "60:60:1f:aa:bb:cc");
+    assert_eq!(details["model"], "Spark");
+    assert_eq!(details["sequence"], 5);
+}
