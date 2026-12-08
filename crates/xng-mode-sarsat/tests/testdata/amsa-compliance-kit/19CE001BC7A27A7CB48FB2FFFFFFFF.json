@@ -1,0 +1,13 @@
+{"messageType":"Standard Location (Short)",
+"hexData":"19CE001BC7A27A7CB48FB2FFFFFFFF",
+"hexId":"339C00378EFFBFF",
+"countryCode":412,
+"protocolType":"Test",
+"nationalUse":"000000000001101111000111",
+"coarsePositionLatitude":-34.25,
+"coarsePositionLongitude":-211.75,
+"errorCorrectingCode1":"100101101001000111110",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":false,
+"latitude":-34.25,
+"longitude":-211.75}

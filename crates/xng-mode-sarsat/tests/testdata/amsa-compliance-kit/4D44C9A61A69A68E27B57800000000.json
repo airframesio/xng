@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4D44C9A61A69A68E27B57800000000",
+"hexId":"9A89934C34D34D1",
+"countryCode":212,
+"userProtocolType":"Maritime",
+"shipMmsiLast6Digits":"208000",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"110001001111011010101",
+"emergencyCodePresent":true,
+"activationType":"Automatic and Manual",
+"natureOfDistress":"Maritime Emergency Codes(Abandoning ship) 1000"}
