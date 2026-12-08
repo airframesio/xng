@@ -135,7 +135,15 @@ pub const XNG_FORMAT: &str = "xng";
 pub fn gateway_eligible(mode: Mode) -> bool {
     !matches!(
         mode,
-        Mode::Adsb | Mode::Uat | Mode::Airband | Mode::Extern | Mode::Time | Mode::Vor | Mode::Ils
+        Mode::Adsb
+            | Mode::Uat
+            | Mode::Airband
+            | Mode::Extern
+            | Mode::Time
+            | Mode::Vor
+            | Mode::Ils
+            // Drone Remote ID stays local until the gateway has an ingest.
+            | Mode::RidWifi
     )
 }
 
