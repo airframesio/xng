@@ -355,7 +355,9 @@ fn m10_plausible(last: Option<&(f64, SondeReport)>, now: f64, r: &SondeReport) -
         (Some(a), Some(b)) => {
             let k = 111_320.0;
             let dy = (b.lat - a.lat) * k;
-            let dx = (b.lon - a.lon) * k * a.lat.to_radians().cos();
+            // Shorter way round across the antimeridian.
+            let dlon = (b.lon - a.lon + 540.0).rem_euclid(360.0) - 180.0;
+            let dx = dlon * k * a.lat.to_radians().cos();
             let reach = 150.0 * dt + 200.0;
             (dx * dx + dy * dy).sqrt() < reach && (b.alt_m - a.alt_m).abs() < 60.0 * dt + 100.0
         }
@@ -480,11 +482,15 @@ impl OtherTypes {
         self.disc.process(iq, &mut self.freq);
         let mut m10_frames: Vec<(f64, m10::M10Frame)> = Vec::new();
         let bauds = [m10::BAUD_M10, m10::BAUD_M20];
+        // Frame times on the sample clock: this call's start plus symbols
+        // into it, so a slicer settling on the other rate cannot drift.
+        let clock0 = self.m10_clock;
         for i in 0..2 {
             self.soft.clear();
             self.m10_slicers[i].process(&self.freq, &mut self.soft);
+            let s0 = self.m10[i].symbols_seen();
             for f in self.m10[i].process_frames(&self.soft) {
-                m10_frames.push((f.end_symbol as f64 / bauds[i], f));
+                m10_frames.push((clock0 + (f.end_symbol - s0) as f64 / bauds[i], f));
             }
         }
         out.extend(
@@ -530,8 +536,9 @@ impl OtherTypes {
         self.mixer.set(self.tracker.carrier_hz());
         for i in 0..2 {
             self.m10_tones[i].symbols(&self.mixed, &mut self.freq, &mut self.soft);
+            let s0 = self.m10t[i].symbols_seen();
             for f in self.m10t[i].process_frames(&self.soft) {
-                m10_frames.push((f.end_symbol as f64 / bauds[i], f));
+                m10_frames.push((clock0 + (f.end_symbol - s0) as f64 / bauds[i], f));
             }
         }
         self.m10_clock += self.mixed.len() as f64 / self.m10_rate;
@@ -549,7 +556,7 @@ impl OtherTypes {
                 }
             } else {
                 self.m10_clean_at.push_back(t);
-                emit.push((f.bytes, 0));
+                emit.push((t, f.bytes, 0));
             }
         }
         while self.m10_clean_at.len() > 16 {
@@ -566,13 +573,21 @@ impl OtherTypes {
             if t + M10_HOLD_S > clock {
                 keep.push((t, bytes, flips));
             } else {
-                repaired.push((bytes, flips));
+                repaired.push((t, bytes, flips));
             }
         }
         self.m10_pending = keep;
         let n_clean = emit.len();
         emit.extend(repaired);
-        for (i, (f, flips)) in emit.into_iter().enumerate() {
+        // In the order received, so each repaired report is checked against
+        // the report before it at its own time.
+        let mut order: Vec<usize> = (0..emit.len()).collect();
+        order.sort_by(|&a, &b| emit[a].0.total_cmp(&emit[b].0));
+        let mut emit: Vec<Option<(f64, Vec<u8>, u32)>> = emit.into_iter().map(Some).collect();
+        for i in order {
+            let Some((t, f, flips)) = emit[i].take() else {
+                continue;
+            };
             // Several paths can lock on one frame: report it once.
             if self.recent_m10.contains(&f) {
                 continue;
@@ -581,10 +596,10 @@ impl OtherTypes {
                 r.fec_corrected = flips;
                 // A repaired frame must agree with the last report: a
                 // wrong flip pair can satisfy a 16-bit checksum.
-                if i >= n_clean && !m10_plausible(self.m10_last.as_ref(), clock, &r) {
+                if i >= n_clean && !m10_plausible(self.m10_last.as_ref(), t, &r) {
                     continue;
                 }
-                self.m10_last = Some((clock, r.clone()));
+                self.m10_last = Some((t, r.clone()));
                 out.push(SondeFrame::Report(r));
             }
             if self.recent_m10.len() == 16 {

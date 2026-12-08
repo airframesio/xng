@@ -190,7 +190,9 @@ fn decode_set(x: &[Complex<f32>], fs: f64, kind: &str) -> BTreeSet<Vec<u8>> {
                     let mut key = r.raw.clone();
                     if key.is_empty() {
                         let fix = r.gps_pos.as_ref().map(|g| (g.lat, g.lon, g.alt_m));
-                        key = format!("{:?} {:?} {:?}", r.serial, r.datetime, fix).into_bytes();
+                        // Not the serial: a noisy run may miss the
+                        // configuration blocks that carry it.
+                        key = format!("{:?} {:?}", r.datetime, fix).into_bytes();
                     }
                     seen.insert(key);
                 }

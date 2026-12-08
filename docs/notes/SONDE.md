@@ -191,19 +191,20 @@ These four were the types where radiosonde_auto_rx (master 99a617a,
   GF(2) every single flip or pair whose effect equals the residual is tried.
   A repaired frame is held 0.5 s, dropped if any path decodes that frame
   cleanly, and sent only if it fits the last report (same serial, clock
-  moved by the elapsed time within 3 s, position within 150 m/s and climb
-  within 60 m/s of it). Repaired frames with no earlier report are dropped.
+  moved by the elapsed time within 3 s, position within 200 m + 150 m/s and
+  altitude within 100 m + 60 m/s of it). Repaired frames with no earlier report are dropped.
 - **DFM**: the slicer samples the tone correlator half a symbol after a
   zero crossing, where its window covers exactly one symbol
   (`SymbolSlicer::process_peak`), instead of averaging it over a symbol
   (which spread each value over the neighbours); correlation at 2.2 kHz;
-  and a flywheel: where the next frame is due (a whole number of 560-symbol
-  periods, up to 8, after the last frame with a good data block, ±6
-  symbols) a header with up to 10 of 32 half-bits wrong still opens a
-  capture, and the Hamming checks pick the right one.
-- **LMS6**: the same flywheel on its 4160-symbol coded blocks (up to 18 of
-  64 header symbols wrong, ±10 symbols, 4 blocks); Reed-Solomon picks the
-  capture. Header search alone, at 4 of 64, lost most blocks below 6 dB.
+  and a frame clock: where the next frame is due (each 560 symbols, for up
+  to 8 frames after the last frame with a good data block) a capture opens
+  without looking at the header, and the Hamming checks, the plausibility
+  limits and the position continuity check decide. Header search elsewhere
+  still allows 3 of 32 half-bits wrong.
+- **LMS6**: the same clock on its 4160-symbol coded blocks (up to 8 blocks,
+  no header check); Reed-Solomon decides. Header search elsewhere allows 4
+  of 64, which alone lost most blocks below 6 dB.
 
 Tried and dropped: peak sampling for LMS6 (0.2 dB worse: its Viterbi
 decoder likes the averaged values), a two-symbol Manchester correlator for

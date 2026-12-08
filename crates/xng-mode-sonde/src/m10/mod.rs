@@ -116,6 +116,11 @@ impl M10Decoder {
         }
     }
 
+    /// Symbols fed so far (frames' [`M10Frame::end_symbol`] counts these).
+    pub fn symbols_seen(&self) -> u64 {
+        self.seen
+    }
+
     /// Feed soft symbols; returns checksum-verified frames (bytes up to and
     /// including the checksum).
     pub fn process(&mut self, soft: &[f32]) -> Vec<Vec<u8>> {
