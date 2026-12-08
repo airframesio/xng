@@ -1512,8 +1512,10 @@ fn qantas_apu(r: &mut MaintenanceReport, body: &str) -> bool {
 
 fn airbus_block(r: &mut MaintenanceReport, body: &str) {
     if let Some(c) = AIRBUS_H01.captures(body) {
-        // DD,MM,YY,hh,mm,ss after the tail.
-        r.tail = Some(c[1].to_string());
+        // DD,MM,YY,hh,mm,ss after the tail (dashes: not entered yet).
+        if c[1].bytes().any(|b| b.is_ascii_alphanumeric()) {
+            r.tail = Some(c[1].to_string());
+        }
         let n = |i: usize| num::<u32>(&c[i]);
         r.timestamp = (|| utc_epoch(num(&c[4])?, n(3)?, n(2)?, n(5)?, n(6)?, n(7)?))();
         if r.timestamp.is_some() {
@@ -1538,14 +1540,18 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
                 }
             } else if let Some(t) = block.strip_prefix("H03,") {
                 let t = t.trim();
-                if !t.is_empty() {
+                if t.bytes().any(|b| b.is_ascii_alphabetic()) {
                     r.name = Some(t.to_string());
                 }
             }
         }
         return;
     }
-    if let Some(c) = body.split('/').find_map(|b| AIRBUS_NX.captures(b)) {
+    // Only report 081 is known to carry the route this way.
+    if let Some(c) = (r.report == "REP081")
+        .then(|| body.split('/').find_map(|b| AIRBUS_NX.captures(b)))
+        .flatten()
+    {
         r.departure = Some(c[1].to_string());
         r.arrival = Some(c[2].to_string());
         return;

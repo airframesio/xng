@@ -92,3 +92,19 @@ fn decodes_a_v2_frame() {
     // label 80 is not one xng's app layer reads; the decode ran
     assert!(d.app.is_none());
 }
+
+#[test]
+fn a350_blocks_keep_what_they_cannot_trust() {
+    let m = xng_acars::maintenance::parse(
+        "A350,000354,1,1,TB000000/REP035,01,02;H01,035,01,02,4000,00066,.------,3,0,08,12,19,06,58,42,071/H02,KSFO LFPO,FBU711  ,S0385/H03,00012",
+    )
+    .unwrap();
+    assert_eq!(m.tail, None);
+    assert_eq!(m.name.as_deref(), Some("Airbus ACMS Report 035"));
+    // an NX block on another report does not replace its CC route
+    let cc = xng_acars::maintenance::parse(
+        "A350,000456,1,1,TB000000/REP019,00,00,1/CCG-EUYN,NOV30,204904,EGLL,EHAM,0048/NX,KMCO LFPG",
+    )
+    .unwrap();
+    assert_eq!(cc.departure.as_deref(), Some("EGLL"));
+}
