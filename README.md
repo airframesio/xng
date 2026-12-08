@@ -770,6 +770,11 @@ on the dashboard's Drones layer (see [docs/notes/DRONES.md](docs/notes/DRONES.md
 my-remote-id-sniffer | xng extern --format odid --http 0.0.0.0:8080
 ```
 
+Give each line the transmitter's address (`mac=aa:bb:cc:dd:ee:ff`). Bluetooth
+4 sends a drone's ID and its position in separate frames, and the address is
+what ties them together; without it only message packs that carry an ID can
+be tracked, and other frames are shown on their own.
+
 ## The application layer
 
 ACARS from any carrier flows through one application layer

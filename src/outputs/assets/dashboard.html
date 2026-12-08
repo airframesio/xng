@@ -2771,6 +2771,7 @@ function upsert(key, lat, lon, icon, label, popup, trail, color, layer) {
     e.marker.on('popupopen', () => {
       if (selected !== key) {
         selected = key;
+        if (droneIndex[key]) selectedMsg = null; // the drone card takes the pane
         render();
         const row = document.querySelector(`#entities tr[data-k="${key}"]`);
         if (row) row.scrollIntoView({ block: 'nearest' });
