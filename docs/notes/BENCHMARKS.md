@@ -52,7 +52,7 @@ Per-mode coverage matrix (✓ = present):
 | Iridium | — | (follow-up) | ✓ | iridium-toolkit parser |
 | POCSAG/FLEX/DSC/EOT/ADS-L/ATCS/VDES | — | ✓ | ✓ | spec / multimon-ng (facts) |
 
-Sensitivity targets, where measured: ADS-B ≥ 98% of readsb; AIS ~91% of
+Sensitivity targets, where measured: ADS-B ahead of readsb (185 vs 171 unique, at equal quiet-RF CPU); AIS ~91% of
 AIS-catcher (deep-fade tail); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
 vendored captures; ACARS comparable to acarsdec (16 vs 17 clean); Iridium IDA
 exceeds gr-iridium (+32%).
@@ -61,8 +61,8 @@ exceeds gr-iridium (+32%).
 
 | mode | xng | oracle | capture | CI gate |
 |---|---|---|---|---|
-| ADS-B / Mode S | 164 | readsb 167 (98%) | modes1 @2.4 MS/s | floor (modes1 @2 MS/s) |
-| ADS-B / Mode S | 161 | dump1090-fa 162 (99%) | modes1 @2 MS/s | floor |
+| ADS-B / Mode S | 185 live / 187 max | readsb 171 (167 `--no-fix`) | modes1 @2.4 MS/s | floor 335 session frames (modes1 @2 MS/s) |
+| ADS-B / Mode S | 173 live / 176 max | dump1090-fa 162 | modes1 @2 MS/s | floor |
 | VDL2 | 44 | dumpvdl2 41 | sigidwiki | floor 42 |
 | VDL2 (2nd path) | 13 | dumpvdl2 2.6.0 12 | Opflasher 2.5 MS/s (105k slice) | floor 10 |
 | HFDL | 36 | dumphfdl 37 (97%) | 21931 kHz sigidwiki | floor 31 |
@@ -80,28 +80,48 @@ Capture: `modes1.bin`, the canonical dump1090 test capture
 decodes it natively at 2 MS/s; the oracles get it resampled to their
 preferred rate (2.4 MS/s SC16).
 
-Approach: magnitude PPM demod with near-floor candidate gates (the CRC
-layer arbitrates, so strict pre-gates only cost frames). At fractional
-rates (2.4 MS/s, the RTL-SDR's best) half-µs slots are integrated from
-prefix sums with fractional edges and bits decided at interpolated
-half-bit centers; the timing grid is scanned at several sub-sample phases
-and the streams merged by bytes+position (bursts landing between samples
-split pulse energy across slots). Pass count is effort-gated (live = 2
-passes, max = 16; the count asymptotes at 16). xng decodes 5 frames
-readsb misses and 7 that dump1090-fa misses.
+Approach (rewritten 2026-12-08, PR feature/adsb-cpu): a cheap screen picks
+candidates, and only candidates get the expensive timing passes.
 
-Residual gap: ~3 frames vs readsb, attributable to readsb's
-phase-classified per-phase bit templates. The modes1 captures saturate
-both decoders, so further movement needs new captures with genuinely
-weak/dense traffic.
+- Noise floor: 5th percentile of 32-sample power-chunk means (÷0.728 bias,
+  0.25 s EMA). A plain mean is inflated 7-30× on busy captures and hid weak
+  frames; the old 1.2× mean gate let about a third of noise samples through
+  on every pass, which is where the CPU went.
+- Screen: pulse energy minus half the quiet-slot energy over the four
+  preamble pulses, from box-filter rows at 2 phases, in vectorised 4096-
+  sample strips. Candidates are local peaks (radius 3) at ≥ 3× noise.
+- Per peak: each timing pass (8 at live, 16 at max for 2.4 MS/s; integer,
+  lerp or fractional grids by rate) is tried once at the sample nearest the
+  peak, gated on stat ≥ 3× noise and pulse/quiet contrast (one damaged
+  slot allowed). Looks are tried strongest first.
+- Bits: power at half-bit centres in the held-sample frame; early reject
+  when the DF can't be accepted (overlay DFs need a known ICAO); damaged
+  preambles need mean bit confidence ≥ 0.5.
+- Soft repair: DF17/18 with a CRC error that isn't a single-bit fix try
+  pairs of flips among the 12 least confident bits (syndrome table, never
+  changing the DF).
+- Overlap: inside a decoded frame a new candidate needs 2× that frame's
+  screen value.
+- CRC-24 is table driven.
+
+xng now decodes all but about 6 of readsb's frames (snipped or garbled
+preambles in the dump1090 test file) and about 20 readsb doesn't.
+
+Synthetic SNR sweep (400 DF17 frames per file, scipy AWGN, 2.4 MS/s;
+`syn_score.sh`): 8 dB xng 28 live / 31 max vs readsb 2; 10 dB 326 / 336 vs
+readsb 90; 0 false frames at every level.
 
 Standing falsifications (do not retry without a stronger prior):
 - In-frame collision rescanning pollutes the ICAO cache: false
   mid-frame DF11/DF17-shaped candidates fill the cache and evict real
   aircraft (−7 unique). No cache-clock policy fixes this; a cache large
   enough to be pollution-proof would weaken the overlay-DF trust model.
-- Two-bit syndrome-pair repair for DF17 (known-ICAO-gated) gains zero
-  frames and halves max-effort throughput.
+- Two-bit syndrome-pair repair for DF17 over all bit pairs
+  (known-ICAO-gated) gains zero frames and halves max-effort throughput.
+  The soft repair above is different: only the 12 least confident bits,
+  so 66 pairs, and it does gain frames.
+- Restricting the timing passes to the screen's best phase loses frames:
+  try every pass near the peak instead.
 - Replacing the on-grid stream with an interpolated one loses frames
   (the midpoint samples blur pulse/quiet contrast): the phases must be
   scanned independently and unioned, never substituted.
@@ -349,11 +369,17 @@ Aero still lack vendorable off-air captures, see the Iridium section).
 
 | mode | effort | speed |
 |---|---|---|
-| adsb | `live` (default for SDR) | 16.6× |
-| adsb | `max` (default for files) | 5.3× |
+| adsb | `live` (default for SDR) | 16.6× (before the 2026-12-08 rewrite) |
+| adsb | `max` (default for files) | 5.3× (before the 2026-12-08 rewrite) |
 | ais | full | 8.6× |
 | vdl2 | full | 85× |
 | hfdl | full | 283× |
+
+ADS-B after the rewrite (cloud x86, one core, min of 3 runs): the quiet
+20 s capture takes 0.24 s live / 0.33 s max (readsb 0.26 s; before: 25 s
+live, 98 s max), so ~80× real time on quiet RF. Dense traffic (modes1 ×20,
+3.6 s) takes 0.80 s live / 1.4 s max vs readsb 0.15 s: busy RF is still
+the gap.
 
 Pi-class hardware runs ~5-8× slower than the bench machine: `live`
 effort keeps ADS-B comfortably real-time there; AIS lands ~1.4×. ADS-B
@@ -407,11 +433,13 @@ position, and admits the ICAO to the cache. Random phantoms never repeat
 an address (P ≈ 2⁻²⁴ per pair), so they die in the pending table (capped
 at 64, age-evicted). Address-overlaid frames already required a cached
 ICAO, so they inherit confirmed-only trust. The staleness clock ticks on
-sightings, not candidate attempts.
+sightings, not candidate attempts. A second sighting must be at least
+16 samples from the first: the same reply decoded again on another timing
+pass is not a second sighting.
 
 Cost: zero on modes1 (a single heavily-repeated aircraft, the gate still
 reads its floor). Benefit: the quiet live capture drops from 70 phantoms
 to exactly 0, matching both oracles. CI fences this with a ceiling gate:
-`adsb_quiet_max = 4` (measured 1) on the first 20 s of the quiet capture,
+`adsb_quiet_max = 4` (measured 0 since the 2026-12-08 rewrite) on the first 20 s of the quiet capture,
 so any future relaxation of the candidate gates that revives the phantoms
 fails the bench job.
