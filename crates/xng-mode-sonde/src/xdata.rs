@@ -18,6 +18,7 @@
 //! - CFH frost point hygrometer (0x08): its four raw fields (mirror
 //!   temperature, optics voltage, optics temperature, battery) as numbers;
 //!   their scaling is not public.
+//!
 //! Other instruments are identified by name only.
 
 use serde::{Deserialize, Serialize};
