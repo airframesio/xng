@@ -105,9 +105,8 @@ pub fn resolve_tune_auto(
             }
             if r != plan_rate {
                 tracing::info!(
-                    "auto-tune: using {} S/s (device does not offer the plan's {} S/s)",
-                    r as u64,
-                    plan_rate as u64
+                    "auto-tune: {}",
+                    crate::commands::scan::rate_change_reason(&caps, mode, r, plan_rate)
                 );
             }
             if let Some(hint) = crate::commands::scan::rate_choice_hint(mode, r, plan_rate) {

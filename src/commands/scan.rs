@@ -220,6 +220,32 @@ pub fn choose_rate(caps: &RateCaps, mode: Mode, plan_rate: f64) -> f64 {
     }
 }
 
+/// Why auto-tune moved off the plan's rate, for the log. A SoapySDR range
+/// (RTL-SDR: 0.9-3.2 MS/s) usually holds the plan rate, but a rate that is a
+/// whole multiple of the channel rate is preferred (Iridium: 2.5 MS/s is ten
+/// 250 kHz channels, 2.4 MS/s would need resampling), so "the device does not
+/// offer it" would be wrong there.
+pub fn rate_change_reason(caps: &RateCaps, mode: Mode, rate: f64, plan_rate: f64) -> String {
+    let offered = match caps {
+        RateCaps::Discrete(rates) => rates.iter().any(|&r| (r as f64 - plan_rate).abs() < 1e-6),
+        RateCaps::Ranges(ranges) => {
+            ranges.iter().any(|&(lo, hi, _)| plan_rate >= lo - 1e-6 && plan_rate <= hi + 1e-6)
+        }
+        RateCaps::Unknown => false,
+    };
+    let ch = channel_rate(mode);
+    if offered && ch > 1.0 && (rate / ch).fract().abs() < 1e-9 {
+        format!(
+            "using {} S/s instead of the plan's {} S/s: a whole multiple of the {} kHz channel rate needs no resampling",
+            rate as u64,
+            plan_rate as u64,
+            ch / 1000.0
+        )
+    } else {
+        format!("using {} S/s (device does not offer the plan's {} S/s)", rate as u64, plan_rate as u64)
+    }
+}
+
 /// Expand advertised rate ranges into discrete candidate rates aligned to the
 /// mode's per-channel rate (so each is a clean DDC multiple needing no
 /// resampling). Whole-capture modes (channel rate 1.0: Mode S) have no DDC
@@ -533,7 +559,7 @@ pub fn run_with(
         }
         let rate = choose_rate(&caps, mode, plan_rate);
         if rate != plan_rate {
-            say!(rep, "{mode}: using {} S/s (device does not offer the plan's {} S/s)", rate as u64, plan_rate as u64);
+            say!(rep, "{mode}: {}", rate_change_reason(&caps, mode, rate, plan_rate));
         }
         let groups = group_channels(&channels, rate, passband(mode));
         groups_total += groups.len();
@@ -770,6 +796,18 @@ pub(crate) fn scan_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_change_reason_says_why_rtl_iridium_runs_at_2_5() {
+        let rtl = RateCaps::Ranges(vec![(225_001.0, 300_000.0, 0.0), (900_001.0, 3_200_000.0, 0.0)]);
+        let rate = choose_rate(&rtl, Mode::Iridium, 2_400_000.0);
+        assert_eq!(rate, 2_500_000.0);
+        let why = rate_change_reason(&rtl, Mode::Iridium, rate, 2_400_000.0);
+        assert!(why.contains("needs no resampling"), "{why}");
+        let mini = RateCaps::Discrete(vec![3_000_000, 6_000_000]);
+        let why = rate_change_reason(&mini, Mode::Iridium, 3_000_000.0, 2_400_000.0);
+        assert!(why.contains("does not offer"), "{why}");
+    }
 
     #[test]
     fn auto_rate_prefers_smallest_divisible_advertised_rate() {
