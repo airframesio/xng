@@ -127,6 +127,10 @@ pub struct HfdlDemod {
     level: f32,
     viterbi: Viterbi,
     rep: RepGate,
+    /// Same detector at half the lag: a steady tone or carrier repeats at
+    /// every lag, the A sequence only at 127 symbols. Without this contrast
+    /// a quiet channel with a carrier in it passed the gate on 14% of samples.
+    rep_half: RepGate,
 }
 
 /// Running A1/A2 repetition detector. The preamble sends the 127-chip A
@@ -152,6 +156,8 @@ struct RepGate {
 /// and falls off linearly over +-847 samples. 0.10-0.20 decode the same
 /// frames on the off-air sweep; 0.15 halves the correlator calls of 0.10.
 const REP_GATE: f64 = 0.15;
+/// How far the 127-symbol repetition must exceed the 63-symbol one.
+const REP_CONTRAST: f64 = 0.08;
 
 impl RepGate {
     fn metric(&mut self, buf: &[Complex<f32>], start_abs: u64, n: u64) -> Option<f64> {
@@ -198,7 +204,8 @@ impl RepGate {
         if den <= 1e-30 {
             return Some(0.0);
         }
-        Some(self.r.norm() / den)
+        // sqrt of norm_sqr (one sqrtsd), not norm() (libm hypot).
+        Some(self.r.norm_sqr().sqrt() / den)
     }
 }
 
@@ -215,6 +222,14 @@ impl HfdlDemod {
             // showed for Aero; confirmed for HFDL against the sigidwiki
             // 21931 kHz capture (171-first yields no valid FCS).
             viterbi: Viterbi::new(7, 0o133, 0o171),
+            rep_half: RepGate {
+                lag: (63.0 * channel_rate / SYMBOL_RATE).round() as usize,
+                at: None,
+                r: Complex::new(0.0, 0.0),
+                e1: 0.0,
+                e2: 0.0,
+                steps: 0,
+            },
             rep: RepGate {
                 lag: (127.0 * channel_rate / SYMBOL_RATE).round() as usize,
                 at: None,
@@ -381,6 +396,54 @@ impl HfdlDemod {
         best.map(|(_, p, th)| (p, th))
     }
 
+    /// Position in `[pos, pos + win]` (whole-sample steps from `pos`) where
+    /// the A1/A2 repetition metric peaks, from fresh sliding sums. None when
+    /// the buffer does not reach two A sequences past the window yet.
+    fn rep_peak(&self, pos: f64, win: usize) -> Option<f64> {
+        let l = self.rep.lag;
+        let rel0 = pos - self.start_abs;
+        if rel0 < 0.0 {
+            return None;
+        }
+        let rel0 = rel0 as usize;
+        if rel0 + win + 2 * l + 1 >= self.buf.len() {
+            return None;
+        }
+        let b = &self.buf;
+        let term = |i: usize| {
+            let p = b[i] * b[i + l].conj();
+            (p.re as f64, p.im as f64, b[i].norm_sqr() as f64, b[i + l].norm_sqr() as f64)
+        };
+        let (mut rr, mut ri, mut e1, mut e2) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        for i in rel0..rel0 + l {
+            let (a, c, d, e) = term(i);
+            rr += a;
+            ri += c;
+            e1 += d;
+            e2 += e;
+        }
+        let mut best = (-1.0f64, 0usize);
+        for k in 0..=win {
+            if k > 0 {
+                let (a, c, d, e) = term(rel0 + k - 1);
+                let (a2, c2, d2, e2n) = term(rel0 + k - 1 + l);
+                rr += a2 - a;
+                ri += c2 - c;
+                e1 += d2 - d;
+                e2 += e2n - e;
+            }
+            let den = e1.max(0.0) * e2.max(0.0);
+            if den > 1e-30 {
+                // Compare squared metrics: no sqrt per position.
+                let m2 = (rr * rr + ri * ri) / den;
+                if m2 > best.0 {
+                    best = (m2, k);
+                }
+            }
+        }
+        Some(pos + best.1 as f64)
+    }
+
     fn hunt(&mut self) -> Option<(f64, f32)> {
         // The repetition gate looks two A sequences (254 symbols) ahead.
         let span = (2 * self.rep.lag) as f64 + 2.0 * self.sps;
@@ -395,8 +458,9 @@ impl HfdlDemod {
             let n = pos.max(0.0) as u64;
             let start = self.start_abs as u64;
             let rep = self.rep.metric(&self.buf, start, n);
+            let half = self.rep_half.metric(&self.buf, start, n).unwrap_or(0.0);
             match rep {
-                Some(m) if m >= REP_GATE => {}
+                Some(m) if m >= REP_GATE && m >= half + REP_CONTRAST => {}
                 _ => continue,
             }
             if let Some((metric, theta)) = self.a_diff_correlate(pos) {
@@ -411,16 +475,41 @@ impl HfdlDemod {
                     // next ~120 symbols instead (short of A2, 127 symbols
                     // on), then +-0.5 sample around it.
                     let win = (120.0 * self.sps).round() as usize;
+                    // The repetition metric peaks at the A1 start (A1 against
+                    // A2) and is O(1) per sample, so profile it over the
+                    // window and run the A correlator only within +-96
+                    // samples of its peak (every 3rd sample, then +-2): the
+                    // same lock as scanning all ~800 positions at a tenth of
+                    // the correlator calls.
+                    let Some(rep_peak) = self.rep_peak(pos, win) else {
+                        // Not buffered yet: retry this crossing later.
+                        self.cursor = pos;
+                        return None;
+                    };
                     let mut best = (metric, pos);
-                    for k in 1..=win {
-                        if let Some((m, _)) = self.a_diff_correlate(pos + k as f64) {
+                    let mut k = -96.0f64;
+                    while k <= 96.0 {
+                        let c = rep_peak + k;
+                        k += 3.0;
+                        if c < pos {
+                            continue;
+                        }
+                        if let Some((m, _)) = self.a_diff_correlate(c) {
                             if m > best.0 {
-                                best = (m, pos + k as f64);
+                                best = (m, c);
                             }
                         }
                     }
-                    // Never hunt this window again if the lock fails M1
-                    // (the step-back below may land behind the cursor).
+                    let coarse = best.1;
+                    for d in [-2.0f64, -1.0, 1.0, 2.0] {
+                        if let Some((m, _)) = self.a_diff_correlate(coarse + d) {
+                            if m > best.0 {
+                                best = (m, coarse + d);
+                            }
+                        }
+                    }
+                    // Past the window: the next hunt starts after it.
+                    self.cursor = self.cursor.max(pos + win as f64);
                     self.cursor = self.cursor.max(best.1 + 1.0);
                     // If the peak is A2 (A1 faded or missed), step back.
                     let lag = 127.0 * self.sps;
