@@ -1,7 +1,6 @@
 //! Advertising physical channel PDUs, with the Common Extended Advertising
 //! Payload Format of Bluetooth 5 (Core Specification Vol 6 Part B 2.3).
 
-use crate::ll::Phy;
 use serde_json::{json, Map, Value};
 
 /// PDU type code of ADV_EXT_IND, AUX_ADV_IND, AUX_SCAN_RSP, AUX_SYNC_IND and
@@ -399,128 +398,12 @@ pub fn remote_id_payload(data: &[u8]) -> Option<(u8, &[u8])> {
     (sd.len() >= 3 && sd[0] == 0x0D).then(|| (sd[1], &sd[2..]))
 }
 
-fn uuid128(v: &[u8]) -> String {
-    let h: Vec<String> = v.iter().rev().map(|b| format!("{b:02x}")).collect();
-    let s = h.concat();
-    format!("{}-{}-{}-{}-{}", &s[0..8], &s[8..12], &s[12..16], &s[16..20], &s[20..32])
-}
-
-fn ad_type_name(t: u8) -> &'static str {
-    match t {
-        0x01 => "flags",
-        0x02 | 0x03 => "service_uuids_16",
-        0x04 | 0x05 => "service_uuids_32",
-        0x06 | 0x07 => "service_uuids_128",
-        0x08 => "short_name",
-        0x09 => "name",
-        0x0A => "tx_power",
-        0x16 => "service_data_16",
-        0x19 => "appearance",
-        0x1A => "advertising_interval",
-        0x20 => "service_data_32",
-        0x21 => "service_data_128",
-        0x24 => "uri",
-        0x2A => "mesh_message",
-        0x2B => "mesh_beacon",
-        0x2E => "broadcast_name",
-        0x30 => "broadcast_code",
-        0xFF => "manufacturer",
-        _ => "other",
-    }
-}
-
-/// Decode advertising data into readable fields. Adds `name`, `flags`,
-/// `tx_power_dbm`, `appearance`, `service_uuids`, `service_data`,
-/// `manufacturer` and `remote_id` to `out` as they appear, and `ad` with
-/// every structure in order.
-pub fn describe_adv_data(data: &[u8], out: &mut Map<String, Value>) {
-    let mut ad = Vec::new();
-    let mut uuids: Vec<Value> = Vec::new();
-    let mut service_data: Vec<Value> = Vec::new();
-    for (t, v) in ad_structures(data) {
-        ad.push(json!({ "type": t, "name": ad_type_name(t), "data": hex(v) }));
-        match t {
-            0x01 if !v.is_empty() => {
-                out.insert("flags".into(), json!(v[0]));
-            }
-            0x02 | 0x03 => uuids.extend(
-                v.chunks_exact(2)
-                    .map(|c| json!(format!("{:04x}", u16::from_le_bytes([c[0], c[1]])))),
-            ),
-            0x04 | 0x05 => uuids.extend(v.chunks_exact(4).map(|c| {
-                json!(format!("{:08x}", u32::from_le_bytes([c[0], c[1], c[2], c[3]])))
-            })),
-            0x06 | 0x07 => uuids.extend(v.chunks_exact(16).map(|c| json!(uuid128(c)))),
-            0x08 | 0x09 | 0x2E => {
-                let name = String::from_utf8_lossy(v).trim_end_matches('\0').to_string();
-                // A complete name wins over a shortened one.
-                if t != 0x08 || !out.contains_key("name") {
-                    out.insert("name".into(), json!(name));
-                }
-            }
-            0x0A if !v.is_empty() => {
-                out.insert("tx_power_dbm".into(), json!(v[0] as i8));
-            }
-            0x16 if v.len() >= 2 => service_data.push(json!({
-                "uuid": format!("{:04x}", u16::from_le_bytes([v[0], v[1]])),
-                "data": hex(&v[2..]),
-            })),
-            0x20 if v.len() >= 4 => service_data.push(json!({
-                "uuid": format!("{:08x}", u32::from_le_bytes([v[0], v[1], v[2], v[3]])),
-                "data": hex(&v[4..]),
-            })),
-            0x21 if v.len() >= 16 => service_data.push(json!({
-                "uuid": uuid128(&v[..16]),
-                "data": hex(&v[16..]),
-            })),
-            0x19 if v.len() >= 2 => {
-                out.insert("appearance".into(), json!(u16::from_le_bytes([v[0], v[1]])));
-            }
-            0xFF if v.len() >= 2 => {
-                out.insert(
-                    "manufacturer".into(),
-                    json!({
-                        "company_id": format!("{:04x}", u16::from_le_bytes([v[0], v[1]])),
-                        "data": hex(&v[2..]),
-                    }),
-                );
-            }
-            _ => {}
-        }
-    }
-    if !uuids.is_empty() {
-        out.insert("service_uuids".into(), Value::Array(uuids));
-    }
-    if !service_data.is_empty() {
-        out.insert("service_data".into(), Value::Array(service_data));
-    }
-    if let Some((counter, msg)) = remote_id_payload(data) {
-        out.insert(
-            "remote_id".into(),
-            json!({
-                "standard": "ASTM F3411",
-                "counter": counter,
-                // Open Drone ID message type is the high nibble; 0xF is a pack.
-                "message_type": msg.first().map(|b| b >> 4),
-                "message": hex(msg),
-            }),
-        );
-    }
-    if !ad.is_empty() {
-        out.insert("ad".into(), Value::Array(ad));
-    }
-}
-
 /// Readable description of the extended header fields.
-pub fn describe_ext(e: &ExtPayload, tx_add: bool, rx_add: bool, out: &mut Map<String, Value>) {
+pub fn describe_ext(e: &ExtPayload, rx_add: bool, out: &mut Map<String, Value>) {
     out.insert("adv_mode".into(), json!(e.adv_mode().name()));
-    if let Some(a) = &e.adv_a {
-        out.insert("address".into(), json!(addr_string(a)));
-        out.insert("address_type".into(), json!(addr_type(a, tx_add)));
-    }
     if let Some(a) = &e.target_a {
-        out.insert("target".into(), json!(addr_string(a)));
-        out.insert("target_type".into(), json!(addr_type(a, rx_add)));
+        out.insert("target_address".into(), json!(addr_string(a)));
+        out.insert("target_address_type".into(), json!(addr_type(a, rx_add)));
     }
     if let Some((sid, did)) = e.adi {
         out.insert("sid".into(), json!(sid));
@@ -560,11 +443,6 @@ pub fn describe_ext(e: &ExtPayload, tx_add: bool, rx_add: bool, out: &mut Map<St
     if !e.acad.is_empty() {
         out.insert("acad".into(), json!(hex(&e.acad)));
     }
-}
-
-/// The PHY as the names used in message details.
-pub fn phy_json(phy: Phy) -> Value {
-    json!(phy.name())
 }
 
 #[cfg(test)]
@@ -631,22 +509,18 @@ mod tests {
     }
 
     #[test]
-    fn adv_data_fields_and_remote_id() {
+    fn remote_id_service_data() {
         let mut data = vec![0x02, 0x01, 0x06, 0x04, 0x09, b'U', b'A', b'S'];
         // Service data, UUID 0xFFFA, app code 0x0D, counter 7, a Basic ID.
         let msg = [0x02u8, 0x12, b'1', b'5', b'9', b'6'];
         data.push(3 + 2 + msg.len() as u8);
         data.extend([0x16, 0xFA, 0xFF, 0x0D, 7]);
         data.extend(msg);
-        let mut m = Map::new();
-        describe_adv_data(&data, &mut m);
-        assert_eq!(m["name"], "UAS");
-        assert_eq!(m["flags"], 6);
-        assert_eq!(m["remote_id"]["counter"], 7);
-        assert_eq!(m["remote_id"]["message_type"], 0);
-        assert_eq!(m["remote_id"]["message"], hex(&msg));
-        assert_eq!(remote_id_payload(&data).unwrap().1, &msg);
+        assert_eq!(remote_id_payload(&data), Some((7, &msg[..])));
         assert_eq!(ad_structures(&data).count(), 3);
+        // Another service, or another application code, is not Remote ID.
+        assert_eq!(remote_id_payload(&[0x05, 0x16, 0xFA, 0xFF, 0x0C, 1]), None);
+        assert_eq!(remote_id_payload(&[0x05, 0x16, 0xFB, 0xFF, 0x0D, 1]), None);
     }
 
     #[test]

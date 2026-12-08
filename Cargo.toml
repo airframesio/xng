@@ -61,6 +61,7 @@ xng-mode-lora = { path = "crates/xng-mode-lora" }
 xng-mode-ble5 = { path = "crates/xng-mode-ble5" }
 xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
+xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
 prost = "0.13"
 tonic = "0.12"
 quinn = "0.11"

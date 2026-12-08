@@ -79,6 +79,8 @@ pub struct CodedDemod {
     /// Block 1 coded bits for S=8 and for S=2.
     block1: [Vec<u8>; 2],
     noise: f64,
+    /// The last decode attempt ran past the end of the buffer.
+    starved: bool,
     /// Sync attempts started by the preamble detector.
     pub triggers: u64,
     /// Packets whose block 1 decoded to the access address.
@@ -119,6 +121,7 @@ impl CodedDemod {
             aa_coded,
             block1: [block1(true), block1(false)],
             noise: 0.0,
+            starved: false,
             triggers: 0,
             synced: 0,
             crc_failures: 0,
@@ -166,7 +169,11 @@ impl CodedDemod {
         let hist = win + lag;
         // Sync needs block 1 after the latest possible preamble end.
         let sync_ahead = (48 + BLOCK1_SYMBOLS + 8) * sps;
-        let ahead = if flushing { sync_ahead } else { sync_ahead + self.max_tail() };
+        // A packet found near the end of the buffer waits for the rest of
+        // its samples rather than holding every decode back by the longest
+        // packet.
+        let ahead = sync_ahead;
+        let full = sync_ahead + self.max_tail();
         if self.pos < hist {
             self.pos = hist;
         }
@@ -216,12 +223,17 @@ impl CodedDemod {
                     best_p = pp;
                 }
             }
-            self.triggers += 1;
             primed = false;
             let coarse = best_p.arg() / (2.0 * std::f64::consts::PI * 8e-6);
+            self.starved = false;
             let decoded = self
                 .sync(best_i, coarse)
                 .and_then(|s| self.decode(&s));
+            if self.starved && !flushing && self.buf.len() - i < full {
+                // Come back to this trigger when more samples are in.
+                break;
+            }
+            self.triggers += 1;
             match decoded {
                 Some((pkt, end)) if pkt.crc_ok => {
                     out.push(pkt);
@@ -392,10 +404,15 @@ impl CodedDemod {
         let start2 = s.start + BLOCK1_SYMBOLS * sps;
         let avail = self.buf.len() - start2;
         let tail: Vec<u8> = self.block1[(phy == Phy::CodedS2) as usize][74 - REF_SPAN..].to_vec();
-        let (softs, end, cfo) = if phy == Phy::CodedS8 {
-            self.block2_s8(start2, avail, s.cfo_hz, &tail)?
+        let block2 = if phy == Phy::CodedS8 {
+            self.block2_s8(start2, avail, s.cfo_hz, &tail)
         } else {
-            self.block2_s2(start2, avail, s.cfo_hz)?
+            self.block2_s2(start2, avail, s.cfo_hz)
+        };
+        let Some((softs, end, cfo)) = block2 else {
+            // The only way block 2 fails is running out of samples.
+            self.starved = true;
+            return None;
         };
         // The coherent soft bits first; the noncoherent ones are the
         // fallback when the carrier phase would not hold still.

@@ -153,6 +153,7 @@ impl From<&Message> for asf2::DecodedMessage {
             | MessageBody::Meshtastic { kind, details }
             | MessageBody::MeshCore { kind, details }
             | MessageBody::Dme { kind, details }
+            | MessageBody::Bluetooth { kind, details }
             | MessageBody::Drone { kind, details, .. } => {
                 Some(asf2::decoded_message::Body::Generic(asf2::GenericBody {
                     kind: kind.clone(),

@@ -45,6 +45,10 @@ pub struct GfskDemod {
     noise: f64,
     /// Running level of one-symbol integrations of noise.
     floor: f32,
+    /// A decode ran past the end of the buffer.
+    starved: bool,
+    /// The scan stopped on a sync that needs more samples.
+    resume: bool,
     pub crc_failures: u64,
 }
 
@@ -119,6 +123,8 @@ impl GfskDemod {
             rot,
             noise: 0.0,
             floor: 0.0,
+            starved: false,
+            resume: false,
             crc_failures: 0,
         })
     }
@@ -152,7 +158,7 @@ impl GfskDemod {
         let sps = self.sps;
         let mask = if self.nbits == 64 { u64::MAX } else { (1u64 << self.nbits) - 1 };
         let tail = ((MAX_PDU + 3) * 8 + 2) * sps;
-        let ahead = if flushing { 3 * sps } else { tail + 3 * sps };
+        let ahead = 3 * sps;
         let start = sps;
         if self.pos < start {
             self.pos = start;
@@ -160,6 +166,19 @@ impl GfskDemod {
         let (w, h) = (self.win, self.win / 2);
         while self.pos + ahead < self.buf.len() {
             let e = self.pos;
+            if self.resume {
+                // Back at a sync that was waiting for the rest of its packet.
+                self.resume = false;
+                if self.try_packet(e, &mut out) {
+                    continue;
+                }
+                if !flushing && self.buf.len() - e < tail + 3 * sps {
+                    self.resume = true;
+                    break;
+                }
+                self.pos += 1;
+                continue;
+            }
             // Squelch: a symbol's worth of signal integrates well above
             // what the noise does. Below that, skip the pattern search.
             let b: C = self.buf[e + sps - h..e + sps - h + w].iter().sum();
@@ -195,27 +214,14 @@ impl GfskDemod {
                 self.pos += 1;
                 continue;
             }
-            // `e` is the last access-address symbol; pick the best of the
-            // next sample phases, then decode.
-            let best = (e..e + sps)
-                .filter_map(|c| self.fit(c).map(|f| (c, f)))
-                .max_by(|a, b| a.1 .2.total_cmp(&b.1 .2));
-            let decoded = best.and_then(|(c, (dc, gain, _q))| self.decode(c, dc, gain));
-            match decoded {
-                Some((pkt, end)) if pkt.crc_ok => {
-                    out.push(pkt);
-                    for r in &mut self.regs {
-                        *r = 0;
-                    }
-                    self.pos = end;
-                }
-                other => {
-                    if other.is_some() {
-                        self.crc_failures += 1;
-                    }
-                    self.pos += 1;
-                }
+            if self.try_packet(e, &mut out) {
+                continue;
             }
+            if self.starved && !flushing && self.buf.len() - e < tail + 3 * sps {
+                self.resume = true;
+                break;
+            }
+            self.pos += 1;
         }
         let keep_from = self.pos.saturating_sub((self.nbits + 2) * sps);
         // Keep sample phases aligned with the shift registers.
@@ -226,6 +232,38 @@ impl GfskDemod {
             self.pos -= keep_from;
         }
         out
+    }
+
+    /// `e` is the last access-address symbol of a pattern match: pick the
+    /// best of the next sample phases and decode. True when a packet with a
+    /// good CRC was emitted (and the scan position moved past it).
+    fn try_packet(&mut self, e: usize, out: &mut Vec<RawPacket>) -> bool {
+        let sps = self.sps;
+        self.starved = false;
+        let best = (e..e + sps)
+            .filter_map(|c| self.fit(c).map(|f| (c, f)))
+            .max_by(|a, b| a.1 .2.total_cmp(&b.1 .2));
+        let Some((c, (dc, gain, _))) = best else {
+            return false;
+        };
+        match self.decode(c, dc, gain) {
+            Some((pkt, end)) if pkt.crc_ok => {
+                out.push(pkt);
+                for r in &mut self.regs {
+                    *r = 0;
+                }
+                self.pos = end;
+                true
+            }
+            Some(_) => {
+                self.crc_failures += 1;
+                false
+            }
+            None => {
+                self.starved = true;
+                false
+            }
+        }
     }
 
     /// Least-squares fit of the known bits ending at symbol `last` to the

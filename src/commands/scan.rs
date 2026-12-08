@@ -95,6 +95,10 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Meshtastic => (2_000_000.0, k(&[906_875])),
         // MeshCore's suggested USA setting, 910.525 MHz / 62.5 kHz.
         Mode::MeshCore => (2_000_000.0, k(&[910_525])),
+        // Bluetooth 5: primary advertising channel 37 (2402 MHz) alone fits
+        // any 2.4 GHz SDR. A wider capture adds the secondary channels around
+        // it, where the advertising data follows (see docs/notes/BLE5.md).
+        Mode::Ble5 => (4_000_000.0, k(&[2_402_000])),
         _ => (2_400_000.0, vec![]),
     }
 }
@@ -129,6 +133,7 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Time => k(&[7_850, 10_000]),
         Mode::Meshtastic => k(&[906_875]),
         Mode::MeshCore => k(&[910_525]),
+        Mode::Ble5 => k(&[2_402_000, 2_426_000, 2_480_000]),
         _ => Vec::new(),
     }
 }
@@ -155,6 +160,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
         Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
         Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+        Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
         Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
         _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
@@ -185,6 +191,8 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::Vdes => xng_mode_vdes::CHANNEL_RATE,
         Mode::Time => xng_mode_time::CHANNEL_RATE,
         Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_RATE,
+        // The decoder resamples to its own rate from any capture rate.
+        Mode::Ble5 => 1.0,
         Mode::Dme => xng_mode_dme::CHANNEL_RATE,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_RATE,
         _ => xng_mode_acars::CHANNEL_RATE,

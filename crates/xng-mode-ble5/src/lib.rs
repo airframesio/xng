@@ -37,6 +37,7 @@ use pdu::{AdvHeader, ExtPayload, PduKind};
 use serde_json::{json, Map, Value};
 use std::sync::{Mutex, OnceLock};
 use xng_dsp::Ddc;
+use xng_mode_bluetooth::ble as bt;
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// Decoder input rate: four samples per symbol at 1 Msym/s, two at LE 2M.
@@ -137,31 +138,52 @@ impl ExtAdvReport {
         pdu::remote_id_payload(&self.adv_data)
     }
 
-    /// Message details: link, extended header and advertising data fields.
+    /// The report in the shared Bluetooth form (`xng_mode_bluetooth`), with
+    /// the address and (reassembled) advertising data of the extended
+    /// header filled in. What consumers of legacy reports already read.
+    pub fn to_adv_report(&self) -> Option<bt::AdvReport> {
+        let phy = match self.packet.phy {
+            Phy::Le1M => bt::Phy::Le1M,
+            Phy::Le2M => bt::Phy::Le2M,
+            Phy::CodedS2 => bt::Phy::LeCodedS2,
+            Phy::CodedS8 => bt::Phy::LeCodedS8,
+        };
+        let mut r = bt::AdvReport::from_pdu(
+            &self.packet.pdu,
+            self.packet.channel,
+            phy,
+            self.packet.crc_ok,
+            Some(self.packet.rssi_dbfs),
+        )?;
+        if self.ext.is_some() {
+            r.adv_addr = self.adv_a;
+            r.adv_addr_type = self.adv_a.map(|a| bt::AddrType::classify(self.adv_a_random, &a));
+            r.adv_data = self.adv_data.clone();
+        }
+        Some(r)
+    }
+
+    /// Message details: the shared Bluetooth fields (address, vendor,
+    /// decoded advertising data, tags) plus the Bluetooth 5 ones: PHY,
+    /// extended header, train reassembly and signal measurements.
     pub fn details(&self) -> Value {
-        let mut m = Map::new();
-        m.insert("pdu".into(), json!(self.kind.name()));
+        let mut m = match self.to_adv_report().map(|r| bt::ad::describe(&r)) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        m.insert("pdu_type".into(), json!(self.kind.slug()));
         m.insert("phy".into(), json!(self.packet.phy.name()));
         m.insert("long_range".into(), json!(self.packet.phy.is_coded()));
         m.insert("channel".into(), json!(self.packet.channel));
         m.insert("primary".into(), json!(ll::is_primary(self.packet.channel)));
         if let Some(e) = &self.ext {
-            pdu::describe_ext(e, self.header.tx_add, self.header.rx_add, &mut m);
-        }
-        if let Some(a) = &self.adv_a {
-            m.insert("address".into(), json!(pdu::addr_string(a)));
-            m.insert("address_type".into(), json!(pdu::addr_type(a, self.adv_a_random)));
-        }
-        if self.ext.is_none() && self.packet.pdu.len() > 2 {
-            m.insert("payload".into(), json!(pdu::hex(&self.packet.pdu[2..])));
-        }
-        if !self.adv_data.is_empty() {
-            m.insert("adv_data".into(), json!(pdu::hex(&self.adv_data)));
-            m.insert("adv_data_len".into(), json!(self.adv_data.len()));
-            pdu::describe_adv_data(&self.adv_data, &mut m);
+            pdu::describe_ext(e, self.header.rx_add, &mut m);
         }
         if self.fragments > 1 {
             m.insert("fragments".into(), json!(self.fragments));
+        }
+        if !self.adv_data.is_empty() {
+            m.insert("adv_data_len".into(), json!(self.adv_data.len()));
         }
         m.insert("complete".into(), json!(self.complete));
         m.insert("snr_db".into(), json!((self.packet.snr_db as f64 * 10.0).round() / 10.0));
@@ -421,7 +443,7 @@ pub fn to_message(r: &ExtAdvReport, timestamp: DateTime<Utc>, source: Provenance
                     let mut link = details;
                     if let Some(l) = link.as_object_mut() {
                         // The advertising data is the Remote ID itself.
-                        for k in ["adv_data", "ad", "service_data", "remote_id"] {
+                        for k in ["adv_data", "service_data", "ad_other"] {
                             l.remove(k);
                         }
                     }
