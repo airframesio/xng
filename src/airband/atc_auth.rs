@@ -97,7 +97,9 @@ pub fn save(path: &Path, c: &Credentials) -> anyhow::Result<()> {
             o.mode(0o600);
         }
         let mut f = o.open(&tmp)?;
-        if let Err(e) = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(c)?) {
+        // Flushed to disk before the rename: a power cut (common on a Pi)
+        // must leave either the old file or the new one, never an empty one.
+        if let Err(e) = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(c)?).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
@@ -110,6 +112,12 @@ pub fn save(path: &Path, c: &Credentials) -> anyhow::Result<()> {
     if let Err(e) = std::fs::rename(&tmp, path) {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.into());
+    }
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        // Make the rename itself durable.
+        let _ = std::fs::File::open(if dir.as_os_str().is_empty() { Path::new(".") } else { dir })
+            .and_then(|d| d.sync_all());
     }
     Ok(())
 }
@@ -196,10 +204,24 @@ pub fn jwt_exp(token: &str) -> Option<u64> {
 /// Blocking: call from `spawn_blocking`.
 pub fn refresh(path: &Path) -> anyhow::Result<AccessToken> {
     let mut c = load(path)?;
-    let rt = c
+    let disk_rt = c
         .refresh_token
         .clone()
         .ok_or_else(|| anyhow::anyhow!("not signed in to the Airframes ATC network; run `xng atc login`"))?;
+    // A rotation whose new token could not be written (disk full, read-only
+    // card) is kept in memory: use it rather than the stale token on disk,
+    // and try to save it again.
+    let rt = match unsaved_newer(path, &disk_rt) {
+        Some(newer) => {
+            c.refresh_token = Some(newer.clone());
+            match save(path, &c) {
+                Ok(()) => forget_unsaved(path),
+                Err(e) => tracing::warn!("atc sign-in: still cannot save the refreshed sign-in to {}: {e:#}", path.display()),
+            }
+            newer
+        }
+        None => disk_rt.clone(),
+    };
     let api = c.api.clone().unwrap_or_else(|| DEFAULT_API.to_string());
     // A refresh whose response is lost (timeout, dropped connection) has
     // usually already rotated the token on the server. Retrying the same
@@ -237,26 +259,79 @@ pub fn refresh(path: &Path) -> anyhow::Result<AccessToken> {
                 api_error(status, &v)
             ));
         }
-        if status == 400 || status == 401 {
-            return Err(anyhow::anyhow!(
-                "{}; the saved sign-in was rejected, run `xng atc login` again",
+        // Nothing here deletes or forgets the saved sign-in: a rejection may
+        // be a server fault (api-server 0.123.9 answered every refresh with
+        // 400 unsupported_grant_type), so the feed keeps retrying, slowly,
+        // and picks up a new `xng atc login` without a restart.
+        if status == 400 && v.get("error").and_then(|e| e.as_str()) == Some("invalid_grant") {
+            return Err(anyhow::Error::from(SignInRejected(format!(
+                "{}; the saved sign-in was revoked or has expired: run `xng atc login` again (retrying meanwhile)",
                 api_error(status, &v)
-            ));
+            ))));
+        }
+        if status == 400 || status == 401 {
+            return Err(anyhow::Error::from(SignInRejected(format!(
+                "{}; the server refused the token refresh, retrying",
+                api_error(status, &v)
+            ))));
         }
         return Err(api_error(status, &v));
     }
     let t: TokenResponse = serde_json::from_value(v)?;
     let at = absorb(&mut c, t)?;
+    let new_rt = c.refresh_token.clone().unwrap_or_default();
     // The request took a while: only save if the sign-in on disk is still
     // the one we refreshed, so a logout (or a newer sign-in) meanwhile is
     // not undone.
     let now = load(path)?;
     match now.refresh_token.as_deref() {
-        Some(cur) if cur == rt => save(path, &c)?,
+        Some(cur) if cur == disk_rt => {
+            if let Err(e) = save(path, &c) {
+                // The server has already rotated the token: losing the new
+                // one now would strand the sign-in. Keep it in memory, carry
+                // on with the access token, and retry the save next time.
+                tracing::error!("atc sign-in: cannot save the refreshed sign-in to {}: {e:#}", path.display());
+                remember_unsaved(path, &disk_rt, &new_rt);
+            } else {
+                forget_unsaved(path);
+            }
+        }
         None => anyhow::bail!("signed out of the Airframes ATC network meanwhile"),
         Some(_) => tracing::debug!("atc sign-in changed while refreshing; keeping the saved one"),
     }
     Ok(at)
+}
+
+/// The token refresh was refused (as opposed to failing on the network).
+/// The feed retries these slowly instead of hammering the API; it never
+/// stops for good, since the refusal can be a server fault and a fresh
+/// `xng atc login` is picked up on the next attempt.
+#[derive(Debug)]
+pub struct SignInRejected(pub String);
+impl std::fmt::Display for SignInRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for SignInRejected {}
+
+/// Rotated refresh tokens that could not be saved, by credentials file:
+/// (token still on disk, newer token from the server).
+static UNSAVED: std::sync::Mutex<Vec<(PathBuf, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+fn unsaved_newer(path: &Path, disk_rt: &str) -> Option<String> {
+    let u = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    u.iter().find(|(p, old, _)| p == path && old == disk_rt).map(|(_, _, new)| new.clone())
+}
+
+fn remember_unsaved(path: &Path, disk_rt: &str, new_rt: &str) {
+    let mut u = UNSAVED.lock().unwrap_or_else(|e| e.into_inner());
+    u.retain(|(p, _, _)| p != path);
+    u.push((path.to_path_buf(), disk_rt.to_string(), new_rt.to_string()));
+}
+
+fn forget_unsaved(path: &Path) {
+    UNSAVED.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _, _)| p != path);
 }
 
 /// Email + password sign-in. Blocking.

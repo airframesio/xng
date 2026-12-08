@@ -639,6 +639,8 @@ pub async fn run(
         chans.iter().filter(|c| c.atc_frequency.is_none()).map(|c| (c.freq_hz, c.label.clone())).collect();
     let mut catalog = atc_catalog::Matches::default();
     let mut backoff = Duration::from_secs(1);
+    // Wait after a refused sign-in or server rejection; zero otherwise.
+    let mut slow = Duration::ZERO;
     let mut quic_failures = 0u32;
     loop {
         if let (true, Some(lat), Some(lon)) = (s.catalog_match && !lookups.is_empty(), station.lat, station.lon) {
@@ -684,42 +686,54 @@ pub async fn run(
             Err(e) => {
                 // A QUIC attempt that never got its feeds opened counts
                 // toward falling back to TCP, however long it took to fail.
-                if use_quic && !opened {
+                // Never give up for good: a refused sign-in or a server
+                // rejection is retried slowly (up to every 30 minutes), so a
+                // server fault heals by itself and a fresh `xng atc login`
+                // is picked up without restarting xng.
+                let refused = e.downcast_ref::<Refused>().is_some()
+                    || e.downcast_ref::<atc_auth::SignInRejected>().is_some();
+                if refused {
+                    slow = if slow.is_zero() { SLOW_RETRY_MIN } else { (slow * 2).min(SLOW_RETRY_MAX) };
+                } else if use_quic && !opened {
+                    // A QUIC attempt that never got its feeds opened counts
+                    // toward falling back to TCP, however long it took to fail.
                     quic_failures += 1;
                 }
-                let fatal = e.downcast_ref::<Fatal>().is_some();
-                tracing::warn!(
-                    "atc feed {}: {e:#}; {}",
-                    s.server,
-                    if fatal { "not retrying".to_string() } else { format!("retrying in {}s", backoff.as_secs()) }
-                );
-                if fatal {
-                    return Ok(());
-                }
+                let wait = if refused { slow } else { backoff };
+                tracing::warn!("atc feed {}: {e:#}; retrying in {}s", s.server, wait.as_secs());
             }
+        }
+        if opened {
+            slow = Duration::ZERO;
         }
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
         let jitter = Duration::from_millis((now_us() / 1000) % 1000);
+        let wait = if slow.is_zero() { backoff } else { slow };
         tokio::select! {
             _ = &mut closed => break,
-            _ = tokio::time::sleep(backoff + jitter) => {}
+            _ = tokio::time::sleep(wait + jitter) => {}
         }
         backoff = (backoff * 2).min(Duration::from_secs(60));
     }
     Ok(())
 }
 
-/// An error retrying will not fix (rejected sign-in, banned feeder).
+/// First and longest wait after a refused sign-in or a server rejection.
+const SLOW_RETRY_MIN: Duration = Duration::from_secs(120);
+const SLOW_RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// The server refused the session (bad token, banned feeder): retried
+/// slowly, never given up on.
 #[derive(Debug)]
-struct Fatal(String);
-impl std::fmt::Display for Fatal {
+struct Refused(String);
+impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.0)
     }
 }
-impl std::error::Error for Fatal {}
+impl std::error::Error for Refused {}
 
 fn server_error(payload: &[u8]) -> anyhow::Error {
     let v: Value = serde_json::from_slice(payload).unwrap_or_default();
@@ -727,7 +741,7 @@ fn server_error(payload: &[u8]) -> anyhow::Error {
     let msg = v.get("message").and_then(|c| c.as_str()).unwrap_or("").to_string();
     let text = format!("server error {code}: {msg}");
     match code.as_str() {
-        "unauthorized" | "invalid_token" | "forbidden" | "feeder_id_taken" | "banned" => Fatal(text).into(),
+        "unauthorized" | "invalid_token" | "forbidden" | "feeder_id_taken" | "banned" => Refused(text).into(),
         _ => anyhow::anyhow!(text),
     }
 }
@@ -752,8 +766,9 @@ async fn session(
         t = tokens.get() => t,
     };
     let mut token = token.map_err(|e| {
-        if matches!(tokens, TokenSource::Saved(_)) && e.to_string().contains("xng atc login") {
-            anyhow::Error::from(Fatal(e.to_string()))
+        // Not signed in at all: wait slowly for `xng atc login`.
+        if matches!(tokens, TokenSource::Saved(_)) && e.to_string().contains("not signed in") {
+            anyhow::Error::from(Refused(e.to_string()))
         } else {
             e
         }
@@ -874,6 +889,8 @@ async fn session(
     let mut ping_tick = tokio::time::interval(heartbeat);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reauth_pending = false;
+    // A refresh the API refused: not retried within this session.
+    let mut refresh_refused = false;
     // A token refresh in flight; audio keeps flowing while it runs.
     let mut refresh: Option<tokio::task::JoinHandle<anyhow::Result<AccessToken>>> = None;
 
@@ -995,7 +1012,7 @@ async fn session(
                 if token.remaining_s().is_some_and(|r| r < 600) {
                     reauth_pending = true;
                 }
-                if reauth_pending && refresh.is_none() {
+                if reauth_pending && refresh.is_none() && !refresh_refused {
                     if let TokenSource::Saved(path) = tokens {
                         let path = path.clone();
                         refresh = Some(tokio::task::spawn_blocking(move || atc_auth::refresh(&path)));
@@ -1011,7 +1028,15 @@ async fn session(
                         reauth_pending = false;
                         tracing::debug!("atc feed: access token refreshed");
                     }
-                    Err(e) => tracing::warn!("atc feed: token refresh failed: {e:#}"),
+                    Err(e) => {
+                        tracing::warn!("atc feed: token refresh failed: {e:#}");
+                        // A refused refresh is not retried every few seconds:
+                        // the session runs on until its token expires, then
+                        // the reconnect loop retries slowly.
+                        if e.downcast_ref::<atc_auth::SignInRejected>().is_some() {
+                            refresh_refused = true;
+                        }
+                    }
                 }
             }
             _ = ping_tick.tick() => {
