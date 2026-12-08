@@ -1,0 +1,117 @@
+//! Benchmark helper for `bench/dronerf`.
+//!
+//! ```text
+//! dronerf_bench bursts   <in.cf32> <rate> [seconds]
+//! dronerf_bench run      <in.cf32> <rate> <center_hz> [seconds] [--all] [--db profiles.json]
+//! dronerf_bench enroll   <name> <make> <model> <source> <in.cf32> <rate> <center_hz> [seconds]
+//! dronerf_bench classify <profiles.json> <in.cf32> <rate> [seconds] [noise_db] [skip_seconds]
+//! ```
+//!
+//! `bursts` prints one JSON line per measured burst. `run` is the live
+//! decoder on a file: one JSON line per detection. `enroll` prints a
+//! profile. `classify` scores a capture against every profile and prints
+//! the ranking as JSON; `noise_db` adds white noise that many dB above the
+//! capture's own mean power first.
+
+use num_complex::Complex;
+use std::io::{Read, Seek, SeekFrom};
+use xng_mode_dronerf::{details, enroll, observe, profiles::ProfileDb, DroneRfDecoder};
+
+fn read_cf32(path: &str, skip: usize, max: usize) -> Vec<Complex<f32>> {
+    let mut f = std::fs::File::open(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    f.seek(SeekFrom::Start(skip as u64 * 8)).unwrap();
+    let mut b = Vec::new();
+    f.take(max as u64 * 8).read_to_end(&mut b).unwrap();
+    b.chunks_exact(8)
+        .map(|c| Complex::new(f32::from_le_bytes(c[..4].try_into().unwrap()), f32::from_le_bytes(c[4..].try_into().unwrap())))
+        .collect()
+}
+
+fn add_noise(iq: &mut [Complex<f32>], db: f64) {
+    let p: f64 = iq.iter().step_by(64).map(|s| s.norm_sqr() as f64).sum::<f64>() / (iq.len() / 64).max(1) as f64;
+    let sigma = (p * 10f64.powf(db / 10.0) / 2.0).sqrt() as f32;
+    let mut s = 0x9E3779B97F4A7C15u64;
+    let mut u = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        ((s >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    };
+    for v in iq.iter_mut() {
+        let r = (-2.0 * u().ln()).sqrt() * sigma;
+        let a = 2.0 * std::f32::consts::PI * u();
+        *v += Complex::new(r * a.cos(), r * a.sin());
+    }
+}
+
+fn secs(a: &[String], i: usize, default: f64) -> f64 {
+    a.get(i).filter(|s| !s.starts_with("--")).map(|s| s.parse().unwrap()).unwrap_or(default)
+}
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    match a.get(1).map(String::as_str) {
+        Some("bursts") => {
+            let fs: f64 = a[3].parse().unwrap();
+            let iq = read_cf32(&a[2], 0, (fs * secs(&a, 4, 0.5)) as usize);
+            let (_, bursts) = observe(&iq, fs);
+            for f in &bursts {
+                println!("{}", serde_json::to_string(f).unwrap());
+            }
+        }
+        Some("run") => {
+            let fs: f64 = a[3].parse().unwrap();
+            let center: f64 = a[4].parse().unwrap();
+            let iq = read_cf32(&a[2], 0, (fs * secs(&a, 5, 1e9)) as usize);
+            let mut dec = DroneRfDecoder::new(fs)
+                .unwrap()
+                .with_center(center as u64)
+                .report_clutter(a.iter().any(|s| s == "--all"));
+            if let Some(i) = a.iter().position(|s| s == "--db") {
+                let db = ProfileDb::from_json(&std::fs::read_to_string(&a[i + 1]).unwrap()).unwrap();
+                dec.profiles_mut().merge(db);
+            }
+            let t = std::time::Instant::now();
+            let mut det = Vec::new();
+            for c in iq.chunks(262_144) {
+                det.extend(dec.process(c));
+            }
+            det.extend(dec.finish());
+            let el = t.elapsed().as_secs_f64();
+            for d in &det {
+                println!("{}", serde_json::to_string(&details(d)).unwrap());
+            }
+            eprintln!(
+                "{} detections, {} bursts, {:.2} s of signal in {:.2} s ({:.2}x real time)",
+                det.len(),
+                dec.bursts_total(),
+                iq.len() as f64 / fs,
+                el,
+                iq.len() as f64 / fs / el
+            );
+        }
+        Some("enroll") => {
+            let fs: f64 = a[7].parse().unwrap();
+            let center: f64 = a[8].parse().unwrap();
+            let iq = read_cf32(&a[6], 0, (fs * secs(&a, 9, 0.5)) as usize);
+            let p = enroll(&a[2], &a[3], &a[4], &a[5], center as u64, &iq, fs, 4);
+            println!("{}", serde_json::to_string(&p).unwrap());
+        }
+        Some("classify") => {
+            let db = ProfileDb::from_json(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
+            let fs: f64 = a[4].parse().unwrap();
+            let skip = (fs * secs(&a, 7, 0.0)) as usize;
+            let mut iq = read_cf32(&a[3], skip, (fs * secs(&a, 5, 0.5)) as usize);
+            if let Some(db) = a.get(6).map(|s| s.parse::<f64>().unwrap()).filter(|d| d.is_finite()) {
+                add_noise(&mut iq, db);
+            }
+            let (em, _) = observe(&iq, fs);
+            let rank = db.classify(&em);
+            println!("{}", serde_json::json!({"emitters": em.len(), "ranking": rank.iter().take(5).collect::<Vec<_>>()}));
+        }
+        _ => {
+            eprintln!("usage: dronerf_bench bursts|run|enroll|classify ...");
+            std::process::exit(2);
+        }
+    }
+}

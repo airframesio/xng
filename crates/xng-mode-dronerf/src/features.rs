@@ -1,0 +1,401 @@
+//! Per-burst measurements taken from the burst's own IQ.
+//!
+//! The burst is mixed to its centre and decimated to about 2.5x its
+//! bandwidth; everything below is measured on that baseband copy.
+
+use crate::segment::Burst;
+use num_complex::Complex;
+use rustfft::FftPlanner;
+use serde::Serialize;
+use xng_dsp::{lowpass_taps, Fir};
+
+/// Coarse modulation class of a burst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Modulation {
+    /// Multicarrier: noise-like envelope, cyclic-prefix correlation.
+    Ofdm,
+    /// Linear chirps (LoRa-style chirp spread spectrum).
+    Chirp,
+    /// Constant envelope, frequency keyed (FSK, GFSK, MSK, FSK-based DSSS).
+    Fsk,
+    /// Noise-like envelope with no cyclic prefix found, or too weak to tell.
+    Other,
+}
+
+impl Modulation {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Modulation::Ofdm => "ofdm",
+            Modulation::Chirp => "chirp",
+            Modulation::Fsk => "fsk",
+            Modulation::Other => "other",
+        }
+    }
+}
+
+/// What one burst looks like.
+#[derive(Debug, Clone, Serialize)]
+pub struct BurstFeatures {
+    pub t_start_s: f64,
+    pub duration_s: f64,
+    /// Refined centre relative to the capture centre, Hz.
+    pub center_offset_hz: f64,
+    /// Refined occupied bandwidth (98 % of the burst's power), Hz.
+    pub bandwidth_hz: f64,
+    pub power_db: f32,
+    pub snr_db: f32,
+    pub truncated: bool,
+    pub modulation: Modulation,
+    /// Standard deviation over mean of the envelope inside the burst: about
+    /// 0.52 for OFDM or noise, near 0 for a constant envelope.
+    pub env_cv: f32,
+    /// RMS deviation of the instantaneous frequency, Hz.
+    pub freq_dev_hz: f32,
+    /// Chirp rate, Hz/s (signed), when the burst is a chirp.
+    pub chirp_rate_hz_s: Option<f64>,
+    /// Symbol rate from the frequency-transition line, Bd, for FSK bursts.
+    pub baud: Option<f64>,
+    /// OFDM useful symbol time, µs (1 / subcarrier spacing).
+    pub ofdm_symbol_us: Option<f64>,
+    /// Height of the cyclic-prefix correlation peak (0..1).
+    pub cp_corr: Option<f32>,
+    /// 10 % to 90 % turn-on time of the envelope, µs.
+    pub rise_us: Option<f32>,
+    /// Power change from the first to the last quarter of the burst, dB.
+    pub droop_db: f32,
+}
+
+/// Longest stretch of a burst that is analysed, s.
+const MAX_ANALYSIS_S: f64 = 0.004;
+/// Lead-in before the burst kept for the turn-on measurement, s.
+pub const PRE_ROLL_S: f64 = 100e-6;
+const OVERSAMPLE: f64 = 2.5;
+
+/// Analyse one burst. `iq` holds the capture from sample `iq_start`.
+pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Option<BurstFeatures> {
+    let s0 = (burst.t_start_s * fs) as i64 - iq_start as i64;
+    let pre = (PRE_ROLL_S * fs) as i64;
+    let a = (s0 - pre).max(0) as usize;
+    let len = (burst.duration_s.min(MAX_ANALYSIS_S) * fs) as usize;
+    let b = ((s0.max(0) as usize) + len + pre as usize).min(iq.len());
+    if s0 + (len as i64) <= 0 || b <= a + 64 {
+        return None;
+    }
+    let x = &iq[a..b];
+    let lead = (s0 - a as i64).max(0) as usize;
+
+    // Mix to the burst centre and decimate; then once more on the refined
+    // centre and width when the box was much wider than the signal.
+    let mut centre = burst.center_offset_hz;
+    let mut bw = burst.bandwidth_hz.max(fs / 2000.0);
+    let mut pass = 0;
+    let (y, fs_b, lead_b, bw_fine) = loop {
+        let d = ((fs / (OVERSAMPLE * bw)).floor() as usize).clamp(1, 512);
+        let fs_b = fs / d as f64;
+        let y = downconvert(x, centre, fs, d, bw);
+        let lead_b = lead / d;
+        if y.len() < lead_b + 32 {
+            return None;
+        }
+        let body = &y[lead_b..];
+        let n = body.len();
+        let (dc, bw_fine) = occupied(&body[n / 10..n - n / 10], fs_b).unwrap_or((0.0, bw));
+        centre += dc;
+        pass += 1;
+        if pass >= 3 || (bw_fine > 0.7 * bw && dc.abs() < 0.1 * bw) {
+            break (y, fs_b, lead_b, bw_fine);
+        }
+        bw = bw_fine.max(fs / 2000.0);
+    };
+    let body = &y[lead_b..];
+    let n = body.len();
+    let inner = &body[n / 10..n - n / 10];
+    let dc = 0.0f64;
+
+    // Envelope.
+    let mag: Vec<f32> = inner.iter().map(|v| v.norm()).collect();
+    let mean = mag.iter().sum::<f32>() / mag.len() as f32;
+    let var = mag.iter().map(|m| (m - mean) * (m - mean)).sum::<f32>() / mag.len() as f32;
+    let env_cv = if mean > 0.0 { var.sqrt() / mean } else { 0.0 };
+    let q = inner.len() / 4;
+    let p = |s: &[Complex<f32>]| s.iter().map(|v| v.norm_sqr()).sum::<f32>() / s.len().max(1) as f32;
+    let droop_db = 10.0 * (p(&inner[inner.len() - q.max(1)..]) / p(&inner[..q.max(1)]).max(1e-30)).max(1e-30).log10();
+
+    // Instantaneous frequency.
+    let fd: Vec<f32> = inner
+        .windows(2)
+        .map(|w| (w[1] * w[0].conj()).arg() * (fs_b / (2.0 * std::f64::consts::PI)) as f32)
+        .collect();
+    let fmean = fd.iter().sum::<f32>() / fd.len().max(1) as f32;
+    let freq_dev_hz = (fd.iter().map(|f| (f - fmean) * (f - fmean)).sum::<f32>() / fd.len().max(1) as f32).sqrt();
+
+    let constant = env_cv < 0.30;
+    let chirp = if constant { chirp_rate(&fd, fs_b, bw_fine) } else { None };
+    let (ofdm_symbol_us, cp_corr) = if !constant && bw_fine > 1.0e6 {
+        match cp_peak(inner, fs_b, bw_fine) {
+            Some((t, c)) => (Some(t * 1e6), Some(c)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    let modulation = if chirp.is_some() {
+        Modulation::Chirp
+    } else if constant {
+        Modulation::Fsk
+    } else if ofdm_symbol_us.is_some() {
+        Modulation::Ofdm
+    } else {
+        Modulation::Other
+    };
+    let baud = if modulation == Modulation::Fsk { symbol_rate(&fd, fs_b, bw_fine) } else { None };
+    let rise_us = if constant && lead_b >= 4 { rise_time(&y, lead_b, mean, fs_b) } else { None };
+
+    // A constant-envelope burst's centre is its mean frequency, which is
+    // far finer than the band edges.
+    let fine = if constant && chirp.is_none() { fmean as f64 } else { dc };
+    Some(BurstFeatures {
+        t_start_s: burst.t_start_s,
+        duration_s: burst.duration_s,
+        center_offset_hz: centre + fine,
+        bandwidth_hz: bw_fine,
+        power_db: burst.power_db,
+        snr_db: burst.snr_db,
+        truncated: burst.truncated,
+        modulation,
+        env_cv,
+        freq_dev_hz,
+        chirp_rate_hz_s: chirp,
+        baud,
+        ofdm_symbol_us,
+        cp_corr,
+        rise_us,
+        droop_db,
+    })
+}
+
+fn downconvert(x: &[Complex<f32>], f_hz: f64, fs: f64, d: usize, bw: f64) -> Vec<Complex<f32>> {
+    let step = -2.0 * std::f64::consts::PI * f_hz / fs;
+    // Phase kept in f64 and wrapped: bursts are short, but 100 MS/s is not.
+    let mut ph = 0f64;
+    let mixed: Vec<Complex<f32>> = x
+        .iter()
+        .map(|&v| {
+            let (s, c) = ph.sin_cos();
+            ph += step;
+            if ph > std::f64::consts::PI {
+                ph -= 2.0 * std::f64::consts::PI;
+            } else if ph < -std::f64::consts::PI {
+                ph += 2.0 * std::f64::consts::PI;
+            }
+            v * Complex::new(c as f32, s as f32)
+        })
+        .collect();
+    if d == 1 {
+        return mixed;
+    }
+    // Pass 0.75 x bandwidth each side: room for the coarse centre's error.
+    let cutoff = (0.75 * bw / fs).min(0.45);
+    let ntaps = (6 * d + 1).min(1537) | 1;
+    let mut fir = Fir::with_decimation(lowpass_taps(cutoff, ntaps), d);
+    let mut out = Vec::with_capacity(mixed.len() / d + 1);
+    fir.process(&mixed, &mut out);
+    // Drop the filter's group delay so index 0 lines up with the input.
+    let delay = (ntaps / 2) / d;
+    if out.len() > delay {
+        out.drain(..delay);
+    }
+    out
+}
+
+/// Centre (relative to 0) and width of the occupied band, from an averaged
+/// periodogram: the band holding 98 % of the power above the noise floor.
+fn occupied(y: &[Complex<f32>], fs_b: f64) -> Option<(f64, f64)> {
+    let nfft = 256usize;
+    if y.len() < nfft {
+        return None;
+    }
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(nfft);
+    let mut psd = vec![0f32; nfft];
+    let mut buf = vec![Complex::new(0.0, 0.0); nfft];
+    let mut frames = 0;
+    for c in y.chunks_exact(nfft).take(256) {
+        for (i, (b, &v)) in buf.iter_mut().zip(c).enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / nfft as f32).cos();
+            *b = v * w;
+        }
+        fft.process(&mut buf);
+        for (i, b) in buf.iter().enumerate() {
+            psd[(i + nfft / 2) % nfft] += b.norm_sqr();
+        }
+        frames += 1;
+    }
+    if frames == 0 {
+        return None;
+    }
+    // The band that holds 98 % of the power above the noise floor: this
+    // does not depend on how peaky the spectrum is (FSK tones, preambles).
+    let mut sorted = psd.clone();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let floor = sorted[nfft / 8];
+    let clean: Vec<f64> = psd.iter().map(|&v| (v - floor).max(0.0) as f64).collect();
+    let total: f64 = clean.iter().sum();
+    if total <= 0.0 {
+        return None;
+    }
+    let mut acc = 0.0;
+    let mut lo = 0;
+    for (i, v) in clean.iter().enumerate() {
+        acc += v;
+        if acc >= 0.01 * total {
+            lo = i;
+            break;
+        }
+    }
+    acc = 0.0;
+    let mut hi = nfft - 1;
+    for (i, v) in clean.iter().enumerate().rev() {
+        acc += v;
+        if acc >= 0.01 * total {
+            hi = i;
+            break;
+        }
+    }
+    if hi < lo {
+        return None;
+    }
+    let binw = fs_b / nfft as f64;
+    let width = (hi - lo + 1) as f64 * binw;
+    let centre = ((lo + hi + 1) as f64 / 2.0 - nfft as f64 / 2.0) * binw;
+    Some((centre, width))
+}
+
+/// Chirp rate (Hz/s) if the instantaneous frequency ramps at one steady
+/// rate: LoRa symbols all sweep at BW²/2^SF, with one wrap per symbol.
+fn chirp_rate(fd: &[f32], fs_b: f64, bw: f64) -> Option<f64> {
+    let l = 8usize;
+    if fd.len() < 16 * l {
+        return None;
+    }
+    // Block means, then differences of neighbouring blocks.
+    let means: Vec<f32> = fd.chunks_exact(l).map(|c| c.iter().sum::<f32>() / l as f32).collect();
+    let mut slopes: Vec<f32> = means.windows(2).map(|w| w[1] - w[0]).collect();
+    let mid = slopes.len() / 2;
+    slopes.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    let med = slopes[mid];
+    // The ramp must be clear of zero and most steps must agree with it.
+    let tol = med.abs() * 0.5;
+    let agree = slopes.iter().filter(|s| (**s - med).abs() < tol).count() as f32 / slopes.len() as f32;
+    let rate = med as f64 * fs_b / l as f64;
+    // Symbol time bw / rate must be a plausible LoRa symbol (SF 5..12 at
+    // this bandwidth): rate between bw²/4096 and bw²/16.
+    let k = rate.abs();
+    if agree > 0.55 && k > bw * bw / 6000.0 && k < bw * bw / 12.0 {
+        Some(rate)
+    } else {
+        None
+    }
+}
+
+/// Symbol rate of an FSK burst: frequency transitions put a spectral line
+/// at the symbol rate in |d(fd)/dt|.
+///
+/// The line also shows at multiples of the symbol rate, and data patterns
+/// put lines below it, so the search stays between 0.2 and 1.25 times the
+/// occupied bandwidth.
+fn symbol_rate(fd: &[f32], fs_b: f64, bw: f64) -> Option<f64> {
+    let n = fd.len().min(8192);
+    if n < 512 {
+        return None;
+    }
+    let nfft = n.next_power_of_two();
+    let mut buf: Vec<Complex<f32>> = fd[..n].windows(2).map(|w| Complex::new((w[1] - w[0]).abs(), 0.0)).collect();
+    let mean = buf.iter().map(|c| c.re).sum::<f32>() / buf.len() as f32;
+    let m = buf.len();
+    for (i, b) in buf.iter_mut().enumerate() {
+        let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / m as f32).cos();
+        b.re = (b.re - mean) * w;
+    }
+    buf.resize(nfft, Complex::new(0.0, 0.0));
+    FftPlanner::<f32>::new().plan_fft_forward(nfft).process(&mut buf);
+    let mag: Vec<f32> = buf[..nfft / 2].iter().map(|c| c.norm_sqr()).collect();
+    let bin = fs_b / nfft as f64;
+    let lo = ((0.2 * bw / bin) as usize).max(nfft / 25);
+    let hi = ((1.25 * bw / bin) as usize).min(mag.len() - 1);
+    if hi <= lo + 2 {
+        return None;
+    }
+    let (pk, &pv) = mag[lo..hi].iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    let pk = pk + lo;
+    let mut sorted = mag[lo..].to_vec();
+    let mid = sorted.len() / 2;
+    sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    if pv < 40.0 * sorted[mid] || pk + 1 >= mag.len() || pk == 0 {
+        return None;
+    }
+    // Parabolic refinement of the peak.
+    let (a, b, c) = (mag[pk - 1].sqrt(), pv.sqrt(), mag[pk + 1].sqrt());
+    let den = a - 2.0 * b + c;
+    let frac = if den.abs() > 1e-12 { 0.5 * (a - c) / den } else { 0.0 };
+    Some((pk as f64 + frac as f64) * fs_b / nfft as f64)
+}
+
+/// Cyclic-prefix correlation: the lag (s) and height of the strongest
+/// autocorrelation peak between 2 µs and 150 µs.
+fn cp_peak(y: &[Complex<f32>], fs_b: f64, bw: f64) -> Option<(f64, f32)> {
+    let n = y.len().min(1 << 17);
+    let nfft = (2 * n).next_power_of_two();
+    let mut planner = FftPlanner::<f32>::new();
+    let mut buf: Vec<Complex<f32>> = y[..n].to_vec();
+    buf.resize(nfft, Complex::new(0.0, 0.0));
+    planner.plan_fft_forward(nfft).process(&mut buf);
+    for b in &mut buf {
+        *b = Complex::new(b.norm_sqr(), 0.0);
+    }
+    planner.plan_fft_inverse(nfft).process(&mut buf);
+    let r0 = buf[0].re;
+    if r0 <= 0.0 {
+        return None;
+    }
+    // Skip the signal's own correlation width (a few / bandwidth).
+    let lmin = ((4.0 / bw).max(2e-6) * fs_b).ceil() as usize;
+    let lmax = ((150e-6 * fs_b) as usize).min(n / 3);
+    if lmax <= lmin + 8 {
+        return None;
+    }
+    // Unbiased: fewer products at longer lags.
+    let r: Vec<f32> = (lmin..lmax).map(|l| buf[l].norm() / r0 * n as f32 / (n - l) as f32).collect();
+    let (pk, &pv) = r.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1))?;
+    let mut sorted = r.clone();
+    let mid = sorted.len() / 2;
+    sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    if pv > 0.04 && pv > 6.0 * sorted[mid] {
+        Some(((pk + lmin) as f64 / fs_b, pv))
+    } else {
+        None
+    }
+}
+
+/// 10 % to 90 % amplitude rise time around the burst start, µs.
+fn rise_time(y: &[Complex<f32>], lead: usize, plateau: f32, fs_b: f64) -> Option<f32> {
+    let from = lead.saturating_sub(lead.min(64));
+    let to = (lead + 256).min(y.len());
+    let env: Vec<f32> = y[from..to].iter().map(|v| v.norm()).collect();
+    // First sustained crossing of 90 %, then walk back to 10 %.
+    let hi = (0..env.len().saturating_sub(2)).find(|&i| env[i] > 0.9 * plateau && env[i + 1] > 0.8 * plateau)?;
+    let mut lo = hi;
+    while lo > 0 && env[lo] > 0.1 * plateau {
+        lo -= 1;
+    }
+    if lo == 0 {
+        return None;
+    }
+    let cross = |i: usize, level: f32| {
+        let (a, b) = (env[i], env[i + 1]);
+        i as f32 + if (b - a).abs() > 1e-12 { ((level - a) / (b - a)).clamp(0.0, 1.0) } else { 0.0 }
+    };
+    let t10 = cross(lo, 0.1 * plateau);
+    let t90 = cross(hi.saturating_sub(1).max(lo), 0.9 * plateau);
+    Some(((t90 - t10).max(0.0) as f64 / fs_b * 1e6) as f32)
+}

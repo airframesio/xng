@@ -1,0 +1,17 @@
+[package]
+name = "xng-mode-dronerf"
+description = "RF drone fingerprinting for xng: wideband burst segmentation, per-burst RF features (modulation class, chirp rate, OFDM symbol time, symbol rate, turn-on transient), emitter tracking (hop set, frame period, clock and carrier offsets), a make/model signature library and an enrolled-emitter fingerprint database"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+num-complex = { workspace = true }
+rustfft = { workspace = true }
+xng-dsp = { workspace = true }
+xng-types = { workspace = true }
