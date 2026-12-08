@@ -74,6 +74,41 @@
       }
     },
     {
+      "name": "v1_deflate_truncated_no_slash",
+      "note": "Cut frame whose inflated text has no `/` yet: nothing to decode.",
+      "text": "T02!<<+F/l\"8X0NqWj!'s.16q1a_\\6/e3|*K7fH`#oHj>>Zml:]b^VArImsrYmk\\f4t!2dk'N7f;^3EUC9K[WZ+fk&JEW9",
+      "expected": {
+        "decoded": true,
+        "version": 1,
+        "msg_num": 7,
+        "compressed": true,
+        "crc_ok": false,
+        "complete": false,
+        "tail": "N500ZZ",
+        "label": "H1",
+        "sublabel": "DF",
+        "inner_text": "GOOD MORNING PLEASE ADVISE THE STATION",
+        "crc": 1705228377
+      }
+    },
+    {
+      "name": "v1_deflate_truncated_undecoded",
+      "note": "Cut frame on a label nothing decodes (free text with slashes).",
+      "text": "T00!<<+H/l\"8X0NqWl!'jCAjb=WT|*R)nC_]T?jd8mCPC/Du30YnA;_MnA1,Y\\2]TCY[P`%#<@7B46>ia-P;.8/$gILt'b3t?=\"",
+      "expected": {
+        "decoded": true,
+        "version": 1,
+        "msg_num": 8,
+        "compressed": true,
+        "crc_ok": false,
+        "complete": false,
+        "tail": "N500ZZ",
+        "label": "Q9",
+        "inner_text": "REQ/ONE WHEELCHAIR ON ARRIVAL/CATERING TOP UP FOR T",
+        "crc": 3850770691
+      }
+    },
+    {
       "name": "v2_plain_label80",
       "note": "v2 data PDU (CRC-16, no registration) carrying a label 80 message (2-char app id).",
       "text": "T10!Xeu.3&$+r|1INoO+Atp1;c6X=0K:dB0/,.(9LVZD025/@:*;/X6S2JF=q(fl9L2]%=YE-.66KDa9gqH9+AORg77/1m03:G<+AORk5u\\t%01Jr19H[(1",
