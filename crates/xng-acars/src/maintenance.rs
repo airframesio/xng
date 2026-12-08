@@ -24,6 +24,13 @@
 //! | 701 engine reports | `<701>IEG` / ` CC-BMETAM8165   ER 155301126231834KBOSSBGR...` |
 //! | 747-8 CMC real-time pages | `/BLVBOCR.` / ` A RPT15 PG1  L-ELECTRICAL REAL` / ` B OE-LRI 30NOV26 2359 ...` |
 //! | 717 fault lists | `/BLVBOCR.` / `ACARS FAULT LIST (CURRENT LIST) PG 1` |
+//! | Engine reports (round 6) | `<202>JEG 8` / ` A7-BDCQTR60C TI 440081226042419HKJKHKJK...` |
+//! | Boeing named ACMS | `SS0340F_716` / `A6-EGJ UAE707OMDBFSIA081226055902ER`, `AHM321AA_218PH-BVA KLM1TR ...`, `EB0083AA_9 2` |
+//! | Alaska B07B, Southwest B43C second block | `B07B` / `4N954AK 2517 KFLLKSEADC081226055654`, `FAUTOAUTOCLOSED110001ON ON` |
+//! | A220 CSV reports | `R715V0102,180302,, N3298J,5318410-07,...,KDCA,KBOS,05:59:06,2026:12:08,JBU2355 ,...` |
+//! | Embraer MM | `MM0559121208ACB` |
+//! | Air France fuel | `OP DATAFUEL` / `0558 36994 ...`, `OP FUELPROBES` |
+//! | Emirates doors page | `<REP512B PRECESION PILOT REPORT - DOORS PAGE>` |
 //! | Headerless MDC blocks (parameters, engine trend with `LEG:`, fault rows) | `R OB L/E TEMP             -0.5 C` ([`parse_mdc_continuation`]) |
 //!
 //! `#DFB`/`#CFB` sublabels repeated mid-text where blocks were joined are
@@ -82,7 +89,8 @@ pub struct MaintenanceReport {
     /// `airbus_acms`, `mdc`, `plf`, `fde`, `apm`, `acmf_snapshot`,
     /// `boeing_acms`, `ge_engine`, `ual_hydraulic`, `ual_pneumatic`,
     /// `delta_239`, `swa_engine`, `lru_config`, `apu_start`, `boeing_ahm`,
-    /// `cruise_report`, `acms_snapshot`, `ei_command`.
+    /// `cruise_report`, `acms_snapshot`, `ei_command`, `engine_report`,
+    /// `a220_acms`, `embraer_mm`, `fuel_report`, `door_report`.
     pub family: &'static str,
     /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`); empty
     /// on later parts of an Airbus report, which carry no REP block.
@@ -118,6 +126,9 @@ pub struct MaintenanceReport {
     /// Report time of day (`HH:MM:SS`) when only that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
+    /// Year of a report whose time of day is not sent (doors page).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub month: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +155,9 @@ pub struct MaintenanceReport {
     /// ACMS software part (`BCG3C-L200-0004`, A380 `S0586S0785T900200101`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub software: Option<String>,
+    /// Door open and close times (Emirates doors page).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub doors: Vec<DoorEvent>,
 }
 
 /// One unit and its part numbers, from a Boeing 787 CFG report.
@@ -440,6 +454,14 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
         b'S' if text.starts_with("SB01") => parse_sb01(text),
         b'A' if AIRBUS_SLASHED.is_match(text) => parse_airbus_slashed(text),
         b'<' if text.starts_with("<701>") => parse_engine_701(text),
+        b'<' => parse_engine_report(text).or_else(|| parse_doors_page(text)),
+        b'S' => parse_named_acms(text).or_else(|| parse_737_acms(text)),
+        b'A' | b'E' if text.starts_with("AHM") || text.starts_with("EB") => parse_named_acms(text),
+        b'B' if text.starts_with("B07B") => parse_737_acms(text),
+        b'F' if text.starts_with("FAUTO") => parse_737_acms(text),
+        b'R' => parse_wrapped(text).or_else(|| parse_a220(text)),
+        b'M' if text.starts_with("MM") => parse_embraer_mm(text),
+        b'O' if text.starts_with("OP ") => parse_fuel_report(text),
         b'/' if text.starts_with("/ILNGE7X.") => parse_ge(text),
         b'/' => parse_downlink(text),
         b'H' if text.starts_with("HYD") => parse_ual_hydraulic(text),
@@ -1368,12 +1390,14 @@ re!(AIRBUS_CC, r"^C[C1]\.?[A-Z0-9-]{2,8},");
 // `C1,F-UJCS ,26NOV30,15.34.24,EHEH,EHEH,FAF4135   ,7000,379`.
 re!(
     AIRBUS_COMMA_C1,
-    r"(?m)^C1,([A-Z0-9-]{2,8}) *,([0-9][0-9])([A-Z]{3})([0-9][0-9]),([0-9][0-9])\.([0-9][0-9])\.([0-9][0-9]),([A-Z]{4})?,([A-Z]{4})?,([A-Z0-9]*) *,"
+    r"(?m)^C1,\.?([A-Z0-9-]{2,8}) *,([0-9][0-9])([A-Z]{3})([0-9][0-9]),([0-9][0-9])\.([0-9][0-9])\.([0-9][0-9]),([A-Z]{4})?,([A-Z]{4})?,([A-Z0-9]*) *,"
 );
-// A330 reports wrapped in a digit line and an `R39/A33039,1,1` line.
+// A330 reports wrapped in a digit line and an `R39/A33039,1,1` line; Qantas,
+// Lufthansa and China Eastern send them without the digit line. Lines may
+// end CR LF, LF CR, LF or a bare CR.
 re!(
     AIRBUS_WRAPPED,
-    r"^([0-9]{12,30})\r?\n(?:\r?\n)?R([0-9][0-9])/(A3[0-9])([0-9]{3}),([0-9]),([0-9])[ \t]*\r?\n"
+    r"^(?:([0-9]{12,30})(?:\r\n|\n\r|\n|\r)(?:\r\n|\n\r|\n|\r)?)?R([0-9][0-9])/(A3[0-9])([0-9]{3}),([0-9]),([0-9])[ \t]*(?:\r\n|\n\r|\n|\r)"
 );
 
 fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
@@ -1421,7 +1445,12 @@ fn parse_wrapped(text: &str) -> Option<MaintenanceReport> {
     if num::<u32>(&w[2])? != report % 100 {
         return None;
     }
-    let body = &text[w.get(0)?.end()..];
+    // The body's line patterns only know LF: a bare CR (or LF CR) is one.
+    let body = text[w.get(0)?.end()..]
+        .replace("\r\n", "\n")
+        .replace("\n\r", "\n")
+        .replace('\r', "\n");
+    let body = body.as_str();
     let mut r = parse_delta_239(body).unwrap_or_default();
     r.family = "airbus_acms";
     r.report = format!("REP{}", &w[4]);
@@ -1429,10 +1458,54 @@ fn parse_wrapped(text: &str) -> Option<MaintenanceReport> {
     r.aircraft_type = Some(format!("{}0", &w[3]));
     r.part = num(&w[5]);
     r.parts = num(&w[6]);
-    if r.tail.is_none() {
+    if r.tail.is_none() && !qantas_apu(&mut r, body) {
         airbus_block(&mut r, body);
     }
     Some(r)
+}
+
+// Qantas A330 APU usage report (R86) as a table: ACID, FLT NO, TIME, DATE
+// (YYMMMDD), FROM, TO, FLT CNT and SW VER (not read), then TAT, ASN (APU
+// serial), ACYC (cycles) and APU USAGE (hours:minutes:seconds since new).
+re!(
+    QANTAS_APU_IDENT,
+    r"ACID\s+FLT NO\s+TIME\s+DATE\s+FROM\s+TO\s+FLT CNT\s+SW VER\s+\.?([A-Z0-9-]{3,8})\s+([A-Z0-9]{2,8})\s+([0-9]{2}):([0-9]{2}):([0-9]{2})\s+([0-9]{2})([A-Z]{3})([0-9]{2})\s+([A-Z]{4})\s+([A-Z]{4})\s+([0-9]+)\s+(\S+)"
+);
+re!(
+    QANTAS_APU_VALUES,
+    r"TAT\s+ASN\s+ACYC\s+APU USAGE\s+(-?[0-9]+(?:\.[0-9]+)?)\s+([A-Z0-9]+)\s+([0-9]+)(?:\s+([0-9]+):([0-9]{2}):([0-9]{2}))?"
+);
+
+fn qantas_apu(r: &mut MaintenanceReport, body: &str) -> bool {
+    let Some(id) = QANTAS_APU_IDENT.captures(body) else {
+        return false;
+    };
+    r.name = Some("APU Usage Report".to_string());
+    r.tail = Some(id[1].to_string());
+    r.flight = Some(id[2].to_string());
+    let n = |i: usize| num::<u32>(&id[i]);
+    r.timestamp = (|| {
+        utc_epoch(
+            2000 + num::<i64>(&id[6])?,
+            month_number(&id[7])?,
+            n(8)?,
+            n(3)?,
+            n(4)?,
+            n(5)?,
+        )
+    })();
+    r.departure = Some(id[9].to_string());
+    r.arrival = Some(id[10].to_string());
+    if let Some(v) = QANTAS_APU_VALUES.captures(body) {
+        r.apu = Some(Apu {
+            serial: Some(v[2].to_string()),
+            cycles: num(&v[3]),
+            hours: v.get(4).and_then(|h| num(h.as_str())),
+            ..Default::default()
+        });
+        r.param("TAT", num(&v[1]), Some("C"));
+    }
+    true
 }
 
 fn airbus_block(r: &mut MaintenanceReport, body: &str) {
@@ -2356,6 +2429,342 @@ fn parse_mdc_fault_continuation(text: &str) -> Option<MaintenanceReport> {
     let mut r = MaintenanceReport::new("mdc", "");
     r.name = Some("MDC Report (continued)".to_string());
     r.faults = faults;
+    Some(r)
+}
+
+// --- Round 6 layouts (latest 50,000 messages, 2026-12-08) -------------------
+//
+// Port of acars-decoder-typescript `lib/utils/maintenance_reports.ts`; both
+// read `tests/fixtures/maintenance-round6-fixtures.json`. Only the headers
+// are read; body values are not named yet.
+
+/// Flight phase names of the ACMS phase codes that are known.
+fn report_phase_name(code: &str) -> Option<&'static str> {
+    match code {
+        "TR" | "TO" => Some("Takeoff"),
+        "CL" => Some("Climb"),
+        "ER" => Some("Cruise"),
+        _ => None,
+    }
+}
+
+fn named_acms(report: &str, phase: Option<&str>) -> String {
+    match phase.and_then(report_phase_name) {
+        Some(p) => format!("ACMS {report} {p}"),
+        None => format!("ACMS {report}"),
+    }
+}
+
+/// DDMMYY + HHMMSS; two-digit years outside 2020-2039 are not dates (an
+/// Emirates SS0340 sends `240746` in the date's place on some legs).
+fn ddmmyy(date: &str, time: &str) -> Option<i64> {
+    let year: i64 = num(date.get(4..6)?)?;
+    if !(20..=39).contains(&year) {
+        return None;
+    }
+    utc_epoch(
+        2000 + year,
+        num(date.get(2..4)?)?,
+        num(date.get(0..2)?)?,
+        num(time.get(0..2)?)?,
+        num(time.get(2..4)?)?,
+        num(time.get(4..6)?)?,
+    )
+}
+
+// `<nnn>XXX` engine reports (not `<701>`): tail and flight run together,
+// then phase, counter, DDMMYY hhmmss, route; or route, DDMMYY hhmmss,
+// counter, phase.
+re!(
+    ENGINE_REPORT,
+    r"^<([0-9]{3})>([A-Z]{3})([0-9]?)((?:\s+[0-9]{1,2})?)\s+([A-Z0-9][A-Z0-9-]*?)([A-Z]{3}[0-9][0-9A-Z]{0,4})\s+(?:([A-Z]{2})\s*([0-9]{0,4}?)([0-9]{6})([0-9]{6})\s*([A-Z]{4})([A-Z]{4})|([A-Z]{4})([A-Z]{4})([0-9]{6})([0-9]{6})\s*([0-9]{1,4})([A-Z]{2}))"
+);
+
+fn parse_engine_report(text: &str) -> Option<MaintenanceReport> {
+    let m = ENGINE_REPORT.captures(text)?;
+    if &m[1] == "701" {
+        return None;
+    }
+    let first = m.get(7).is_some();
+    let g = |i: usize| m.get(i).map(|x| x.as_str()).unwrap_or("");
+    let (phase, date, time, dep, arr) = if first {
+        (g(7), g(9), g(10), g(11), g(12))
+    } else {
+        (g(18), g(15), g(16), g(13), g(14))
+    };
+    let mut r = MaintenanceReport::new("engine_report", &m[1]);
+    r.name = Some(format!("Engine Report <{}>", &m[1]));
+    r.phase = Some(phase.to_string());
+    r.tail = Some(m[5].to_string());
+    r.flight = Some(m[6].to_string());
+    r.departure = Some(dep.to_string());
+    r.arrival = Some(arr.to_string());
+    r.timestamp = ddmmyy(date, time);
+    Some(r)
+}
+
+// Boeing 777/787 ACMS reports named `<report><variant>_<n>`.
+re!(
+    SS_REPORT,
+    r"^(SS[0-9]{4})([A-Z]{1,2})_([0-9]*)\s+([A-Z0-9][A-Z0-9-]{2,7})\s+([A-Z]{3}[0-9][0-9A-Z]{0,4}?)([A-Z]{4})([A-Z]{4})([0-9]{6})([0-9]{6})([A-Z]{2})"
+);
+re!(
+    AHM_REPORT,
+    r"^(AHM[0-9]{3})([A-Z]{1,2})_([0-9]+)([A-Z][A-Z0-9-]{2,7})\s+([A-Z]{3}[0-9][0-9A-Z]{0,4})\s+([0-9]+)([A-Z]{4})([A-Z]{4})"
+);
+re!(
+    EB_REPORT,
+    r"^(EB[0-9]{4})([A-Z]{1,2})_([0-9]*)\s+([0-9]+)\s+([A-Z0-9][A-Z0-9-]*?)([A-Z]{3}[0-9][0-9A-Z]{0,4})\s+([A-Z]{2})\s*([0-9]{0,4}?)([0-9][0-9])/([0-9][0-9])/([0-9][0-9])([0-9][0-9]):([0-9][0-9]):([0-9][0-9])"
+);
+
+fn parse_named_acms(text: &str) -> Option<MaintenanceReport> {
+    if let Some(m) = SS_REPORT.captures(text) {
+        let mut r = MaintenanceReport::new("boeing_acms", &m[1]);
+        r.name = Some(named_acms(&m[1], Some(&m[10])));
+        r.phase = Some(m[10].to_string());
+        r.tail = Some(m[4].to_string());
+        r.flight = Some(m[5].to_string());
+        r.departure = Some(m[6].to_string());
+        r.arrival = Some(m[7].to_string());
+        r.timestamp = ddmmyy(&m[8], &m[9]);
+        return Some(r);
+    }
+    if let Some(m) = AHM_REPORT.captures(text) {
+        let mut r = MaintenanceReport::new("boeing_acms", &m[1]);
+        r.name = Some(named_acms(&m[1], None));
+        r.tail = Some(m[4].to_string());
+        r.flight = Some(m[5].to_string());
+        r.departure = Some(m[7].to_string());
+        r.arrival = Some(m[8].to_string());
+        return Some(r);
+    }
+    let m = EB_REPORT.captures(text)?;
+    let mut r = MaintenanceReport::new("boeing_acms", &m[1]);
+    r.name = Some(named_acms(&m[1], Some(&m[7])));
+    r.phase = Some(m[7].to_string());
+    r.tail = Some(m[5].to_string());
+    r.flight = Some(m[6].to_string());
+    r.timestamp = ddmmyy(
+        &format!("{}{}{}", &m[9], &m[10], &m[11]),
+        &format!("{}{}{}", &m[12], &m[13], &m[14]),
+    );
+    Some(r)
+}
+
+// Alaska B07B, and the second block of a Southwest B43C (it starts inside
+// `OFFOFFAUTOAUTOCLOSED110001ON ON`, four characters later when the head
+// was sent behind `#DFB`).
+re!(
+    B07B,
+    r"^B07B\s*([0-9]?)([A-Z][A-Z0-9-]{2,7})\s+([0-9]{1,4})\s*([A-Z]{4})([A-Z]{4})([A-Z]{2})([0-9]{6})([0-9]{6})"
+);
+re!(B43C_CONTINUED, r"^(?:FAUTOAUTOCLOSED|SED)([0-9]{6})ON ON");
+re!(
+    SOFTWARE_PART,
+    r"([A-Z]{3}[0-9A-Z]{2}-[A-Z][0-9]{3}-[0-9]{4})"
+);
+
+fn parse_737_acms(text: &str) -> Option<MaintenanceReport> {
+    if let Some(m) = B07B.captures(text) {
+        let mut r = MaintenanceReport::new("boeing_ahm", "B07B");
+        r.name = Some(named_acms("B07B", Some(&m[6])));
+        r.phase = Some(m[6].to_string());
+        r.tail = Some(m[2].to_string());
+        r.flight = Some(m[3].to_string());
+        r.departure = Some(m[4].to_string());
+        r.arrival = Some(m[5].to_string());
+        r.timestamp = ddmmyy(&m[7], &m[8]);
+        let rest = &text[m.get(0)?.end()..];
+        r.software = SOFTWARE_PART.captures(rest).map(|c| c[1].to_string());
+        return Some(r);
+    }
+    B43C_CONTINUED.is_match(text).then(|| {
+        let mut r = MaintenanceReport::new("boeing_ahm", "B43C");
+        r.name = Some("ACMS B43C Cruise (continued)".to_string());
+        r.part = Some(2);
+        r
+    })
+}
+
+// Airbus A220 CSV reports: report and version, serial, blank, tail, a part
+// number and three fields not read, route, hh:mm:ss, YYYY:MM:DD, flight.
+// R715 ends with the position in decimal degrees.
+re!(
+    A220,
+    r"^R([0-9]{3})V([0-9]{4}),([0-9]*),([^,]*),\s*([A-Z0-9-]{3,8}),([^,]*),([^,]*),([^,]*),([^,]*),([A-Z]{4}),([A-Z]{4}),([0-9][0-9]):([0-9][0-9]):([0-9][0-9]),([0-9]{4}):([0-9][0-9]):([0-9][0-9]),([^,]*),"
+);
+re!(
+    A220_POSITION,
+    r",(-?[0-9]{1,2}\.[0-9]{3,6}),(-?[0-9]{1,3}\.[0-9]{3,6}),?:?\s*$"
+);
+
+fn parse_a220(text: &str) -> Option<MaintenanceReport> {
+    let m = A220.captures(text)?;
+    let report = format!("R{}", &m[1]);
+    let mut r = MaintenanceReport::new("a220_acms", report.clone());
+    r.name = Some(format!("A220 ACMS Report {report}"));
+    r.tail = Some(m[5].to_string());
+    r.departure = Some(m[10].to_string());
+    r.arrival = Some(m[11].to_string());
+    let flight = m[18].trim();
+    if !flight.is_empty()
+        && flight.len() <= 8
+        && flight
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        && !flight.bytes().all(|b| b == b'0')
+    {
+        r.flight = Some(flight.to_string());
+    }
+    let n = |i: usize| num::<u32>(&m[i]);
+    r.timestamp = (|| utc_epoch(num(&m[15])?, n(16)?, n(17)?, n(12)?, n(13)?, n(14)?))();
+    let rest = &text[m.get(0)?.end()..];
+    // Only R715 has been seen ending with a position.
+    let pos = if report == "R715" {
+        A220_POSITION.captures(rest)
+    } else {
+        None
+    };
+    if let Some(p) = pos {
+        let (lat, lon): (f64, f64) = (num(&p[1])?, num(&p[2])?);
+        if lat.abs() <= 90.0 && lon.abs() <= 180.0 && (lat != 0.0 || lon != 0.0) {
+            r.latitude = Some(lat);
+            r.longitude = Some(lon);
+        }
+    }
+    Some(r)
+}
+
+// Embraer E-Jet `MM<hhmmss><MMDD>` reports: then a three-letter code and
+// lines of values, or three digits and a position (`11854.81313/-1.86531`).
+re!(
+    EMBRAER_MM,
+    r"^MM([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})"
+);
+re!(EMBRAER_MM_NEXT, r"^(?:[A-Z]{3}\s|[0-9]{3}-?[0-9]{1,2}\.)");
+re!(
+    EMBRAER_MM_POSITION,
+    r"^([0-9]{3})(-?[0-9]{1,2}\.[0-9]{3,6})/(-?[0-9]{1,3}\.[0-9]{3,6})"
+);
+
+fn parse_embraer_mm(text: &str) -> Option<MaintenanceReport> {
+    let m = EMBRAER_MM.captures(text)?;
+    let v: Vec<u32> = (1..=5).map(|i| num(&m[i])).collect::<Option<_>>()?;
+    // No year is sent: 2000 is a leap year, so February 29 is allowed.
+    if v[0] > 23 || v[1] > 59 || v[2] > 59 || utc_epoch(2000, v[3], v[4], 0, 0, 0).is_none() {
+        return None;
+    }
+    let rest = &text[m.get(0)?.end()..];
+    if !EMBRAER_MM_NEXT.is_match(rest) {
+        return None;
+    }
+    let mut r = MaintenanceReport::new("embraer_mm", "MM");
+    r.name = Some("Embraer MM Report".to_string());
+    r.month = Some(v[3]);
+    r.day = Some(v[4]);
+    r.time = hhmmss(&format!("{}{}{}", &m[1], &m[2], &m[3]));
+    if let Some(p) = EMBRAER_MM_POSITION.captures(rest) {
+        let (lat, lon): (f64, f64) = (num(&p[2])?, num(&p[3])?);
+        if lat.abs() <= 90.0 && lon.abs() <= 180.0 && (lat != 0.0 || lon != 0.0) {
+            r.latitude = Some(lat);
+            r.longitude = Some(lon);
+        }
+    }
+    Some(r)
+}
+
+// Air France `OP DATAFUEL` (hhmm and altitude, the fuel values not named)
+// and `OP FUELPROBES` (not read).
+re!(FUEL_REPORT, r"^OP (DATAFUEL|FUELPROBES)(?:\s|$)");
+
+fn parse_fuel_report(text: &str) -> Option<MaintenanceReport> {
+    let m = FUEL_REPORT.captures(text)?;
+    let datafuel = &m[1] == "DATAFUEL";
+    let mut r = MaintenanceReport::new("fuel_report", &m[1]);
+    r.name = Some(
+        if datafuel {
+            "Fuel Data Report"
+        } else {
+            "Fuel Probes Report"
+        }
+        .to_string(),
+    );
+    if datafuel {
+        let mut words = text[m.get(0)?.end()..].split_whitespace();
+        if let (Some(hhmm), Some(alt)) = (words.next(), words.next()) {
+            let clock = format!("{hhmm}00");
+            if hhmm.len() == 4 && is_hhmmss(&clock) {
+                r.time = hhmmss(&clock);
+                // Same window as the Southwest snapshot: anything else is
+                // another column.
+                r.altitude_ft = num::<i64>(alt).filter(|a| (-2000..=60000).contains(a));
+            }
+        }
+    }
+    Some(r)
+}
+
+/// One door open or close time from a doors page.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct DoorEvent {
+    pub door: String,
+    /// `open` or `closed`.
+    pub state: &'static str,
+    /// Day of the month as sent.
+    pub day: u32,
+    /// HHMMSS
+    pub time: String,
+}
+
+// Emirates doors page: up to five DD,hh:mm:ss times per door and state.
+re!(DOORS_TITLE, r"^<REP([0-9]{3}[A-Z]?) (.+?)>");
+re!(
+    DOOR_LINE,
+    r"\b([LR][0-9]|[A-Z]{2,5}) DOOR (OPEN|CLOSED)\s*:"
+);
+re!(DOOR_TIME, r"([0-9]{2}),([0-9]{2}):([0-9]{2}):([0-9]{2})");
+re!(DOORS_DATE, r"DATE:([0-9]{2})-([0-9]{2})-([0-9]{2})");
+
+fn parse_doors_page(text: &str) -> Option<MaintenanceReport> {
+    let t = DOORS_TITLE.captures(text)?;
+    if !t[2].contains("DOOR") {
+        return None;
+    }
+    let mut r = MaintenanceReport::new("door_report", format!("REP{}", &t[1]));
+    r.name = Some(title_case(&t[2]));
+    let marks: Vec<_> = DOOR_LINE.captures_iter(text).collect();
+    for (i, mark) in marks.iter().enumerate() {
+        let start = mark.get(0)?.end();
+        let end = marks
+            .get(i + 1)
+            .and_then(|n| n.get(0))
+            .map_or(text.len(), |n| n.start());
+        for tm in DOOR_TIME.captures_iter(&text[start..end]) {
+            let clock = format!("{}{}{}", &tm[2], &tm[3], &tm[4]);
+            let day: u32 = num(&tm[1])?;
+            if !is_hhmmss(&clock) || !(1..=31).contains(&day) {
+                continue;
+            }
+            r.doors.push(DoorEvent {
+                door: mark[1].to_string(),
+                state: if &mark[2] == "OPEN" { "open" } else { "closed" },
+                day,
+                time: clock,
+            });
+        }
+    }
+    // A title alone does not make a doors page.
+    if r.doors.is_empty() {
+        return None;
+    }
+    if let Some(d) = DOORS_DATE.captures(text) {
+        let (day, month, year): (u32, u32, i32) = (num(&d[1])?, num(&d[2])?, num(&d[3])?);
+        if utc_epoch(2000 + i64::from(year), month, day, 0, 0, 0).is_some() {
+            r.year = Some(2000 + year);
+            r.day = Some(day);
+            r.month = Some(month);
+        }
+    }
     Some(r)
 }
 
