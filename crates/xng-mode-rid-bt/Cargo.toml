@@ -13,6 +13,8 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 xng-types = { workspace = true }
 xng-odid = { workspace = true }
+xng-mode-bluetooth = { workspace = true }
+num-complex = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

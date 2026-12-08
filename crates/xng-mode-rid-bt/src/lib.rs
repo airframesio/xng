@@ -11,6 +11,8 @@
 //!   duplicate handling and loss accounting from the message counter.
 //! * [`capture`], [`ll`], [`hci`]: reading advertisements from sniffer and
 //!   host captures (pcap, pcapng, btsnoop), from a file or a live pipe.
+//! * [`sdr`]: Remote ID from SDR IQ, on the LE 1M receiver of
+//!   `xng-mode-bluetooth`.
 //!
 //! The Open Drone ID messages themselves are decoded by `xng-odid`.
 
@@ -21,9 +23,11 @@ pub mod decoder;
 pub mod hci;
 pub mod ll;
 pub mod receiver;
+pub mod sdr;
 
 pub use ad::{find_remote_id, RidServiceData};
 pub use adv::{Advertisement, Origin, Phy};
 pub use capture::{CaptureReader, CaptureStats};
 pub use decoder::RidBtDecoder;
 pub use receiver::{ReceiverStats, RidBtFrame, RidBtReceiver, Transport};
+pub use sdr::RidBtChannelDecoder;

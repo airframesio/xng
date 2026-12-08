@@ -48,6 +48,11 @@ impl RidBtDecoder {
         self.decode(&frame, now, source)
     }
 
+    /// Run only the Bluetooth layer on an advertisement (see [`Self::decode`]).
+    pub fn receiver_push(&mut self, adv: &Advertisement) -> Option<RidBtFrame> {
+        self.receiver.push(adv)
+    }
+
     /// Decode a frame the receiver accepted.
     pub fn decode(&mut self, frame: &RidBtFrame, now: DateTime<Utc>, source: &Provenance) -> Option<Message> {
         let odid = match xng_odid::Frame::parse(

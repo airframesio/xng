@@ -33,6 +33,7 @@ controller reports it in two pieces (229 + 5).
 ```text
 capture record ──► advertisement ──► Remote ID frame ──► Open Drone ID ──► Message
  capture.rs         ll.rs / hci.rs     ad.rs, receiver.rs   xng-odid          decoder.rs
+IQ ──► xng-mode-bluetooth ──┘ (sdr.rs)
 ```
 
 - **`ad.rs`**: walks the AD structures and returns the counter and payload,
@@ -75,13 +76,30 @@ A sniffer capture carries the channel, the PHY and coding scheme, RSSI and
 the CRC verdict. A host trace carries RSSI and the PHY family only, and the
 controller has already dropped bad packets; `frequency_hz` is 0 for those.
 
-Decoding Bluetooth from SDR IQ belongs to the Bluetooth mode crates
-(`xng-mode-bluetooth` for LE 1M, `xng-mode-ble5` for LE Coded and extended
-advertising chains). Their advertising reports convert to this crate's
-`Advertisement`, which is all the Remote ID layer consumes. Until they land,
-`capture.rs` carries a small reader for link types 251, 256 and 272 and
-`ll.rs` a parser for the advertising PDU header; both are to be replaced by
-the shared ones.
+### From an SDR
+
+`rid-bt` also takes IQ, live (`listen`, `tui`) or recorded (`decode` with an
+IQ file extension or `--format`). Each listed channel must be a Bluetooth
+advertising channel, 2402, 2426 or 2480 MHz, and the capture at least 2 MS/s:
+
+```sh
+xng listen --mode rid-bt -r 4000000 -c 2402M --channels 2402 --http 0.0.0.0:8080
+xng decode --mode rid-bt -r 4000000 -c 2402M --channels 2402 flight.cf32
+```
+
+The demodulator is `xng-mode-bluetooth`'s LE 1M receiver; `sdr.rs` converts
+its advertising reports to this crate's `Advertisement` and runs the same
+Remote ID layer as the capture path. That covers Bluetooth 4 legacy
+advertising. Long range (LE Coded) from IQ waits for `xng-mode-ble5`, whose
+extended advertising reports will convert the same way; until then long
+range needs a sniffer. One advertising channel is enough to see every legacy
+broadcast, since each is sent on all three. If more than one is listed, each
+channel has its own receiver, so the copies of one broadcast are reported
+once per channel.
+
+`capture.rs` still carries its own reader for link types 251, 256 and 272
+and `ll.rs` its own parser for the advertising PDU header, to be replaced by
+the shared ones in `xng-mode-bluetooth`.
 
 ## Reference decoders
 
@@ -142,8 +160,13 @@ the reference of your choice (the C library harness in Mattbusel/remoteid
 
 ## Limits
 
-- No demodulator here: live reception needs a sniffer or host trace piped in,
-  until the Bluetooth mode crates provide advertisements from IQ.
+- From IQ, Bluetooth 4 legacy only. Long range needs a sniffer or host
+  trace until `xng-mode-ble5` provides LE Coded reception.
+- The IQ path is checked by a modulator loopback (`tests/sdr.rs`), which
+  proves the join between the crates, not sensitivity. No off-air IQ
+  recording of Bluetooth Remote ID has been through it.
+- With several advertising channels in one IQ session, duplicates are not
+  folded across channels.
 - `AUX_CHAIN_IND` continuation is not followed in link-layer captures. A
   full pack fits one `AUX_ADV_IND`, so Remote ID does not need it.
 - Authentication pages are reassembled by `xng-odid`; signatures are not

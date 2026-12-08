@@ -67,3 +67,8 @@ noted, to read its captures.
   folding, bad CRC, extended report reassembly and counter loss accounting.
 - `tests/corpus.rs::truncated_and_corrupt_input`: cut-off captures and 1200
   randomly corrupted ones never panic.
+- `tests/sdr.rs::bt4_remote_id_from_iq`: seven Bluetooth 4 Remote ID
+  advertisements, GFSK-modulated with `xng-mode-bluetooth`'s own modulator at
+  2 and 4 samples per symbol, come back as seven drone messages. This checks
+  the join between the two crates. It is not an off-air recording and says
+  nothing about sensitivity.

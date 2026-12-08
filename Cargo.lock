@@ -5067,8 +5067,10 @@ name = "xng-mode-rid-bt"
 version = "0.35.8"
 dependencies = [
  "chrono",
+ "num-complex",
  "serde",
  "serde_json",
+ "xng-mode-bluetooth",
  "xng-odid",
  "xng-types",
 ]
