@@ -63,8 +63,12 @@ pulled a running DC removal toward the low tone), so the MTS01 decoder
 slices each frame again from its tone samples: the center level from the
 frame's levels, the symbol period and phase from a fit to all of its
 transitions.
-Its temperature and humidity are raw readings with no published
-calibration, so they go under `details.mts01` only.
+The sonde sends no calibration. Temperature (`temp_c`) comes from the
+thermistor resistance (kΩ) through the standard NTC equation with the
+average parameters other receivers use (B = 3000 K, 15 kΩ at 0 °C): the
+auto_rx sample reads 7.25 kΩ, 19.4 °C. Humidity has no known conversion,
+so it stays raw under `details.mts01` (with the raw temperature readings).
+Field 10 is the number of satellites used (`num_sv`).
 
 Meisei sondes send their serial in rotating configuration slots (one slot
 every half second, the serial slot every 8 s), so the first reports of a

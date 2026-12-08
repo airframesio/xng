@@ -7,8 +7,13 @@
 //!
 //! The text is comma-separated: id, (unknown), frame counter,
 //! `YYMMDDhhmmss` (UTC), battery mV, latitude, longitude, altitude (m above
-//! mean sea level), heading (°), speed (m/s), (unknown), two raw
-//! temperature readings and a raw humidity reading, padded with NULs.
+//! mean sea level), heading (°), speed (m/s), satellites used, two
+//! temperature readings (the sensor's resistance in kΩ; both carry the same
+//! value) and a raw humidity reading, padded with NULs.
+//!
+//! The sonde sends no calibration, so temperature comes from the standard
+//! NTC thermistor equation with the average parameters found from earlier
+//! flights (B = 3000 K, 15 kΩ at 0 °C), as other receivers use.
 
 use crate::fsk::{bits_from_str, hamming_to_pattern, SymbolSlicer};
 use crate::report::{GpsFix, SondeReport};
@@ -38,6 +43,22 @@ pub fn crc16(bytes: &[u8]) -> u16 {
         }
     }
     r.reverse_bits()
+}
+
+/// NTC thermistor B value (K).
+const NTC_B: f64 = 3000.0;
+/// NTC resistance at 0 °C (kΩ).
+const NTC_R0: f64 = 15.0;
+
+/// Air temperature (°C) from the thermistor's resistance in kΩ, or `None`
+/// for a reading outside what a sonde can see.
+pub fn temperature_c(r_kohm: f64) -> Option<f64> {
+    if !(r_kohm > 0.0 && r_kohm.is_finite()) {
+        return None;
+    }
+    let t0 = 273.15;
+    let t = 1.0 / (1.0 / t0 + (r_kohm / NTC_R0).ln() / NTC_B) - t0;
+    (-100.0..=60.0).contains(&t).then_some(t)
 }
 
 /// True when the frame (from the byte after the sync) passes the CRC.
@@ -79,6 +100,9 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
             alt_m: alt,
             speed_ms: num(9),
             course_deg: num(8),
+            num_sv: num(10)
+                .filter(|n| (0.0..=64.0).contains(n))
+                .map(|n| n as u32),
             alt_ref: Some("msl"),
             ..Default::default()
         }),
@@ -86,6 +110,7 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
         battery_v: num(4)
             .map(|mv| mv / 1000.0)
             .filter(|v| (0.5..20.0).contains(v)),
+        temp_c: num(11).and_then(temperature_c),
         extra: Some(json!({
             "raw_temp": [num(11), num(12)],
             "raw_humidity": num(13),
@@ -358,5 +383,26 @@ mod tests {
         assert_eq!(r.battery_v, Some(4.12));
         f[10] ^= 1;
         assert!(decode(&f).is_none());
+    }
+
+    /// A frame from the radiosonde_auto_rx sample (on the ground near
+    /// Istanbul, November 2022 evening): 7.25 kΩ is about 19.4 °C, 1500 kΩ about -80.7 °C.
+    #[test]
+    fn real_frame_temperature_and_satellites() {
+        let text = b"10010365,3,1251,221110201227,4800,40.923183,29.302128,125,0.0,0.0,9,7.25,7.25,242.93,5,3,1,0";
+        let mut f = vec![0x80u8];
+        f.extend_from_slice(text);
+        f.resize(1 + TEXT_LEN, 0);
+        let crc = crc16(&f[1..]);
+        f.extend_from_slice(&crc.to_le_bytes());
+        let r = decode(&f).unwrap();
+        let t = r.temp_c.unwrap();
+        assert!((t - 19.36).abs() < 0.05, "{t}");
+        assert_eq!(r.gps_pos.unwrap().num_sv, Some(9));
+        // 15 kΩ is 0 °C by definition; nonsense readings give none.
+        assert!(temperature_c(15.0).unwrap().abs() < 1e-9);
+        assert_eq!(temperature_c(0.0), None);
+        assert!((temperature_c(1500.0).unwrap() + 80.70).abs() < 0.01);
+        assert_eq!(temperature_c(1.0e7), None);
     }
 }
