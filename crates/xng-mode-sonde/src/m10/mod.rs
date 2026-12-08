@@ -12,10 +12,12 @@
 //! Protocol facts from the public M10/M20 format notes in rs1729/RS and the
 //! Trimble Copernicus II packet 0x8F-20 layout; see PROVENANCE.md.
 
+pub mod ptu;
+
 use crate::fsk::{bits_from_str, hamming_to_pattern};
 use crate::report::{GpsFix, SondeReport};
 use chrono::{Duration, TimeZone, Utc};
-use serde_json::json;
+use serde_json::{json, Value};
 
 /// M10 symbol rate.
 pub const BAUD_M10: f64 = 9615.0;
@@ -214,12 +216,34 @@ pub fn decode(frame: &[u8]) -> Option<SondeReport> {
         raw: f[..n + 2].to_vec(),
         ..r
     };
-    match f[1] {
+    let r = match f[1] {
         0x20 if n >= 0x26 => decode_m20(f).map(fec),
         0x9F | 0x8F if n >= 0x63 => decode_m10_trimble(f).map(fec),
         0xAF if n >= 0x63 => decode_m10_gtop(f).map(fec),
         _ => None,
+    }?;
+    let p = if f[1] == 0x20 {
+        ptu::m20(&f[..n + 2])
+    } else {
+        ptu::m10(&f[..n + 2])
+    };
+    Some(with_ptu(r, &p))
+}
+
+fn with_ptu(mut r: SondeReport, p: &ptu::Ptu) -> SondeReport {
+    r.temp_c = p.temp_c.map(round2);
+    r.humidity_pct = p.humidity_pct.map(|h| (h * 10.0).round() / 10.0);
+    r.pressure_hpa = p.pressure_hpa.map(round2);
+    r.battery_v = p.battery_v.map(round2);
+    if let Some(Value::Object(m)) = r.extra.as_mut() {
+        if let Some(t) = p.humidity_sensor_temp_c {
+            m.insert("humidity_sensor_temp_c".into(), json!(round2(t)));
+        }
+        if let Some(h) = p.raw_humidity_pct {
+            m.insert("raw_humidity_pct".into(), json!((h * 10.0).round() / 10.0));
+        }
     }
+    r
 }
 
 /// M10 serial: `<year digit><month>-<batch>-<lot><number>` from bytes 0x5D-0x61.
