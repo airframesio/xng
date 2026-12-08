@@ -245,9 +245,13 @@ fn status(path: &Path) -> anyhow::Result<()> {
                 println!("token:       valid for {} min", s / 60);
             }
         }
-        Err(e) => {
-            println!("signed in:   saved, but refreshing failed");
+        Err(e) if atc_auth::is_signed_out(&e) => {
+            println!("signed in:   saved, but the server rejected it (run `xng atc login`)");
             return Err(e.context("the saved sign-in does not work"));
+        }
+        Err(e) => {
+            println!("signed in:   yes (the server could not be reached to check; feeds keep retrying)");
+            return Err(e);
         }
     }
     Ok(())
