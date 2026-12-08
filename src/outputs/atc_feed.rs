@@ -688,6 +688,22 @@ pub async fn run(
                     quic_failures += 1;
                 }
                 let fatal = e.downcast_ref::<Fatal>().is_some();
+                if atc_auth::is_signed_out(&e) {
+                    // Not signed in, or the server rejected the saved sign-in.
+                    // Keep the feed alive: pick up a new `xng atc login` at
+                    // once, and ask the server again now and then in case the
+                    // rejection was its mistake.
+                    tracing::warn!(
+                        "atc feed {}: {e:#}; waiting for a new sign-in (checking again in {} min)",
+                        s.server,
+                        SIGNED_OUT_RECHECK.as_secs() / 60
+                    );
+                    if wait_for_sign_in(&creds, &mut closed).await {
+                        break;
+                    }
+                    backoff = Duration::from_secs(1);
+                    continue;
+                }
                 tracing::warn!(
                     "atc feed {}: {e:#}; {}",
                     s.server,
@@ -711,7 +727,42 @@ pub async fn run(
     Ok(())
 }
 
-/// An error retrying will not fix (rejected sign-in, banned feeder).
+/// How long a feed with a rejected sign-in waits before asking the server
+/// again (a new sign-in in the credentials file is picked up sooner).
+const SIGNED_OUT_RECHECK: Duration = Duration::from_secs(15 * 60);
+
+/// Wait until the saved refresh token changes (a new `xng atc login`) or
+/// [`SIGNED_OUT_RECHECK`] passes. `true` when the bus closed meanwhile.
+async fn wait_for_sign_in(creds: &std::path::Path, closed: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>) -> bool {
+    let saved = |p: &std::path::Path| atc_auth::load(p).ok().and_then(|c| c.refresh_token);
+    let before = saved(creds);
+    let until = Instant::now() + SIGNED_OUT_RECHECK;
+    while Instant::now() < until {
+        tokio::select! {
+            _ = closed.as_mut() => return true,
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+        let now = saved(creds);
+        if now.is_some() && now != before {
+            tracing::info!("atc feed: new sign-in found, reconnecting");
+            return false;
+        }
+    }
+    false
+}
+
+/// When to renew an access token: this many seconds before it expires,
+/// spread over 5 to 20 minutes per session so feeders that connected
+/// together do not all renew in the same second.
+fn renew_before_s(feeder_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    feeder_id.hash(&mut h);
+    now_us().hash(&mut h);
+    300 + h.finish() % 900
+}
+
+/// An error retrying will not fix (banned feeder).
 #[derive(Debug)]
 struct Fatal(String);
 impl std::fmt::Display for Fatal {
@@ -751,13 +802,10 @@ async fn session(
         _ = closed.as_mut() => return Ok(true),
         t = tokens.get() => t,
     };
-    let mut token = token.map_err(|e| {
-        if matches!(tokens, TokenSource::Saved(_)) && e.to_string().contains("xng atc login") {
-            anyhow::Error::from(Fatal(e.to_string()))
-        } else {
-            e
-        }
-    })?;
+    // A failed refresh never ends the feed: temporary failures are retried
+    // on the next reconnect, and a rejected sign-in waits for `xng atc login`
+    // (see `run`).
+    let mut token = token?;
     let link = tokio::select! {
         _ = closed.as_mut() => return Ok(true),
         l = dialer.dial(quic) => l,
@@ -874,6 +922,13 @@ async fn session(
     let mut ping_tick = tokio::time::interval(heartbeat);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reauth_pending = false;
+    let renew_before = renew_before_s(feeder_id);
+    // After a failed renewal: when to try again (1, 2, 4 ... 5 min apart).
+    // A rejected sign-in is not tried again on this connection: the server
+    // ends it when the token expires, and the reconnect waits for a login.
+    let mut renew_not_before = Instant::now();
+    let mut renew_wait = Duration::from_secs(60);
+    let mut renew_rejected = false;
     // A token refresh in flight; audio keeps flowing while it runs.
     let mut refresh: Option<tokio::task::JoinHandle<anyhow::Result<AccessToken>>> = None;
 
@@ -992,10 +1047,10 @@ async fn session(
                     if let Some(q) = finite(c.squelch_dbfs) { v["squelch_dbfs"] = json!(q); }
                     link.send_json(p::STATS, &v)?;
                 }
-                if token.remaining_s().is_some_and(|r| r < 600) {
+                if token.remaining_s().is_some_and(|r| r < renew_before) {
                     reauth_pending = true;
                 }
-                if reauth_pending && refresh.is_none() {
+                if reauth_pending && refresh.is_none() && !renew_rejected && Instant::now() >= renew_not_before {
                     if let TokenSource::Saved(path) = tokens {
                         let path = path.clone();
                         refresh = Some(tokio::task::spawn_blocking(move || atc_auth::refresh(&path)));
@@ -1009,9 +1064,22 @@ async fn session(
                         token = t;
                         link.send_json(p::REAUTH, &json!({"token": token.token}))?;
                         reauth_pending = false;
+                        renew_wait = Duration::from_secs(60);
                         tracing::debug!("atc feed: access token refreshed");
                     }
-                    Err(e) => tracing::warn!("atc feed: token refresh failed: {e:#}"),
+                    Err(e) if atc_auth::is_signed_out(&e) => {
+                        renew_rejected = true;
+                        tracing::warn!("atc feed: token refresh rejected ({e:#}); feeding until the token expires");
+                    }
+                    Err(e) => {
+                        // Never wait past half the token's remaining life, nor
+                        // less than 30 s (an expired or unknown expiry).
+                        let left = Duration::from_secs(token.remaining_s().unwrap_or(0) / 2);
+                        let wait = renew_wait.min(left).max(Duration::from_secs(30));
+                        renew_not_before = Instant::now() + wait;
+                        tracing::warn!("atc feed: token refresh failed ({e:#}); trying again in {}s", wait.as_secs());
+                        renew_wait = (renew_wait * 2).min(Duration::from_secs(300));
+                    }
                 }
             }
             _ = ping_tick.tick() => {

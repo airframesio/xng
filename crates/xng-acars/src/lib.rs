@@ -53,6 +53,11 @@ pub enum AcarsApp {
     Miam {
         #[serde(flatten)]
         frame: miam::MiamFrame,
+        /// The ACARS message inside a single transfer, decoded like any
+        /// other (A350 ACMS reports on H1, ...): when the CRC matches, or,
+        /// for a PDU received cut short, its text up to the last `/`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        inner: Option<Box<AppDecode>>,
     },
     /// OHMA aircraft-health JSON (Boeing), inflated and parsed.
     Ohma { message: serde_json::Value },
@@ -257,7 +262,10 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
                 maintenance::parse_mdc_continuation(body)
                     .map(|m| AcarsApp::Maintenance(Box::new(m)))
             }),
-        "MA" => miam::parse(body).map(|frame| AcarsApp::Miam { frame }),
+        "MA" => miam::parse(body).map(|frame| {
+            let inner = miam_inner(&frame, downlink).map(Box::new);
+            AcarsApp::Miam { frame, inner }
+        }),
         "SA" => media_adv::parse(body).map(AcarsApp::MediaAdvisory),
         "5Z" => airline5z::parse(body).map(AcarsApp::Airline5z),
         "RA" => gate::parse(text)
@@ -309,6 +317,27 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
     out
 }
 
+/// Decodes the ACARS message inside a MIAM single transfer: the whole text
+/// when the CRC matches, the text up to its last `/` when the PDU arrived
+/// cut short (the field after it may be cut), nothing otherwise.
+fn miam_inner(frame: &miam::MiamFrame, downlink: bool) -> Option<AppDecode> {
+    let miam::MiamFrame::SingleTransfer(p) = frame else { return None };
+    let label = p.label.as_deref().filter(|l| *l != "MA")?;
+    let text = p.text.as_deref()?;
+    let text = if p.crc_ok == Some(true) {
+        text
+    } else if !p.complete {
+        &text[..=text.rfind('/').filter(|&i| i > 0)?]
+    } else {
+        return None;
+    };
+    let mut d = decode(label, text, downlink);
+    if d.sublabel.is_none() {
+        d.sublabel = p.sublabel.clone();
+    }
+    Some(d)
+}
+
 /// One-line human summary of the most useful decoded content (for console
 /// output); `None` when there is nothing succinct to say.
 pub fn summary(app: &AcarsApp) -> Option<String> {
@@ -349,13 +378,20 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::ShortOps(r) => Some(r.summary()),
-        AcarsApp::Miam { frame } => Some(match frame {
+        AcarsApp::Miam { frame, inner } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
-                "MIAM v{} {}{}{}",
+                "MIAM v{} {}{}{}{}{}",
                 p.version,
                 p.pdu_type,
                 p.app_id.as_deref().map(|a| format!(" app={a}")).unwrap_or_default(),
-                if p.compressed { format!(" ({} bytes inflated)", p.data_len) } else { String::new() }
+                if p.compressed { format!(" ({} bytes inflated)", p.data_len) } else { String::new() },
+                if p.complete { "" } else { " incomplete" },
+                inner
+                    .as_ref()
+                    .and_then(|d| d.app.as_ref())
+                    .and_then(summary)
+                    .map(|s| format!(": {s}"))
+                    .unwrap_or_default()
             ),
             miam::MiamFrame::FileTransferReq { file_id, file_size } => {
                 format!("MIAM file-transfer-req id={file_id} size={file_size}")

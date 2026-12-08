@@ -509,7 +509,11 @@ fn acars_application(app: &Value) -> Option<(&'static str, Value)> {
             Some(("arinc622", Value::Object(env)))
         }
         "media_advisory" => Some(("media-adv", Value::Object(body))),
-        "miam" => Some(("miam", Value::Object(body))),
+        "miam" => {
+            // xng's decode of the message inside stays out, like other decodes.
+            body.remove("inner");
+            Some(("miam", Value::Object(body)))
+        }
         "ohma" => Some(("ohma", body.remove("message").unwrap_or(Value::Null))),
         _ => None,
     }
