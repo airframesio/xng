@@ -407,6 +407,8 @@
      "time": 52251,
      "altitude": 28000,
      "temperature": -39,
+     "wind_direction": 264,
+     "wind_speed": 82,
      "true_airspeed": 457
     }
    ]
@@ -445,6 +447,8 @@
      "time": 59808,
      "altitude": 24500,
      "temperature": -27,
+     "wind_direction": 256,
+     "wind_speed": 36,
      "true_airspeed": 435
     }
    ]
@@ -917,6 +921,8 @@
      "time": 77439,
      "altitude": 38000,
      "temperature": -52,
+     "wind_direction": 253,
+     "wind_speed": 103,
      "true_airspeed": 455
     },
     {
@@ -925,6 +931,8 @@
      "time": 77619,
      "altitude": 38000,
      "temperature": -51,
+     "wind_direction": 258,
+     "wind_speed": 103,
      "true_airspeed": 458
     },
     {
@@ -933,6 +941,8 @@
      "time": 77799,
      "altitude": 38000,
      "temperature": -52,
+     "wind_direction": 260,
+     "wind_speed": 100,
      "true_airspeed": 456
     },
     {
@@ -941,6 +951,8 @@
      "time": 77979,
      "altitude": 38000,
      "temperature": -52,
+     "wind_direction": 260,
+     "wind_speed": 97,
      "true_airspeed": 456
     },
     {
@@ -949,6 +961,8 @@
      "time": 78159,
      "altitude": 38000,
      "temperature": -52,
+     "wind_direction": 261,
+     "wind_speed": 95,
      "true_airspeed": 458
     }
    ]
@@ -967,6 +981,8 @@
      "longitude": -71.3094,
      "altitude": 37993,
      "temperature": -52,
+     "wind_direction": 257,
+     "wind_speed": 112,
      "true_airspeed": 483
     },
     {
@@ -974,6 +990,8 @@
      "longitude": -71.6127,
      "altitude": 38006,
      "temperature": -50,
+     "wind_direction": 257,
+     "wind_speed": 112,
      "true_airspeed": 482
     },
     {
@@ -981,6 +999,8 @@
      "longitude": -71.9107,
      "altitude": 38002,
      "temperature": -51,
+     "wind_direction": 253,
+     "wind_speed": 111,
      "true_airspeed": 480
     },
     {
@@ -988,6 +1008,8 @@
      "longitude": -72.2047,
      "altitude": 38000,
      "temperature": -51,
+     "wind_direction": 254,
+     "wind_speed": 117,
      "true_airspeed": 480
     },
     {
@@ -995,6 +1017,8 @@
      "longitude": -72.4931,
      "altitude": 37996,
      "temperature": -50,
+     "wind_direction": 260,
+     "wind_speed": 114,
      "true_airspeed": 477
     }
    ]
@@ -1141,6 +1165,8 @@
      "longitude": -78.3985,
      "altitude": 35998,
      "temperature": -52,
+     "wind_direction": 250,
+     "wind_speed": 111,
      "true_airspeed": 486
     },
     {
@@ -1148,6 +1174,8 @@
      "longitude": -78.5118,
      "altitude": 36000,
      "temperature": -52,
+     "wind_direction": 251,
+     "wind_speed": 111,
      "true_airspeed": 486
     }
    ]
@@ -1188,6 +1216,8 @@
      "time": 35916,
      "altitude": 36000,
      "temperature": -49,
+     "wind_direction": 241,
+     "wind_speed": 44,
      "true_airspeed": 460
     },
     {
@@ -1196,6 +1226,8 @@
      "time": 36096,
      "altitude": 36000,
      "temperature": -51,
+     "wind_direction": 253,
+     "wind_speed": 44,
      "true_airspeed": 462
     },
     {
@@ -1204,6 +1236,8 @@
      "time": 36276,
      "altitude": 36000,
      "temperature": -51,
+     "wind_direction": 250,
+     "wind_speed": 44,
      "true_airspeed": 459
     },
     {
@@ -1212,6 +1246,8 @@
      "time": 36456,
      "altitude": 36000,
      "temperature": -51,
+     "wind_direction": 252,
+     "wind_speed": 47,
      "true_airspeed": 459
     },
     {
@@ -1220,6 +1256,8 @@
      "time": 36636,
      "altitude": 36000,
      "temperature": -51,
+     "wind_direction": 252,
+     "wind_speed": 41,
      "true_airspeed": 458
     }
    ]
@@ -1244,6 +1282,8 @@
      "time": 49224,
      "altitude": 600,
      "temperature": 9,
+     "wind_direction": 183,
+     "wind_speed": 8,
      "true_airspeed": 172
     }
    ]
@@ -1263,6 +1303,8 @@
      "time": 44305,
      "altitude": 3000,
      "temperature": 3,
+     "wind_direction": 224,
+     "wind_speed": 21,
      "true_airspeed": 208
     }
    ]
@@ -1562,6 +1604,191 @@
      "longitude": -74.295,
      "altitude": 9400,
      "temperature": -2
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": " TRP#061230#047.5012#-122.1045#142#120.3# 341#0009120#0.02611#0039.00#0279.15# 01.150#00.801#00.020#-0.031#-03#06#00#00# 281#0#0005102# ",
+  "expect": {
+   "decoder": "label-h1-trp",
+   "observations": [
+    {
+     "latitude": 47.5012,
+     "longitude": -122.1045,
+     "time": 22350,
+     "altitude": 14200,
+     "temperature": -3,
+     "wind_direction": 279,
+     "wind_speed": 39,
+     "true_airspeed": 341
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "TRP#060118#037.7012#-122.3810#118#118.6# 327#0008701#0.02518#0024.00#0003.51# 01.120#00.866#00.019#00.004#008#10#N0#00# 274#0#0002650#",
+  "expect": {
+   "decoder": "label-h1-trp",
+   "observations": [
+    {
+     "latitude": 37.7012,
+     "longitude": -122.381,
+     "time": 21678,
+     "altitude": 11800,
+     "temperature": 8,
+     "wind_direction": 4,
+     "wind_speed": 24,
+     "true_airspeed": 327
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "TRP#061230#047.5012#-122.1045#142#120.3# 341#0009120#0.02611#0039.00#0279.15# 01.150#00.801#00.020#-0.031#-99#06#00#00# 281#0#0005102#",
+  "expect": null
+ },
+ {
+  "label": "H1",
+  "text": "A3B0081412KSEAKBOIN47270W122187081412-021P0110009\r\n-015P011205008G0009\r\n0010P010211011G0009\r\n0036P009214014G0009\r\n-0016\r\n",
+  "expect": {
+   "decoder": "label-h1-a3m-d3m",
+   "departure": "KSEA",
+   "arrival": "KBOI",
+   "observations": [
+    {
+     "latitude": 47.45,
+     "longitude": -122.31167,
+     "day": 8,
+     "time": 51120,
+     "altitude": -210,
+     "temperature": 11
+    },
+    {
+     "altitude": -150,
+     "temperature": 11,
+     "wind_direction": 205,
+     "wind_speed": 8
+    },
+    {
+     "altitude": 100,
+     "temperature": 10,
+     "wind_direction": 211,
+     "wind_speed": 11
+    },
+    {
+     "altitude": 360,
+     "temperature": 9,
+     "wind_direction": 214,
+     "wind_speed": 14
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "/WX02GN08KDENKORD N39871W10467301122655M3842710820XXXX2400J820)",
+  "expect": {
+   "decoder": "label-h1-wx02",
+   "departure": "KDEN",
+   "arrival": "KORD",
+   "observations": [
+    {
+     "latitude": 39.871,
+     "longitude": -104.673,
+     "day": 8,
+     "time": 4320,
+     "altitude": 26550,
+     "temperature": -38.4,
+     "wind_direction": 271,
+     "wind_speed": 82
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "A320,012345,1,1,TB000000/REP286,00,00,4//WX02EN08KATLKBOS\r\nN34012W08401214071503M0602700410XXXX25::J8PSZ\r\nN34101W08392214081702M0922720450XXXX25::B0NXW\r\n",
+  "expect": {
+   "decoder": "label-h1-airbus-acms-label-h1-wx02",
+   "departure": "KATL",
+   "arrival": "KBOS",
+   "observations": [
+    {
+     "latitude": 34.012,
+     "longitude": -84.012,
+     "day": 8,
+     "time": 50820,
+     "altitude": 15030,
+     "temperature": -6,
+     "wind_direction": 270,
+     "wind_speed": 41
+    },
+    {
+     "latitude": 34.101,
+     "longitude": -83.922,
+     "day": 8,
+     "time": 50880,
+     "altitude": 17020,
+     "temperature": -9.2,
+     "wind_direction": 272,
+     "wind_speed": 45
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "A321,012345,1,1,TB000000/REP281,00,00,1//WX02EN08LTFMUDYZ\r\n 00000 00000020133300 0002390200XXXX2100B8IH-\r\n",
+  "expect": {
+   "decoder": "label-h1-airbus-acms-label-h1-wx02",
+   "departure": "LTFM",
+   "arrival": "UDYZ",
+   "observations": [
+    {
+     "day": 8,
+     "time": 72780,
+     "altitude": 33000,
+     "wind_direction": 239,
+     "wind_speed": 20
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "PO60000123456 412YSSYYBBN081221301104 2.1-21.6 214500.712 70212' '''1CLMB7 19 0 0 0 0S 3301.2E15210.4 12044251 47",
+  "expect": {
+   "decoder": "label-h1-po6",
+   "departure": "YSSY",
+   "arrival": "YBBN",
+   "observations": [
+    {
+     "latitude": -33.02,
+     "longitude": 152.17333,
+     "day": 8,
+     "time": 77400,
+     "altitude": 21450,
+     "temperature": -21.6,
+     "phase": "Climb"
+    }
+   ]
+  }
+ },
+ {
+  "label": "H1",
+  "text": "WEATHER/POSITION REPORT AID:N801XX GMT:14:22 TAT: -27.4 SAT:-54.2 ALT: 37010 MACH:0.782",
+  "expect": {
+   "decoder": "label-h1-wx-pos-report",
+   "tail": "N801XX",
+   "observations": [
+    {
+     "time": 51720,
+     "altitude": 37010,
+     "temperature": -54.2
     }
    ]
   }
