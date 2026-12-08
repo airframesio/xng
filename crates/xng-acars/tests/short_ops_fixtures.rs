@@ -71,3 +71,22 @@ fn oooi_fields_fill_from_short_reports() {
     assert_eq!(o.gtin.as_deref(), Some("0559"));
     assert_eq!(o.dsta.as_deref(), Some("KDSM"));
 }
+
+#[test]
+fn non_ascii_digits_do_not_decode_or_panic() {
+    // U+1D7D9 MATHEMATICAL DOUBLE-STRUCK DIGIT ONE in the door time.
+    let d = decode(
+        "4J",
+        "08054J KLGA KDSM7 /FN 4410 /L1 DOOR OPEN 0\u{1D7D9}0000",
+        true,
+    );
+    assert!(!matches!(d.app, Some(AcarsApp::ShortOps(ref r)) if r.event == Some("door")));
+}
+
+#[test]
+fn loadsheet_behind_a_short_header_stays_a_loadsheet() {
+    let text = "070530 KJFK LFPG7 /FN 0264 LOADSHEET ACCEPT";
+    let d = decode("30", text, true);
+    let expected = xng_acars::loadsheet::parse(text).is_some();
+    assert_eq!(matches!(d.app, Some(AcarsApp::Loadsheet(_))), expected);
+}

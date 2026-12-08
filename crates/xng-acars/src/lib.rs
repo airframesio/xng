@@ -245,6 +245,14 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         _ => qseries::classify(label)
             .map(AcarsApp::QSeries)
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m))))
+            // A loadsheet behind a short-label header (label 30) is richer
+            // than the header alone, so it is tried first.
+            .or_else(|| {
+                loadsheet::may_be_loadsheet(text)
+                    .then(|| loadsheet::parse(text))
+                    .flatten()
+                    .map(|l| AcarsApp::Loadsheet(Box::new(l)))
+            })
             .or_else(|| short_ops::parse(label, text).map(AcarsApp::ShortOps)),
     };
     // Loadsheets travel on many labels (RA, C1, 2A, 10, 3L, 22, ...); try

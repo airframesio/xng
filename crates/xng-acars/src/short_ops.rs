@@ -89,13 +89,18 @@ impl ShortOps {
 
     /// The OOOI fields (acarsdec names, HHMM) of an OUT/OFF/ON/IN/ETA report.
     pub fn oooi(&self) -> Option<crate::oooi::Oooi> {
-        let hhmm = self.time.as_ref().map(|t| t[..4].to_string());
+        let event = self.event?;
+        let hhmm = self
+            .time
+            .as_ref()
+            .and_then(|t| t.get(..4))
+            .map(str::to_string);
         let mut o = crate::oooi::Oooi {
             depa: self.departure.clone(),
             dsta: self.arrival.clone(),
             ..Default::default()
         };
-        match self.event? {
+        match event {
             "out" => o.gtout = hhmm,
             "off" => o.wloff = hhmm,
             "on" => o.wlin = hhmm,
@@ -121,15 +126,15 @@ fn re(p: &str) -> Regex {
     Regex::new(p).expect("short_ops regex")
 }
 
-const CLOCK4: &str = r"(?:[01]\d|2[0-3])[0-5]\d";
-const CLOCK6: &str = r"(?:[01]\d|2[0-3])[0-5]\d[0-5]\d";
+const CLOCK4: &str = r"(?:[01][0-9]|2[0-3])[0-5][0-9]";
+const CLOCK6: &str = r"(?:[01][0-9]|2[0-3])[0-5][0-9][0-5][0-9]";
 
 static IS_CLOCK4: LazyLock<Regex> = LazyLock::new(|| re(&format!("^{CLOCK4}$")));
 static IS_CLOCK6: LazyLock<Regex> = LazyLock::new(|| re(&format!("^{CLOCK6}$")));
 
 static DELTA_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?s)^(?P<day>0[1-9]|[12]\d|3[01]| {1,2})(?P<hour>[01]\d|2[0-3])(?P<label>[0-9A-Z]{2}) (?:(?P<origin>[A-Z]{3,4}) (?P<destination>[A-Z]{3,4}))?(?P<n>\d)(?: /FN (?P<flight>\d{1,4}))?(?P<rest>(?: .*)?)$",
+        r"(?s)^(?P<day>0[1-9]|[12][0-9]|3[01]| {1,2})(?P<hour>[01][0-9]|2[0-3])(?P<label>[0-9A-Z]{2}) (?:(?P<origin>[A-Z]{3,4}) (?P<destination>[A-Z]{3,4}))?(?P<n>[0-9])(?: /FN (?P<flight>[0-9]{1,4}))?(?P<rest>(?: .*)?)$",
     )
 });
 static REPUBLIC_DOOR: LazyLock<Regex> = LazyLock::new(|| {
@@ -139,54 +144,54 @@ static REPUBLIC_DOOR: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DELTA_DOOR: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"^(?P<flight>\d{{4}})?(?P<kind>[PCG])(?P<state>[OC])(?P<time>{CLOCK6}) (?P<door>[A-Z0-9]+(?: [A-Z]+)?)(?: +(?P<tail>\S.*))?$"
+        r"^(?P<flight>[0-9]{{4}})?(?P<kind>[PCG])(?P<state>[OC])(?P<time>{CLOCK6}) (?P<door>[A-Z0-9]+(?: [A-Z]+)?)(?: +(?P<tail>\S.*))?$"
     ))
 });
 static IN_TIME: LazyLock<Regex> = LazyLock::new(|| re(&format!(r" ?IN TIME :({CLOCK6})")));
 
 static ONE_LINE_OOOI: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?s)^(?P<event>OUT|OFF|ONN|INN)0[12](?P<flight>[A-Z0-9]{1,10})/(?P<fday>0[1-9]|[12]\d|3[01])(?P<day>0[1-9]|[12]\d|3[01])(?P<rtime>\d{4})(?P<origin>[A-Z0-9]{4})(?P<destination>[A-Z0-9]{4}) ?(?P<time>\d{6})(?P<rest>.*)$",
+        r"(?s)^(?P<event>OUT|OFF|ONN|INN)0[12](?P<flight>[A-Z0-9]{1,10})/(?P<fday>0[1-9]|[12][0-9]|3[01])(?P<day>0[1-9]|[12][0-9]|3[01])(?P<rtime>[0-9]{4})(?P<origin>[A-Z0-9]{4})(?P<destination>[A-Z0-9]{4}) ?(?P<time>[0-9]{6})(?P<rest>.*)$",
     )
 });
 static STATION_OOOI: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^(?P<event>OUT|OFF|ONN|INN)01A(?P<day>0[1-9]|[12]\d|3[01])(?P<rtime>{CLOCK6})(?P<flight>\d{{4}})(?P<station>[A-Z]{{4}})(?P<time>{CLOCK4})(?P<rest>.*)$"
+        r"(?s)^(?P<event>OUT|OFF|ONN|INN)01A(?P<day>0[1-9]|[12][0-9]|3[01])(?P<rtime>{CLOCK6})(?P<flight>[0-9]{{4}})(?P<station>[A-Z]{{4}})(?P<time>{CLOCK4})(?P<rest>.*)$"
     ))
 });
 static KLM_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^(?P<code>ETA|RST)(?P<n>\d{{2}})A(?P<day>0[1-9]|[12]\d|3[01])(?P<rtime>{CLOCK6})(?P<flight>[A-Z]{{3}}\d{{1,4}}[A-Z]{{0,2}}) (?P<origin>[A-Z]{{4}})(?P<destination>[A-Z]{{4}})(?P<rest>.*)$"
+        r"(?s)^(?P<code>ETA|RST)(?P<n>[0-9]{{2}})A(?P<day>0[1-9]|[12][0-9]|3[01])(?P<rtime>{CLOCK6})(?P<flight>[A-Z]{{3}}[0-9]{{1,4}}[A-Z]{{0,2}}) (?P<origin>[A-Z]{{4}})(?P<destination>[A-Z]{{4}})(?P<rest>.*)$"
     ))
 });
 static KLM_ETA_TAIL: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^(?:0[1-9]|[12]\d|3[01])(?P<eta>{CLOCK4})(?P<rest>.*)$"
+        r"(?s)^(?:0[1-9]|[12][0-9]|3[01])(?P<eta>{CLOCK4})(?P<rest>.*)$"
     ))
 });
 static FINNAIR: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^/(?P<flight>[A-Z0-9]{{3,7}})/(?P<event>OUT|OFF|ONN|INN|ETA)0\d/(?P<day>0[1-9]|[12]\d|3[01])(?P<month>0[1-9]|1[0-2])(?P<year>\d{{2}})/(?P<origin>[A-Z]{{4}})/(?P<destination>[A-Z]{{4}}) ?/(?P<station>[A-Z]{{4}})?/(?P<code>[A-Z0-9]{{4}}) (?P<time>{CLOCK4})/(?P<rest>.*)$"
+        r"(?s)^/(?P<flight>[A-Z0-9]{{3,7}})/(?P<event>OUT|OFF|ONN|INN|ETA)0[0-9]/(?P<day>0[1-9]|[12][0-9]|3[01])(?P<month>0[1-9]|1[0-2])(?P<year>[0-9]{{2}})/(?P<origin>[A-Z]{{4}})/(?P<destination>[A-Z]{{4}}) ?/(?P<station>[A-Z]{{4}})?/(?P<code>[A-Z0-9]{{4}}) (?P<time>{CLOCK4})/(?P<rest>.*)$"
     ))
 });
 static CLOCK52: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"^(\d{{2}})(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])([1-7])({CLOCK6})\s*$"
+        r"^([0-9]{{2}})(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])([1-7])({CLOCK6})\s*$"
     ))
 });
 static PSO: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^PSO\d{{2}},(0[1-9]|[12]\d|3[01])({CLOCK4}),MESSAGE,\s*(.*?)\s*$"
+        r"(?s)^PSO[0-9]{{2}},(0[1-9]|[12][0-9]|3[01])({CLOCK4}),MESSAGE,\s*(.*?)\s*$"
     ))
 });
 static AC_STATUS: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^(?P<header>C3\S{{4}}) 1(?P<code>OS[A-Z]FL) (?P<flight>[A-Z]{{2}}\d{{4}})/(?:0[1-9]|[12]\d|3[01])/(?P<day>0[1-9]|[12]\d|3[01]) (?P<origin>[A-Z]{{3}}) (?P<destination>[A-Z]{{3}}) (?P<number>\d{{3}}) (?P<time>{CLOCK4})Z ?(?P<rest>.*)$"
+        r"(?s)^(?P<header>C3\S{{4}}) 1(?P<code>OS[A-Z]FL) (?P<flight>[A-Z]{{2}}[0-9]{{4}})/(?:0[1-9]|[12][0-9]|3[01])/(?P<day>0[1-9]|[12][0-9]|3[01]) (?P<origin>[A-Z]{{3}}) (?P<destination>[A-Z]{{3}}) (?P<number>[0-9]{{3}}) (?P<time>{CLOCK4})Z ?(?P<rest>.*)$"
     ))
 });
 static AC_APU_OFF: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^(?P<header>C3\S{{4}}) 1APUOF (?P<number>\d{{3}}) (?P<time>{CLOCK4})Z ?(?P<rest>.*)$"
+        r"(?s)^(?P<header>C3\S{{4}}) 1APUOF (?P<number>[0-9]{{3}}) (?P<time>{CLOCK4})Z ?(?P<rest>.*)$"
     ))
 });
 
