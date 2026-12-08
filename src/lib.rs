@@ -21,3 +21,4 @@ pub mod sdr_args;
 pub mod sdr_open;
 pub mod tui;
 pub mod tuning;
+pub mod video;

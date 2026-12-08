@@ -184,6 +184,14 @@ fetch('/api/airband', { cache: 'no-store' }).then(r => r.json()).then(a => {
   l.style.cssText = 'color:#9ece6a;text-decoration:none;margin-left:10px;font-size:12px';
   document.getElementById('head').firstElementChild.appendChild(l);
 }).catch(() => {});
+// Analog video sessions get a link to the live view.
+fetch('/api/video', { cache: 'no-store' }).then(r => r.json()).then(v => {
+  if (!v.channels || !v.channels.length) return;
+  const l = document.createElement('a');
+  l.href = '/video'; l.textContent = '📺 video';
+  l.style.cssText = 'color:#9ece6a;text-decoration:none;margin-left:10px;font-size:12px';
+  document.getElementById('head').firstElementChild.appendChild(l);
+}).catch(() => {});
 // Stations that track radiosondes get a link to the sonde page.
 fetch('/api/sondes?days=30', { cache: 'no-store' }).then(r => r.json()).then(d => {
   if (!d.flights || (!d.flights.length && !d.history)) return;

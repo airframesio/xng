@@ -69,6 +69,10 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// Analog video (PAL / NTSC composite on an FM or AM carrier, as sent
+    /// by analog FPV drone video transmitters): lock, signal details and the
+    /// live picture.
+    AnalogVideo,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -104,6 +108,7 @@ impl Mode {
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::AnalogVideo => "analog-video",
             Mode::Extern => "extern",
         }
     }
@@ -139,6 +144,7 @@ impl Mode {
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
+            Mode::AnalogVideo,
         ]
     }
 }
@@ -182,6 +188,7 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "analog-video" | "analogvideo" | "atv" | "video" | "fpv-video" => Ok(Mode::AnalogVideo),
             other => Err(format!("unknown mode: {other}")),
         }
     }

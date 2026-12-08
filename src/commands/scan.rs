@@ -95,6 +95,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Meshtastic => (2_000_000.0, k(&[906_875])),
         // MeshCore's suggested USA setting, 910.525 MHz / 62.5 kHz.
         Mode::MeshCore => (2_000_000.0, k(&[910_525])),
+        // An analog FPV transmitter is 15-20 MHz wide; F4 (5800 MHz) is the
+        // usual default channel.
+        Mode::AnalogVideo => (20_000_000.0, k(&[5_800_000])),
         _ => (2_400_000.0, vec![]),
     }
 }
@@ -141,7 +144,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::AnalogVideo => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -171,7 +174,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::AnalogVideo => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,

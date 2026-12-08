@@ -44,6 +44,11 @@ const WORK_RATE: f64 = 10_000_000.0;
 const LOST_Q: f32 = 0.25;
 /// Line lock quality needed before a lock is reported.
 const LOCK_Q: f32 = 0.6;
+/// Lines folded to find the sync pulse again after a timing jump.
+const RESEEK_LINES: usize = 16;
+/// Lines in a row without a sync pulse where expected before the pulse is
+/// looked for elsewhere in the line.
+const RESEEK_AFTER: u32 = 6;
 /// Stream time between status reports, s.
 pub const STATUS_INTERVAL_S: f64 = 5.0;
 
@@ -154,6 +159,9 @@ pub struct VideoReport {
     pub height: usize,
     /// Pictures assembled since the lock.
     pub frames: u64,
+    /// Line timing jumps recovered from since the lock (dropped samples,
+    /// camera restarts).
+    pub resyncs: u32,
     /// Stream time locked, s.
     pub locked_s: f64,
 }
@@ -194,6 +202,10 @@ struct Track {
     /// Noise variance in the video band (measured on sync tips).
     noise_var: f32,
     q: f32,
+    /// Lines in a row whose sync pulse was not where expected.
+    bad_run: u32,
+    /// Timing jumps recovered from.
+    reseeks: u32,
     /// Lines since the lock.
     line: i64,
     start_sample: f64,
@@ -387,7 +399,8 @@ impl AtvDecoder {
         }
         // Bound the buffer.
         if let Some(t) = &self.track {
-            let margin = (self.fw * 40e-6) as usize;
+            // Keep the last lines for `reseek`.
+            let margin = (t.period * (RESEEK_LINES + 2) as f64) as usize;
             let used = (t.edge - self.base as f64) as isize - margin as isize;
             if used > 1 << 16 {
                 self.discard(used as usize);
@@ -520,6 +533,53 @@ impl AtvDecoder {
         best
     }
 
+    /// The sync pulse is not where the loop expects it (dropped samples, a
+    /// transmitter or camera restart): fold the last lines, find the pulse
+    /// and move the loop there. Levels, field timing and the picture carry
+    /// on; the next field sync puts the rows right again.
+    fn reseek(&mut self) {
+        let Some(t) = self.track.as_mut() else { return };
+        let span = t.period * RESEEK_LINES as f64;
+        let start_abs = t.edge - span - 4.0;
+        if start_abs < self.base as f64 {
+            return;
+        }
+        let start = (start_abs - self.base as f64) as usize;
+        if start + span as usize + 2 > self.comp.len() {
+            return;
+        }
+        let mut prof = [0f32; BINS];
+        Self::fold(&self.comp, start, t.period, RESEEK_LINES, &mut prof);
+        let bin = t.period / BINS as f64;
+        let tip_bins = ((t.standard.hsync_s() * self.fw) / bin).round() as usize;
+        let window = |i: usize, len: usize| -> f32 {
+            (0..len).map(|k| t.pol * prof[(i + k) % BINS]).sum::<f32>() / len as f32
+        };
+        let (mut i_min, mut t_min) = (0usize, f32::INFINITY);
+        for i in 0..BINS {
+            let m = window(i, tip_bins);
+            if m < t_min {
+                t_min = m;
+                i_min = i;
+            }
+        }
+        let guard = (0.8e-6 * self.fw / bin).round() as usize;
+        let porch = window(i_min + tip_bins + guard, (2.8e-6 * self.fw / bin).round() as usize);
+        let depth = t.blank - t.tip;
+        // The pulse has to look like the one that was being tracked.
+        if (porch - t_min) < 0.6 * depth || (t_min - t.tip).abs() > 0.35 * depth {
+            return;
+        }
+        let found = self.base as f64 + start as f64 + i_min as f64 * bin;
+        let lines = ((t.edge - found) / t.period).round();
+        let moved = found + lines * t.period - t.edge;
+        if moved.abs() > 0.3e-6 * self.fw {
+            t.edge += moved;
+            t.reseeks += 1;
+            t.bad_run = 0;
+        }
+    }
+
     /// Try to lock. `Some(true)`: locked; `Some(false)`: nothing here,
     /// samples were dropped, try again; `None`: need more samples.
     fn acquire(&mut self) -> Option<bool> {
@@ -566,6 +626,8 @@ impl AtvDecoder {
             blank: a.blank,
             noise_var: (depth * 0.1) * (depth * 0.1),
             q: 0.5,
+            bad_run: 0,
+            reseeks: 0,
             line: 0,
             start_sample: self.base as f64 + edge,
             announced: false,
@@ -625,6 +687,7 @@ impl AtvDecoder {
             width: t.width,
             height: t.height,
             frames: t.frames,
+            resyncs: t.reseeks,
             locked_s: (t.edge - t.start_sample) / self.fw,
         }
     }
@@ -781,6 +844,7 @@ impl AtvDecoder {
             }
         }
         t.q += ((valid as u8) as f32 - t.q) / 64.0;
+        t.bad_run = if valid { 0 } else { t.bad_run + 1 };
 
         // Loop: phase and period.
         let (alpha, beta) = (0.08, 0.0015);
@@ -789,6 +853,7 @@ impl AtvDecoder {
         t.period = (t.period + beta * corr).clamp(t.nominal * (1.0 - 5e-4), t.nominal * (1.0 + 5e-4));
         t.edge += alpha * corr + t.period;
         t.line += 1;
+        let want_reseek = t.bad_run >= RESEEK_AFTER && t.bad_run % RESEEK_AFTER == 0;
 
         // Field sync.
         let mut field_sync: Option<i64> = None;
@@ -978,6 +1043,9 @@ impl AtvDecoder {
             t.last_status = now;
             let t = self.track.as_ref().unwrap();
             events.push(AtvEvent::Status(self.make_report(t)));
+        }
+        if want_reseek {
+            self.reseek();
         }
         true
     }

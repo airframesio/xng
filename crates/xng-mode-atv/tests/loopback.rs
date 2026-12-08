@@ -310,3 +310,23 @@ fn am_video() {
     let f = r.frames.last().expect("a picture");
     assert!(psnr(&f.luma(), &card.luma()) > 20.0);
 }
+
+#[test]
+fn dropped_samples_do_not_lose_the_lock() {
+    // A receiver that drops samples shifts every later sync pulse at once.
+    let card = test_pattern(Standard::Pal);
+    let mut cfg = SimConfig::new(Standard::Pal, 10.0e6);
+    cfg.duration_s = 0.2;
+    cfg.cnr_db = Some(25.0);
+    let mut iq = simulate(&cfg, &card);
+    iq.drain(1_000_000..1_000_277);
+    iq.drain(1_400_000..1_403_111);
+    let r = run(&iq, 10.0e6);
+    assert_eq!(r.locks.len(), 1);
+    assert!(r.lost.is_empty(), "the lock held");
+    let rep = r.last.unwrap();
+    assert_eq!(rep.resyncs, 2);
+    assert!(rep.lock > 0.9);
+    let f = r.frames.last().expect("a picture");
+    assert!(psnr(&f.luma(), &card.luma()) > 20.0, "the picture is whole again");
+}
