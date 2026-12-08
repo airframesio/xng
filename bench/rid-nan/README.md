@@ -33,12 +33,36 @@ capture differs from tshark or the reference accepts a frame xng drops.
   for c in odid_wifi_sample synthetic; do ../../../../bench/rid-nan/tshark-ref.sh $c.pcap > $c.tshark.tsv; done
   ```
 
-* **opendroneid-core-c comparison: written, not yet run.** `compare.sh`
-  downloads the reference library, compiles it with `odid_ref.c` and
-  runs it. The environment this was developed in did not allow that
-  step, so `compare.sh` and `odid_ref.c` are untested as a whole and
-  there are no reference-receiver numbers yet. Run it on a machine with
-  tshark and a C compiler before relying on it.
+* **opendroneid-core-c comparison: run on 2026-12-08** (reference
+  `master` of that day, `ODID_REF_DIR` unset or pointing at its
+  `libopendroneid` sources). `compare.sh` compiles the reference receiver
+  with `odid_ref.c` and feeds it the same frames:
+
+  | capture | Remote ID frames xng hands on | reference accepts | accepted by the reference, dropped by xng |
+  |---|---|---|---|
+  | `odid_wifi_sample.pcap` (real, ESP32) | 21 | 21 | 0 |
+  | `synthetic.pcap` | 12 | 5 | 0 |
+  | `synthetic-malformed.pcap` | 4 | 0 | 0 |
+
+  The reference accepts nothing that xng drops. On the real capture the
+  two agree frame for frame. The synthetic frames only xng reads are 4
+  (Action No Ack), 5 and 6 (another attribute or service ahead of Remote
+  ID), 8 (optional Service Descriptor fields), 9 (no extension
+  attribute), 10 (HT Control header) and 15 (unicast address, instance
+  2, range limit): all valid NAN that tshark reads the same way as xng,
+  outside the one fixed layout the reference receiver checks for. The
+  four broken frames xng still reports (1, 4, 5, 9) are ones where
+  complete messages survive; xng publishes those with `truncated`,
+  `malformed_pack` or `trailing_bytes` set, where the reference drops
+  the frame. That is a deliberate difference, not a measured advantage:
+  whether to trust a salvaged message is left to the consumer.
+
+  The first run also caught two mistakes in the generator: synthetic
+  frame 2 carried authentication pages without a valid header and two
+  Operator ID messages, both of which the reference refuses in a pack.
+  The generator now writes a legal pack. xng (through `xng-odid`) had
+  accepted the illegal one without comment, so its pack content checks
+  are looser than the reference's.
 
 ## Adding captures
 

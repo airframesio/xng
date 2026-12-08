@@ -71,5 +71,9 @@ as tshark does, field for field, from the stored `.tshark.tsv` files.
 That comparison was run and passes.
 
 `bench/rid-nan/compare.sh` additionally runs the opendroneid-core-c
-receiver over the same captures. **That part has not been run yet** (see
-`bench/rid-nan/README.md`); no result from it is claimed here.
+receiver over the same captures. It was run on 2026-12-08: both accept
+the same 21 Remote ID frames of the public sample, and the reference
+accepts no frame, real or synthetic, that this crate drops. The numbers
+and the frames only this crate reads are in `bench/rid-nan/README.md`.
+The reference is compiled at comparison time and is not a test
+dependency; nothing of it is stored here.

@@ -94,9 +94,25 @@ def msg(mtype, version, fill):
     return bytes([(mtype << 4) | version]) + bytes([(fill + i) & 0xFF for i in range(24)])
 
 
+def auth(version, page, pages, fill):
+    # Authentication pages need a real header (type, page number, and on
+    # page 0 the last page index, length and timestamp) or a receiver that
+    # checks them, as opendroneid-core-c does, rejects the whole pack.
+    head = bytes([(2 << 4) | version, (1 << 4) | page])
+    if page == 0:
+        head += bytes([pages - 1, 17 + 23 * (pages - 1)]) + struct.pack("<I", 0x01020304)
+    return head + bytes([(fill + i) & 0xFF for i in range(25 - len(head))])
+
+
 def pack(types, version=2):
-    return bytes([0xF0 | version, 25, len(types)]) + b"".join(
-        msg(t, version, 0x10 * (n + 1)) for n, t in enumerate(types))
+    out, page, pages = [], 0, types.count(2)
+    for n, t in enumerate(types):
+        if t == 2:
+            out.append(auth(version, page, pages, 0x10 * (n + 1)))
+            page += 1
+        else:
+            out.append(msg(t, version, 0x10 * (n + 1)))
+    return bytes([0xF0 | version, 25, len(types)]) + b"".join(out)
 
 
 def rid_info(counter, types, version=2):
@@ -120,7 +136,7 @@ def well_formed():
               sdf(sda(RID_SVC, rid_info(1, five)) + sdea(update=1)))))
     # 2 the same on channel 149 with a full nine-message pack
     f.append((r5, mgmt(13, NAN_NET, SA, RID_CLUSTER, 2,
-              sdf(sda(RID_SVC, rid_info(2, [0, 0, 1, 2, 2, 3, 4, 5, 5])) + sdea(update=2)))))
+              sdf(sda(RID_SVC, rid_info(2, [0, 0, 1, 2, 2, 2, 3, 4, 5])) + sdea(update=2)))))
     # 3 channel 44
     f.append((radiotap(5220, 12), mgmt(13, NAN_NET, SA, RID_CLUSTER, 3,
               sdf(sda(RID_SVC, rid_info(3, [1])) + sdea(update=3)))))

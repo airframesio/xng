@@ -13,7 +13,7 @@ Sourcing is in the crate's `PROVENANCE.md`; the comparison harness is in
 | Remote ID service extraction (counter + Open Drone ID bytes) | implemented, tested |
 | F3411 conformance flags, message-counter loss tracking | implemented, tested |
 | Comparison with tshark (57 frames) | run, identical |
-| Comparison with the opendroneid-core-c receiver | scripted, **not run yet** |
+| Comparison with the opendroneid-core-c receiver | run: agrees on all 21 frames of the real capture; accepts nothing xng drops (see `bench/rid-nan/README.md`) |
 | Hook into the Wi-Fi Remote ID session (`xng wifi`, `--mode rid-wifi`) | implemented; checked on the sample capture |
 | Dashboard Drones view | NAN detections appear there (shared view from `xng-odid`) |
 | Reception from an SDR, DSSS senders | through the DSSS receiver in `xng-wifi` (the Wi-Fi Remote ID work) |
@@ -76,8 +76,9 @@ one is from memory and unverified.
 
 ## What the decoder does differently from the references
 
-These are read from the references' source, not measured (the reference
-receiver comparison has not been run):
+The opendroneid-core-c behaviour below was read from its source and then
+confirmed by running it (`bench/rid-nan/compare.sh`, 2026-12-08);
+unix_rid_capture was only read, not run:
 
 * **opendroneid-core-c** (`odid_wifi_receive_message_pack_nan_action_frame`)
   accepts a frame only if it is subtype Action, addressed to the NAN
@@ -101,8 +102,10 @@ departure from F3411 as a named anomaly in `details.link.anomalies`
 anomalies is stable per transmitter firmware, so it doubles as a
 fingerprint. Synthetic frames 4, 5, 6, 8, 9 and 15 in
 `bench/rid-nan/gen_corpus.py` are built to exercise exactly the cases the
-strict receiver's checks would reject; whether it does reject them is
-what the unrun comparison is for.
+strict receiver's checks reject, and the comparison run confirms it
+rejects them (and frame 10, which has an HT Control field), while
+accepting the plain frames 1, 2, 3, 11 and 16. On the real capture the
+two decoders accept the same 21 frames.
 
 It also follows each sender's message counter, so a track can show how
 many frames were missed (the sample capture has one gap: counter `0x2e`).
