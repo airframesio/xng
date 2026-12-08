@@ -86,6 +86,7 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
         battery_v: num(4)
             .map(|mv| mv / 1000.0)
             .filter(|v| (0.5..20.0).contains(v)),
+        temp_c: num(11).or(num(12)).and_then(thermistor_c),
         extra: Some(json!({
             "raw_temp": [num(11), num(12)],
             "raw_humidity": num(13),
@@ -94,6 +95,22 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
         raw: f[..FRAME_LEN].to_vec(),
         ..Default::default()
     })
+}
+
+/// Air temperature (°C) from the raw thermistor reading, which is its
+/// resistance in kΩ: the beta equation 1/T = 1/T0 + ln(R/R0)/B with
+/// R0 = 15 kΩ at T0 = 0 °C and B = 3000 K, the constants auto_rx uses
+/// (rs1729 `mts01mod.c`). The sonde's own calibration is not published,
+/// so this is an estimate, like auto_rx's.
+pub fn thermistor_c(r_kohm: f64) -> Option<f64> {
+    const R0: f64 = 15.0;
+    const T0: f64 = 273.15;
+    const B: f64 = 3000.0;
+    if !(r_kohm > 0.0 && r_kohm.is_finite()) {
+        return None;
+    }
+    let t = 1.0 / (1.0 / T0 + (r_kohm / R0).ln() / B) - T0;
+    (-100.0..=60.0).contains(&t).then_some(t)
 }
 
 /// Streaming MTS01 decoder.
@@ -337,6 +354,16 @@ mod tests {
     }
 
     #[test]
+    fn thermistor_matches_auto_rx() {
+        // auto_rx reports 19.4 C for the raw 7.25 of its MTS01 sample.
+        let t = thermistor_c(7.25).unwrap();
+        assert!((t - 19.4).abs() < 0.05, "{t}");
+        assert!((thermistor_c(15.0).unwrap()).abs() < 1e-9);
+        assert_eq!(thermistor_c(0.0), None);
+        assert_eq!(thermistor_c(-3.0), None);
+    }
+
+    #[test]
     fn text_frame_decodes() {
         let text =
             b"M2010123,1,42,230115123456,4120,45.123456,9.654321,1234.5,270.0,6.5,0,1500,1500,800";
@@ -356,6 +383,8 @@ mod tests {
         assert_eq!((g.lat, g.lon, g.alt_m), (45.123456, 9.654321, 1234.5));
         assert_eq!((g.course_deg, g.speed_ms), (Some(270.0), Some(6.5)));
         assert_eq!(r.battery_v, Some(4.12));
+        let t = r.temp_c.unwrap();
+        assert!((t - -80.7).abs() < 0.05, "{t}");
         f[10] ^= 1;
         assert!(decode(&f).is_none());
     }

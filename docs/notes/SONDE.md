@@ -63,8 +63,11 @@ pulled a running DC removal toward the low tone), so the MTS01 decoder
 slices each frame again from its tone samples: the center level from the
 frame's levels, the symbol period and phase from a fit to all of its
 transitions.
-Its temperature and humidity are raw readings with no published
-calibration, so they go under `details.mts01` only.
+Its thermistor reading is the resistance in kΩ. xng turns it into
+`temp_c` with the beta equation auto_rx uses (R0 = 15 kΩ at 0 °C,
+B = 3000 K): 19.4 °C on the auto_rx sample, the same as auto_rx. No
+calibration is published, so this is an estimate. Humidity has no known
+conversion and stays raw under `details.mts01`, with both raw temperatures.
 
 Meisei sondes send their serial in rotating configuration slots (one slot
 every half second, the serial slot every 8 s), so the first reports of a
@@ -631,7 +634,8 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
   decoded (no weather).
 - **RS92 positions need GPS orbits** from the network (or a file); with
   none the frames carry serial, frame number, frequency and PTU only.
-- **Not decoded yet:** LMS6 PTU, MTS01 calibrated weather, iMet-54 and
+- **Not decoded yet:** LMS6 PTU, MTS01 humidity (its temperature is the
+  same thermistor estimate auto_rx makes), iMet-54 and
   RS92 auxiliary (ozone) payloads beyond their raw bytes.
 - **M10 humidity** uses the U.P.S.I. sensor's published transfer function
   and moves the reading from the sensor's temperature to the air's; auto_rx
