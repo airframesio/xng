@@ -103,13 +103,116 @@ impl ToneDemod {
     }
 }
 
+/// Peak FM deviation of the sonde's audio (Hz), measured on the
+/// radiosonde_auto_rx sample (about ±3.2 kHz on both tones).
+pub const DEV_HZ: f32 = 3_200.0;
+/// Audio phases tried for each tone.
+const IQ_PHASES: usize = 16;
+/// Time constant (s) of the carrier frequency estimate.
+const IQ_FREQ_TAU_S: f64 = 0.5;
+
+/// Bell 202 tone detector on the complex channel, ahead of any FM
+/// discriminator: per sample, how well the last bit matches each tone's
+/// FM waveform `exp(j β sin(2π f t + φ))` (β = [`DEV_HZ`] / f, carrier
+/// phase unknown, audio phase φ tried in [`IQ_PHASES`] steps), mark minus
+/// space. Below the discriminator's FM threshold this keeps working, about
+/// 2 dB further down on the sample recording. The channel is centered
+/// first on the carrier estimated from the mean phase step between
+/// samples. Same timing as [`ToneDemod`]: one-bit windows.
+struct IqTones {
+    /// Conjugated templates: mark phases, then space phases.
+    tmpl: Vec<Vec<Complex<f32>>>,
+    /// Doubled ring of the last bit of centered samples.
+    ring: Vec<Complex<f32>>,
+    pos: usize,
+    prev: Complex<f32>,
+    /// Leaky mean of `x[n] * conj(x[n-1])`: its angle is the carrier
+    /// offset in radians per sample.
+    lag: Complex<f32>,
+    alpha: f32,
+    nco: f32,
+}
+
+impl IqTones {
+    fn new(rate: f64) -> Self {
+        let len = ((rate / BAUD).round() as usize).max(2);
+        let mut tmpl = Vec::with_capacity(2 * IQ_PHASES);
+        for hz in [MARK_HZ, SPACE_HZ] {
+            let beta = DEV_HZ / hz;
+            for k in 0..IQ_PHASES {
+                let ph = TAU * k as f32 / IQ_PHASES as f32;
+                tmpl.push(
+                    (0..len)
+                        .map(|i| {
+                            let a = TAU * hz * i as f32 / rate as f32 + ph;
+                            Complex::from_polar(1.0, -beta * a.sin())
+                        })
+                        .collect(),
+                );
+            }
+        }
+        Self {
+            tmpl,
+            ring: vec![Complex::new(0.0, 0.0); 2 * len],
+            pos: 0,
+            prev: Complex::new(0.0, 0.0),
+            lag: Complex::new(0.0, 0.0),
+            alpha: (1.0 / (IQ_FREQ_TAU_S * rate)) as f32,
+            nco: 0.0,
+        }
+    }
+
+    fn step(&mut self, x: Complex<f32>) -> f32 {
+        self.lag += (x * self.prev.conj() - self.lag) * self.alpha;
+        self.prev = x;
+        self.nco -= self.lag.arg();
+        if self.nco.abs() > std::f32::consts::PI {
+            self.nco -= TAU * self.nco.signum();
+        }
+        let y = x * Complex::from_polar(1.0, self.nco);
+        let len = self.ring.len() / 2;
+        self.ring[self.pos] = y;
+        self.ring[self.pos + len] = y;
+        self.pos += 1;
+        if self.pos == len {
+            self.pos = 0;
+        }
+        let w = &self.ring[self.pos..self.pos + len];
+        let best = |ts: &[Vec<Complex<f32>>]| {
+            ts.iter()
+                .map(|t| {
+                    w.iter()
+                        .zip(t)
+                        .fold(Complex::new(0f32, 0f32), |a, (v, c)| a + v * c)
+                        .norm_sqr()
+                })
+                .fold(0f32, f32::max)
+                .sqrt()
+        };
+        best(&self.tmpl[..IQ_PHASES]) - best(&self.tmpl[IQ_PHASES..])
+    }
+}
+
 /// UART receiver: 8N1, LSB first, idle = mark.
+///
+/// The sonde sends each burst of packets as back-to-back bytes, so after a
+/// byte the next start edge is due exactly 10 bits after the last one.
+/// While a burst lasts the receiver keeps that clock (a flywheel): an edge
+/// near the expected time refines it, and when noise hides the edge the
+/// byte is read at the expected time anyway. A clear mark where the start
+/// bit is due ends the burst.
 struct Uart {
     spb: f64,
     /// Samples since the start bit's leading edge, while receiving.
     t: Option<f64>,
+    /// Samples since the last byte's start edge, between bytes of a burst.
+    since: Option<f64>,
     bits: u16,
     nbits: u8,
+    /// Tone decision at each data bit's sample point (positive = 1).
+    soft: [f32; 8],
+    /// Mean size of recent tone decisions.
+    level: f32,
     prev: f32,
 }
 
@@ -118,22 +221,52 @@ impl Uart {
         Self {
             spb: rate / BAUD,
             t: None,
+            since: None,
             bits: 0,
             nbits: 0,
+            soft: [0.0; 8],
+            level: 0.0,
             prev: 1.0,
         }
     }
 
-    /// One sample of tone decision; returns a byte when its stop bit is
-    /// a mark.
-    fn step(&mut self, v: f32) -> Option<u8> {
+    fn start(&mut self, t: f64) {
+        self.t = Some(t);
+        self.since = None;
+        self.bits = 0;
+        self.nbits = 0;
+    }
+
+    /// One sample of tone decision; returns a byte and its data bits'
+    /// tone decisions once its stop bit has been sampled. A space where
+    /// the stop bit should be is usually noise on that one bit, so the
+    /// byte is still returned (the packet CRC has the last word).
+    fn step(&mut self, v: f32) -> Option<(u8, [f32; 8])> {
         let prev = self.prev;
         self.prev = v;
+        let edge = prev > 0.0 && v <= 0.0;
         let Some(t) = self.t.as_mut() else {
-            if prev > 0.0 && v <= 0.0 {
-                self.t = Some(0.0);
-                self.bits = 0;
-                self.nbits = 0;
+            match self.since.as_mut() {
+                Some(s) => {
+                    *s += 1.0;
+                    let late = *s - 10.0 * self.spb;
+                    if edge && late >= -0.5 * self.spb {
+                        // The edge is near where the clock puts it: split
+                        // the difference.
+                        self.start(0.5 * late);
+                    } else if late >= 0.5 * self.spb {
+                        // No edge: the start bit is due now. A space, or a
+                        // mark too weak to trust, is read as the start bit.
+                        if v <= 0.0 || v.abs() < 0.5 * self.level {
+                            self.start(late);
+                            self.nbits = 1;
+                        } else {
+                            self.since = None;
+                        }
+                    }
+                }
+                None if edge => self.start(0.0),
+                None => {}
             }
             return None;
         };
@@ -142,47 +275,98 @@ impl Uart {
         // start edge; k = 0 is the start bit, 1-8 data, 9 stop.
         let k = self.nbits as f64;
         if *t >= (k + 0.5) * self.spb {
+            let t = *t;
             let bit = (v > 0.0) as u16;
             if self.nbits == 0 && bit == 1 {
                 // Not a start bit after all.
                 self.t = None;
                 return None;
             }
+            if (1..=8).contains(&self.nbits) {
+                self.soft[self.nbits as usize - 1] = v;
+                self.level += (v.abs() - self.level) * 0.02;
+            }
             self.bits |= bit << self.nbits;
             self.nbits += 1;
             if self.nbits == 10 {
                 self.t = None;
-                if bit == 1 {
-                    return Some(((self.bits >> 1) & 0xFF) as u8);
-                }
+                self.since = Some(t);
+                return Some((((self.bits >> 1) & 0xFF) as u8, self.soft));
             }
         }
         None
     }
 }
 
+/// Most bits [`repair`] flips.
+const MAX_FLIPS: usize = 2;
+/// How many of the least certain bits [`repair`] considers.
+const REPAIR_BITS: usize = 12;
+
+/// Make a packet's CRC hold by flipping at most [`MAX_FLIPS`] of its
+/// [`REPAIR_BITS`] least certain bits after the id byte (the SOH and id
+/// set the length, so they are taken as received). Returns the repaired
+/// packet.
+fn repair(p: &[u8], soft: &[[f32; 8]]) -> Option<Vec<u8>> {
+    let len = p.len();
+    let check = |q: &[u8]| crc16(&q[..len - 2]) == u16::from_be_bytes([q[len - 2], q[len - 1]]);
+    // Byte 2 of an extra-data packet is its length: keep it too.
+    let first = if p[1] == 0x03 { 3 } else { 2 };
+    let mut weak: Vec<(f32, usize, u8)> = (first..len)
+        .flat_map(|i| (0..8u8).map(move |b| (i, b)))
+        .map(|(i, b)| (soft[i][b as usize].abs(), i, b))
+        .collect();
+    weak.sort_by(|a, b| a.0.total_cmp(&b.0));
+    weak.truncate(REPAIR_BITS);
+    let mut q = p.to_vec();
+    for (a, &(_, i, b)) in weak.iter().enumerate() {
+        q[i] ^= 1 << b;
+        if check(&q) {
+            return Some(q);
+        }
+        if MAX_FLIPS >= 2 {
+            for &(_, j, c) in &weak[a + 1..] {
+                q[j] ^= 1 << c;
+                if check(&q) {
+                    return Some(q);
+                }
+                q[j] ^= 1 << c;
+            }
+        }
+        q[i] ^= 1 << b;
+    }
+    None
+}
+
 /// Find CRC-checked packets in a byte stream.
 #[derive(Default)]
 struct Packetizer {
     buf: Vec<u8>,
+    soft: Vec<[f32; 8]>,
+    /// Packets that needed [`repair`].
+    repaired: u64,
 }
 
 impl Packetizer {
-    fn push(&mut self, b: u8, out: &mut Vec<Vec<u8>>) {
+    fn push(&mut self, b: u8, soft: [f32; 8], out: &mut Vec<Vec<u8>>) {
         self.buf.push(b);
+        self.soft.push(soft);
         loop {
             let Some(start) = self.buf.iter().position(|&x| x == 0x01) else {
                 self.buf.clear();
+                self.soft.clear();
                 return;
             };
             if start > 0 {
                 self.buf.drain(..start);
+                self.soft.drain(..start);
             }
             if self.buf.len() < 3 {
                 return;
             }
             let Some(len) = packet_len(self.buf[1], self.buf[2]) else {
                 self.buf.remove(0);
+                self.soft.remove(0);
                 continue;
             };
             if self.buf.len() < len {
@@ -190,11 +374,21 @@ impl Packetizer {
             }
             let p = &self.buf[..len];
             let want = u16::from_be_bytes([p[len - 2], p[len - 1]]);
-            if crc16(&p[..len - 2]) == want {
-                out.push(p.to_vec());
+            let good = if crc16(&p[..len - 2]) == want {
+                Some(p.to_vec())
+            } else {
+                repair(p, &self.soft[..len])
+            };
+            if let Some(g) = good {
+                if g != self.buf[..len] {
+                    self.repaired += 1;
+                }
+                out.push(g);
                 self.buf.drain(..len);
+                self.soft.drain(..len);
             } else {
                 self.buf.remove(0);
+                self.soft.remove(0);
             }
         }
     }
@@ -240,6 +434,7 @@ pub(crate) fn nearest_day(t: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
 /// Decoder state for one channel.
 pub struct ImetDecoder {
     tone: ToneDemod,
+    iq: IqTones,
     uart: Uart,
     packets: Packetizer,
     ptu: Option<(Ptu, u64)>,
@@ -257,6 +452,7 @@ impl ImetDecoder {
     pub fn new(rate: f64) -> Self {
         Self {
             tone: ToneDemod::new(rate),
+            iq: IqTones::new(rate),
             uart: Uart::new(rate),
             packets: Packetizer::default(),
             ptu: None,
@@ -268,24 +464,47 @@ impl ImetDecoder {
         }
     }
 
-    /// Feed FM discriminator samples; returns a report per GPS packet.
+    /// Feed FM discriminator samples (FM audio); returns a report per GPS
+    /// packet.
     pub fn process(&mut self, freq: &[f32]) -> Vec<SondeReport> {
-        let mut pk = Vec::new();
         let mut out = Vec::new();
         for &x in freq {
-            self.samples += 1;
             let v = self.tone.step(x);
-            if let Some(b) = self.uart.step(v) {
-                self.packets.push(b, &mut pk);
-            }
-            for p in pk.drain(..) {
-                if let Some(tap) = &mut self.tap {
-                    tap.push(p.clone());
-                }
-                out.extend(self.handle_packet(&p));
-            }
+            self.step(v, &mut out);
         }
         out
+    }
+
+    /// Feed the complex channel (about ±6 kHz around the carrier; 12 kS/s
+    /// is plenty); returns a report per GPS packet. Better than
+    /// [`Self::process`] on weak signals.
+    pub fn process_iq(&mut self, iq: &[Complex<f32>]) -> Vec<SondeReport> {
+        let mut out = Vec::new();
+        for &x in iq {
+            let v = self.iq.step(x);
+            self.step(v, &mut out);
+        }
+        out
+    }
+
+    /// Packets that passed their CRC only after a weak-bit repair.
+    pub fn repaired(&self) -> u64 {
+        self.packets.repaired
+    }
+
+    fn step(&mut self, v: f32, out: &mut Vec<SondeReport>) {
+        self.samples += 1;
+        let Some((b, soft)) = self.uart.step(v) else {
+            return;
+        };
+        let mut pk = Vec::new();
+        self.packets.push(b, soft, &mut pk);
+        for p in pk {
+            if let Some(tap) = &mut self.tap {
+                tap.push(p.clone());
+            }
+            out.extend(self.handle_packet(&p));
+        }
     }
 
     /// Handle one CRC-checked packet.
@@ -468,5 +687,68 @@ mod tests {
         assert_eq!(ptu.temp_c, 20.0);
         assert_eq!(ptu.humidity_pct, 50.0);
         assert_eq!(ptu.battery_v, 6.0);
+    }
+
+    /// The same packet as FM-modulated IQ, a few hundred hertz off the
+    /// carrier, with one data bit flipped on air: the IQ detector, the
+    /// byte flywheel and the weak-bit repair bring it back.
+    #[test]
+    fn iq_path_decodes_and_repairs() {
+        let rate = 12_000.0;
+        let mut body = vec![
+            0x01, 0x01, 0x34, 0x12, 0x10, 0x27, 0x00, 0xD0, 0x07, 0x88, 0x13, 0x3C,
+        ];
+        let c = crc16(&body);
+        body.extend_from_slice(&c.to_be_bytes());
+        let mut bits = vec![1u8; 60];
+        for &b in &body {
+            bits.push(0);
+            bits.extend((0..8).map(|i| (b >> i) & 1));
+            bits.push(1);
+        }
+        bits.extend([1u8; 60]);
+        let spb = rate / BAUD;
+        let n = (bits.len() as f64 * spb) as usize;
+        // Bit 3 of byte 6 sent as its opposite, but only for a third of a
+        // bit (a weak error the detector gets wrong or nearly so).
+        let flip_at = (60 + 6 * 10 + 1 + 3) as f64 * spb;
+        let (mut audio_ph, mut rf_ph) = (0f32, 0f32);
+        let iq: Vec<Complex<f32>> = (0..n)
+            .map(|i| {
+                let mut bit = bits[(i as f64 / spb) as usize];
+                let t = i as f64 - flip_at;
+                if (0.0..spb / 3.0).contains(&t) {
+                    bit ^= 1;
+                }
+                let hz = if bit == 1 { MARK_HZ } else { SPACE_HZ };
+                audio_ph += TAU * hz / rate as f32;
+                let inst = 300.0 + DEV_HZ * audio_ph.sin();
+                rf_ph += TAU * inst / rate as f32;
+                Complex::from_polar(0.5, rf_ph)
+            })
+            .collect();
+        let mut d = ImetDecoder::new(rate);
+        d.tap = Some(Vec::new());
+        d.process_iq(&iq);
+        assert_eq!(d.tap.unwrap(), vec![body]);
+    }
+
+    #[test]
+    fn repair_flips_the_weakest_bits_only() {
+        let mut p = vec![
+            0x01, 0x01, 0x34, 0x12, 0x10, 0x27, 0x00, 0xD0, 0x07, 0x88, 0x13, 0x3C,
+        ];
+        let c = crc16(&p);
+        p.extend_from_slice(&c.to_be_bytes());
+        let mut soft = vec![[1.0f32; 8]; p.len()];
+        let mut bad = p.clone();
+        bad[4] ^= 1 << 2;
+        bad[9] ^= 1 << 7;
+        soft[4][2] = 0.1;
+        soft[9][7] = 0.05;
+        assert_eq!(repair(&bad, &soft), Some(p.clone()));
+        // The same errors on confident bits stay unrepaired.
+        let soft = vec![[1.0f32; 8]; p.len()];
+        assert_eq!(repair(&bad, &soft), None);
     }
 }
