@@ -297,6 +297,7 @@ fn start_extern(req: &SessionRequest, format: &str, command: &str) -> anyhow::Re
         ExternFormat::Dumphfdl => xng_types::Mode::Hfdl,
         ExternFormat::Dumpvdl2 => xng_types::Mode::Vdl2,
         ExternFormat::Acarsdec => xng_types::Mode::AcarsPoa,
+        ExternFormat::Odid => xng_types::Mode::Extern,
     };
     let argv = request::split_command(command)?;
     anyhow::ensure!(!argv.is_empty(), "Enter the decoder's command line");
