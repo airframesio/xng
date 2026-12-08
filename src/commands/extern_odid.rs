@@ -16,7 +16,6 @@
 
 use chrono::{TimeZone, Utc};
 use serde_json::Value;
-use std::sync::{Mutex, OnceLock};
 use xng_odid::{Frame, Tracker, Transport};
 use xng_types::{AppInfo, Message, Mode, Provenance, StationIdentity};
 
@@ -98,26 +97,39 @@ impl Line {
     }
 }
 
-/// Parse one line into a normalized drone message, folding it into the
-/// process-wide tracker so later frames of the same sender carry its ID.
+/// One input session: the lines of one receiver or one replay, and the
+/// tracker that lets later frames of a sender carry its ID. State never
+/// outlives the session, so a new capture starts clean.
+#[derive(Default)]
+pub struct Input {
+    tracker: Tracker,
+}
+
+impl Input {
+    /// Parse one line into a normalized drone message.
+    pub fn parse_line(&mut self, line: &str, station: &StationIdentity) -> Option<Message> {
+        let l = Line::parse(line)?;
+        let raw = l.payload?;
+        let frame = match Frame::parse(l.transport, l.mac, l.counter, &raw) {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::debug!("odid: {e}");
+                return None;
+            }
+        };
+        let timestamp = l
+            .time
+            .and_then(|t| Utc.timestamp_opt(t as i64, (t.fract() * 1e9) as u32).single())
+            .unwrap_or_else(Utc::now);
+        let state = self.tracker.update(&frame, timestamp);
+        let source = Provenance { station: station.clone(), app: AppInfo::xng(), sdr: None, channel: None };
+        Some(xng_odid::to_message(Mode::Extern, &frame, &state, timestamp, l.freq, l.rssi, Some(raw), source))
+    }
+}
+
+/// Parse one line on its own, with no memory of earlier lines.
 pub fn parse_line(line: &str, station: &StationIdentity) -> Option<Message> {
-    static TRACKER: OnceLock<Mutex<Tracker>> = OnceLock::new();
-    let l = Line::parse(line)?;
-    let raw = l.payload?;
-    let frame = match Frame::parse(l.transport, l.mac, l.counter, &raw) {
-        Ok(f) => f,
-        Err(e) => {
-            tracing::debug!("odid: {e}");
-            return None;
-        }
-    };
-    let timestamp = l
-        .time
-        .and_then(|t| Utc.timestamp_opt(t as i64, (t.fract() * 1e9) as u32).single())
-        .unwrap_or_else(Utc::now);
-    let state = TRACKER.get_or_init(Default::default).lock().unwrap().update(&frame, timestamp);
-    let source = Provenance { station: station.clone(), app: AppInfo::xng(), sdr: None, channel: None };
-    Some(xng_odid::to_message(Mode::Extern, &frame, &state, timestamp, l.freq, l.rssi, Some(raw), source))
+    Input::default().parse_line(line, station)
 }
 
 #[cfg(test)]
@@ -150,6 +162,23 @@ mod tests {
             assert_eq!(details["operator"]["id"], "GBR-OP-123ABCD");
         }
         assert_eq!(a.body, b.body);
+    }
+
+    #[test]
+    fn a_session_remembers_its_senders_and_a_new_one_does_not() {
+        let st = StationIdentity::new("T");
+        let basic = format!("0212{}", "41".repeat(4) + "3141" + &"00".repeat(17));
+        let self_id = format!("3200{}", "00".repeat(23));
+        let id = |m: Message| match m.body {
+            MessageBody::Drone { details, .. } => details["id"].as_str().unwrap().to_string(),
+            _ => unreachable!(),
+        };
+        let mut session = Input::default();
+        session.parse_line(&format!("bt_legacy mac=aa:bb:cc:00:00:09 {basic}"), &st).unwrap();
+        let later = session.parse_line(&format!("bt_legacy mac=aa:bb:cc:00:00:09 {self_id}"), &st).unwrap();
+        assert_eq!(id(later), "AAAA1A");
+        let fresh = Input::default().parse_line(&format!("bt_legacy mac=aa:bb:cc:00:00:09 {self_id}"), &st).unwrap();
+        assert_eq!(id(fresh), "aa:bb:cc:00:00:09");
     }
 
     #[test]
