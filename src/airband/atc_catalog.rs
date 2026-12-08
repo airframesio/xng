@@ -112,7 +112,11 @@ fn label_override<'a>(cands: &'a [Candidate], hint: Option<&str>) -> Option<&'a 
         .filter(|c| c.confidence >= OVERRIDE_MIN_CONFIDENCE)
         .map(|c| (hint_score(c, &words), c))
         .filter(|(s, _)| *s >= 1.0 && *s >= first + 1.0)
-        .max_by(|a, b| a.0.total_cmp(&b.0))
+        // Best fit; on a tie the higher-ranked candidate (max_by keeps the last).
+        .fold(None, |best: Option<(f64, &Candidate)>, (s, c)| match best {
+            Some((b, _)) if b >= s => best,
+            _ => Some((s, c)),
+        })
         .map(|(_, c)| c)
 }
 
@@ -355,6 +359,13 @@ mod tests {
         let app = [cand("airport:YMML:APP:123750", "APP", "YMML", 0.75), cand("acc:YMMM:CTR:123750", "CTR", "YMMM", 0.25)];
         assert!(matches!(pick(&app, Some("YMML Approach")), Resolution::Matched(c) if c.id.contains("YMML")));
         assert!(matches!(pick(&app, Some("Melbourne Centre")), Resolution::Matched(c) if c.id.contains("YMMM")));
+        // Two candidates fit the label equally: the higher-ranked one.
+        let two = [
+            cand("airport:YFSK:OTHER:125700", "OTHER", "YFSK", 0.7),
+            cand("acc:YMMM:CTR:125700", "CTR", "YMMM", 0.2),
+            cand("acc:YBBB:CTR:125700", "CTR", "YBBB", 0.1),
+        ];
+        assert!(matches!(pick(&two, Some("Centre")), Resolution::Matched(c) if c.id == "acc:YMMM:CTR:125700"));
         // A candidate the catalog all but rules out is not picked by label.
         let far = [cand("a:1", "TWR", "KSFO", 0.98), cand("a:2", "CTR", "ZOA", 0.02)];
         assert!(matches!(pick(&far, Some("Oakland Center")), Resolution::Matched(c) if c.id == "a:1"));
