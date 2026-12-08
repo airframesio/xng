@@ -138,13 +138,35 @@ xng-mode-droneid --test corpus`):
 | DroneSecurity `mini2_sm` (Mini 2, 50 MS/s) | 10 | 10 |
 | DroneSecurity `mavic_air_2` (Mavic Air 2, 50 MS/s, two channel offsets) | 4 | 4 |
 
-Both recordings are strong (25 to 33 dB), so they prove the chain and
-the record layout, not weak-signal performance. The reference decoders
-have not yet been run on the same files for a side-by-side count; that
-and noise-added runs of the references are the open item for the
-"meet or exceed" claim. By design xng should hold the advantage at low
-SNR: the references pass hard decisions to the turbo decoder, which
-costs about 2 dB against the soft decisions used here.
+Against the reference (`bench/droneid-compare.sh`, 2026-12-08): the
+RUB-SysSec/DroneSecurity offline receiver at commit `9ff8198`, run
+unmodified on the same files at its defaults. Records with a good CRC:
+
+| Recording | Bursts present | xng | DroneSecurity |
+|---|---|---|---|
+| `mini2_sm` | 10 | 10 | 7 (10 found; 2 CRC errors, 1 not demodulated) |
+| `mavic_air_2` | 4 (3 telemetry, 1 flight purpose) | 4 | 1 (3 found) |
+
+With white noise added to `mini2_sm` (SNR of the bursts over the 50 MS/s
+band; three noise seeds per level, ten bursts each):
+
+| Added-noise SNR | xng | DroneSecurity |
+|---|---|---|
+| 15 dB | 10, 10, 10 | 4, 5, 4 |
+| 10 dB | 10, 10, 10 | 0, 3, 0 |
+| 5 dB to −8 dB | 10, 10, 10 | 0, 0, 0 |
+| −9 dB (one seed) | 10 | not run |
+| −10 dB | 9, 9, 9 with the channel offset given; 0 when xng has to find the channel itself | 0, 0, 0 |
+
+Caveats: the reference ran on Python 3.13 with current NumPy/SciPy rather
+than the versions its requirements file pins (a launcher restores the
+NumPy aliases it uses), which may cost it something; it is the only
+reference run so far (proto17's Octave chain and samples2djidroneid need
+Octave/Docker and were not run); and both recordings are strong, clean
+captures, so the weak-signal comparison is with synthetic noise, not
+real interference. xng's edge at low SNR is expected by design: it finds
+bursts with a normalized matched filter where the reference gates on
+energy, and it feeds soft decisions to the turbo decoder.
 
 Speed, one core of a cloud x86 VM: 15.36 MS/s native input about 4×
 real time; a 20 MS/s capture with an offset channel about 2× real time.
