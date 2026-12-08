@@ -565,8 +565,26 @@ impl Rs92Decoder {
                 }
             }
         }
-        let (g, n) = fixed?;
+        // Past what Reed-Solomon can rebuild (a long fade, or a frame cut
+        // by the end of the stream), each block still carries its own CRC:
+        // report the blocks that check, as auto_rx does.
+        let (g, n) = fixed.or_else(|| frame_ok(&f).then(|| (f.clone(), 0)))?;
         self.handle_frame(&g, n as u32)
+    }
+
+    /// End of stream: frames still being read are cut short. Their
+    /// missing symbols are erased (0) and the blocks that check are
+    /// reported.
+    pub fn finish(&mut self) -> Vec<SondeReport> {
+        let need = 2 * 10 * (FRAME_LEN - HEADER.len());
+        let mut out = Vec::new();
+        for (mut buf, inv) in std::mem::take(&mut self.captures) {
+            buf.resize(need, 0.0);
+            if let Some(r) = self.handle_chips(&buf, inv) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     /// Handle one corrected frame.
@@ -715,6 +733,38 @@ mod tests {
             Utc.with_ymd_and_hms(2015, 10, 17, 12, 12, 51).unwrap() + Duration::milliseconds(760)
                 - Duration::seconds(GPS_UTC_LEAP_S)
         );
+    }
+
+    /// UART bits then Manchester chips (+1 high, -1 low), as sent.
+    fn chips(bytes: &[u8]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for &b in bytes {
+            let mut bits = vec![0u8];
+            bits.extend((0..8).map(|i| (b >> i) & 1));
+            bits.push(1);
+            for bit in bits {
+                let v = if bit == 1 { 1.0 } else { -1.0 };
+                out.extend([v, -v]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn frame_cut_by_the_end_of_stream_is_reported() {
+        let mut d = Rs92Decoder::new();
+        // Idle line, then the frame up to the middle of its GPS block:
+        // too much missing for Reed-Solomon, but the configuration and
+        // PTU blocks check.
+        let mut s = vec![1.0f32, -1.0].repeat(400);
+        s.extend(chips(&example()[..POS_GPS + 20]));
+        assert!(d.process(&s).is_empty());
+        let r = d.finish();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].serial.as_deref(), Some("K4953934"));
+        assert_eq!(r[0].frame_num, Some(0x18E8));
+        assert!(r[0].datetime.is_none());
+        assert!(d.finish().is_empty());
     }
 
     #[test]

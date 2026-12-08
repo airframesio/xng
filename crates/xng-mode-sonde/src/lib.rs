@@ -632,7 +632,9 @@ impl OtherTypes {
         report(self.rs92.process(&self.soft), out);
         let mut found: Vec<SondeReport> = Vec::new();
         for i in 0..2 {
-            self.meisei_tones[i].symbols(&self.band, &mut self.freq, &mut self.soft);
+            // Sampled at the correlator peak: biphase-S puts a tone change
+            // in most chips, and an average over the neighbours blurs them.
+            self.meisei_tones[i].symbols_peak(&self.band, &mut self.freq, &mut self.soft);
             for r in self.meisei[i].process(&self.soft) {
                 // Both paths found it: keep the copy that needed fewer
                 // corrections.
@@ -676,6 +678,13 @@ impl OtherTypes {
         self.freq.clear();
         self.imet_fm.process(&self.band, &mut self.freq);
         report(self.imet.process(&self.freq), out);
+    }
+}
+
+impl OtherTypes {
+    /// End of stream: report frames the decoders were still reading.
+    fn finish(&mut self, out: &mut Vec<SondeFrame>) {
+        out.extend(self.rs92.finish().into_iter().map(SondeFrame::Report));
     }
 }
 
@@ -830,6 +839,17 @@ impl SondeChannelDecoder {
                     out.push(SondeFrame::Rs41(d));
                 }
             }
+        }
+        out
+    }
+
+    /// End of stream: frames still being read when the input ended
+    /// (their missing part erased), from the types that can report a
+    /// partial frame.
+    pub fn finish(&mut self) -> Vec<SondeFrame> {
+        let mut out = Vec::new();
+        if self.lband.is_none() {
+            self.others.finish(&mut out);
         }
         out
     }

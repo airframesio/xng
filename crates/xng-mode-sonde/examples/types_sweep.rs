@@ -180,27 +180,28 @@ fn add_noise(
 fn decode_set(x: &[Complex<f32>], fs: f64, kind: &str) -> BTreeSet<Vec<u8>> {
     let mut dec = SondeChannelDecoder::new(fs, 0.0).expect("decoder");
     let mut seen = BTreeSet::new();
-    for chunk in x.chunks(8192) {
-        for f in dec.process_frames(chunk) {
-            match f {
-                SondeFrame::Report(r) if r.kind.starts_with(kind) => {
-                    // DFM keeps no raw bytes: its time and fix tell frames
-                    // apart (slow fields such as the battery voltage come
-                    // from whichever configuration block arrived last).
-                    let mut key = r.raw.clone();
-                    if key.is_empty() {
-                        let fix = r.gps_pos.as_ref().map(|g| (g.lat, g.lon, g.alt_m));
-                        // Not the serial: a noisy run may miss the
-                        // configuration blocks that carry it.
-                        key = format!("{:?} {:?}", r.datetime, fix).into_bytes();
-                    }
-                    seen.insert(key);
+    // Frames still being read when the capture ends count too.
+    let mut frames: Vec<SondeFrame> = x.chunks(8192).flat_map(|c| dec.process_frames(c)).collect();
+    frames.extend(dec.finish());
+    for f in frames {
+        match f {
+            SondeFrame::Report(r) if r.kind.starts_with(kind) => {
+                // DFM keeps no raw bytes: its time and fix tell frames
+                // apart (slow fields such as the battery voltage come
+                // from whichever configuration block arrived last).
+                let mut key = r.raw.clone();
+                if key.is_empty() {
+                    let fix = r.gps_pos.as_ref().map(|g| (g.lat, g.lon, g.alt_m));
+                    // Not the serial: a noisy run may miss the
+                    // configuration blocks that carry it.
+                    key = format!("{:?} {:?}", r.datetime, fix).into_bytes();
                 }
-                SondeFrame::Rs41(d) if kind == "rs41" && d.frame.crc.status => {
-                    seen.insert(d.frame.frame_num.to_le_bytes().to_vec());
-                }
-                _ => {}
+                seen.insert(key);
             }
+            SondeFrame::Rs41(d) if kind == "rs41" && d.frame.crc.status => {
+                seen.insert(d.frame.frame_num.to_le_bytes().to_vec());
+            }
+            _ => {}
         }
     }
     seen

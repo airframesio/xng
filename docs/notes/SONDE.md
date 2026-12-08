@@ -16,17 +16,17 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 
 | Type | Module | Line coding | FEC | Real recording |
 |---|---|---|---|---|
-| RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 119/119 frames |
-| DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 94 reports, serial 637797 |
+| RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 120 frames (auto_rx 118) |
+| DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 96 frames, serial 637797 (auto_rx 95, all among xng's) |
 | M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
 | iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
 | LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
 | MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 30/30 frames, serial 5667-39155 |
 | MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 53/54 frames, serial 10010365 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
-| Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 981 positions (auto_rx 584); iMS-100 1019 (auto_rx 1035) |
+| Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 1097 positions (auto_rx 585); iMS-100 1294 (auto_rx 1079) |
 | LMS6-1680 | `lms6/l1680.rs` | 9616 bit/s wide FSK (±50 kHz), UART 8N1 | CRC-16 (0x1021, init 0) | 122/122 GPS subframes, serial 7336976 |
-| RS92-SGP | `rs92/` | 4800 bd Manchester (2400 bit/s), UART 8N1 | RS(255,231) + block CRC-16 | 119 frames (auto_rx 120), PTU from frame 40 |
+| RS92-SGP | `rs92/` | 4800 bd Manchester (2400 bit/s), UART 8N1 | RS(255,231) + block CRC-16 | 120 frames (auto_rx 120), PTU from frame 40 |
 | SRS-C50 / SRS-C34 | `srs/` | AFSK 2400 bd on FM, UART | Fletcher-16 per packet | SRS-C50: 64 positions from an FM-audio capture |
 | WxR-301D (+ PN9) | `wxr/` | 4800 bd NRZ (PN9: 5000 bd, whitened) | 16-bit checksum | 189 of 193 s (FM audio); PN9: synthetic only |
 | CF-06 (600 bit/s pilot) | `cf06/` | 599 bd NRZ | CRC-16/XMODEM, 2-bit repair | 87 frames (reference log 58) |
@@ -232,6 +232,42 @@ Combined with the v0.35.6 DFM frame clock and position checks, the DFM
 data blocks trust at most 4 corrected codewords: 8 gave 5.8 dB but about
 one position in a hundred off by a few hundred meters near the threshold;
 4 gives 6.2 dB and none in 4 seeds.
+
+### Frame counts at or above auto_rx on every sample (December 2026)
+
+Per-frame comparison on the clean samples (frame numbers, not report
+counts; auto_rx through `decode.py`'s fsk_demod chains, master 99a617a):
+
+| Type | xng | auto_rx | Notes |
+|---|---|---|---|
+| RS41 | 120 | 118 | frames 110 to 229, none missing |
+| RS92-SGP | 120 | 120 | the last frame is cut by the end of the file (below) |
+| DFM-09 | 96 | 95 | every auto_rx frame is among xng's; two pairs share a time (stale date packet), as in auto_rx |
+| iMS-100 | 1294 | 1079 | 4 auto_rx-only frames, 219 xng-only; positions agree on all 1075 shared |
+| RS-11G | 1097 | 585 | 1 auto_rx-only frame; positions agree on all shared |
+
+Earlier counts of 119/94 for RS41/DFM counted distinct reports, not frames.
+
+- **RS92**: a frame Reed-Solomon cannot rebuild (a long fade, or one cut
+  short) is still reported when its configuration block's CRC holds; each
+  other block is read only if its own CRC holds, as auto_rx does. At the
+  end of the stream the decoder's `finish` erases what never arrived and
+  reports such a frame (`SondeChannelDecoder::finish`, called from the
+  runtime's end-of-stream flush).
+- **Meisei**: the slicer samples the tone correlator at its peak
+  (`symbols_peak`, as for DFM): biphase-S changes tone in most chips, and
+  the averaged sample blurred each chip with its neighbours. That alone
+  took the iMS-100 sample from 1019 to 1294 frames and RS-11G from 981 to
+  1097. The sonde drifts about 2 kHz over this flight (+190 Hz to -1.5 kHz,
+  matching auto_rx's f_error); the carrier tracker follows it.
+- **Meisei first fix**: a fix with no recent fix to compare with needed
+  every block uncorrected. It now takes blocks with at most one correction
+  each (a hard-decision BCH fix one bit away whose two parity bits hold;
+  a Chase result always differs in three or more bits). Added noise on 300
+  s of the iMS-100 sample, frames that match the clean decode, 2 seeds:
+  11 dB 5/0 to 30/23, 12 dB 6/27 to 41/40, 13 dB 49/45 to 54/51, no wrong
+  frames (auto_rx: 12 dB 17/18, 14 dB 45). Allowing two corrections added
+  one frame and one wrong position.
 
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →

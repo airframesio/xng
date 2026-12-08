@@ -1079,9 +1079,19 @@ impl ModeChannel {
 }
 
 impl ModeChannel {
-    /// Flush whatever a decoder holds at end of stream (only DME buffers
-    /// results: its last pairs and an ident still being keyed).
+    /// Flush whatever a decoder holds at end of stream: DME's last pairs
+    /// and an ident still being keyed, a sonde frame cut short.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        if let Self::Sonde(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_sonde::CHANNEL_RATE);
+            let decoded = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = decoded.len() as u64;
+            let msgs = decoded.iter().map(|d| d.to_message(freq, level, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
+            return;
+        }
         if let Self::Dme(dec) = self {
             let freq = freqs[0];
             let prov = base.for_channel(base_index, freq, xng_mode_dme::CHANNEL_RATE);
