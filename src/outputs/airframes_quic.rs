@@ -1130,9 +1130,14 @@ async fn session(
                     NOTICE => {
                         let v: Value = serde_json::from_slice(&p).unwrap_or_default();
                         if v["code"] == "token_expiring" {
-                            if let Some(t) = token(s).await {
-                                let _ = link.ctrl().send(frame(REAUTH, json!({"token": t.token}).to_string().as_bytes())).await;
-                            }
+                            // In its own task: a refresh waiting on a slow or
+                            // failing API must not hold up feeding.
+                            let (ctrl, settings) = (link.ctrl().clone(), s.clone());
+                            tokio::spawn(async move {
+                                if let Some(t) = token(&settings).await {
+                                    let _ = ctrl.send(frame(REAUTH, json!({"token": t.token}).to_string().as_bytes())).await;
+                                }
+                            });
                         } else {
                             tracing::info!("airframes quic: gateway notice {}: {}", v["code"], v["message"].as_str().unwrap_or(""));
                         }
