@@ -79,6 +79,9 @@ pub struct AirframesRouter {
     /// feed gateway, falling back to the per-port ingests while it is down
     /// (`transport = "quic"`). See [`crate::outputs::airframes_quic`].
     pub quic: Option<crate::outputs::airframes_quic::QuicSettings>,
+    /// The stations fed, registered with the signed-in account
+    /// ([`crate::outputs::station_link`]).
+    pub links: Vec<crate::outputs::station_link::StationLink>,
 }
 
 impl AirframesRouter {
@@ -103,6 +106,26 @@ impl AirframesRouter {
             .iter()
             .find(|r| r.mode == mode && r.sdr_id.is_none())
             .map(|r| &r.target)
+    }
+
+    /// A station is named or numbered differently on Airframes now: feed it
+    /// as such from here on.
+    pub fn apply(&mut self, renamed: &[crate::outputs::station_link::Renamed]) {
+        for r in renamed {
+            for route in &mut self.routes {
+                let t = &mut route.target;
+                if t.station_id == r.from.0 && t.station_uuid.as_deref() == Some(r.from.1.as_str()) {
+                    t.station_id = r.to.0.clone();
+                    t.station_uuid = Some(r.to.1.clone());
+                }
+            }
+            for l in &mut self.links {
+                if l.ident == r.from.0 && l.uuid == r.from.1 {
+                    l.ident = r.to.0.clone();
+                    l.uuid = r.to.1.clone();
+                }
+            }
+        }
     }
 }
 
@@ -196,12 +219,10 @@ pub fn cli_router(feed: bool, station_id: &str, modes: &[Mode]) -> AirframesRout
     if !feed {
         return AirframesRouter::default();
     }
-    let station_uuid = Some(crate::outputs::station_uuid::resolve(
-        "base",
-        station_id,
-        crate::outputs::station_uuid::from_env().as_deref(),
-    ));
-    let routes = modes
+    let explicit = crate::outputs::station_uuid::from_env();
+    let station_uuid = crate::outputs::station_uuid::resolve("base", station_id, explicit.as_deref());
+    let station_id = &crate::outputs::station_uuid::effective_ident("base", station_id);
+    let routes: Vec<Route> = modes
         .iter()
         .filter_map(|&mode| {
             if !has_serializer(mode) {
@@ -216,12 +237,24 @@ pub fn cli_router(feed: bool, station_id: &str, modes: &[Mode]) -> AirframesRout
                     port,
                     proto,
                     station_id: station_id.to_string(),
-                    station_uuid: station_uuid.clone(),
+                    station_uuid: Some(station_uuid.clone()),
                 },
             })
         })
         .collect();
-    AirframesRouter { routes, quic: None }
+    let links = modes
+        .iter()
+        .find_map(|&m| crate::outputs::station_link::source_type(m))
+        .map(|source_type| crate::outputs::station_link::StationLink {
+            slot: "base".into(),
+            ident: station_id.to_string(),
+            uuid: station_uuid.clone(),
+            source_type,
+            explicit_uuid: explicit.is_some(),
+        })
+        .into_iter()
+        .collect();
+    AirframesRouter { routes, quic: None, links }
 }
 
 /// Serialize a message into its mode's native Airframes line/datagram
@@ -420,7 +453,7 @@ fn post_gzip_json(agent: &ureq::Agent, url: &str, body: &serde_json::Value) -> R
 }
 
 /// Consume the bus and feed each message to its mode's Airframes ingest.
-pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRouter) -> std::io::Result<()> {
+pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: AirframesRouter) -> std::io::Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     let mut sent: u64 = 0;
     let mut tcp: HashMap<String, TcpFeed> = HashMap::new();
@@ -435,8 +468,23 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRou
     });
     let mut via_quic: u64 = 0;
     let mut gateway_dropped: u64 = 0;
+    // Register the stations with the signed-in account; renames on the
+    // website (and the station UUID Airframes answers) apply at once.
+    let (renames_tx, mut renames) = tokio::sync::mpsc::unbounded_channel();
+    crate::outputs::station_link::spawn(
+        router.links.clone(),
+        router.quic.as_ref().and_then(|q| q.credentials.clone()),
+        Some(renames_tx),
+    );
     loop {
-        match rx.recv().await {
+        let next = tokio::select! {
+            m = rx.recv() => m,
+            Some(r) = renames.recv() => {
+                router.apply(&r);
+                continue;
+            }
+        };
+        match next {
             Ok(msg) => {
                 let sdr_id = msg.source.sdr.as_ref().map(|s| s.id.as_str());
                 let Some(target) = router.resolve(msg.mode, sdr_id) else {
@@ -628,6 +676,7 @@ mod tests {
     #[test]
     fn resolve_prefers_exact_session_then_wildcard() {
         let r = AirframesRouter {
+            links: Vec::new(),
             routes: vec![
                 Route {
                     sdr_id: Some("rtl0".into()),

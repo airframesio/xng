@@ -635,6 +635,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
         .or_else(|| f.station_uuid.clone())
         .or_else(crate::outputs::station_uuid::from_env);
     let mut routes = Vec::new();
+    let mut links = Vec::new();
     let mut gateway_only = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
@@ -671,6 +672,19 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
             (base.clone(), "base".to_string(), base_uuid.clone())
         };
         let station_uuid = crate::outputs::station_uuid::resolve(&slot, &station_id, explicit_uuid.as_deref());
+        // Once linked to an account, the station's name on Airframes.
+        let station_id = crate::outputs::station_uuid::effective_ident(&slot, &station_id);
+        if let Some(source_type) = crate::outputs::station_link::source_type(mode) {
+            if !links.iter().any(|l: &crate::outputs::station_link::StationLink| l.slot == slot) {
+                links.push(crate::outputs::station_link::StationLink {
+                    slot: slot.clone(),
+                    ident: station_id.clone(),
+                    uuid: station_uuid.clone(),
+                    source_type,
+                    explicit_uuid: explicit_uuid.as_deref().and_then(crate::outputs::station_uuid::parse).is_some(),
+                });
+            }
+        }
         let per_port = default_endpoint(mode).filter(|_| has_serializer(mode));
         let Some((dhost, dport, proto)) = per_port else {
             if quic.is_some() && crate::outputs::airframes_quic::gateway_eligible(mode) {
@@ -703,7 +717,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
     }
 
     let quic = quic.filter(|_| !routes.is_empty() || !gateway_only.is_empty());
-    let mut router = AirframesRouter { routes, quic };
+    let mut router = AirframesRouter { routes, quic, links };
     crate::outputs::airframes::add_gateway_routes(&mut router, &gateway_only);
     router
 }

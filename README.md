@@ -502,6 +502,18 @@ slot, so a new `atc.json` (new feeder id) keeps the station. Point it at
 another ATC station of your account with `station-uuid` in the ATC settings,
 `--atc-station-uuid` or `XNG_ATC_STATION_UUID`.
 
+**Stations on your account.** Once signed in (`xng atc login`), xng registers
+each station it feeds with your Airframes account at start, every 6 hours and
+as soon as a sign-in appears (`POST /feeder/station`). Airframes answers your
+station with that UUID (even after a rename), else your station with that
+name, else the ownerless station already feeding under that UUID (claimed
+when it feeds from the same address), else a new one; it never makes a second
+station. xng saves the answer for the station in `station-uuids.json`: the
+UUID (unless you set one) and the station's name on Airframes, which then
+replaces `station-id`. Rename stations on the website and xng follows; feeds
+switch at once. The ATC station is only looked up, for its name (used from the
+next start). `XNG_STATION_SYNC=off` turns registration off.
+
 **One connection for every feed.** By default (`transport = "quic"` in
 `[outputs.airframes]`, `--airframes-transport quic`) xng sends every feed
 above as its own stream on one QUIC connection to the
