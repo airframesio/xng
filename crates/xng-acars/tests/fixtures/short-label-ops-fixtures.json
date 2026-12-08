@@ -159,6 +159,23 @@
       }
     },
     {
+      "name": "Delta label 4J coded door with an all-zero /FN",
+      "label": "4J",
+      "text": "07054J KATL KMCO6 /FN 0000 0412CC055640 FWD CARGO",
+      "expected": {
+        "decoder": "label-delta-header",
+        "event": "door",
+        "time": "055640",
+        "flight": "412",
+        "departure": "KATL",
+        "arrival": "KMCO",
+        "day": 7,
+        "door": "FWD CARGO",
+        "door_state": "CLSD",
+        "remaining": "05,6,C"
+      }
+    },
+    {
       "name": "Delta label 4J coded service door open, no airports",
       "label": "4J",
       "text": "08054J 6 0617GO055802 L AFT   ",

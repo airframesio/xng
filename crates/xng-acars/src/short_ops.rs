@@ -295,9 +295,11 @@ fn delta(label: &str, text: &str) -> Option<ShortOps> {
     }
     r.departure = s(&c, "origin");
     r.arrival = s(&c, "destination");
+    // An all-zero /FN is no flight: fall back to the door body's flight.
+    let real = |f: &String| !f.bytes().all(|b| b == b'0');
     r.flight = s(&c, "flight")
-        .or(body_flight)
-        .filter(|f| !f.bytes().all(|b| b == b'0'))
+        .filter(real)
+        .or(body_flight.filter(real))
         .map(|f| f.trim_start_matches('0').to_string());
     // The hour and the digit after the airports are not understood.
     r.unknown(&c["hour"]);
