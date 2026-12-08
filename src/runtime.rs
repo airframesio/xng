@@ -19,6 +19,7 @@ use xng_mode_stdc::StdcChannelDecoder;
 use xng_mode_vdl2::{Vdl2ChannelDecoder, Vdl2MultiChannelDecoder};
 // New-mode decode cores (IQ demod + ChannelDecoder + to_message per crate).
 use xng_mode_adsl::AdslChannelDecoder;
+use xng_mode_droneid::DroneIdDecoder;
 use xng_mode_atcs::AtcsChannelDecoder;
 use xng_mode_aprs::AprsChannelDecoder;
 use xng_mode_dsc::DscChannelDecoder;
@@ -429,6 +430,8 @@ pub(crate) enum ModeChannel {
     Dme(Box<DmeChannelDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
     Navaid(Box<NavaidChannelDecoder>),
+    /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
+    DjiDroneid(Box<DroneIdDecoder>),
     /// Placeholder for one airband channel; `collapse_airband` folds every
     /// placeholder of a session into one [`ModeChannel::AirbandSet`].
     AirbandPending,
@@ -553,6 +556,7 @@ impl ModeChannel {
                 }
                 Ok(Self::Navaid(Box::new(d)))
             }
+            Mode::DjiDroneid => Ok(Self::DjiDroneid(Box::new(DroneIdDecoder::new(sample_rate, offset)?))),
             other => Err(format!("mode {other} has no native core yet")),
         }
     }
@@ -594,6 +598,7 @@ impl ModeChannel {
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
+            Mode::DjiDroneid => xng_mode_droneid::CHANNEL_PASSBAND_HZ,
             _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
         }
     }
@@ -626,6 +631,7 @@ impl ModeChannel {
             Self::Lora(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
+            Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
     }
@@ -668,6 +674,7 @@ impl ModeChannel {
             Self::Lora(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
+            Self::DjiDroneid(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
         }
@@ -861,6 +868,16 @@ impl ModeChannel {
                     .map(|d| d.to_message(freq, level, prov.clone()))
                     .collect();
                 let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
+            }
+            Self::DjiDroneid(dec) => {
+                let bursts = dec.process(iq);
+                let seen = bursts.len() as u64;
+                let ok = bursts.iter().filter(|b| b.decoded()).count() as u64;
+                let msgs = bursts
+                    .iter()
+                    .map(|b| xng_mode_droneid::to_message(b, freq, prov.clone()))
+                    .collect();
                 (msgs, seen, ok)
             }
             Self::Adsl(dec) => {

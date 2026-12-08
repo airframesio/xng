@@ -1,0 +1,16 @@
+[package]
+name = "xng-mode-droneid"
+description = "Native DJI DroneID decoder for xng: OcuSync OFDM bursts (Zadoff-Chu sync, QPSK, LTE turbo code) and the legacy Wi-Fi beacon element, decoded to drone and pilot telemetry"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+chrono = { workspace = true }
+num-complex = { workspace = true }
+rustfft = { workspace = true }
+xng-dsp = { workspace = true }
+xng-types = { workspace = true }
