@@ -1,4 +1,4 @@
-//! Wi-Fi channel numbering (IEEE 802.11-2020 Annex E) and the channel sets
+//! Wi-Fi channel numbering and the channel sets
 //! Remote ID transmitters use.
 
 /// Centre frequency in MHz of a 2.4 GHz or 5 GHz channel number.
