@@ -10,6 +10,7 @@ mod bits;
 
 pub mod adsc;
 pub mod agm_uplink;
+pub mod airbus_dmu;
 pub mod airline5z;
 pub mod arinc622;
 pub mod arinc702;
