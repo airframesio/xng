@@ -1072,10 +1072,12 @@ async fn session(
                         tracing::warn!("atc feed: token refresh rejected ({e:#}); feeding until the token expires");
                     }
                     Err(e) => {
-                        // Never wait past half the token's remaining life.
+                        // Never wait past half the token's remaining life, nor
+                        // less than 30 s (an expired or unknown expiry).
                         let left = Duration::from_secs(token.remaining_s().unwrap_or(0) / 2);
-                        renew_not_before = Instant::now() + renew_wait.min(left);
-                        tracing::warn!("atc feed: token refresh failed ({e:#}); trying again in {}s", renew_wait.as_secs());
+                        let wait = renew_wait.min(left).max(Duration::from_secs(30));
+                        renew_not_before = Instant::now() + wait;
+                        tracing::warn!("atc feed: token refresh failed ({e:#}); trying again in {}s", wait.as_secs());
                         renew_wait = (renew_wait * 2).min(Duration::from_secs(300));
                     }
                 }
