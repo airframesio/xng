@@ -236,7 +236,7 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         "RA" => gate::parse(text)
             .map(AcarsApp::Gate)
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
-        _ => qseries::classify(label)
+        _ => qseries::decode(label, text)
             .map(AcarsApp::QSeries)
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
     };
