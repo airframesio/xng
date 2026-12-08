@@ -68,6 +68,9 @@ struct Dash {
     /// detections), keyed by "protocol:id". Positioned ones are mapped; the
     /// rest are listed only.
     drones: HashMap<String, Value>,
+    /// The entity key each transmitter ("protocol|sender") last reported
+    /// under, so an entity follows its drone when the preferred ID changes.
+    drone_senders: HashMap<String, String>,
     /// The receiver location fitted from Iridium ring-alert Doppler
     /// (`doppler_locate`), when one has been made.
     receiver_estimate: Option<Value>,
@@ -350,14 +353,33 @@ fn drone_update(d: &mut Dash, m: &Message, protocol: &str, kind: &str, details: 
         _ => return,
     };
     let key = format!("{protocol}:{id}");
-    let earlier = det
-        .get("sender")
-        .and_then(Value::as_str)
-        .filter(|s| *s != id)
-        .and_then(|s| d.drones.remove(&format!("{protocol}:{s}")));
+    // The entity this transmitter was filed under until now: by its address,
+    // or by an ID it has since replaced with a better one.
+    let mut earlier = Vec::new();
+    if let Some(sender) = det.get("sender").and_then(Value::as_str) {
+        let by_address = format!("{protocol}:{sender}");
+        let previous = d.drone_senders.insert(format!("{protocol}|{sender}"), key.clone());
+        for old in [Some(by_address), previous].into_iter().flatten().filter(|k| *k != key) {
+            earlier.extend(d.drones.remove(&old));
+        }
+    }
     let now = now_s();
-    let e = d.drones.entry(key).or_insert_with(|| earlier.unwrap_or_else(|| json!({})));
+    let e = d.drones.entry(key).or_insert_with(|| json!({}));
     let o = e.as_object_mut().unwrap();
+    // Fold what was known under the old key into this entity, which may
+    // already exist: it keeps its own values and gains the ones it lacks.
+    for old in earlier {
+        let Value::Object(old) = old else { continue };
+        let msgs = old.get("msgs").and_then(Value::as_u64).unwrap_or(0) + o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+        let first = [old.get("first_seen"), o.get("first_seen")].into_iter().flatten().filter_map(Value::as_u64).min();
+        for (k, v) in old {
+            o.entry(k).or_insert(v);
+        }
+        o.insert("msgs".into(), json!(msgs));
+        if let Some(first) = first {
+            o.insert("first_seen".into(), json!(first));
+        }
+    }
     for (k, v) in det {
         match (o.get_mut(k), v) {
             (_, Value::Null) => {}
@@ -496,6 +518,16 @@ fn distress_alert(m: &Message) -> Option<(String, Value)> {
             let lat = pos.and_then(|p| p.get("latitude")).and_then(Value::as_f64);
             let lon = pos.and_then(|p| p.get("longitude")).and_then(Value::as_f64);
             (id, format!("sarsat: {proto}"), lat, lon)
+        }
+        // A drone declaring an emergency (Remote ID status or self-ID).
+        MessageBody::Drone { details, .. } => {
+            if details.get("emergency").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let id = details.get("id").map(value_to_id).unwrap_or_else(|| "?".into());
+            let note = details.get("description").and_then(Value::as_str).filter(|t| !t.is_empty());
+            let kind = note.map_or_else(|| "drone emergency".to_string(), |t| format!("drone emergency: {t}"));
+            (id, kind, details.get("lat").and_then(Value::as_f64), details.get("lon").and_then(Value::as_f64))
         }
         _ => return None,
     };
@@ -1424,6 +1456,8 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     d.beacons.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.trains.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.drones.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    let live = &d.drones;
+    d.drone_senders.retain(|_, key| live.contains_key(key));
     d.pagers.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.mesh_nodes.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.navaids.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
@@ -2649,6 +2683,47 @@ mod tests {
         // Positioned drones are exported.
         let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
         assert!(geo["features"].as_array().unwrap().iter().any(|f| f["properties"]["id"] == "1581F5FKD229N00C0123"));
+    }
+
+    #[test]
+    fn drone_entity_follows_its_transmitter_across_id_changes() {
+        let mut d = Dash::default();
+        let from = |id: &str, extra: Value| {
+            let mut det = json!({ "id": id, "sender": "aa:bb:cc:dd:ee:01" });
+            det.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            drone(Mode::Extern, "open_drone_id", "pack", det)
+        };
+        // Known first by a UTM UUID, with a position; then by its serial.
+        update(&mut d, &from("0102-uuid", json!({ "lat": 45.5, "lon": -122.9 })));
+        update(&mut d, &from("SERIAL1", json!({ "serial": "SERIAL1" })));
+        assert_eq!(d.drones.len(), 1);
+        let e = &d.drones["open_drone_id:SERIAL1"];
+        assert_eq!((e["lat"].as_f64(), e["msgs"].as_u64(), e["id"].as_str()), (Some(45.5), Some(2), Some("SERIAL1")));
+
+        // An entity for the ID already exists (heard without an address)
+        // when an address-keyed one with the position turns out to be it.
+        let mut d = Dash::default();
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "pack", json!({ "id": "SERIAL2", "serial": "SERIAL2" })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "aa:bb:cc:dd:ee:02", "sender": "aa:bb:cc:dd:ee:02", "lat": 10.0, "lon": 20.0,
+        })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "basic_id", json!({ "id": "SERIAL2", "sender": "aa:bb:cc:dd:ee:02" })));
+        assert_eq!(d.drones.len(), 1);
+        let e = &d.drones["open_drone_id:SERIAL2"];
+        assert_eq!((e["lat"].as_f64(), e["msgs"].as_u64()), (Some(10.0), Some(3)));
+        assert_eq!(e["trail"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn drone_emergency_reaches_the_distress_list() {
+        let mut d = Dash::default();
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({ "id": "A1", "lat": 1.0, "lon": 2.0 })));
+        assert!(d.alerts.is_empty());
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "A1", "lat": 1.0, "lon": 2.0, "emergency": true, "description": "Lost link",
+        })));
+        let a = &d.alerts["extern:A1"];
+        assert_eq!((a["kind"].as_str(), a["lat"].as_f64()), (Some("drone emergency: Lost link"), Some(1.0)));
     }
 
     #[test]
