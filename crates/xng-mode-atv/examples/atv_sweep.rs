@@ -45,6 +45,13 @@ fn main() {
     }
     let card = test_pattern(standard);
     let want = card.luma();
+    if let Some(dir) = &out {
+        // The transmitted picture, for scoring other decoders' output.
+        std::fs::create_dir_all(dir).expect("create output directory");
+        let mut ppm = format!("P6\n{} {}\n255\n", card.width, card.height).into_bytes();
+        ppm.extend_from_slice(&card.rgb);
+        std::fs::write(format!("{dir}/{}_card.ppm", standard.as_str()), &ppm).expect("write");
+    }
     for cnr in cnrs {
         let mut cfg = SimConfig::new(standard, rate);
         cfg.duration_s = duration;
@@ -95,6 +102,7 @@ fn main() {
                 "standard": standard.as_str(),
                 "rate": rate,
                 "deviation_hz": deviation,
+                "start_s": cfg.start_s,
                 "cnr_db": cnr,
                 "locked": report.is_some(),
                 "lock_after_s": lock_s,
