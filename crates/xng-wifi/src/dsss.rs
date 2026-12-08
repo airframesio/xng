@@ -680,7 +680,7 @@ mod tests {
         // Scrambled ones are not all ones (the preamble has transitions).
         let mut s = Scrambler::new(0x6c);
         let ones: Vec<u8> = (0..128).map(|_| s.push(1)).collect();
-        assert!(ones.iter().any(|b| *b == 0) && ones.iter().any(|b| *b == 1));
+        assert!(ones.contains(&0) && ones.contains(&1));
     }
 
     #[test]
