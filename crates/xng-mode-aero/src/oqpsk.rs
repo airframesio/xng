@@ -28,6 +28,19 @@ pub const HR_CODED_BITS: usize = 64 * 78;
 const STROBE_POINT: f64 = 0.65;
 /// MSE below this counts as carrier lock (JAERO `signalthreshold`).
 const LOCK_MSE: f32 = 0.5;
+/// |E[u⁴]| needed to declare lock (stationary constellation).
+const LOCK_QUAD: f32 = 0.4;
+/// Weaker |E[u⁴]| that still acquires once the coarse spectral estimate
+/// agrees the carrier is on frequency (weak signals never reach
+/// [`LOCK_QUAD`]).
+const LOCK_QUAD_WEAK: f32 = 0.2;
+/// Lock is held until the constellation error passes this …
+const LOCK_MSE_HOLD: f32 = 0.65;
+/// … or the 4th-power statistic falls to what a spinning constellation
+/// gives (EMA of random unit phasors over ~400 points: ≈0.05).
+const LOCK_QUAD_HOLD: f32 = 0.1;
+/// A held lock whose coarse estimate is further off than this is false.
+const LOCK_CFO_HZ: f64 = 4.0;
 /// FFT length for coarse-CFO acquisition while unlocked (JAERO's coarse
 /// estimator also works on a 2^14 baseband spectrum).
 const ACQ_FFT: usize = 16_384;
@@ -169,6 +182,12 @@ pub struct OqpskDemod {
     /// constellation still yields a deceptively low MSE).
     quad: Complex<f32>,
     strobe_point: f64,
+    /// Lock state with hysteresis (see [`Self::locked`]).
+    is_locked: bool,
+    /// Consecutive coarse estimates disagreeing with a held lock.
+    cfo_strikes: u32,
+    /// The latest coarse estimate put the carrier within [`LOCK_CFO_HZ`].
+    cfo_ok: bool,
     // coarse CFO acquisition (squared-signal two-tone spectrum)
     acq_buf: Vec<Complex<f32>>,
     acq_fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
@@ -242,6 +261,9 @@ impl OqpskDemod {
             mse: 100.0,
             quad: Complex::new(0.0, 0.0),
             strobe_point: STROBE_POINT,
+            is_locked: false,
+            cfo_strikes: 0,
+            cfo_ok: false,
             acq_buf: Vec::with_capacity(ACQ_FFT),
             acq_fft: rustfft::FftPlanner::new().plan_fft_forward(ACQ_FFT),
             acq_spec: vec![0.0; ACQ_FFT],
@@ -276,9 +298,7 @@ impl OqpskDemod {
             let za = raw * Complex::from_polar(1.0, -self.nco_phase as f32);
             self.acq_buf.push(za);
             if self.acq_buf.len() >= ACQ_FFT {
-                if self.locked() {
-                    self.acq_blocks = 0;
-                } else {
+                {
                     let mut sq: Vec<Complex<f32>> =
                         self.acq_buf.iter().map(|z| z * z).collect();
                     self.acq_fft.process(&mut sq);
@@ -303,13 +323,31 @@ impl OqpskDemod {
                             }
                         }
                         let df = best.1 as f64 * res / 2.0;
-                        if df.abs() > 1.0 {
+                        // While locked the estimate is only a sanity check:
+                        // the lock statistics can be fooled by a slowly
+                        // spinning constellation, the spectral lines cannot.
+                        // Two estimates in a row far from the carrier loop's
+                        // frequency drop the lock and retune.
+                        self.cfo_ok = df.abs() <= LOCK_CFO_HZ;
+                        if self.is_locked {
+                            if df.abs() > LOCK_CFO_HZ {
+                                self.cfo_strikes += 1;
+                                if self.cfo_strikes >= 2 {
+                                    self.is_locked = false;
+                                }
+                            } else {
+                                self.cfo_strikes = 0;
+                            }
+                        }
+                        if !self.is_locked && df.abs() > 1.0 {
                             self.nco_freq_hz += df;
                             self.ct_filter.reset();
                             self.bias.reset();
                             self.phase_trim = 0.0;
                             self.acq_spec.iter_mut().for_each(|s| *s = 0.0);
                             self.acq_blocks = 0;
+                            self.cfo_strikes = 0;
+                            self.cfo_ok = false;
                         }
                     }
                 }
@@ -317,9 +355,9 @@ impl OqpskDemod {
             }
 
             // AGC to ~unit magnitude, clip (JAERO 2.84).
-            self.agc += 0.001 * (y0.norm() - self.agc);
+            self.agc += 0.001 * (y0.norm_sqr().sqrt() - self.agc);
             let mut y = y0 / self.agc.max(1e-9);
-            let mag = y.norm();
+            let mag = y.norm_sqr().sqrt();
             if mag > 2.84 {
                 y *= 2.84 / mag;
             }
@@ -335,7 +373,7 @@ impl OqpskDemod {
                 1.0,
                 (std::f64::consts::TAU * self.st_phase) as f32,
             );
-            let st_err = (st_rot * m1).arg();
+            let st_err = crate::msk::fast_arg(st_rot * m1);
             self.st_freq_hz = (self.st_freq_hz - st_err as f64 * 1e-8)
                 .clamp(self.bit_rate - 0.1, self.bit_rate + 0.1);
             let prev_phase = self.st_phase;
@@ -391,9 +429,31 @@ impl OqpskDemod {
                     let u = pt_qpsk / pt_qpsk.norm().max(1e-9);
                     let u4 = (u * u) * (u * u);
                     self.quad += 0.0025 * (u4 - self.quad);
+                    // Lock with hysteresis: acquire on a clean, stationary
+                    // constellation; hold while it stays stationary. Noise
+                    // shrinks |E[u⁴]| (≈0.25 at the SNR where frames still
+                    // decode), so a fixed acquisition threshold would
+                    // declare a good weak lock lost and let the coarse
+                    // search retune the carrier every few hundred ms. A
+                    // spinning constellation averages |E[u⁴]| to ≈0.
+                    if self.is_locked {
+                        if self.mse > LOCK_MSE_HOLD || self.quad.norm() < LOCK_QUAD_HOLD {
+                            self.is_locked = false;
+                        }
+                    } else if self.mse < LOCK_MSE
+                        && (self.quad.norm() > LOCK_QUAD
+                            || (self.cfo_ok && self.quad.norm() > LOCK_QUAD_WEAK))
+                    {
+                        self.is_locked = true;
+                    }
 
-                    out.push((pt_qpsk.im, (pt_qpsk.im > 0.0) as u8));
-                    out.push((pt_qpsk.re, (pt_qpsk.re > 0.0) as u8));
+                    // Soft values scaled and clipped as JAERO hands them to
+                    // its Viterbi: a noise spike must not outweigh a run of
+                    // ordinary symbols in the correlation metric.
+                    let si = (pt_qpsk.im * 0.75).clamp(-1.0, 1.0);
+                    let sr = (pt_qpsk.re * 0.75).clamp(-1.0, 1.0);
+                    out.push((si, (si > 0.0) as u8));
+                    out.push((sr, (sr > 0.0) as u8));
                 }
             }
             self.sig_last = y;
@@ -412,7 +472,7 @@ impl OqpskDemod {
     /// True carrier lock: low constellation error *and* a stationary
     /// (non-spinning) constellation per the 4th-power statistic.
     pub fn locked(&self) -> bool {
-        self.mse < LOCK_MSE && self.quad.norm() > 0.4
+        self.is_locked
     }
 }
 
@@ -434,12 +494,16 @@ pub struct HrFramer {
     pub last_fec_corrected: Option<u32>,
     /// Self-configuring satellite/beam resolver (AERO-2).
     pub resolver: crate::satellite::SatelliteResolver,
+    /// Bits since the last UW (flywheel timing).
+    bits_since_uw: usize,
 }
 
 /// Check a 64-bit window: even-position bits = one rail's 32-bit UW,
 /// odd = the other's, each rail independently invertible. Returns the
 /// per-rail inversion signs on match.
-fn check_uw(window: u64) -> Option<[f32; 2]> {
+///
+/// `max_errors` bit errors are allowed per rail.
+fn check_uw_tol(window: u64, max_errors: u32) -> Option<[f32; 2]> {
     let mut even: u32 = 0;
     let mut odd: u32 = 0;
     for k in 0..32 {
@@ -447,9 +511,9 @@ fn check_uw(window: u64) -> Option<[f32; 2]> {
         odd |= (((window >> (63 - (2 * k + 1))) & 1) as u32) << (31 - k);
     }
     let sign = |r: u32| -> Option<f32> {
-        if (r ^ UW32).count_ones() <= 2 {
+        if (r ^ UW32).count_ones() <= max_errors {
             Some(1.0)
-        } else if (r ^ !UW32).count_ones() <= 2 {
+        } else if (r ^ !UW32).count_ones() <= max_errors {
             Some(-1.0)
         } else {
             None
@@ -457,6 +521,11 @@ fn check_uw(window: u64) -> Option<[f32; 2]> {
     };
     Some([sign(even)?, sign(odd)?])
 }
+
+/// Bits from one UW to the next (UW + header/dummy + coded block).
+const HR_FRAME_BITS: usize = 64 + HR_SKIP_BITS + HR_CODED_BITS;
+/// Per-rail UW bit errors accepted where the next UW is due (flywheel).
+const HR_FLYWHEEL_ERRORS: u32 = 8;
 
 impl HrFramer {
     pub fn new() -> Self {
@@ -469,6 +538,7 @@ impl HrFramer {
             last_header: None,
             last_fec_corrected: None,
             resolver: crate::satellite::SatelliteResolver::new(),
+            bits_since_uw: usize::MAX / 2,
         }
     }
 
@@ -500,8 +570,19 @@ impl HrFramer {
             }
         }
         self.shift = (self.shift << 1) | hard as u64;
+        self.bits_since_uw = self.bits_since_uw.saturating_add(1);
         if self.collecting.is_none() {
-            if let Some(inv) = check_uw(self.shift) {
+            // Flywheel: where the next UW is due, accept a noisier match.
+            // A third of weak frames otherwise miss their UW while the
+            // Viterbi would still decode them.
+            let max_errors =
+                if (HR_FRAME_BITS - 1..=HR_FRAME_BITS + 1).contains(&self.bits_since_uw) {
+                    HR_FLYWHEEL_ERRORS
+                } else {
+                    2
+                };
+            if let Some(inv) = check_uw_tol(self.shift, max_errors) {
+                self.bits_since_uw = 0;
                 self.collecting =
                     Some((Vec::with_capacity(HR_SKIP_BITS + HR_CODED_BITS), inv));
             }
