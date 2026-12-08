@@ -725,7 +725,7 @@ impl AfskAudioDemod {
             let (sc, ss) = (self.space_osc.0 as f32, self.space_osc.1 as f32);
             self.mark_osc = rotate(self.mark_osc, self.mark_rot);
             self.space_osc = rotate(self.space_osc, self.space_rot);
-            if self.n % 4096 == 0 {
+            if self.n & 4095 == 0 {
                 self.mark_osc = renorm(self.mark_osc);
                 self.space_osc = renorm(self.space_osc);
             }
