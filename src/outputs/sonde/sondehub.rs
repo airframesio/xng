@@ -83,6 +83,9 @@ pub fn telemetry(f: &SondeFrame, s: &SondeHubSettings) -> Option<Value> {
     if let Some(sub) = &f.subtype {
         o.insert("subtype".into(), json!(sub));
     }
+    if let Some(x) = &f.xdata {
+        o.insert("xdata".into(), json!(x));
+    }
     if let (true, Some(p)) = (s.share_position, s.position) {
         o.insert("uploader_position".into(), json!(p));
     }

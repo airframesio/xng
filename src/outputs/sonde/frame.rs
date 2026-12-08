@@ -56,6 +56,9 @@ pub struct SondeFrame {
     /// The serial is xng's own (iMet-4 sends none), so it is not uploaded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub local_id: bool,
+    /// Auxiliary instrument packets, auto_rx's text form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xdata: Option<String>,
 }
 
 /// SondeHub's manufacturer and model names for a decoder family. `None` for
@@ -193,6 +196,7 @@ impl SondeFrame {
             rssi: msg.signal.rssi_db.map(f64::from),
             encrypted: details.get("encrypted").and_then(Value::as_bool).unwrap_or(false),
             local_id,
+            xdata: crate::outputs::sonde_summary::xdata_text(details),
         })
     }
 

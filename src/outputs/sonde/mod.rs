@@ -530,6 +530,7 @@ mod tests {
                 rssi: None,
                 encrypted: false,
                 local_id: false,
+                xdata: None,
             }
         };
         let earth = 6_371_000.0f64;

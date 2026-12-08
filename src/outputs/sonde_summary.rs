@@ -68,6 +68,25 @@ pub fn sonde_fix(details: &Value) -> Option<SondeFix> {
     })
 }
 
+/// XDATA packets in auto_rx's form: each as sent (type, chain, fields), '#'
+/// between. SondeHub decodes the instruments from this.
+pub fn xdata_text(details: &Value) -> Option<String> {
+    let text: Vec<String> = details
+        .get("xdata")?
+        .as_array()?
+        .iter()
+        .filter_map(|p| {
+            Some(format!(
+                "{:02X}{:02X}{}",
+                p.get("instrument_id")?.as_u64()?,
+                p.get("chain")?.as_u64()?,
+                p.get("raw")?.as_str()?
+            ))
+        })
+        .collect();
+    (!text.is_empty()).then(|| text.join("#"))
+}
+
 /// One payload summary for a sonde message with a GPS fix, else `None`.
 pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> {
     let MessageBody::Sonde { kind, details } = &msg.body else {
@@ -151,20 +170,8 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         v["burst"] = json!(true);
     }
     if let Some(packets) = details.get("xdata").and_then(Value::as_array) {
-        // auto_rx's form: each packet as sent (type, chain, fields), '#' between.
-        let text: Vec<String> = packets
-            .iter()
-            .filter_map(|p| {
-                Some(format!(
-                    "{:02X}{:02X}{}",
-                    p.get("instrument_id")?.as_u64()?,
-                    p.get("chain")?.as_u64()?,
-                    p.get("raw")?.as_str()?
-                ))
-            })
-            .collect();
-        if !text.is_empty() {
-            v["xdata"] = json!(text.join("#"));
+        if let Some(text) = xdata_text(details) {
+            v["xdata"] = json!(text);
         }
         if let Some(ppbv) = packets.iter().find_map(|p| {
             p.get("ozone")?

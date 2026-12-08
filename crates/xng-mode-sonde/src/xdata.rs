@@ -5,10 +5,20 @@
 //! The block body is one byte (not used here) followed by ASCII: two hex
 //! digits of instrument type, two hex digits of position in the chain,
 //! then the instrument's own fields. Every packet is passed on with its
-//! type, chain position and raw text; OIF411 ozone measurement packets are
-//! also decoded (pump temperature, cell current, battery and pump current),
-//! following the Vaisala ozone sounding guide's field layout as also read
-//! by sondedump (MIT). Other instruments are identified by name only.
+//! type, chain position and raw text. Decoded as well:
+//! - OIF411 (0x05) measurement packets (pump temperature, cell current,
+//!   battery, pump current, external voltage) and its ID packets (serial,
+//!   diagnostics word, software version, marked by a trailing `I`), from the
+//!   Vaisala ozone sounding guide's field layout as also read by sondedump
+//!   (MIT);
+//! - V7 ECC ozone interface (0x01: cell current in nA, pump temperature in
+//!   0.01 C, pump current mA, battery 0.1 V), from the public iMet radiosonde
+//!   protocol notes (NOAA GML); iMet-4 sondes send the same fields in binary
+//!   ([`ecc_from_bytes`]);
+//! - CFH frost point hygrometer (0x08): its four raw fields (mirror
+//!   temperature, optics voltage, optics temperature, battery) as numbers;
+//!   their scaling is not public.
+//! Other instruments are identified by name only.
 
 use serde::{Deserialize, Serialize};
 
@@ -28,9 +38,33 @@ pub struct XdataPacket {
     pub chain: u8,
     /// The instrument's fields as sent (ASCII).
     pub raw: String,
-    /// Decoded ozone measurement (OIF411).
+    /// Decoded ozone measurement (OIF411, ECC).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ozone: Option<Ozone>,
+    /// OIF411 identification packet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oif411_id: Option<Oif411Id>,
+    /// CFH raw fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfh: Option<CfhRaw>,
+}
+
+/// OIF411 identification packet.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Oif411Id {
+    pub serial: String,
+    /// Diagnostics bits (0x0004 pump below -5 C, 0x0400 no pump battery).
+    pub diagnostics: u16,
+    pub software_version: f64,
+}
+
+/// CFH frost point hygrometer fields, unscaled.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CfhRaw {
+    pub mirror_temp: u32,
+    pub optics_voltage: u32,
+    pub optics_temp: u32,
+    pub battery: u32,
 }
 
 /// OIF411 ozone measurement.
@@ -44,8 +78,9 @@ pub struct Ozone {
     pub battery_v: f64,
     /// Pump motor current, mA.
     pub pump_current_ma: f64,
-    /// External voltage, volts.
-    pub ext_voltage_v: f64,
+    /// External voltage, volts (OIF411 only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ext_voltage_v: Option<f64>,
     /// Ozone partial pressure estimate, mPa, assuming the default pump
     /// flow time and no background current correction.
     pub partial_pressure_mpa: f64,
@@ -57,7 +92,8 @@ pub struct Ozone {
 /// Instrument names by type code.
 pub fn instrument_name(id: u8) -> Option<&'static str> {
     Some(match id {
-        0x01 | 0x05 => "OIF411",
+        0x01 => "ECC",
+        0x05 => "OIF411",
         0x08 => "CFH",
         0x10 => "FPH",
         0x19 => "COBALD",
@@ -104,13 +140,67 @@ fn parse_oif411(fields: &str) -> Option<Ozone> {
         cell_current_ua,
         battery_v,
         pump_current_ma,
-        ext_voltage_v,
+        ext_voltage_v: Some(ext_voltage_v),
         partial_pressure_mpa: ozone_partial_pressure_mpa(
             cell_current_ua,
             pump_temp_c + 273.15,
             DEFAULT_OZONE_FLOW_S_PER_100ML,
         ),
         mixing_ratio_ppbv: None,
+    })
+}
+
+fn ozone(cell_current_ua: f64, pump_temp_c: f64, battery_v: f64, pump_current_ma: f64) -> Ozone {
+    Ozone {
+        pump_temp_c,
+        cell_current_ua,
+        battery_v,
+        pump_current_ma,
+        ext_voltage_v: None,
+        partial_pressure_mpa: ozone_partial_pressure_mpa(
+            cell_current_ua,
+            pump_temp_c + 273.15,
+            DEFAULT_OZONE_FLOW_S_PER_100ML,
+        ),
+        mixing_ratio_ppbv: None,
+    }
+}
+
+/// V7 ECC fields: cell current (nA), pump temperature (0.01 C, signed),
+/// pump current (mA), battery (0.1 V).
+pub fn ecc_from_bytes(b: &[u8]) -> Option<Ozone> {
+    let b = b.get(..6)?;
+    let current = u16::from_be_bytes([b[0], b[1]]) as f64 / 1000.0;
+    let temp = i16::from_be_bytes([b[2], b[3]]) as f64 / 100.0;
+    Some(ozone(current, temp, b[5] as f64 / 10.0, b[4] as f64))
+}
+
+fn parse_ecc(fields: &str) -> Option<Ozone> {
+    let f = fields.get(..12)?;
+    let mut b = [0u8; 6];
+    for (i, x) in b.iter_mut().enumerate() {
+        *x = hex(&f[2 * i..2 * i + 2])? as u8;
+    }
+    ecc_from_bytes(&b)
+}
+
+fn parse_oif411_id(fields: &str) -> Option<Oif411Id> {
+    if fields.as_bytes().get(16) != Some(&b'I') {
+        return None;
+    }
+    Some(Oif411Id {
+        serial: fields.get(0..8)?.trim().to_string(),
+        diagnostics: hex(fields.get(8..12)?)? as u16,
+        software_version: hex(fields.get(12..16)?)? as f64 / 100.0,
+    })
+}
+
+fn parse_cfh(fields: &str) -> Option<CfhRaw> {
+    Some(CfhRaw {
+        mirror_temp: hex(fields.get(0..6)?)?,
+        optics_voltage: hex(fields.get(6..12)?)?,
+        optics_temp: hex(fields.get(12..16)?)?,
+        battery: hex(fields.get(16..20)?)?,
     })
 }
 
@@ -126,8 +216,16 @@ pub fn parse_block(body: &[u8]) -> Option<XdataPacket> {
     let chain = hex(text.get(2..4)?)? as u8;
     let fields = text.get(4..).unwrap_or("").trim_end().to_string();
     let name = instrument_name(instrument_id);
-    let ozone = (name == Some("OIF411"))
-        .then(|| parse_oif411(&fields))
+    let oif411_id = (instrument_id == 0x05)
+        .then(|| parse_oif411_id(&fields))
+        .flatten();
+    let ozone = match instrument_id {
+        0x05 if oif411_id.is_none() => parse_oif411(&fields),
+        0x01 => parse_ecc(&fields),
+        _ => None,
+    };
+    let cfh = (instrument_id == 0x08)
+        .then(|| parse_cfh(&fields))
         .flatten();
     Some(XdataPacket {
         instrument_id,
@@ -135,6 +233,8 @@ pub fn parse_block(body: &[u8]) -> Option<XdataPacket> {
         chain,
         raw: fields,
         ozone,
+        oif411_id,
+        cfh,
     })
 }
 
@@ -145,9 +245,9 @@ mod tests {
     #[test]
     fn oif411_measurement() {
         // Pump 25.60 C, 2.5 uA, 14.0 V, 100 mA, 14.4 V.
-        let body = b"\x0001010A003D0908C06490";
+        let body = b"\x0005010A003D0908C06490";
         let p = parse_block(body).unwrap();
-        assert_eq!(p.instrument_id, 1);
+        assert_eq!(p.instrument_id, 5);
         assert_eq!(p.chain, 1);
         assert_eq!(p.instrument.as_deref(), Some("OIF411"));
         let o = p.ozone.unwrap();
@@ -155,9 +255,42 @@ mod tests {
         assert!((o.cell_current_ua - 2.50000).abs() < 1e-9);
         assert!((o.battery_v - 14.0).abs() < 1e-9);
         assert!((o.pump_current_ma - 100.0).abs() < 1e-9);
-        assert!((o.ext_voltage_v - 14.4).abs() < 1e-9);
+        assert!((o.ext_voltage_v.unwrap() - 14.4).abs() < 1e-9);
         // 4.307e-3 * 2.5 * 298.75 * 28.5 = 91.68 mPa
         assert!((o.partial_pressure_mpa - 91.68).abs() < 0.01);
+    }
+
+    #[test]
+    fn oif411_id_packet_is_not_a_measurement() {
+        let p = parse_block(b"\x000501R2023485000000C8I").unwrap();
+        assert!(p.ozone.is_none());
+        let id = p.oif411_id.unwrap();
+        assert_eq!(id.serial, "R2023485");
+        assert_eq!(id.diagnostics, 0);
+        assert!((id.software_version - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ecc_v7() {
+        // 2.500 uA, -1.50 C, 90 mA, 14.2 V.
+        let p = parse_block(b"\x00010109C4FF6A5A8E").unwrap();
+        assert_eq!(p.instrument.as_deref(), Some("ECC"));
+        let o = p.ozone.unwrap();
+        assert!((o.cell_current_ua - 2.5).abs() < 1e-9);
+        assert!((o.pump_temp_c + 1.5).abs() < 1e-9);
+        assert!((o.pump_current_ma - 90.0).abs() < 1e-9);
+        assert!((o.battery_v - 14.2).abs() < 1e-9);
+        assert!(o.ext_voltage_v.is_none());
+    }
+
+    #[test]
+    fn cfh_raw_fields() {
+        let p = parse_block(b"\x000801123456ABCDEF0102F00D").unwrap();
+        let c = p.cfh.unwrap();
+        assert_eq!(
+            (c.mirror_temp, c.optics_voltage, c.optics_temp, c.battery),
+            (0x123456, 0xABCDEF, 0x0102, 0xF00D)
+        );
     }
 
     #[test]
