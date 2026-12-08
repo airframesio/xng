@@ -352,6 +352,17 @@ fn destination(v: &str) -> Option<Destination> {
     })
 }
 
+/// `DDDSSS` (or `DDDSS`) cruise wind. Jet stream speeds pass 200 kt, so the
+/// cap is looser than [`wind`]'s.
+fn cruise_wind(s: &str) -> Option<(u32, u32)> {
+    if !digits(s) || !(5..=6).contains(&s.len()) {
+        return None;
+    }
+    let d: u32 = s[..3].parse().ok()?;
+    let k: u32 = s[3..].parse().ok()?;
+    (d <= 360 && k <= 400).then_some((d, k))
+}
+
 fn cruise_winds(v: &str, out: &mut Vec<WaypointWind>) {
     if v.len() < 4 || !digits(&v[..3]) {
         return;
@@ -362,9 +373,7 @@ fn cruise_winds(v: &str, out: &mut Vec<WaypointWind>) {
             continue;
         }
         let p: Vec<&str> = g.split(',').collect();
-        let Some((direction, speed)) = p.get(1).and_then(|w| {
-            (w.len() >= 4 && digits(w)).then(|| (w[..3].parse().unwrap(), w[3..].parse().unwrap()))
-        }) else {
+        let Some((direction, speed)) = p.get(1).and_then(|w| cruise_wind(w)) else {
             continue;
         };
         let temperature = p
@@ -461,5 +470,17 @@ mod tests {
     fn libacars_block_joins_are_removed() {
         let r = parse("REQPOS,DT.P- #MDR.RPC8E5").unwrap();
         assert_eq!(r.requested, ["DT", "PR", "RP"]);
+    }
+
+    #[test]
+    fn overlong_cruise_wind_is_skipped_not_a_panic() {
+        let r =
+            parse("PWI/WD350,EBINY,99999999999999999999,350M45.ELENN,270085,350M470BAD").unwrap();
+        assert_eq!(r.cruise_winds.len(), 1);
+        assert_eq!(r.cruise_winds[0].waypoint, "ELENN");
+        assert_eq!(
+            (r.cruise_winds[0].direction, r.cruise_winds[0].speed),
+            (270, 85)
+        );
     }
 }
