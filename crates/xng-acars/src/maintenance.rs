@@ -1553,9 +1553,11 @@ re!(TABLE_UNIT, r"(?i)^(kg|lbs?|min|hrs?|sec|deg|psi|%)$");
 re!(TABLE_NUMBER, r"^-?[0-9]+(\.[0-9]+)?$");
 re!(
     AIRBUS_H01,
-    r"^H01,[0-9]{3},[0-9][0-9],[0-9][0-9],[0-9]+,[0-9]+,\.?([A-Z0-9-]{2,8}),[0-9]+,[0-9]+,([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),"
+    r"^H01,[0-9]{3},[0-9][0-9],[0-9][0-9],[0-9]+,[0-9]+,\.*([A-Z0-9-]{2,8}),[0-9]+,[0-9]+,([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),([0-9][0-9]),"
 );
 re!(AIRBUS_H02, r"/H02,([A-Z]{4}) ([A-Z]{4}),([A-Z0-9]+)\s*,");
+// A350 report 081 names the route in an `NX,DEPT ARRV` block.
+re!(AIRBUS_NX, r"^NX,([A-Z]{4}) ([A-Z]{4})$");
 re!(AIRBUS_CC, r"^C[C1]\.?[A-Z0-9-]{2,8},");
 // Wrapped A330 reports send the C1 block comma separated with a full date:
 // `C1,F-UJCS ,26NOV30,15.34.24,EHEH,EHEH,FAF4135   ,7000,379`.
@@ -1681,8 +1683,10 @@ fn qantas_apu(r: &mut MaintenanceReport, body: &str) -> bool {
 
 fn airbus_block(r: &mut MaintenanceReport, body: &str) {
     if let Some(c) = AIRBUS_H01.captures(body) {
-        // DD,MM,YY,hh,mm,ss after the tail.
-        r.tail = Some(c[1].to_string());
+        // DD,MM,YY,hh,mm,ss after the tail (dashes: not entered yet).
+        if c[1].bytes().any(|b| b.is_ascii_alphanumeric()) {
+            r.tail = Some(c[1].to_string());
+        }
         let n = |i: usize| num::<u32>(&c[i]);
         r.timestamp = (|| utc_epoch(num(&c[4])?, n(3)?, n(2)?, n(5)?, n(6)?, n(7)?))();
         if r.timestamp.is_some() {
@@ -1694,6 +1698,33 @@ fn airbus_block(r: &mut MaintenanceReport, body: &str) {
             r.arrival = Some(h2[2].to_string());
             r.flight = Some(h2[3].to_string());
         }
+        // A350 blocks: H02 ends with the ACMS software fields (route and
+        // flight are dashes before they are entered); H03 is what triggered
+        // the report (`FAILURE: TOO MUCH WASTE IN LEFT HAND TANK`), the name
+        // when sent, as on the A380.
+        for block in body.split('/') {
+            if let Some(h2) = block.strip_prefix("H02,") {
+                let sw: Vec<&str> =
+                    h2.split(',').skip(2).map(str::trim).filter(|v| !v.is_empty()).collect();
+                if !sw.is_empty() {
+                    r.software = Some(sw.join(","));
+                }
+            } else if let Some(t) = block.strip_prefix("H03,") {
+                let t = t.trim();
+                if t.bytes().any(|b| b.is_ascii_alphabetic()) {
+                    r.name = Some(t.to_string());
+                }
+            }
+        }
+        return;
+    }
+    // Only report 081 is known to carry the route this way.
+    if let Some(c) = (r.report == "REP081")
+        .then(|| body.split('/').find_map(|b| AIRBUS_NX.captures(b)))
+        .flatten()
+    {
+        r.departure = Some(c[1].to_string());
+        r.arrival = Some(c[2].to_string());
         return;
     }
     if let Some(c) = AIRBUS_TABLE.captures(body) {
