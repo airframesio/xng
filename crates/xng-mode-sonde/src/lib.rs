@@ -265,6 +265,8 @@ struct OtherTypes {
     cf06_fir: narrow::Fir,
     cf06_iq: Vec<Complex<f32>>,
     cf06: cf06::Cf06Decoder,
+    /// CF-06AH and HT03G (2400 bit/s), from the whole channel.
+    cn2400: cf06::cn2400::Cn2400Decoder,
 }
 
 /// One-sided cutoff of the CF-06 600 bit/s pre-filter: the tones plus a
@@ -374,6 +376,7 @@ impl OtherTypes {
                 wxr::WxrDecoder::new(wide_rate, wxr::Variant::Pn9),
             ],
             cf06: cf06::Cf06Decoder::new(cf06_fir.rate()),
+            cn2400: cf06::cn2400::Cn2400Decoder::new(rate),
             cf06_fir,
             cf06_iq: Vec::new(),
         })
@@ -442,6 +445,8 @@ impl OtherTypes {
                 .into_iter()
                 .map(SondeFrame::Report),
         );
+
+        out.extend(self.cn2400.process(iq).into_iter().map(SondeFrame::Report));
 
         // Narrow paths: mix the tracked carrier to 0 Hz once for all.
         self.mixed.clear();

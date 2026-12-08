@@ -194,6 +194,26 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 9_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "cf06ah",
+        models: "Aerospace Newsky CF-06AH (no public recording: tested on synthetic frames)",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Nrz,
+        // AA AA 2D D4 63, each byte LSB first.
+        sync: "0101010101010101101101000010101111000110",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "ht03g",
+        models: "Huayuntianyi HT03G-1U / GTH3, Changwang GTH family (no public recording: \
+                 tested on synthetic frames)",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Nrz,
+        sync: "0101010101010101101101000010101111000110",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.

@@ -20,6 +20,8 @@
 //!
 //! The other bytes carry no PTU that has been identified.
 
+pub mod cn2400;
+
 use crate::fsk::{CenteredSlicer, RawDiscriminator};
 use crate::imet::nearest_day;
 use crate::narrow;
