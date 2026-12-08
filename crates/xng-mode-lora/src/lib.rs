@@ -445,9 +445,7 @@ impl LoraChannelDecoder {
                     o.insert(key::LAT.into(), json!(lat));
                     o.insert(key::LON.into(), json!(lon));
                 }
-                if d.get("distress").is_some() {
-                    o.insert(key::EMERGENCY.into(), json!(true));
-                }
+                o.insert(key::EMERGENCY.into(), json!(d.get("distress").is_some()));
             }
             "name" => {}
             "hw_info" => {

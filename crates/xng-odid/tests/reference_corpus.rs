@@ -47,7 +47,14 @@ fn compare(msg: &OdidMessage, raw: &[u8], r: &Value) {
     match msg {
         OdidMessage::BasicId(b) => {
             assert_eq!((b.id_type.code() as u64, b.ua_type.code() as u64), (u(r, "id_type"), u(r, "ua_type")), "{r}");
-            assert_eq!(c_string(&b.id_raw), unhex(r["uas_id"].as_str().unwrap()), "{r}");
+            // The reference copies serial numbers and registrations as text
+            // and every other ID type byte for byte.
+            let want = unhex(r["uas_id"].as_str().unwrap());
+            if matches!(b.id_type, IdType::SerialNumber | IdType::CaaRegistration) {
+                assert_eq!(c_string(&b.id_raw), want, "{r}");
+            } else {
+                assert_eq!(b.id_raw.to_vec(), want, "{r}");
+            }
         }
         OdidMessage::Location(l) => {
             assert_eq!(l.status.code() as u64, u(r, "status"), "{r}");

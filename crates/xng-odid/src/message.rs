@@ -90,10 +90,16 @@ pub fn to_message(
         d.insert("operator".into(), Value::Object(op));
     }
 
-    let emergency = location.is_some_and(|l| l.status == Status::Emergency)
-        || state.self_id.as_ref().is_some_and(|s| s.desc_type == DescType::Emergency);
-    if emergency {
-        d.insert("emergency".into(), json!(true));
+    // Emergency is a state of the aircraft, so it comes from the aggregate
+    // and is stated either way once there is something to judge it by: a
+    // consumer merging messages must see it end as well as begin.
+    if state.location.is_some() || state.self_id.is_some() {
+        let emergency = state.location.as_ref().is_some_and(|l| l.status == Status::Emergency)
+            || state.self_id.as_ref().is_some_and(|s| s.desc_type == DescType::Emergency);
+        d.insert("emergency".into(), json!(emergency));
+    }
+    if !state.anomalies.is_empty() {
+        d.insert("anomalies".into(), json!(state.anomalies));
     }
     if let Some(a) = state.auth() {
         d.insert("auth".into(), json!(a));

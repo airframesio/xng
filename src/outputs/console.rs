@@ -702,7 +702,7 @@ pub fn summary(msg: &Message) -> String {
             }
             for (key, label, unit) in [
                 ("alt_geo_m", "alt", "m"),
-                ("height_m", "agl", "m"),
+                ("height_m", "hgt", "m"),
                 ("speed_mps", "spd", "m/s"),
                 ("track_deg", "trk", "°"),
                 ("confidence", "conf", ""),
