@@ -18,12 +18,15 @@
 //! 4. **Slicers**: each compares `mark - g * space` for its own balance `g`
 //!    (normalized and raw variants), with its own bit clock (a soft PLL pulled
 //!    toward the observed transitions) and its own HDLC deframer.
-//! 5. **Repair**: a frame whose FCS fails, and that no other slicer decoded,
-//!    gets its least reliable line symbols flipped (the ones whose decision
-//!    was closest to zero): each single flip among the weakest 24, then each
-//!    pair among the weakest 20. A repaired frame must pass the FCS *and* look
-//!    like a real AX.25 UI frame (callsign characters, SSID octets, control and
-//!    PID), which keeps CRC coincidences out.
+//! 5. **Repair**: a frame whose FCS fails, and that no slicer decoded, is
+//!    repaired from the failed copies the slicers made of it: each copy
+//!    alone, then the soft vote of the copies of equal length. Repair flips
+//!    line symbols, least reliable first (decision closest to zero): every
+//!    single symbol, every pair among the weakest 20, every triple among the
+//!    weakest 10 and every set of four among the weakest 12. A repaired frame
+//!    must pass the FCS *and* look like a real AX.25 UI frame (callsign
+//!    characters, SSID octets, control and PID, APRS-like text), which keeps
+//!    CRC coincidences out.
 //! 6. Frames found by more than one slicer are reported once.
 //!
 //! This is a clean-room design: the ideas (several balances, bit repair) are
@@ -43,10 +46,12 @@ pub const SPACE_HZ: f32 = 2200.0;
 const MIN_FRAME: usize = 17;
 /// AX.25 frames longer than this are not expected (256-byte info + 10 addresses).
 const MAX_FRAME: usize = 340;
-/// Single-flip search depth (weakest symbols).
-const FIX_SINGLE: usize = 24;
 /// Pair-flip search depth (weakest symbols).
 const FIX_PAIR: usize = 20;
+/// Triple-flip search depth (weakest symbols).
+const FIX_TRIPLE: usize = 10;
+/// Quadruple-flip search depth (weakest symbols).
+const FIX_QUAD: usize = 12;
 
 /// One slicer configuration.
 #[derive(Clone, Copy, Debug)]
@@ -64,15 +69,72 @@ struct SlicerCfg {
 /// Default slicer set: AGC-normalized slicers across the emphasis range plus
 /// raw-amplitude slicers that cope with signals the AGC has not settled on.
 const SLICERS: &[SlicerCfg] = &[
-    SlicerCfg { space_gain: 1.0, normalized: true, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 0.7, normalized: true, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 1.4, normalized: true, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 0.5, normalized: true, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 2.0, normalized: true, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 1.0, normalized: true, pull: 0.175, phase: 0.5 },
-    SlicerCfg { space_gain: 1.0, normalized: false, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 0.5, normalized: false, pull: 0.35, phase: 0.5 },
-    SlicerCfg { space_gain: 2.0, normalized: false, pull: 0.35, phase: 0.5 },
+    SlicerCfg {
+        space_gain: 1.0,
+        normalized: true,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 0.7,
+        normalized: true,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 1.4,
+        normalized: true,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 0.5,
+        normalized: true,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 2.0,
+        normalized: true,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 1.0,
+        normalized: true,
+        pull: 0.175,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 1.0,
+        normalized: false,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 0.5,
+        normalized: false,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 2.0,
+        normalized: false,
+        pull: 0.35,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 1.0,
+        normalized: true,
+        pull: 0.1,
+        phase: 0.5,
+    },
+    SlicerCfg {
+        space_gain: 1.0,
+        normalized: false,
+        pull: 0.1,
+        phase: 0.5,
+    },
 ];
 
 /// A deframed frame candidate whose FCS failed: kept briefly so it can be
@@ -99,12 +161,23 @@ struct SoftDeframer {
 /// What a deframer produced at a flag.
 enum Deframed {
     Good(Vec<u8>),
-    Bad { reference: u8, syms: Vec<u8>, conf: Vec<f32> },
+    Bad {
+        reference: u8,
+        syms: Vec<u8>,
+        conf: Vec<f32>,
+    },
 }
 
 impl SoftDeframer {
     fn new() -> Self {
-        Self { prev_sym: 0, shift: 0, ones: 0, syms: Vec::new(), conf: Vec::new(), start: None }
+        Self {
+            prev_sym: 0,
+            shift: 0,
+            ones: 0,
+            syms: Vec::new(),
+            conf: Vec::new(),
+            start: None,
+        }
     }
 
     fn push(&mut self, sym: u8, conf: f32) -> Option<Deframed> {
@@ -130,7 +203,7 @@ impl SoftDeframer {
                 if len >= start + 8 && start >= 1 {
                     let end = len - 8;
                     let n = end.saturating_sub(start);
-                    if n >= MIN_FRAME * 8 && n <= MAX_FRAME * 10 {
+                    if (MIN_FRAME * 8..=MAX_FRAME * 10).contains(&n) {
                         let reference = self.syms[start - 1];
                         let syms = &self.syms[start..end];
                         match decode_symbols(reference, syms) {
@@ -280,7 +353,10 @@ fn plausible_info(frame: &[u8]) -> bool {
             break;
         }
     }
-    body.get(i + 2..).is_some_and(|info| info.iter().all(|&b| matches!(b, 0x1c..=0x7f | b'\r' | b'\n')))
+    body.get(i + 2..).is_some_and(|info| {
+        info.iter()
+            .all(|&b| matches!(b, 0x1c..=0x7f | b'\r' | b'\n'))
+    })
 }
 
 /// Repair one transmission from the failed copies the slicers made of it:
@@ -316,15 +392,9 @@ fn repair_cluster(cluster: &[Pending]) -> Option<Vec<u8>> {
             syms: score.iter().map(|&v| u8::from(v >= 0.0)).collect(),
             conf: score.iter().map(|v| v.abs()).collect(),
         };
-        if let Ok(path) = std::env::var("AFSK_DUMP") {
-            use std::io::Write;
-            let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
-            let s: String = combined.syms.iter().map(|b| (b'0' + b) as char).collect();
-            let c: Vec<String> = combined.conf.iter().map(|v| format!("{v:.3}")).collect();
-            writeln!(f, "{} {} {} {}", combined.end, combined.reference, s, c.join(",")).unwrap();
-        }
         let bytes = decode_symbols(combined.reference, &combined.syms);
-        if let Some(b) = bytes.filter(|b| xng_dsp::checksum::hdlc_frame_ok(b) && plausible_ax25(b)) {
+        if let Some(b) = bytes.filter(|b| xng_dsp::checksum::hdlc_frame_ok(b) && plausible_ax25(b))
+        {
             return Some(b);
         }
         if let Some(f) = repair(&combined) {
@@ -337,34 +407,25 @@ fn repair_cluster(cluster: &[Pending]) -> Option<Vec<u8>> {
 /// Try to repair a failed frame by flipping its least reliable symbols.
 fn repair(p: &Pending) -> Option<Vec<u8>> {
     let mut order: Vec<usize> = (0..p.syms.len()).collect();
-    order.sort_by(|&a, &b| p.conf[a].partial_cmp(&p.conf[b]).unwrap_or(std::cmp::Ordering::Equal));
+    order.sort_by(|&a, &b| {
+        p.conf[a]
+            .partial_cmp(&p.conf[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     let mut syms = p.syms.clone();
     let check = |s: &[u8]| -> Option<Vec<u8>> {
         let bytes = decode_symbols(p.reference, s)?;
-        (xng_dsp::checksum::hdlc_frame_ok(&bytes) && plausible_ax25(&bytes) && plausible_info(&bytes)).then_some(bytes)
+        (xng_dsp::checksum::hdlc_frame_ok(&bytes)
+            && plausible_ax25(&bytes)
+            && plausible_info(&bytes))
+        .then_some(bytes)
     };
-    for &i in order.iter().take(std::env::var("AFSK_FS").ok().and_then(|v| v.parse().ok()).unwrap_or(FIX_SINGLE)) {
+    for &i in order.iter() {
         syms[i] ^= 1;
         if let Some(b) = check(&syms) {
             return Some(b);
         }
         syms[i] ^= 1;
-    }
-    // Data-bit errors: one wrong bit after NRZI decoding = every symbol from
-    // there on inverted.
-    let nd: usize = std::env::var("AFSK_FD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
-    if nd > 0 {
-        let mut dorder: Vec<usize> = (1..p.syms.len()).collect();
-        dorder.sort_by(|&a, &b| p.conf[a].min(p.conf[a - 1]).partial_cmp(&p.conf[b].min(p.conf[b - 1])).unwrap_or(std::cmp::Ordering::Equal));
-        for &i in dorder.iter().take(nd) {
-            let mut t = p.syms.clone();
-            for v in &mut t[i..] {
-                *v ^= 1;
-            }
-            if let Some(b) = check(&t) {
-                return Some(b);
-            }
-        }
     }
     let k = FIX_PAIR.min(order.len());
     for a in 0..k {
@@ -377,6 +438,45 @@ fn repair(p: &Pending) -> Option<Vec<u8>> {
             syms[j] ^= 1;
             if r.is_some() {
                 return r;
+            }
+        }
+    }
+    // Deeper: every set of 3 among the weakest 10, then of 4 among the weakest 12.
+    for (depth, k) in [(3usize, FIX_TRIPLE), (4, FIX_QUAD)] {
+        let k = k.min(order.len());
+        if k < depth {
+            continue;
+        }
+        let mut idx: Vec<usize> = (0..depth).collect();
+        loop {
+            for &a in &idx {
+                syms[order[a]] ^= 1;
+            }
+            let r = check(&syms);
+            for &a in &idx {
+                syms[order[a]] ^= 1;
+            }
+            if r.is_some() {
+                return r;
+            }
+            // next combination
+            let mut pos = depth;
+            while pos > 0 {
+                pos -= 1;
+                if idx[pos] < k - depth + pos {
+                    idx[pos] += 1;
+                    for q in pos + 1..depth {
+                        idx[q] = idx[q - 1] + 1;
+                    }
+                    break;
+                }
+                if pos == 0 {
+                    pos = usize::MAX;
+                    break;
+                }
+            }
+            if pos == usize::MAX {
+                break;
             }
         }
     }
@@ -401,7 +501,12 @@ struct Agc {
 impl Agc {
     fn new(rate: f32) -> Self {
         // Attack within about a bit, decay over about a quarter second.
-        Self { peak: 0.0, valley: 0.0, attack: 1200.0 / rate * 0.5, decay: std::env::var("AFSK_DEC").ok().and_then(|v| v.parse().ok()).unwrap_or(4.0) / rate }
+        Self {
+            peak: 0.0,
+            valley: 0.0,
+            attack: 1200.0 / rate * 0.5,
+            decay: 4.0 / rate,
+        }
     }
     #[inline]
     fn update(&mut self, v: f32) -> f32 {
@@ -463,7 +568,6 @@ pub struct AfskAudioDemod {
     stats: AfskStats,
 }
 
-
 /// One-bit (well, 1.4-bit) moving-average low-pass: on the WA8LMF test CD a
 /// flat window beat a Hann window, mostly on the de-emphasized track.
 fn boxcar(len: usize) -> Vec<f32> {
@@ -493,21 +597,16 @@ impl AfskAudioDemod {
     /// more; 38.4, 44.1 and 48 kHz are typical).
     pub fn new(rate: f32) -> Self {
         let spb = rate / BAUD;
-        let lp_len = (spb * std::env::var("AFSK_LP").ok().and_then(|v| v.parse().ok()).unwrap_or(1.4f32)).round().max(4.0) as usize;
+        let lp_len = (spb * 1.4).round().max(4.0) as usize;
         let bp_len = ((spb * 4.0).round() as usize) | 1;
-        let custom: Option<Vec<SlicerCfg>> = std::env::var("AFSK_SL").ok().map(|v| {
-            v.split(',')
-                .map(|t| {
-                    let f: Vec<&str> = t.split(':').collect();
-                    SlicerCfg { space_gain: f[0].parse().unwrap(), normalized: f[1] == "n", pull: f[2].parse().unwrap(), phase: f[3].parse().unwrap() }
-                })
-                .collect()
-        });
-        let slicers = custom
-            .as_deref()
-            .unwrap_or(SLICERS)
+        let slicers = SLICERS
             .iter()
-            .map(|&cfg| Slicer { cfg, timing: 0.0, prev_sign: false, deframer: SoftDeframer::new() })
+            .map(|&cfg| Slicer {
+                cfg,
+                timing: 0.0,
+                prev_sign: false,
+                deframer: SoftDeframer::new(),
+            })
             .collect();
         Self {
             rate,
@@ -546,9 +645,19 @@ impl AfskAudioDemod {
         self.stats
     }
 
-    fn emit(&mut self, frame: Vec<u8>, at: u64, out: &mut Vec<(Vec<u8>, bool)>, repaired: bool) -> bool {
+    fn emit(
+        &mut self,
+        frame: Vec<u8>,
+        at: u64,
+        out: &mut Vec<(Vec<u8>, bool)>,
+        repaired: bool,
+    ) -> bool {
         let window = (self.rate * 0.05) as u64;
-        if self.recent.iter().any(|(t, f)| at.abs_diff(*t) <= window && *f == frame) {
+        if self
+            .recent
+            .iter()
+            .any(|(t, f)| at.abs_diff(*t) <= window && *f == frame)
+        {
             return false;
         }
         self.recent.push_back((at, frame.clone()));
@@ -563,7 +672,10 @@ impl AfskAudioDemod {
 
     /// Feed audio samples; returns frames whose FCS is good (octets incl. FCS).
     pub fn process(&mut self, audio: &[f32]) -> Vec<Vec<u8>> {
-        self.process_marked(audio).into_iter().map(|(f, _)| f).collect()
+        self.process_marked(audio)
+            .into_iter()
+            .map(|(f, _)| f)
+            .collect()
     }
 
     /// Like [`Self::process`], with each frame marked `true` when it needed
@@ -579,7 +691,12 @@ impl AfskAudioDemod {
             self.bp_hist[self.bp_pos] = x;
             self.bp_hist[self.bp_pos + blen] = x;
             self.bp_pos = (self.bp_pos + 1) % blen;
-            let y: f32 = self.bp.iter().zip(&self.bp_hist[self.bp_pos..self.bp_pos + blen]).map(|(h, v)| h * v).sum();
+            let y: f32 = self
+                .bp
+                .iter()
+                .zip(&self.bp_hist[self.bp_pos..self.bp_pos + blen])
+                .map(|(h, v)| h * v)
+                .sum();
             // Mix to baseband for each tone.
             let (ms, mc) = self.mark_ph.sin_cos();
             let (ss, sc) = self.space_ph.sin_cos();
@@ -627,12 +744,19 @@ impl AfskAudioDemod {
                     s.timing -= 1.0;
                     match s.deframer.push(u8::from(sign), dec.abs()) {
                         Some(Deframed::Good(f)) => good.push(f),
-                        Some(Deframed::Bad { reference, syms, conf }) => {
-                            if self.repair {
-                                self.pending.push_back(Pending { end: now, reference, syms, conf });
-                            }
+                        Some(Deframed::Bad {
+                            reference,
+                            syms,
+                            conf,
+                        }) if self.repair => {
+                            self.pending.push_back(Pending {
+                                end: now,
+                                reference,
+                                syms,
+                                conf,
+                            });
                         }
-                        None => {}
+                        _ => {}
                     }
                 }
                 if sign != s.prev_sign {
@@ -665,7 +789,11 @@ impl AfskAudioDemod {
                 }
                 let first = p.end;
                 let mut cluster = Vec::new();
-                while self.pending.front().is_some_and(|q| q.end <= first + window) {
+                while self
+                    .pending
+                    .front()
+                    .is_some_and(|q| q.end <= first + window)
+                {
                     cluster.push(self.pending.pop_front().unwrap());
                 }
                 if self.recent.iter().any(|(t, _)| t.abs_diff(first) <= window) {
@@ -707,7 +835,12 @@ mod tests {
     }
 
     fn ui_frame() -> Vec<u8> {
-        crate::ax25::build_ui_frame(("APRS", 0), ("N0CALL", 9), &[("WIDE1", 1)], b"!4903.50N/07201.75W-repair test")
+        crate::ax25::build_ui_frame(
+            ("APRS", 0),
+            ("N0CALL", 9),
+            &[("WIDE1", 1)],
+            b"!4903.50N/07201.75W-repair test",
+        )
     }
 
     /// Line symbols for a frame between flags, as a slicer would produce.
@@ -748,7 +881,18 @@ mod tests {
         let mut pending = None;
         for (s, c) in syms.iter().zip(&conf) {
             match d.push(*s, *c) {
-                Some(Deframed::Bad { reference, syms, conf }) => pending = Some(Pending { end: 0, reference, syms, conf }),
+                Some(Deframed::Bad {
+                    reference,
+                    syms,
+                    conf,
+                }) => {
+                    pending = Some(Pending {
+                        end: 0,
+                        reference,
+                        syms,
+                        conf,
+                    })
+                }
                 Some(Deframed::Good(_)) => panic!("corrupted frame passed the FCS"),
                 None => {}
             }
@@ -763,15 +907,28 @@ mod tests {
     fn repair_ignores_confident_errors() {
         let f = ui_frame();
         let mut syms = symbols(&f);
-        let mut conf: Vec<f32> = (0..syms.len()).map(|i| 0.1 + (i % 7) as f32 * 0.01).collect();
+        let mut conf: Vec<f32> = (0..syms.len())
+            .map(|i| 0.1 + (i % 7) as f32 * 0.01)
+            .collect();
         for &i in &[150usize, 233, 300] {
             syms[i] ^= 1;
             conf[i] = 5.0;
         }
         let mut d = SoftDeframer::new();
         for (s, c) in syms.iter().zip(&conf) {
-            if let Some(Deframed::Bad { reference, syms, conf }) = d.push(*s, *c) {
-                assert!(repair(&Pending { end: 0, reference, syms, conf }).is_none());
+            if let Some(Deframed::Bad {
+                reference,
+                syms,
+                conf,
+            }) = d.push(*s, *c)
+            {
+                assert!(repair(&Pending {
+                    end: 0,
+                    reference,
+                    syms,
+                    conf
+                })
+                .is_none());
             }
         }
     }

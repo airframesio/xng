@@ -10,8 +10,10 @@
 //! This crate implements the full receive stack, bottom-up, with every
 //! protocol fact anchored to an external reference (see PROVENANCE.md):
 //!
-//! - [`demod`] — FM discriminator -> Bell 202 AFSK1200 correlator -> bit
-//!   timing recovery, emitting NRZI line symbols.
+//! - [`demod`] — FM discriminator in front of [`afsk`].
+//! - [`afsk`] — multi-slicer Bell 202 AFSK1200 demodulator: band-pass,
+//!   mark/space amplitudes, per-tone AGC, 11 slicers with their own bit
+//!   clocks and soft HDLC deframers, repair of frames with weak symbols.
 //! - [`hdlc`] — NRZI decode, HDLC bit de-stuffing, `0x7E` flag framing
 //!   (AX.25 §3.6–§3.8).
 //! - [`ax25`] — AX.25 v2.2 UI frame parsing: dest/source/digipeater address

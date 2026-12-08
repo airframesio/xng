@@ -2,7 +2,11 @@
 //! audio demodulator. `--no-repair` turns bit repair off.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.iter().skip(1).find(|a| !a.starts_with("--")).expect("usage: aprs_wav <file.wav> [--no-repair] [--quiet]");
+    let path = args
+        .iter()
+        .skip(1)
+        .find(|a| !a.starts_with("--"))
+        .expect("usage: aprs_wav <file.wav> [--no-repair] [--quiet]");
     let quiet = args.iter().any(|a| a == "--quiet");
     let data = std::fs::read(path).unwrap();
     // Minimal RIFF reader: find fmt and data chunks.
@@ -34,7 +38,10 @@ fn main() {
     for chunk in audio.chunks(8192) {
         for (raw, repaired) in d.process_marked(chunk) {
             if args.iter().any(|a| a == "--hex") {
-                let h: String = raw[..raw.len() - 2].iter().map(|b| format!("{b:02x}")).collect();
+                let h: String = raw[..raw.len() - 2]
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
                 println!("{h} {}", if repaired { "R" } else { "C" });
                 continue;
             }
@@ -42,7 +49,14 @@ fn main() {
                 n += 1;
                 if !quiet {
                     let via: Vec<String> = f.ax25.via.iter().map(|a| a.display()).collect();
-                    println!("{}>{}{}{}: {}", f.ax25.source.call(), f.ax25.dest.call(), if via.is_empty() { "" } else { "," }, via.join(","), String::from_utf8_lossy(&f.ax25.info));
+                    println!(
+                        "{}>{}{}{}: {}",
+                        f.ax25.source.call(),
+                        f.ax25.dest.call(),
+                        if via.is_empty() { "" } else { "," },
+                        via.join(","),
+                        String::from_utf8_lossy(&f.ax25.info)
+                    );
                 }
             }
         }
