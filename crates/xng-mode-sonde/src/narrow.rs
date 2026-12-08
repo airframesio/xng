@@ -44,6 +44,18 @@ const MIN_SPLIT_HZ: f64 = 700.0;
 const SECOND_TONE: f32 = 0.08;
 /// Estimate smoothing per block.
 const TRACK_ALPHA: f64 = 0.5;
+/// A weaker tone this many times the noise floor (smoothed excess) is a
+/// signal beyond doubt: an estimate that far from the current one is taken
+/// at once. Before a sonde starts sending (MTS01 sends a burst every two
+/// seconds) the tracker can sit on a noise peak kHz away; noise never comes
+/// near this.
+const SNAP_FLOOR: f32 = 10.0;
+/// ... when it differs by more than this.
+const SNAP_HZ: f64 = 300.0;
+/// The first lock needs the weaker tone this far above the floor: noise
+/// alone stays under 1, a sonde at its decoding threshold is 2.5 or more.
+/// Unlocked, the channel stays at 0 Hz, where a channel is normally put.
+const LOCK_FLOOR: f32 = 2.0;
 
 /// Carrier estimate from the averaged spectrum.
 pub struct CarrierTracker {
@@ -97,11 +109,14 @@ impl CarrierTracker {
         self.locked
     }
 
-    pub fn push(&mut self, x: Complex<f32>) {
+    /// Add a sample; true when the estimate may have changed.
+    pub fn push(&mut self, x: Complex<f32>) -> bool {
         self.block.push(x);
         if self.block.len() == self.window.len() {
             self.update();
+            return true;
         }
+        false
     }
 
     fn update(&mut self) {
@@ -181,7 +196,11 @@ impl CarrierTracker {
             bins[i].0 + f as f64 * bin_hz
         };
         let est = 0.5 * (refine(p1) + refine(p2));
-        if self.locked {
+        if !self.locked && smooth[p2] < LOCK_FLOOR * floor {
+            return;
+        }
+        let snap = smooth[p2] >= SNAP_FLOOR * floor && (est - self.carrier_hz).abs() > SNAP_HZ;
+        if self.locked && !snap {
             self.carrier_hz += TRACK_ALPHA * (est - self.carrier_hz);
         } else {
             self.carrier_hz = est;

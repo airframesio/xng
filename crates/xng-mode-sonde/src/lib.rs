@@ -530,10 +530,13 @@ impl OtherTypes {
         self.mixed.clear();
         self.mixed.reserve(iq.len());
         for &x in iq {
-            self.tracker.push(x);
+            // Follow each new estimate at once (a search every 100 ms), so
+            // a burst sonde (MTS01) is mixed down right from its first frame.
+            if self.tracker.push(x) {
+                self.mixer.set(self.tracker.carrier_hz());
+            }
             self.mixed.push(self.mixer.mix(x));
         }
-        self.mixer.set(self.tracker.carrier_hz());
         for i in 0..2 {
             self.m10_tones[i].symbols(&self.mixed, &mut self.freq, &mut self.soft);
             let s0 = self.m10t[i].symbols_seen();
