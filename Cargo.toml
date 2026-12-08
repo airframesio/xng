@@ -160,6 +160,7 @@ xng-mode-time.workspace = true
 xng-mode-lora.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
+xng-mode-bluetooth.workspace = true
 xng-mode-airband.workspace = true
 prost.workspace = true
 tonic.workspace = true

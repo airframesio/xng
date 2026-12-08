@@ -29,6 +29,7 @@ pub mod demod;
 pub mod message;
 pub mod modulate;
 pub mod symbol;
+pub mod vhf;
 
 use chrono::Utc;
 use num_complex::Complex;
@@ -50,15 +51,65 @@ pub const CHANNEL_RATE: f64 = 8_000.0;
 /// (typically USB-audio) channel.
 pub const CHANNEL_PASSBAND_HZ: f64 = 500.0;
 
+/// VHF channels (channel 70 is 156.525 MHz) use the 1200 Bd AFSK path.
+pub fn is_vhf(freq_hz: u64) -> bool {
+    freq_hz >= 30_000_000
+}
+
+/// Channel passband the capture must keep for a DSC channel at `freq_hz`.
+pub fn passband_hz(freq_hz: u64) -> f64 {
+    if is_vhf(freq_hz) {
+        vhf::PASSBAND_HZ
+    } else {
+        CHANNEL_PASSBAND_HZ
+    }
+}
+
 /// Decodes a full bit stream (10 bits/symbol) into a [`DscMessage`], applying
 /// DX/RX time-diversity de-interleaving with the standard geometry (6 leading
 /// DX phasing characters; RX repeat trailing by 2). This is the convenience
 /// path once a demod has produced a synchronised bit stream.
 pub fn decode_from_bits(bits: &[u8]) -> DscMessage {
     let chars = symbol::decode_bitstream(bits);
-    let symbols = symbol::deinterleave_dx_rx(&chars, 6, 2);
+    let symbols = symbol::deinterleave_dx_rx(&chars, data_start(&chars), 2);
     message::decode(&symbols)
 }
+
+/// DX index of the first data character (the first format specifier).
+///
+/// The standard sequence sends 6 DX phasing characters (125) against the RX
+/// phasing count 111, 110, ..., 104, so an RX phasing character of value `v`
+/// at RX index `r` puts the data at DX index `r - (111 - v) + 6`. A receiver
+/// that locks on late (a short dot pattern, a weak first character, common on
+/// VHF) sees fewer than 6 DX phasing characters, so the start is voted from
+/// the RX count; without one (or when it disagrees with the DX run) the DX
+/// run of 125s decides, and 6 is the default.
+fn data_start(chars: &[i32]) -> usize {
+    let mut votes = [0u32; 16];
+    for (r, &c) in chars.iter().skip(1).step_by(2).enumerate().take(12) {
+        if (104..=111).contains(&c) {
+            let s = r as i64 - (111 - c as i64) + 6;
+            if (0..16).contains(&s) {
+                votes[s as usize] += 1;
+            }
+        }
+    }
+    let dx_run = chars
+        .iter()
+        .step_by(2)
+        .take_while(|&&c| c == DX_PHASING || c == ERASURE)
+        .count();
+    let (best, n) = votes.iter().enumerate().max_by_key(|&(i, &v)| (v, std::cmp::Reverse(i))).unwrap();
+    if *n >= 2 || (*n == 1 && dx_run == best) {
+        best
+    } else if dx_run > 0 && dx_run < 16 {
+        dx_run
+    } else {
+        6
+    }
+}
+
+const DX_PHASING: i32 = 125;
 
 /// Decodes one DSC MF/HF channel out of a (typically narrowband) IQ capture.
 ///
@@ -68,6 +119,8 @@ pub fn decode_from_bits(bits: &[u8]) -> DscMessage {
 /// ([`demod::DscBitSync`]), and feeds the aligned bit stream to
 /// [`decode_from_bits`].
 pub struct DscChannelDecoder {
+    /// VHF channel 70 path (1200 Bd AFSK on FM); `None` for MF/HF.
+    vhf: Option<vhf::VhfDscDecoder>,
     ddc: Option<Ddc>,
     demod: demod::FskDemod,
     channel_buf: Vec<Complex<f32>>,
@@ -102,6 +155,7 @@ impl DscChannelDecoder {
             Some(Ddc::new(input_rate, CHANNEL_RATE, freq_offset_hz, CHANNEL_PASSBAND_HZ)?)
         };
         Ok(Self {
+            vhf: None,
             ddc,
             demod: demod::FskDemod::new(),
             channel_buf: Vec::new(),
@@ -110,11 +164,45 @@ impl DscChannelDecoder {
         })
     }
 
+    /// VHF DSC (channel 70, 1200 Bd AFSK on FM) at `freq_offset_hz` from the
+    /// capture center.
+    pub fn new_vhf(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        let mut d = Self::new(CHANNEL_RATE, 0.0)?;
+        d.vhf = Some(vhf::VhfDscDecoder::new(input_rate, freq_offset_hz)?);
+        Ok(d)
+    }
+
+    /// The MF/HF or VHF decoder for a channel at `freq_hz` (VHF above 30 MHz).
+    pub fn for_frequency(input_rate: f64, freq_offset_hz: f64, freq_hz: u64) -> Result<Self, String> {
+        if is_vhf(freq_hz) {
+            Self::new_vhf(input_rate, freq_offset_hz)
+        } else {
+            Self::new(input_rate, freq_offset_hz)
+        }
+    }
+
+    /// Whether this is the VHF (channel 70) decoder.
+    pub fn is_vhf(&self) -> bool {
+        self.vhf.is_some()
+    }
+
+    /// Rate the decoder runs at after its DDC.
+    pub fn channel_rate(&self) -> f64 {
+        if self.vhf.is_some() {
+            vhf::IQ_RATE
+        } else {
+            CHANNEL_RATE
+        }
+    }
+
     /// Feed capture IQ; returns any DSC messages that became decodable.
     ///
     /// On finding a phasing sequence, the aligned bit window is decoded and the
     /// consumed bits are dropped, so each call is reported once.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<DscMessage> {
+        if let Some(v) = &mut self.vhf {
+            return v.process(input);
+        }
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
                 self.channel_buf.clear();
@@ -166,7 +254,10 @@ impl DscChannelDecoder {
 
     /// Smoothed channel power level in dBFS.
     pub fn level_dbfs(&self) -> f32 {
-        self.demod.level_dbfs()
+        match &self.vhf {
+            Some(v) => v.level_dbfs(),
+            None => self.demod.level_dbfs(),
+        }
     }
 }
 
@@ -174,7 +265,7 @@ impl DscChannelDecoder {
 /// error-check character), i.e. the whole sequence has been demodulated. Used
 /// while streaming to avoid reporting a frame whose tail has not arrived yet.
 /// A recognised EOS plus a present ECC is the M.493 end marker.
-fn frame_is_complete(msg: &DscMessage) -> bool {
+pub(crate) fn frame_is_complete(msg: &DscMessage) -> bool {
     msg.eos != EndOfSequence::Unknown && msg.ecc != ERASURE
 }
 
@@ -188,7 +279,10 @@ pub fn to_message(
     level_dbfs: f32,
     source: Provenance,
 ) -> Message {
-    let kind = match f.format {
+    let kind = match (f.format, f.tc1) {
+        (_, Some(FirstCommand::DistressAlertRelay)) => "distress_relay",
+        (_, Some(FirstCommand::DistressAcknowledgement)) => "distress_acknowledgement",
+        _ => match f.format {
         Format::DistressAlert => "distress_alert",
         Format::AllShipsCall => "all_ships_call",
         Format::GroupCall => "group_call",
@@ -196,6 +290,7 @@ pub fn to_message(
         Format::GeographicAreaGroupCall => "geographic_area_group_call",
         Format::AutomaticServiceCall => "automatic_service_call",
         Format::Unknown => "unknown",
+        },
     }
     .to_string();
     let crc_ok = f.status == "OK";

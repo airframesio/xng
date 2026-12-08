@@ -4774,6 +4774,7 @@ dependencies = [
  "xng-mode-ais",
  "xng-mode-aprs",
  "xng-mode-atcs",
+ "xng-mode-bluetooth",
  "xng-mode-dme",
  "xng-mode-dsc",
  "xng-mode-eot",
@@ -5081,6 +5082,7 @@ version = "0.35.8"
 dependencies = [
  "chrono",
  "num-complex",
+ "rustfft",
  "serde",
  "serde_json",
  "xng-dsp",

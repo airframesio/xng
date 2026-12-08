@@ -1,0 +1,13 @@
+{"messageType":"User (Short)",
+"hexData":"5F7770000000000645664000000000",
+"hexId":"BEEEE0000000000",
+"countryCode":503,
+"userProtocolType":"Serial",
+"beaconType":"Spare",
+"cSCertNumberPresent":true,
+"serialNumber":524288,
+"nationalUse":"0000000000",
+"cSTypeApprovalNumber":0,
+"auxiliaryRadioLocatingDevice":"None",
+"errorCorrectingCode1":"110010001010110011001",
+"nationalUse":"000000"}

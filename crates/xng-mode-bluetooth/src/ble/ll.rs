@@ -78,6 +78,13 @@ impl Whitener {
         Self { pos }
     }
 
+    /// A whitener with explicit register contents (`pos[i]` = position
+    /// `i`). Bluetooth Classic uses the same LFSR with a clock-derived
+    /// preset.
+    pub fn from_positions(pos: [u8; 7]) -> Self {
+        Self { pos }
+    }
+
     /// Next whitening bit (the output of position 6).
     pub fn next_bit(&mut self) -> u8 {
         let out = self.pos[6];

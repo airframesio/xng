@@ -121,3 +121,22 @@ emits `xng_types::MessageBody::Sarsat { kind, details }` with `mode =
 Mode::Sarsat`. The `Mode::Sarsat` / `MessageBody::Sarsat` variants live in
 `xng-types`. The final bin/runtime/CLI hookup (instantiating the channel
 decoder from the capture plan) is a separate integration step.
+
+## Demodulators, second generation and new fixtures (2026-12-08)
+
+- **First-gen demod** (`src/fgb.rs`) and **BCH correction** (`src/fec.rs`):
+  written from C/S T.001 (biphase-L ±1.1 rad, 400 bps, sync patterns, BCH
+  generators). PDF-1/PDF-2 correction by syndrome search; no code consulted.
+- **Second generation** (`src/sgb.rs`): C/S T.018 (OQPSK DSSS, 38.4 kchip/s,
+  256 chips per bit, the x^23+x^18+1 PRN and its normal/self-test seeds, the
+  first 64 chips of Table 2.2, BCH(250,202) over GF(2^8), the message field
+  layout and the 23-hex ID; Appendix B.1 is a unit test). **dec406**
+  (MIT, F4MLV) was read as a reference for the field order and the 23-hex ID
+  construction; its README's published decodes of the two recordings are the
+  oracle. No dec406 code was copied, and it was not built or run here.
+- **Recordings**: `bench/data/sgb/*.cs8` are cut (153.6 kS/s, cs8) from F4MLV's
+  second-generation recordings distributed with dec406 (MIT). The first-gen
+  EPIRB is the sigidwiki `Epirbsignal.zip` capture already vendored.
+- **Compliance kit**: `tests/testdata/amsa-compliance-kit/` is the full AMSA
+  `fgb-decoder` compliance kit (Apache-2.0, LICENSE alongside), used unchanged
+  by `tests/compliance_kit.rs`.

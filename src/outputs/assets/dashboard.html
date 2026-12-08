@@ -2298,6 +2298,7 @@ const MODE_COLORS = {
   acars: '#e0af68', vdl2: '#7aa2f7', hfdl: '#bb9af7', adsb: '#7dcfff',
   modes: '#7dcfff', ais: '#9ece6a', aero: '#f7768e', stdc: '#ff9e64',
   iridium: '#73daca', meshtastic: '#67ea94', meshcore: '#f7768e', vor: '#bb9af7', ils: '#ff9e64',
+  ble: '#5b9dff', 'bt-classic': '#9d7cd8',
 };
 const modeColor = m => MODE_COLORS[m] || '#9aa5ce';
 
@@ -3349,6 +3350,27 @@ function render() {
         text: escapeHtml(txt.slice(0, 48)), msgs: n.msgs ?? '' },
     });
   }
+  // Bluetooth: BLE advertisers by address, Classic piconets by LAP / address.
+  for (const b of (s.bt_devices || [])) {
+    const ble = b.proto === 'ble';
+    const net = ble ? 'BLE' : 'Classic';
+    const tags = (b.tags || []).map(String);
+    const drone = tags.includes('drone') || tags.includes('drone_vendor') || tags.includes('aircraft');
+    const nm = String(b.name || b.id || '');
+    const addrType = ble ? String(b.addr_type || '').replace(/_/g, ' ') : (b.uap ? 'LAP + UAP' : (String(b.id).includes('?') ? 'LAP only' : 'full address'));
+    const what = [b.vendor, b.class].filter(Boolean).map(String).join(' · ');
+    const svc = (b.services || []).map(String).join(', ');
+    ents.push({
+      k: 'bt' + b.proto + ':' + b.id, id: nm, type: 'bluetooth', lat: null, lon: null, srcs: [], expandable: false,
+      color: drone ? '#ff9e64' : (ble ? '#5b9dff' : '#9d7cd8'),
+      name: `${ic(drone ? '🛸' : 'ᛒ')}${escapeHtml(nm)}`, seen: b.seen,
+      sv: { id: nm, flight: '', icao: '', reg: net, type: what, alt: undefined, kt: undefined, msgs: b.msgs, seen: b.seen || 0 },
+      cols: ['', '', net, escapeHtml(what), '', '', b.msgs ?? ''],
+      f: { net, addr: escapeHtml(String(b.id || '')), addrtype: escapeHtml(addrType), vendor: escapeHtml(what),
+        last: escapeHtml(String(b.packet_type || b.kind || '').replace(/_/g, ' ')), ch: b.channel ?? '', rssi: b.rssi ?? '',
+        tags: escapeHtml(tags.join(', ')), svc: escapeHtml(svc.slice(0, 60)), msgs: b.msgs ?? '' },
+    });
+  }
   for (const n of (s.navaids || [])) {
     const kindLbl = n.kind === 'vor' ? 'VOR' : n.kind === 'localizer' ? 'LOC' : 'GS';
     const freq = Number(n.freq_mhz || 0).toFixed(2);
@@ -3412,6 +3434,8 @@ function render() {
       cols: [['proto', 'proto'], ['capcode', 'capcode', 1], ['function', 'fn', 1], ['baud', 'baud', 1], ['text', 'text'], ['msgs', 'msgs', 1]] },
     { key: 'mesh', label: '📶 Mesh', types: ['mesh'],
       cols: [['net', 'network'], ['node', 'node'], ['hw', 'type'], ['batt', 'batt %', 1], ['snr', 'snr', 1], ['hops', 'hops', 1], ['text', 'last text'], ['msgs', 'msgs', 1]] },
+    { key: 'bluetooth', label: 'ᛒ Bluetooth', types: ['bluetooth'],
+      cols: [['net', 'radio'], ['addr', 'address'], ['addrtype', 'address type'], ['vendor', 'vendor / class'], ['last', 'last'], ['ch', 'ch', 1], ['rssi', 'rssi dB', 1], ['tags', 'tags'], ['svc', 'services'], ['msgs', 'msgs', 1]] },
     { key: 'navaids', label: '🧭 Navaids', types: ['navaid'],
       cols: [['freq', 'MHz', 1], ['kind', 'type'], ['status', 'status'], ['reading', 'radial / DDM'], ['spread', 'spread'], ['cn0', 'C/N0 dB-Hz', 1], ['msgs', 'msgs', 1]] },
     { key: 'time', label: '🕰️ Time', types: ['time'],
