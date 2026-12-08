@@ -102,7 +102,7 @@
       "aircraft_type": "A320",
       "departure": "YPPH",
       "departure_time": "0615",
-      "end_of_message": false,
+      "end_of_message": true,
       "text": "ACTUAL\r\nPDC 080533\r\nNWK9646 A320 YPPH 0615\r\nCLEARED TO YPPD VIA\r\nAVNEX FIVE DEP: AVNEX5\r\nROUTE:AVNEX Y15 ESDEG Y44 PD DCT\r\nCLIMB VIA SID TO: 5000\r\nDEP FREQ: 118.700\r\nSQUAWK 3612",
       "destination": "YPPD",
       "sid": "AVNEX5",

@@ -60,7 +60,7 @@ re!(
     FAA_EQUIPMENT,
     r"^(?:[A-Z]/)?([A-Z0-9]{2,4})(?:/[A-Z])? P((?:[01]\d|2[0-3])[0-5]\d)$"
 );
-re!(FAA_ALTITUDE, r"^\d{2,3}$");
+re!(FAA_ALTITUDE, r"^\d{3}$");
 re!(
     FAA_ROUTE_STOP,
     r"^(EDCT|USE SID|DEPARTURE RUNWAY|DESTINATION|CONTACT|END OF MESSAGE|CLIMB|EXPECT|DEP FREQ|DEPARTURE FREQ)\b"
@@ -245,7 +245,8 @@ pub fn parse_pdc(body: &str) -> Option<Pdc> {
         .filter(|l| !l.is_empty())
         .collect();
     let text = lines.join("\r\n").trim().to_owned();
-    let end_of_message = END_OF_MESSAGE.is_match(&text);
+    // From the body as sent: the dashed trailer is removed from the text.
+    let end_of_message = END_OF_MESSAGE.is_match(body);
 
     if let Some(at) = trimmed.iter().position(|l| AU_PDC_LINE.is_match(l)) {
         let f = AU_FLIGHT_LINE.captures(trimmed.get(at + 1)?)?;
