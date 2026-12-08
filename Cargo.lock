@@ -5049,6 +5049,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-rid-nan"
+version = "0.35.8"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "xng-mode-sarsat"
 version = "0.35.8"
 dependencies = [
