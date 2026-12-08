@@ -585,10 +585,19 @@ impl Rs92Decoder {
         if let Some((g, n)) = fixed {
             return self.handle_frame(&g, n as u32);
         }
+        // Only blocks received whole count: missing symbols read as 0xFF,
+        // and a block cut short could still pass its CRC.
+        let blank: Vec<bool> = {
+            let mut b = vec![false; f.len()];
+            for &(i, rel) in &weak {
+                b[i] = rel == 0.0;
+            }
+            b
+        };
         if !frame_ok(&f) {
             return None;
         }
-        let mut r = self.handle_frame(&f, 0)?;
+        let mut r = self.handle_frame_received(&f, 0, &blank)?;
         r.crc_ok = false;
         Some(r)
     }
@@ -610,6 +619,23 @@ impl Rs92Decoder {
 
     /// Handle one corrected frame.
     pub fn handle_frame(&mut self, f: &[u8], fec_corrected: u32) -> Option<SondeReport> {
+        self.handle_frame_received(f, fec_corrected, &[])
+    }
+
+    /// [`Self::handle_frame`], using only blocks none of whose bytes are
+    /// marked in `blank` (bytes never received).
+    fn handle_frame_received(
+        &mut self,
+        f: &[u8],
+        fec_corrected: u32,
+        blank: &[bool],
+    ) -> Option<SondeReport> {
+        fn received<'a>(f: &'a [u8], pos: usize, id: u8, blank: &[bool]) -> Option<&'a [u8]> {
+            let d = block(f, pos, id)?;
+            let span = pos - 2..(pos + d.len() + 2).min(blank.len());
+            (!blank.get(span).is_some_and(|b| b.contains(&true))).then_some(d)
+        }
+        let block = |f, pos, id| received(f, pos, id, blank);
         let cfg = block(f, POS_FRAME_NB, 0x65)?;
         let frame_nb = u16::from_le_bytes([cfg[0], cfg[1]]);
         let id = &cfg[POS_ID - POS_FRAME_NB..POS_ID - POS_FRAME_NB + 8];

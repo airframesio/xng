@@ -360,9 +360,11 @@ impl SondeScanner {
     /// End of stream: frames the open decoders were still reading.
     pub fn finish(&mut self) -> Vec<Found> {
         let mut found = Vec::new();
+        let now = self.now_s();
         for ch in &mut self.channels {
             for d in ch.dec.finish() {
                 ch.frames += 1;
+                ch.last_frame_s = Some(now);
                 found.push(Found {
                     freq_hz: ch.freq_hz,
                     level_dbfs: ch.dec.level_dbfs(),

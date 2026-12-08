@@ -559,9 +559,6 @@ impl OtherTypes {
                 emit.push((t, f.bytes, 0));
             }
         }
-        while self.m10_clean_at.len() > 16 {
-            self.m10_clean_at.pop_front();
-        }
         let clock = self.m10_clock;
         let clean_at = &self.m10_clean_at;
         let mut keep = Vec::new();
@@ -577,6 +574,11 @@ impl OtherTypes {
             }
         }
         self.m10_pending = keep;
+        // Pruned only now: every clean copy of this call has suppressed
+        // its repaired twin.
+        while self.m10_clean_at.len() > 16 {
+            self.m10_clean_at.pop_front();
+        }
         self.emit_m10(emit, repaired, out);
 
         self.narrow.clear();
@@ -794,11 +796,13 @@ impl LBand {
             .collect();
 
         self.mixed.clear();
+        // The estimate applies from the next sample on, whatever the
+        // chunk size, so a long first chunk is not mixed blind.
         for &x in &self.iq {
             self.ngp_tracker.push(x);
+            self.ngp_mixer.set(self.ngp_tracker.carrier_hz());
             self.mixed.push(self.ngp_mixer.mix(x));
         }
-        self.ngp_mixer.set(self.ngp_tracker.carrier_hz());
         self.narrow.clear();
         self.ngp_fir.process(&self.mixed, &mut self.narrow);
         self.ngp_disc.process(&self.narrow, &mut self.freq);

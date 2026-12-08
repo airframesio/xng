@@ -1097,14 +1097,17 @@ impl ModeChannel {
         }
         if let Self::SondeScan(scan) = self {
             // Each frame keeps the frequency of the channel that read it.
-            let msgs: Vec<Message> = scan
-                .finish()
-                .into_iter()
-                .map(|f| {
-                    let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
-                    f.decoded.to_message(f.freq_hz, f.level_dbfs, prov)
-                })
-                .collect();
+            let mut msgs = Vec::new();
+            for f in scan.finish() {
+                let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
+                let m = f.decoded.to_message(f.freq_hz, f.level_dbfs, prov);
+                if let MessageBody::Sonde { kind, details } = &m.body {
+                    let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
+                    scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
+                }
+                msgs.push(m);
+            }
+            crate::sonde_scan::publish_status(freqs[0], scan.status());
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });

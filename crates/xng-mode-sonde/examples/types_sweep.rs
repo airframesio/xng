@@ -194,6 +194,16 @@ fn decode_set(x: &[Complex<f32>], fs: f64, kind: &str) -> BTreeSet<Vec<u8>> {
                 // so its key is the checked frame number.
                 let mut key = if kind == "rs92" {
                     format!("{:?} {:?}", r.serial, r.frame_num).into_bytes()
+                } else if kind == "mrz" {
+                    // Only the bytes the CRC covers (and the CRC): noise
+                    // in the others changes nothing.
+                    match xng_mode_sonde::mrz::crc_len(&r.raw) {
+                        Some(n) => r.raw[..n + 5].to_vec(),
+                        None => r.raw.clone(),
+                    }
+                } else if kind == "mts01" && r.raw.len() > 1 {
+                    // The byte after the sync is not covered by the CRC.
+                    r.raw[1..].to_vec()
                 } else {
                     r.raw.clone()
                 };

@@ -79,8 +79,12 @@ fn modulate(
 
 /// Frame numbers the 1680 MHz channel decodes, with every report checked.
 fn decode(x: &[Complex<f32>]) -> Vec<u32> {
+    decode_chunks(x, 8192)
+}
+
+fn decode_chunks(x: &[Complex<f32>], chunk: usize) -> Vec<u32> {
     let mut d = SondeChannelDecoder::new_l_band(LBAND_RATE, 0.0).unwrap();
-    let mut out: Vec<SondeFrame> = x.chunks(8192).flat_map(|c| d.process_frames(c)).collect();
+    let mut out: Vec<SondeFrame> = x.chunks(chunk).flat_map(|c| d.process_frames(c)).collect();
     out.extend(d.finish());
     let mut nums = Vec::new();
     for f in out {
@@ -121,4 +125,13 @@ fn weak_ngp_frames_still_decode() {
     // the ±18 kHz the decoder keeps.
     let nums = decode(&modulate(&c, 10_000.0, 20_000.0, 3.0, 11));
     assert!(nums.len() >= 28, "{} of 30", nums.len());
+}
+
+#[test]
+fn ngp_frames_do_not_depend_on_chunk_size() {
+    let fs = frames();
+    let x = modulate(&chips(&fs[..30]), 6_000.0, -40_000.0, 15.0, 7);
+    let whole = decode_chunks(&x, x.len());
+    assert_eq!(whole, (174..204).collect::<Vec<_>>());
+    assert_eq!(whole, decode_chunks(&x, 8192));
 }
