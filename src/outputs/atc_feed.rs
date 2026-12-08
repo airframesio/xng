@@ -610,8 +610,31 @@ pub async fn run(
         }
     };
     let mut station = station;
+    let explicit_uuid = station.uuid.is_some()
+        || s.station_uuid.as_deref().and_then(crate::outputs::station_uuid::parse).is_some()
+        || std::env::var("XNG_ATC_STATION_UUID").ok().as_deref().and_then(crate::outputs::station_uuid::parse).is_some();
     if station.uuid.is_none() {
         station.uuid = Some(crate::outputs::station_uuid::resolve_atc(&feeder_id, s.station_uuid.as_deref()));
+    }
+    // The ATC station's name on Airframes (looked up once signed in; it
+    // takes effect from the next start).
+    if let Some(name) = crate::outputs::station_uuid::linked_name(crate::outputs::station_uuid::ATC_SLOT) {
+        station.name = name;
+    }
+    if s.token.is_none() {
+        if let Some(uuid) = station.uuid.clone() {
+            crate::outputs::station_link::spawn(
+                vec![crate::outputs::station_link::StationLink {
+                    slot: crate::outputs::station_uuid::ATC_SLOT.into(),
+                    ident: station.name.clone(),
+                    uuid,
+                    source_type: "atc",
+                    explicit_uuid,
+                }],
+                Some(creds.clone()),
+                None,
+            );
+        }
     }
     let dialer = match Dialer::new(&s) {
         Ok(d) => d,

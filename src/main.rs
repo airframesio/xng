@@ -308,7 +308,8 @@ impl OutputOpts {
                     station_ident,
                     outputs::station_uuid::from_env().as_deref(),
                 ));
-                let extra: Vec<_> = modes.iter().map(|&m| (None, m, station_ident.to_string(), uuid.clone())).collect();
+                let ident = outputs::station_uuid::effective_ident("base", station_ident);
+                let extra: Vec<_> = modes.iter().map(|&m| (None, m, ident.clone(), uuid.clone())).collect();
                 outputs::airframes::add_gateway_routes(&mut r, &extra);
             }
         }
