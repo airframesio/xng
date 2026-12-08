@@ -56,6 +56,11 @@ const SNAP_HZ: f64 = 300.0;
 /// alone stays under 1, a sonde at its decoding threshold is 2.5 or more.
 /// Unlocked, the channel stays at 0 Hz, where a channel is normally put.
 const LOCK_FLOOR: f32 = 2.0;
+/// ... and two searches in a row within this of each other: the first
+/// search after a burst starts still averages what came before (on the
+/// MTS01 sample it lands 300 Hz off), and locking there would mix the
+/// first frame down wrong.
+const LOCK_AGREE_HZ: f64 = 150.0;
 
 /// Carrier estimate from the averaged spectrum.
 pub struct CarrierTracker {
@@ -67,6 +72,8 @@ pub struct CarrierTracker {
     blocks: u32,
     carrier_hz: f64,
     locked: bool,
+    /// Unlocked: the last locked-strength estimate, waiting for a second.
+    lock_candidate: Option<f64>,
     search_hz: f64,
     min_split_hz: f64,
 }
@@ -94,6 +101,7 @@ impl CarrierTracker {
             blocks: 0,
             carrier_hz: 0.0,
             locked: false,
+            lock_candidate: None,
             search_hz,
             min_split_hz,
         }
@@ -196,8 +204,18 @@ impl CarrierTracker {
             bins[i].0 + f as f64 * bin_hz
         };
         let est = 0.5 * (refine(p1) + refine(p2));
-        if !self.locked && smooth[p2] < LOCK_FLOOR * floor {
-            return;
+        if !self.locked {
+            if smooth[p2] < LOCK_FLOOR * floor {
+                self.lock_candidate = None;
+                return;
+            }
+            let agrees = self
+                .lock_candidate
+                .is_some_and(|c| (c - est).abs() <= LOCK_AGREE_HZ);
+            if !agrees {
+                self.lock_candidate = Some(est);
+                return;
+            }
         }
         let snap = smooth[p2] >= SNAP_FLOOR * floor && (est - self.carrier_hz).abs() > SNAP_HZ;
         if self.locked && !snap {

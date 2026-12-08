@@ -412,6 +412,11 @@ symbol clock) no frame of the sample passed the CRC: the ~300-bit NUL
 padding before the CRC pulled the DC estimate toward the low tone and the
 clock slipped half a bit.
 
+Also our own: CRC repair of a failed frame from its known bits (0x80
+first byte, ASCII top bits, NUL padding) and its weakest bits
+(`mts01::repair`), and a header search on the samples' waveform beside
+the symbol slicer's.
+
 Temperature: the thermistor reading (field 11, kΩ) goes through the
 standard beta equation with the constants rs1729 uses (R0 = 15 kΩ at 0 °C,
 B = 3000 K); our own implementation, `mts01::thermistor_c`. Humidity stays
