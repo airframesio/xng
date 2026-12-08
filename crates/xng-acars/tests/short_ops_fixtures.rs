@@ -1,0 +1,61 @@
+//! Shared short-label OOOI/ops fixtures: acars-decoder-typescript, xng and
+//! the event digger read the same fields from the same messages.
+
+use serde_json::Value;
+use xng_acars::{decode, AcarsApp};
+
+fn fixtures() -> Value {
+    serde_json::from_str(include_str!("fixtures/short-label-ops-fixtures.json")).unwrap()
+}
+
+#[test]
+fn decode_matches_shared_fixtures() {
+    let mut failures = Vec::new();
+    for c in fixtures()["cases"].as_array().unwrap() {
+        let name = c["name"].as_str().unwrap();
+        let label = c["label"].as_str().unwrap();
+        let text = c["text"].as_str().unwrap();
+        let want = &c["expected"];
+        let Some(AcarsApp::ShortOps(r)) = decode(label, text, true).app else {
+            failures.push(format!("{name}: not decoded"));
+            continue;
+        };
+        let got = serde_json::to_value(&r).unwrap();
+        for key in [
+            "event",
+            "time",
+            "flight",
+            "callsign",
+            "departure",
+            "arrival",
+            "day",
+            "door",
+            "door_state",
+            "text",
+            "date",
+        ] {
+            let Some(w) = want.get(key) else { continue };
+            let g = got.get(key).unwrap_or(&Value::Null);
+            if g != w {
+                failures.push(format!("{name}: {key} expected {w} got {g}"));
+            }
+        }
+        // RST and ETA carry a report time the fixture leaves out.
+        let rem = got.get("remaining").and_then(Value::as_str).unwrap_or("");
+        if rem != want["remaining"].as_str().unwrap() {
+            failures.push(format!(
+                "{name}: remaining expected {} got {rem}",
+                want["remaining"]
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn oooi_fields_fill_from_short_reports() {
+    let d = decode("24", "INN01YX4410/08080559KLGAKDSM055912 61", true);
+    let o = d.oooi.unwrap();
+    assert_eq!(o.gtin.as_deref(), Some("0559"));
+    assert_eq!(o.dsta.as_deref(), Some("KDSM"));
+}
