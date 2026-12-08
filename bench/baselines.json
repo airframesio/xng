@@ -18,5 +18,7 @@
   "sonde_rs92_offair": 115,
   "sonde_weak_7db": 105,
   "navtex_offair": 25,
+  "rid_wifi_pcap": 42,
+  "rid_wifi_sdr_m2db": 20,
   "adsb_quiet_max": 4
 }

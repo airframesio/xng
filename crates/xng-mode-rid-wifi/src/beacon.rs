@@ -1,6 +1,6 @@
 //! Locating Remote ID in 802.11 beacons.
 //!
-//! ASTM F3411-22a §5.4.8 and ASD-STAN EN 4709-002 carry Remote ID in a
+//! ASTM F3411-22a and ASD-STAN EN 4709-002 carry Remote ID in a
 //! vendor-specific information element of an ordinary beacon:
 //!
 //! ```text

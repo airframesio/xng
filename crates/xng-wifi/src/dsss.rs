@@ -15,7 +15,7 @@
 //!    ─► PSDU bytes ─► FCS check ─► WifiFrame
 //! ```
 //!
-//! PHY facts (IEEE Std 802.11-2020 clause 15 and 16):
+//! PHY facts (IEEE Std 802.11 DSSS and HR/DSSS PHY clauses):
 //!
 //! * 11 Mchip/s, one 11-chip Barker word `+ − + + − + + + − − −` per
 //!   symbol, 1 Msymbol/s.
@@ -655,7 +655,7 @@ mod tests {
 
     #[test]
     fn plcp_crc_matches_the_standard_example() {
-        // IEEE 802.11-2020 §15.2.3.7 worked example: SIGNAL 0x0A, SERVICE
+        // The standard's PLCP CRC worked example: SIGNAL 0x0A, SERVICE
         // 0x00, LENGTH 192 µs → CRC bits 0101 1011 0101 0111 on air.
         let h = PlcpHeader { signal: 0x0A, service: 0x00, length_us: 192 };
         let bits = h.to_bits();
@@ -680,7 +680,7 @@ mod tests {
         // Scrambled ones are not all ones (the preamble has transitions).
         let mut s = Scrambler::new(0x6c);
         let ones: Vec<u8> = (0..128).map(|_| s.push(1)).collect();
-        assert!(ones.iter().any(|b| *b == 0) && ones.iter().any(|b| *b == 1));
+        assert!(ones.contains(&0) && ones.contains(&1));
     }
 
     #[test]
