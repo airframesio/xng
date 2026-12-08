@@ -375,7 +375,7 @@ impl<R: Read> CaptureReader<R> {
                 let be = *big_endian;
                 let btype = u32_at(&h, 0, be);
                 let total = u32_at(&h, 4, be) as usize;
-                if !(12..=MAX_RECORD).contains(&total) || total % 4 != 0 {
+                if !(12..=MAX_RECORD).contains(&total) || total & 3 != 0 {
                     return Err(invalid("pcapng: bad block length"));
                 }
                 let mut body = vec![0u8; total - 8];

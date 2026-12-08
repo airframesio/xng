@@ -91,6 +91,23 @@ attribution. GPL projects are listed as fact references only.
 | sdr-enthusiasts/acars_router — https://github.com/sdr-enthusiasts/acars_router | JSON normalization/dedup conventions, port-per-class scheme |
 | sdr-enthusiasts/docker-acarshub — https://github.com/sdr-enthusiasts/docker-acarshub | Prometheus metric family conventions |
 
+## Drone Remote ID over Bluetooth
+
+Full table with what each project does in [notes/RID_BT.md](notes/RID_BT.md); sourcing in `crates/xng-mode-rid-bt/PROVENANCE.md`.
+
+| Source | Used for |
+|---|---|
+| opendroneid/opendroneid-core-c (Apache-2.0) — https://github.com/opendroneid/opendroneid-core-c | Transport framing summary, regional rules; reference decoder output (via Mattbusel/remoteid test data) |
+| opendroneid/wireshark-dissector (Apache-2.0) — https://github.com/opendroneid/wireshark-dissector | Public Bluetooth 5 long range sample capture (vendored) |
+| opendroneid/receiver-android, opendroneid/transmitter-linux (Apache-2.0) | Receiver and transmitter behaviour: scan API limits, counter, BT4/BT5 layout |
+| nccgroup/Sniffle (GPL-3.0, facts only) — https://github.com/nccgroup/Sniffle | Link type 256 pseudo-header values Sniffle writes |
+| sxjack/unix_rid_capture — https://github.com/sxjack/unix_rid_capture | nRF Sniffer protocol 3 header order |
+| Mattbusel/remoteid (MIT) — https://github.com/Mattbusel/remoteid | Byte layout summary; published C library output for the sample captures |
+| bkerler/DroneID, alphafox02/DragonSync + droneid-go, colonelpanichacks/drone-mesh-mapper, mikeryan/ice9-bluetooth-sniffer, ArduPilot/ArduRemoteID | Survey of existing receivers and transmitters (comparison targets) |
+| Layer400 — https://layer400.com | Community receiver network: hardware notes for Bluetooth Remote ID |
+| Bluetooth Core Specification Vol 3 Part C, Vol 4 Part E, Vol 6 Part B | AD structures, HCI advertising reports, advertising PDUs, CRC-24, channel map |
+| tcpdump.org link-layer header types 187, 201, 251, 256, 272; btsnoop format | Capture file inputs |
+
 ## Rust ecosystem decisions (researched 2026-06)
 
 | Crate | Decision |

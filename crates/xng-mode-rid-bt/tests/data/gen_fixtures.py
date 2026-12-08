@@ -226,13 +226,13 @@ def main():
     open("bt4_legacy_android.btsnoop", "wb").write(f)
     expected["bt4_legacy_android.btsnoop"] = {"frames": exp_events, "duplicates": 0, "crc_bad": 0}
 
-    # Host view of long range: the first 40 good packs of the real capture as
+    # Host view of long range: the first 40 non-empty good packs of the real capture as
     # LE Extended Advertising Reports on the coded PHY, 234 bytes of AdvData
     # split 229 + 5 as a controller does.
     f = bytearray(pcap_header(201))
     exp = []
     addr = bytes.fromhex("e07deaeb2f1c")
-    for i, (c, payload) in enumerate(good_packs[:40]):
+    for i, (c, payload) in enumerate([p for p in good_packs if p[1][2] > 0][:40]):
         ad = rid_ad(c, payload)
         assert len(ad) == 234
         t = t0 + i * 0.3

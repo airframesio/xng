@@ -134,3 +134,51 @@ pub fn run(file: &Path, station_ident: String, outputs: OutputConfig) -> anyhow:
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xng_types::MessageBody;
+
+    fn corpus(name: &str) -> std::fs::File {
+        let path = format!("{}/crates/xng-mode-rid-bt/tests/data/{name}", env!("CARGO_MANIFEST_DIR"));
+        std::fs::File::open(path).unwrap()
+    }
+
+    #[test]
+    fn decodes_the_long_range_sample_to_drone_messages() {
+        let station = StationIdentity::new("TEST");
+        let mut msgs = Vec::new();
+        let s = decode_stream(BufReader::new(corpus("odid_bt5_lr_sample.pcapng")), &station, |m| {
+            msgs.push(m);
+            true
+        })
+        .unwrap();
+        assert_eq!((s.capture.records, s.capture.crc_bad), (274, 30));
+        assert_eq!((s.receiver.frames, s.receiver.crc_bad, s.receiver.missed), (244, 28, 34));
+        assert_eq!((s.messages, s.undecodable), (225, 19));
+        assert_eq!(msgs.len(), 225);
+        assert!(msgs.iter().all(|m| m.mode == Mode::RidBt && m.source.station.ident == "TEST"));
+        let MessageBody::Drone { protocol, details, .. } = &msgs[224].body else { panic!("not a drone") };
+        assert_eq!(protocol, "open_drone_id");
+        assert_eq!(details["id"], "SSEVTFG93700070");
+    }
+
+    #[test]
+    fn the_sink_can_stop_the_stream() {
+        let station = StationIdentity::new("TEST");
+        let mut n = 0;
+        let s = decode_stream(BufReader::new(corpus("bt4_legacy_btmon.btsnoop")), &station, |_| {
+            n += 1;
+            n < 5
+        })
+        .unwrap();
+        assert_eq!((n, s.messages), (5, 5));
+    }
+
+    #[test]
+    fn not_a_capture_is_an_error() {
+        let station = StationIdentity::new("TEST");
+        assert!(decode_stream(&b"\x00\x01\x02\x03 IQ samples, not packets"[..], &station, |_| true).is_err());
+    }
+}

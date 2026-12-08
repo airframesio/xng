@@ -165,8 +165,8 @@ fn bt4_legacy_android_snoop_log() {
 
 #[test]
 fn bt5_long_range_host_reports_are_reassembled() {
-    // These are the first 40 good packs of the real capture, whose counters
-    // already skip the broadcasts lost on air.
+    // These are 40 good packs of the real capture, whose counters already
+    // skip the broadcasts lost on air.
     check_synthetic("bt5_lr_hci.pcap", Transport::Bt5LongRange, Origin::Hci, None);
     let (frames, _, cap) = decode("bt5_lr_hci.pcap");
     assert_eq!(cap.records, 80);
@@ -310,7 +310,7 @@ fn messages_follow_the_drone_schema() {
             MessageBody::Drone { kind, details, .. } if kind == "location" => Some(details),
             _ => None,
         })
-        .last()
+        .next_back()
         .expect("a location message");
     assert_eq!(located["id"], "SSEVTFG93700070");
     assert_eq!(located["transport"], "bt_legacy");
