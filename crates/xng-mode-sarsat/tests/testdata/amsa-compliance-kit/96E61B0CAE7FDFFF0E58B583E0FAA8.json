@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"96E61B0CAE7FDFFF0E58B583E0FAA8",
+"hexId":"2DCC36195CFFBFF",
+"countryCode":366,
+"protocolType":"EPIRB - Serial",
+"cSTypeApproval":108,
+"beaconSerialNumber":3246,
+"errorCorrectingCode1":"111000011100101100010",
+"encodedPositionSource":"EXTERNAL",
+"homing121_5MHz":true,
+"errorCorrectingCode2":"101010101000"}
