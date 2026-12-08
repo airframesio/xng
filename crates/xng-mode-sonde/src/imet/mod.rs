@@ -203,6 +203,12 @@ impl IqTones {
 /// bit is due ends the burst.
 struct Uart {
     spb: f64,
+    /// Where in a bit (from the detector's zero crossing) to sample it:
+    /// half a bit for [`ToneDemod`], 0.4 for [`IqTones`] (its mark minus
+    /// space crosses zero later in a tone change; measured on the sample
+    /// recording, where 0.5 lost 4 % of the frames at 20 dB Eb/N0 and
+    /// 0.3 broke the clean decode).
+    at: f64,
     /// Samples since the start bit's leading edge, while receiving.
     t: Option<f64>,
     /// Samples since the last byte's start edge, between bytes of a burst.
@@ -220,6 +226,7 @@ impl Uart {
     fn new(rate: f64) -> Self {
         Self {
             spb: rate / BAUD,
+            at: 0.5,
             t: None,
             since: None,
             bits: 0,
@@ -271,10 +278,10 @@ impl Uart {
             return None;
         };
         *t += 1.0;
-        // Sample at the middle of bit k: (k + 0.5) bit periods after the
-        // start edge; k = 0 is the start bit, 1-8 data, 9 stop.
+        // Sample bit k (k = 0 the start bit, 1-8 data, 9 stop) at
+        // (k + `at`) bit periods after the start edge.
         let k = self.nbits as f64;
-        if *t >= (k + 0.5) * self.spb {
+        if *t >= (k + self.at) * self.spb {
             let t = *t;
             let bit = (v > 0.0) as u16;
             if self.nbits == 0 && bit == 1 {
@@ -348,7 +355,7 @@ struct Packetizer {
 }
 
 impl Packetizer {
-    fn push(&mut self, b: u8, soft: [f32; 8], out: &mut Vec<Vec<u8>>) {
+    fn push(&mut self, b: u8, soft: [f32; 8], out: &mut Vec<(Vec<u8>, bool)>) {
         self.buf.push(b);
         self.soft.push(soft);
         loop {
@@ -380,10 +387,11 @@ impl Packetizer {
                 repair(p, &self.soft[..len])
             };
             if let Some(g) = good {
-                if g != self.buf[..len] {
+                let repaired = g != self.buf[..len];
+                if repaired {
                     self.repaired += 1;
                 }
-                out.push(g);
+                out.push((g, repaired));
                 self.buf.drain(..len);
                 self.soft.drain(..len);
             } else {
@@ -431,6 +439,31 @@ pub(crate) fn nearest_day(t: NaiveTime, now: DateTime<Utc>) -> DateTime<Utc> {
         .unwrap()
 }
 
+/// Whether GPS packet `p` can follow GPS packet `l`: 1 to 60 s later by
+/// its time of day and, when both have a fix, no further than a balloon
+/// moves in that time (without a fix the receiver sends a stale or
+/// garbage position).
+fn gps_follows(l: &[u8], p: &[u8]) -> bool {
+    let fix = |p: &[u8]| {
+        let tpos = if p[1] == 0x05 { 25 } else { 13 };
+        let tod = p[tpos] as i64 * 3600 + p[tpos + 1] as i64 * 60 + p[tpos + 2] as i64;
+        let alt = u16::from_le_bytes([p[10], p[11]]) as f64;
+        (f32_le(&p[2..]), f32_le(&p[6..]), alt, tod, p[12] > 0)
+    };
+    let (la, oa, aa, ta, fa) = fix(l);
+    let (lb, ob, ab, tb, fb) = fix(p);
+    let dt = (tb - ta).rem_euclid(86_400) as f64;
+    if !(1.0..=60.0).contains(&dt) {
+        return false;
+    }
+    if !(fa && fb) {
+        return true;
+    }
+    let north = (lb - la) * 111_320.0;
+    let east = (ob - oa) * 111_320.0 * la.to_radians().cos();
+    north.hypot(east) <= 100.0 + 150.0 * dt && (ab - aa).abs() <= 100.0 + 50.0 * dt
+}
+
 /// Decoder state for one channel.
 pub struct ImetDecoder {
     tone: ToneDemod,
@@ -438,6 +471,10 @@ pub struct ImetDecoder {
     uart: Uart,
     packets: Packetizer,
     ptu: Option<(Ptu, u64)>,
+    /// The last GPS packet used, which a repaired one must agree with.
+    last_gps: Option<Vec<u8>>,
+    /// A repaired GPS packet nothing confirmed yet.
+    held_gps: Option<Vec<u8>>,
     /// XDATA packets since the last GPS report.
     xdata: Vec<crate::xdata::XdataPacket>,
     samples: u64,
@@ -456,6 +493,8 @@ impl ImetDecoder {
             uart: Uart::new(rate),
             packets: Packetizer::default(),
             ptu: None,
+            last_gps: None,
+            held_gps: None,
             xdata: Vec::new(),
             samples: 0,
             rate,
@@ -468,6 +507,7 @@ impl ImetDecoder {
     /// packet.
     pub fn process(&mut self, freq: &[f32]) -> Vec<SondeReport> {
         let mut out = Vec::new();
+        self.uart.at = 0.5;
         for &x in freq {
             let v = self.tone.step(x);
             self.step(v, &mut out);
@@ -480,6 +520,7 @@ impl ImetDecoder {
     /// [`Self::process`] on weak signals.
     pub fn process_iq(&mut self, iq: &[Complex<f32>]) -> Vec<SondeReport> {
         let mut out = Vec::new();
+        self.uart.at = 0.4;
         for &x in iq {
             let v = self.iq.step(x);
             self.step(v, &mut out);
@@ -499,11 +540,55 @@ impl ImetDecoder {
         };
         let mut pk = Vec::new();
         self.packets.push(b, soft, &mut pk);
-        for p in pk {
-            if let Some(tap) = &mut self.tap {
-                tap.push(p.clone());
+        for (p, repaired) in pk {
+            for p in self.vet(p, repaired) {
+                if let Some(tap) = &mut self.tap {
+                    tap.push(p.clone());
+                }
+                out.extend(self.handle_packet(&p));
             }
-            out.extend(self.handle_packet(&p));
+        }
+    }
+
+    /// The packets to use for a CRC-checked one. A CRC made to hold by
+    /// flipping bits is a weak check on its own, so a repaired packet must
+    /// agree with what came before: a PTU packet's number continues the
+    /// last one's, a GPS packet's time and position follow the last fix
+    /// (or else it is held until the next GPS packet agrees with it).
+    /// Repaired extra-data packets are dropped.
+    fn vet(&mut self, p: Vec<u8>, repaired: bool) -> Vec<Vec<u8>> {
+        match p[1] {
+            0x01 | 0x04 => {
+                let ok = !repaired
+                    || self.ptu.as_ref().is_some_and(|(last, _)| {
+                        let dn = parse_ptu(&p).number.wrapping_sub(last.number);
+                        (1..=60).contains(&dn)
+                    });
+                if ok {
+                    vec![p]
+                } else {
+                    Vec::new()
+                }
+            }
+            0x02 | 0x05 => {
+                let follows_last = self.last_gps.as_ref().is_some_and(|l| gps_follows(l, &p));
+                let follows_held = self.held_gps.as_ref().is_some_and(|h| gps_follows(h, &p));
+                if repaired && !follows_last && !follows_held {
+                    self.held_gps = Some(p);
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                if let Some(h) = self.held_gps.take() {
+                    if follows_held {
+                        out.push(h);
+                    }
+                }
+                self.last_gps = Some(p.clone());
+                out.push(p);
+                out
+            }
+            _ if repaired => Vec::new(),
+            _ => vec![p],
         }
     }
 
@@ -750,5 +835,32 @@ mod tests {
         // The same errors on confident bits stay unrepaired.
         let soft = vec![[1.0f32; 8]; p.len()];
         assert_eq!(repair(&bad, &soft), None);
+    }
+
+    #[test]
+    fn repaired_gps_packets_must_follow_the_last_fix() {
+        let gps = |lat: f32, lon: f32, alt: u16, s: u8| {
+            let mut p = vec![0x01, 0x02];
+            p.extend(lat.to_le_bytes());
+            p.extend(lon.to_le_bytes());
+            p.extend(alt.to_le_bytes());
+            p.extend([9, 5, 37, s]);
+            let c = crc16(&p);
+            p.extend(c.to_be_bytes());
+            p
+        };
+        let a = gps(-34.7208, 138.6928, 5050, 46);
+        let b = gps(-34.7209, 138.6928, 5052, 47);
+        assert!(gps_follows(&a, &b));
+        assert!(!gps_follows(&a, &gps(-34.7209, 138.6928, 5052, 46)));
+        assert!(!gps_follows(&a, &gps(-33.7209, 138.6928, 5052, 47)));
+        let mut d = ImetDecoder::new(12_000.0);
+        // A repaired fix with nothing before it waits for the next one.
+        assert!(d.vet(a.clone(), true).is_empty());
+        assert_eq!(d.vet(b.clone(), false), vec![a.clone(), b.clone()]);
+        // A repaired fix that jumps away is held, then dropped.
+        assert!(d.vet(gps(-30.0, 138.6928, 5052, 48), true).is_empty());
+        let c = gps(-34.7209, 138.6928, 5054, 49);
+        assert_eq!(d.vet(c.clone(), false), vec![c]);
     }
 }
