@@ -16,7 +16,8 @@ Sourcing is in the crate's `PROVENANCE.md`; the comparison harness is in
 | Comparison with the opendroneid-core-c receiver | scripted, **not run yet** |
 | Hook into the Wi-Fi Remote ID session (`xng wifi`, `--mode rid-wifi`) | implemented; checked on the sample capture |
 | Dashboard Drones view | NAN detections appear there (shared view from `xng-odid`) |
-| Reception from an SDR (802.11 OFDM receiver) | not started |
+| Reception from an SDR, DSSS senders | through the DSSS receiver in `xng-wifi` (the Wi-Fi Remote ID work) |
+| Reception from an SDR, OFDM senders | `xng-wifi-ofdm`, **loopback-tested only**, never run on a real signal |
 
 `RidWifiDecoder::handle_frame` (`xng-mode-rid-wifi`) passes every frame
 to this crate first; a NAN Service Discovery Frame with the Remote ID
@@ -156,8 +157,14 @@ do not say how NAN is handled.
 * **pcap / pcapng** replay: same path.
 * **SDR**: needs 20 MHz of bandwidth at 2437 or 5745 MHz (HackRF,
   bladeRF, USRP, LimeSDR class) and an 802.11 receiver: DSSS for
-  1 Mbit/s senders like the sample, OFDM for the rest. The DSSS receiver
-  belongs to the Wi-Fi Remote ID work; an OFDM receiver is planned here.
+  1 Mbit/s senders like the sample, OFDM for the rest. `xng listen
+  --mode rid-wifi` at 20 MS/s runs both: the DSSS receiver from
+  `xng-wifi` and the OFDM receiver in `xng-wifi-ofdm` (6 to 54 Mbit/s).
+  The OFDM receiver decodes its own modulator's output at every rate
+  with noise, carrier offset and an echo, but it has not met a real
+  802.11 signal, and its parameters were written from memory of the
+  standard. Treat it as unproven until it has decoded an off-air
+  recording.
 
 ## Message output
 

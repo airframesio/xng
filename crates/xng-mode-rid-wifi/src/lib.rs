@@ -464,6 +464,9 @@ fn link_json(l: &LinkInfo) -> Value {
 /// with at least 11 MS/s (20 MS/s recommended).
 pub struct RidWifiSdrDecoder {
     rx: DsssReceiver,
+    /// OFDM (802.11a/g) receiver, run beside the DSSS one when the
+    /// capture is at its 20 MS/s. Loopback-validated only so far.
+    ofdm: Option<xng_wifi_ofdm::OfdmReceiver>,
     decoder: RidWifiDecoder,
     level_dbfs: f32,
     sample_rate: f64,
@@ -477,6 +480,8 @@ impl RidWifiSdrDecoder {
     pub fn new(sample_rate: f64) -> Result<Self, String> {
         Ok(Self {
             rx: DsssReceiver::new(sample_rate)?,
+            ofdm: ((sample_rate - xng_wifi_ofdm::SAMPLE_RATE).abs() < 1.0)
+                .then(xng_wifi_ofdm::OfdmReceiver::new),
             decoder: RidWifiDecoder::new(),
             level_dbfs: f32::NEG_INFINITY,
             sample_rate,
@@ -531,6 +536,33 @@ impl RidWifiSdrDecoder {
                 }
             }
             out.extend(msgs);
+        }
+        if let Some(rx) = &mut self.ofdm {
+            for f in rx.process(iq) {
+                seen += 1;
+                if !f.fcs_ok {
+                    continue;
+                }
+                ok += 1;
+                let mut frame = WifiFrame::bare(f.psdu[..f.psdu.len() - 4].to_vec());
+                let micros = (f.sample_index as f64 / self.sample_rate * 1e6) as i64;
+                frame.timestamp = self.epoch + Duration::microseconds(micros);
+                frame.frequency_hz = Some(frequency_hz);
+                frame.channel = xng_wifi::channels::mhz_to_channel((frequency_hz / 1_000_000) as u32);
+                frame.rate_kbps = Some(f.rate_kbps);
+                frame.fcs_ok = Some(true);
+                let mut msgs = self.decoder.handle_frame(&frame, Some(f.level_dbfs), source);
+                for m in &mut msgs {
+                    m.timestamp = now;
+                    m.signal.freq_skew_hz = Some(f.cfo_hz);
+                    if let MessageBody::Drone { details: Value::Object(d), .. } = &mut m.body {
+                        if let Some(Value::Object(l)) = d.get_mut("link") {
+                            l.insert("phy".into(), json!("ofdm"));
+                        }
+                    }
+                }
+                out.extend(msgs);
+            }
         }
         (out, seen, ok)
     }

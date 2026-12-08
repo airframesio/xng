@@ -63,6 +63,7 @@ xng-mode-navaid = { path = "crates/xng-mode-navaid" }
 xng-wifi = { path = "crates/xng-wifi" }
 xng-mode-rid-wifi = { path = "crates/xng-mode-rid-wifi" }
 xng-mode-rid-nan = { path = "crates/xng-mode-rid-nan" }
+xng-wifi-ofdm = { path = "crates/xng-wifi-ofdm" }
 prost = "0.13"
 tonic = "0.12"
 quinn = "0.11"

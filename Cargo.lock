@@ -5071,6 +5071,7 @@ dependencies = [
  "xng-odid",
  "xng-types",
  "xng-wifi",
+ "xng-wifi-ofdm",
 ]
 
 [[package]]
@@ -5209,6 +5210,14 @@ dependencies = [
  "chrono",
  "libc",
  "num-complex",
+]
+
+[[package]]
+name = "xng-wifi-ofdm"
+version = "0.35.8"
+dependencies = [
+ "num-complex",
+ "rustfft",
 ]
 
 [[package]]
