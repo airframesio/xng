@@ -30,6 +30,7 @@ pub mod oooi;
 pub mod position;
 pub mod qseries;
 pub mod reasm;
+pub mod short_ops;
 pub mod sublabel;
 pub mod wxobs;
 
@@ -106,6 +107,11 @@ pub enum AcarsApp {
     /// Boeing AMDAR style `ABS`/`SB0`/`EB0`, `A3M`/`D3M` climb and descent
     /// reports, and `TRP`/`C1TRP` weather track reports.
     WeatherObs(wxobs::WeatherReport),
+    /// OOOI, door and operations reports on short labels (Delta header on
+    /// 24/30/32/39/44/4J/4T, one-line OOOI on 23/24, KLM ETA/RST, Finnair
+    /// slash reports, Air Canada 4R), the label 52 ground clock and a few
+    /// request and ground messages.
+    ShortOps(short_ops::ShortOps),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -251,7 +257,16 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
         _ => qseries::decode(label, text)
             .map(AcarsApp::QSeries)
-            .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
+            .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m))))
+            // A loadsheet behind a short-label header (label 30) is richer
+            // than the header alone, so it is tried first.
+            .or_else(|| {
+                loadsheet::may_be_loadsheet(text)
+                    .then(|| loadsheet::parse(text))
+                    .flatten()
+                    .map(|l| AcarsApp::Loadsheet(Box::new(l)))
+            })
+            .or_else(|| short_ops::parse(label, text).map(AcarsApp::ShortOps)),
     };
     // Loadsheets travel on many labels (RA, C1, 2A, 10, 3L, 22, ...); try
     // them on any label whose text mentions one and nothing else decoded.
@@ -267,7 +282,10 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
 
     // OOOI fields can be embedded in many labels' text (Q-series and several
     // airline-application labels); run the extractor on the original text.
-    out.oooi = oooi::decode(label, text);
+    out.oooi = oooi::decode(label, text).or_else(|| match &out.app {
+        Some(AcarsApp::ShortOps(r)) => r.oooi(),
+        _ => None,
+    });
     // Free-text position reports (labels 20/POS, 4J, H1 POS) → lat/lon.
     out.position = position::decode(label, text);
     // Winds-aloft / met from the 4J POSWX position-weather report.
@@ -312,6 +330,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::FansText(f) => Some(f.summary()),
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
+        AcarsApp::ShortOps(r) => Some(r.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
                 "MIAM v{} {}{}{}",
