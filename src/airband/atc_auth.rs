@@ -211,11 +211,16 @@ pub fn refresh(path: &Path) -> anyhow::Result<AccessToken> {
     // A rotation whose new token could not be written (disk full, read-only
     // card) is kept in memory: use it rather than the stale token on disk,
     // and try to save it again.
+    // `on_disk` tracks what atc.json holds as far as this call knows.
+    let mut on_disk = disk_rt.clone();
     let rt = match unsaved_newer(path, &disk_rt) {
         Some(newer) => {
             c.refresh_token = Some(newer.clone());
             match save(path, &c) {
-                Ok(()) => forget_unsaved(path),
+                Ok(()) => {
+                    forget_unsaved(path);
+                    on_disk = newer.clone();
+                }
                 Err(e) => tracing::warn!("atc sign-in: still cannot save the refreshed sign-in to {}: {e:#}", path.display()),
             }
             newer
@@ -250,7 +255,8 @@ pub fn refresh(path: &Path) -> anyhow::Result<AccessToken> {
         // race window, when it re-exchanges the token.
         if status == 400 && v.get("reason").and_then(|r| r.as_str()) == Some("concurrent") {
             if let Ok(now) = load(path) {
-                if now.refresh_token.as_deref().is_some_and(|cur| cur != rt) {
+                // Only when another process saved a token we have not tried.
+                if now.refresh_token.as_deref().is_some_and(|cur| cur != on_disk && cur != rt) {
                     return refresh(path);
                 }
             }
@@ -285,13 +291,13 @@ pub fn refresh(path: &Path) -> anyhow::Result<AccessToken> {
     // not undone.
     let now = load(path)?;
     match now.refresh_token.as_deref() {
-        Some(cur) if cur == disk_rt => {
+        Some(cur) if cur == on_disk || cur == rt => {
             if let Err(e) = save(path, &c) {
                 // The server has already rotated the token: losing the new
                 // one now would strand the sign-in. Keep it in memory, carry
                 // on with the access token, and retry the save next time.
                 tracing::error!("atc sign-in: cannot save the refreshed sign-in to {}: {e:#}", path.display());
-                remember_unsaved(path, &disk_rt, &new_rt);
+                remember_unsaved(path, &on_disk, &new_rt);
             } else {
                 forget_unsaved(path);
             }
