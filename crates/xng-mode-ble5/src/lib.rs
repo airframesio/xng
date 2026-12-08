@@ -157,7 +157,9 @@ impl ExtAdvReport {
         )?;
         if self.ext.is_some() {
             r.adv_addr = self.adv_a;
-            r.adv_addr_type = self.adv_a.map(|a| bt::AddrType::classify(self.adv_a_random, &a));
+            r.adv_addr_type = self
+                .adv_a
+                .map(|a| bt::AddrType::classify(self.adv_a_random, &a));
             r.adv_data = self.adv_data.clone();
         }
         Some(r)
@@ -186,7 +188,10 @@ impl ExtAdvReport {
             m.insert("adv_data_len".into(), json!(self.adv_data.len()));
         }
         m.insert("complete".into(), json!(self.complete));
-        m.insert("snr_db".into(), json!((self.packet.snr_db as f64 * 10.0).round() / 10.0));
+        m.insert(
+            "snr_db".into(),
+            json!((self.packet.snr_db as f64 * 10.0).round() / 10.0),
+        );
         m.insert("cfo_hz".into(), json!(self.packet.cfo_hz.round()));
         if let Some(c) = self.packet.fec_corrected {
             m.insert("fec_corrected".into(), json!(c));
@@ -205,7 +210,10 @@ pub struct Ble5Config {
 
 impl Default for Ble5Config {
     fn default() -> Self {
-        Ble5Config { uncoded: true, coded: Default::default() }
+        Ble5Config {
+            uncoded: true,
+            coded: Default::default(),
+        }
     }
 }
 
@@ -226,7 +234,10 @@ pub fn channels_in_capture(center_hz: u64, rate_hz: f64) -> Vec<u64> {
     let half = rate_hz * 0.45;
     let mut v: Vec<(u8, u64)> = (0u8..40)
         .filter_map(|i| ll::channel_freq_hz(i).map(|f| (i, f)))
-        .filter(|(_, f)| (*f as f64 - center_hz as f64).abs() + CHANNEL_PASSBAND_HZ <= half.max(CHANNEL_PASSBAND_HZ))
+        .filter(|(_, f)| {
+            (*f as f64 - center_hz as f64).abs() + CHANNEL_PASSBAND_HZ
+                <= half.max(CHANNEL_PASSBAND_HZ)
+        })
         .collect();
     v.sort_by_key(|(i, f)| (!ll::is_primary(*i), *f));
     v.into_iter().map(|(_, f)| f).collect()
@@ -281,14 +292,21 @@ impl Ble5ChannelDecoder {
         // channels only) needs the full ±1 MHz; elsewhere 1 Msym/s GFSK
         // with its carrier offset fits ±700 kHz.
         let wide = cfg.uncoded && !ll::is_primary(channel) && rate >= CHANNEL_RATE;
-        let passband = if wide { CHANNEL_PASSBAND_HZ } else { 700_000.0_f64.min(rate * 0.35) };
+        let passband = if wide {
+            CHANNEL_PASSBAND_HZ
+        } else {
+            700_000.0_f64.min(rate * 0.35)
+        };
         let ddc = Some(Ddc::new(input_rate, rate, freq_offset_hz, passband)?);
         let mut uncoded = Vec::new();
         if cfg.uncoded {
             uncoded.extend(uncoded::GfskDemod::new(Phy::Le1M, rate, channel));
             // LE 2M is never used on a primary channel.
             if !ll::is_primary(channel) {
-                uncoded.extend(uncoded::GfskDemod::new(Phy::Le2M, rate, channel).filter(|_| rate >= CHANNEL_RATE));
+                uncoded.extend(
+                    uncoded::GfskDemod::new(Phy::Le2M, rate, channel)
+                        .filter(|_| rate >= CHANNEL_RATE),
+                );
             }
         }
         Ok(Ble5ChannelDecoder {
@@ -307,7 +325,11 @@ impl Ble5ChannelDecoder {
     /// LE Coded detector counters: (preamble triggers, access address
     /// syncs, CRC failures).
     pub fn coded_stats(&self) -> (u64, u64, u64) {
-        (self.coded.triggers, self.coded.synced, self.coded.crc_failures)
+        (
+            self.coded.triggers,
+            self.coded.synced,
+            self.coded.crc_failures,
+        )
     }
 
     /// Link-layer channel index this decoder listens on.
@@ -351,7 +373,8 @@ impl Ble5ChannelDecoder {
     }
 
     fn reports(&mut self, mut raw: Vec<RawPacket>) -> Vec<ExtAdvReport> {
-        self.crc_failures = self.coded.crc_failures + self.uncoded.iter().map(|d| d.crc_failures).sum::<u64>();
+        self.crc_failures =
+            self.coded.crc_failures + self.uncoded.iter().map(|d| d.crc_failures).sum::<u64>();
         raw.sort_by_key(|p| p.sample);
         let mut out = Vec::new();
         for p in raw {
@@ -469,7 +492,10 @@ pub fn to_message(r: &ExtAdvReport, timestamp: DateTime<Utc>, source: Provenance
         frequency_hz,
         signal,
         decode,
-        body: MessageBody::Bluetooth { kind: r.kind.slug(), details },
+        body: MessageBody::Bluetooth {
+            kind: r.kind.slug(),
+            details,
+        },
         raw: Some(raw),
         source,
     }
@@ -494,6 +520,11 @@ mod tests {
     fn rejects_non_channel_frequencies() {
         assert!(Ble5ChannelDecoder::new(4e6, 0.0, 2_403_000_000.0).is_err());
         assert!(Ble5ChannelDecoder::new(1e6, 0.0, 2_402_000_000.0).is_err());
-        assert_eq!(Ble5ChannelDecoder::new(8e6, 2e6, 2_404_000_000.0).unwrap().channel(), 0);
+        assert_eq!(
+            Ble5ChannelDecoder::new(8e6, 2e6, 2_404_000_000.0)
+                .unwrap()
+                .channel(),
+            0
+        );
     }
 }

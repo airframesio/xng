@@ -104,11 +104,17 @@ pub fn read(file: &[u8]) -> Result<Vec<RawPacket>, String> {
     };
     let u32at = |o: usize| -> u32 {
         let b = [file[o], file[o + 1], file[o + 2], file[o + 3]];
-        if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) }
+        if be {
+            u32::from_be_bytes(b)
+        } else {
+            u32::from_le_bytes(b)
+        }
     };
     let link = u32at(20) & 0x0FFF_FFFF;
     if link != LINKTYPE_BLE_LL_WITH_PHDR {
-        return Err(format!("link type {link} is not BLUETOOTH_LE_LL_WITH_PHDR (256)"));
+        return Err(format!(
+            "link type {link} is not BLUETOOTH_LE_LL_WITH_PHDR (256)"
+        ));
     }
     let mut out = Vec::new();
     let mut at = 24usize;
@@ -142,7 +148,11 @@ fn parse_record(rec: &[u8], n: u64) -> Option<RawPacket> {
         0 => (Phy::Le1M, body[4..].to_vec()),
         1 => (Phy::Le2M, body[4..].to_vec()),
         2 => {
-            let phy = if body[4] & 1 == 1 { Phy::CodedS2 } else { Phy::CodedS8 };
+            let phy = if body[4] & 1 == 1 {
+                Phy::CodedS2
+            } else {
+                Phy::CodedS8
+            };
             (phy, body[5..].to_vec())
         }
         _ => return None,
@@ -169,12 +179,84 @@ fn parse_record(rec: &[u8], n: u64) -> Option<RawPacket> {
         access_address,
         pdu: pdu.to_vec(),
         crc_ok,
-        rssi_dbfs: if flags & FLAG_SIGNAL_VALID != 0 { rec[1] as i8 as f32 } else { 0.0 },
+        rssi_dbfs: if flags & FLAG_SIGNAL_VALID != 0 {
+            rec[1] as i8 as f32
+        } else {
+            0.0
+        },
         snr_db: 0.0,
         cfo_hz: 0.0,
         fec_corrected: None,
         sample: n,
     })
+}
+
+/// One tab-separated line describing packet number `n`, in the columns
+/// `bench/ble5/compare.sh` asks tshark for, numbers in decimal and
+/// addresses as `aa:bb:cc:dd:ee:ff`:
+///
+/// number, PDU type, TxAdd (when there is an AdvA), RxAdd (when there is a
+/// TargetA), length, extended header length, AdvMode, AdvA, TargetA, SID,
+/// DID, AuxPtr channel, CA, offset units, offset, PHY, SyncInfo access
+/// address, CRC init, event counter, interval, TxPower, AD types
+/// (comma separated), CRC incorrect.
+pub fn summary_row(n: usize, p: &RawPacket) -> String {
+    use crate::pdu::{ad_structures, AdvHeader, ExtPayload, PDU_TYPE_EXT};
+    fn opt<T: ToString>(v: Option<T>) -> String {
+        v.map(|v| v.to_string()).unwrap_or_default()
+    }
+    let addr = |a: &Option<[u8; 6]>| a.as_ref().map(crate::pdu::addr_string).unwrap_or_default();
+    let hdr = AdvHeader::parse([p.pdu[0], p.pdu[1]]);
+    let ext = (hdr.pdu_type == PDU_TYPE_EXT)
+        .then(|| ExtPayload::parse(&p.pdu[2..]))
+        .flatten();
+    let mut c: Vec<String> = vec![n.to_string(), hdr.pdu_type.to_string()];
+    match &ext {
+        Some(e) => {
+            let raw = &p.pdu[2..];
+            // The AuxPtr as its raw fields, which is how a dissector shows it.
+            let aux = e.aux_ptr.map(|_| {
+                let at = 2
+                    + e.adv_a.map_or(0, |_| 6)
+                    + e.target_a.map_or(0, |_| 6)
+                    + e.cte_info.map_or(0, |_| 1)
+                    + e.adi.map_or(0, |_| 2);
+                raw[at] as u32 | (raw[at + 1] as u32) << 8 | (raw[at + 2] as u32) << 16
+            });
+            let si = e.sync_info.as_ref();
+            let types: Vec<String> = ad_structures(&e.adv_data)
+                .map(|(t, _)| t.to_string())
+                .collect();
+            c.extend([
+                opt(e.adv_a.map(|_| hdr.tx_add as u8)),
+                opt(e.target_a.map(|_| hdr.rx_add as u8)),
+                hdr.length.to_string(),
+                (raw[0] & 0x3F).to_string(),
+                e.adv_mode_bits.to_string(),
+                addr(&e.adv_a),
+                addr(&e.target_a),
+                opt(e.adi.map(|a| a.0)),
+                opt(e.adi.map(|a| a.1)),
+                opt(aux.map(|v| v & 0x3F)),
+                opt(aux.map(|v| (v >> 6) & 1)),
+                opt(aux.map(|v| (v >> 7) & 1)),
+                opt(aux.map(|v| (v >> 8) & 0x1FFF)),
+                opt(aux.map(|v| (v >> 21) & 7)),
+                opt(si.map(|s| s.access_address)),
+                opt(si.map(|s| s.crc_init)),
+                opt(si.map(|s| s.event_counter)),
+                opt(si.map(|s| s.interval_us / 1250)),
+                opt(e.tx_power),
+                types.join(","),
+            ]);
+        }
+        None => {
+            c.extend([String::new(), String::new(), hdr.length.to_string()]);
+            c.extend(std::iter::repeat(String::new()).take(17));
+        }
+    }
+    c.push((!p.crc_ok as u8).to_string());
+    c.join("\t")
 }
 
 #[cfg(test)]
@@ -215,7 +297,10 @@ mod tests {
         let back = read(&write(&pkts, 4e6)).unwrap();
         assert_eq!(back.len(), 4);
         for (a, b) in pkts.iter().zip(&back) {
-            assert_eq!((a.phy, a.channel, a.crc_ok, &a.pdu), (b.phy, b.channel, b.crc_ok, &b.pdu));
+            assert_eq!(
+                (a.phy, a.channel, a.crc_ok, &a.pdu),
+                (b.phy, b.channel, b.crc_ok, &b.pdu)
+            );
             assert_eq!(b.rssi_dbfs, -41.0);
         }
     }

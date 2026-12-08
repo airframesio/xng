@@ -142,7 +142,11 @@ pub fn bytes_to_bits(bytes: &[u8]) -> Vec<u8> {
 
 pub fn bits_to_bytes(bits: &[u8]) -> Vec<u8> {
     bits.chunks(8)
-        .map(|c| c.iter().enumerate().fold(0u8, |a, (i, b)| a | ((b & 1) << i)))
+        .map(|c| {
+            c.iter()
+                .enumerate()
+                .fold(0u8, |a, (i, b)| a | ((b & 1) << i))
+        })
         .collect()
 }
 
@@ -198,9 +202,7 @@ pub fn fec_decode(soft: &[f32], terminated: bool) -> (Vec<u8>, f32) {
                     continue;
                 }
                 let (a0, a1) = fec_outputs(ps, b);
-                let m = pm
-                    + if a0 == 1 { s0 } else { -s0 }
-                    + if a1 == 1 { s1 } else { -s1 };
+                let m = pm + if a0 == 1 { s0 } else { -s0 } + if a1 == 1 { s1 } else { -s1 };
                 if m > best {
                     best = m;
                     best_hi = hi;
@@ -278,7 +280,10 @@ mod tests {
         let mut st = 0;
         let coded = fec_encode(&tx, &mut st);
         assert_eq!(st, 0);
-        let mut soft: Vec<f32> = coded.iter().map(|&b| if b == 1 { 1.0 } else { -1.0 }).collect();
+        let mut soft: Vec<f32> = coded
+            .iter()
+            .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+            .collect();
         // Flip isolated coded bits; free distance 6 corrects two per span.
         for i in (5..soft.len()).step_by(37) {
             soft[i] = -soft[i];

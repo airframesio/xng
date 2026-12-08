@@ -56,7 +56,11 @@ pub struct CodedParams {
 
 impl Default for CodedParams {
     fn default() -> Self {
-        CodedParams { trigger: 0.03, preamble: 0.2, sync: 0.23 }
+        CodedParams {
+            trigger: 0.03,
+            preamble: 0.2,
+            sync: 0.23,
+        }
     }
 }
 
@@ -156,8 +160,18 @@ impl CodedDemod {
     fn rotated(&self, cfo_hz: f64) -> (Vec<C>, Vec<C>) {
         let w = 2.0 * std::f64::consts::PI * cfo_hz / self.rate;
         let rot = |j: usize| Complex::new((w * j as f64).cos() as f32, (w * j as f64).sin() as f32);
-        let one = self.tmpl.iter().enumerate().map(|(j, t)| t * rot(j)).collect();
-        let zero = self.tmpl.iter().enumerate().map(|(j, t)| t.conj() * rot(j)).collect();
+        let one = self
+            .tmpl
+            .iter()
+            .enumerate()
+            .map(|(j, t)| t * rot(j))
+            .collect();
+        let zero = self
+            .tmpl
+            .iter()
+            .enumerate()
+            .map(|(j, t)| t.conj() * rot(j))
+            .collect();
         (one, zero)
     }
 
@@ -197,11 +211,19 @@ impl CodedDemod {
                 p += Complex::new((t.re - u.re) as f64, (t.im - u.im) as f64);
                 e += (self.buf[i].norm_sqr() - self.buf[i - win].norm_sqr()) as f64;
             }
-            let rho = if e > 0.0 { (p.norm_sqr() / (e * e)) as f32 } else { 0.0 };
+            let rho = if e > 0.0 {
+                (p.norm_sqr() / (e * e)) as f32
+            } else {
+                0.0
+            };
             if rho < self.params.trigger {
                 if i % (64 * sps) == 0 {
                     let pw = e / win as f64;
-                    self.noise = if self.noise == 0.0 { pw } else { self.noise * 0.98 + pw * 0.02 };
+                    self.noise = if self.noise == 0.0 {
+                        pw
+                    } else {
+                        self.noise * 0.98 + pw * 0.02
+                    };
                 }
                 self.pos += 1;
                 continue;
@@ -216,7 +238,11 @@ impl CodedDemod {
                 let u = self.buf[k - win] * self.buf[k - win - lag].conj();
                 pp += Complex::new((t.re - u.re) as f64, (t.im - u.im) as f64);
                 ee += (self.buf[k].norm_sqr() - self.buf[k - win].norm_sqr()) as f64;
-                let r = if ee > 0.0 { (pp.norm_sqr() / (ee * ee)) as f32 } else { 0.0 };
+                let r = if ee > 0.0 {
+                    (pp.norm_sqr() / (ee * ee)) as f32
+                } else {
+                    0.0
+                };
                 if r > best_rho {
                     best_rho = r;
                     best_i = k;
@@ -226,9 +252,7 @@ impl CodedDemod {
             primed = false;
             let coarse = best_p.arg() / (2.0 * std::f64::consts::PI * 8e-6);
             self.starved = false;
-            let decoded = self
-                .sync(best_i, coarse)
-                .and_then(|s| self.decode(&s));
+            let decoded = self.sync(best_i, coarse).and_then(|s| self.decode(&s));
             if self.starved && !flushing && self.buf.len() - i < full {
                 // Come back to this trigger when more samples are in.
                 break;
@@ -276,7 +300,10 @@ impl CodedDemod {
         }
         // Nine periods ending near the detector's peak.
         let base = peak - 76 * sps;
-        let energy: f32 = self.buf[base..base + 10 * unit].iter().map(|v| v.norm_sqr()).sum();
+        let energy: f32 = self.buf[base..base + 10 * unit]
+            .iter()
+            .map(|v| v.norm_sqr())
+            .sum();
         let mut pre: Option<(f32, usize, f64)> = None;
         for k in -2i32..=2 {
             let cfo = coarse + k as f64 * 125e3;
@@ -285,7 +312,9 @@ impl CodedDemod {
                 .unit
                 .iter()
                 .enumerate()
-                .map(|(j, u)| u * Complex::new((w * j as f64).cos() as f32, (w * j as f64).sin() as f32))
+                .map(|(j, u)| {
+                    u * Complex::new((w * j as f64).cos() as f32, (w * j as f64).sin() as f32)
+                })
                 .collect();
             let score = |o: usize| -> f32 {
                 (0..9)
@@ -340,7 +369,11 @@ impl CodedDemod {
                 }
                 let q = if t > 0.0 { m / t } else { 0.0 };
                 if best.as_ref().map_or(true, |s| q > s.quality) {
-                    best = Some(Sync { start, cfo_hz: cfo, quality: q });
+                    best = Some(Sync {
+                        start,
+                        cfo_hz: cfo,
+                        quality: q,
+                    });
                 }
             }
         }
@@ -392,7 +425,10 @@ impl CodedDemod {
             sig += seg.iter().map(|v| v.norm_sqr() as f64).sum::<f64>();
         }
         let score = |code: &[u8]| -> f32 {
-            code.iter().zip(&soft).map(|(&b, &v)| if b == 1 { v } else { -v }).sum()
+            code.iter()
+                .zip(&soft)
+                .map(|(&b, &v)| if b == 1 { v } else { -v })
+                .sum()
         };
         let phy = if score(&self.block1[0]) >= score(&self.block1[1]) {
             Phy::CodedS8
@@ -431,7 +467,11 @@ impl CodedDemod {
         let (bytes, corrected, crc_ok) = best?;
         let pdu = &bytes[..bytes.len() - 3];
         let noise = self.noise.max(1e-12);
-        let snr = if power > noise { 10.0 * ((power - noise) / noise).log10() } else { -20.0 };
+        let snr = if power > noise {
+            10.0 * ((power - noise) / noise).log10()
+        } else {
+            -20.0
+        };
         Some((
             RawPacket {
                 phy,
@@ -460,7 +500,13 @@ impl CodedDemod {
     /// neighbours' winning correlations make a reference for it.
     /// `known` are the last coded bits of block 1, which seed it.
     #[allow(clippy::type_complexity)]
-    fn block2_s8(&self, start: usize, avail: usize, cfo0: f64, known: &[u8]) -> Option<(Vec<Vec<f32>>, usize, f64)> {
+    fn block2_s8(
+        &self,
+        start: usize,
+        avail: usize,
+        cfo0: f64,
+        known: &[u8],
+    ) -> Option<(Vec<Vec<f32>>, usize, f64)> {
         let blk = self.block();
         let block_s = blk as f64 / self.rate;
         let lead = known.len();
@@ -488,7 +534,11 @@ impl CodedDemod {
             let (c1, c0) = correlate(seg, &one, &zero);
             let derot = Complex::new(phase.cos() as f32, -phase.sin() as f32);
             let (c1, c0) = (c1 * derot, c0 * derot);
-            let is_one = if k < lead { known[k] == 1 } else { c1.norm_sqr() >= c0.norm_sqr() };
+            let is_one = if k < lead {
+                known[k] == 1
+            } else {
+                c1.norm_sqr() >= c0.norm_sqr()
+            };
             let (t, w) = if is_one { (&one, c1) } else { (&zero, c0) };
             c1s.push(c1);
             c0s.push(c0);
@@ -543,7 +593,12 @@ impl CodedDemod {
     /// between half-symbol-offset integrations, with zero-crossing timing
     /// recovery.
     #[allow(clippy::type_complexity)]
-    fn block2_s2(&self, start: usize, avail: usize, cfo: f64) -> Option<(Vec<Vec<f32>>, usize, f64)> {
+    fn block2_s2(
+        &self,
+        start: usize,
+        avail: usize,
+        cfo: f64,
+    ) -> Option<(Vec<Vec<f32>>, usize, f64)> {
         let sps = self.sps;
         let w = -2.0 * std::f64::consts::PI * cfo / self.rate;
         let half = sps / 2;
@@ -624,8 +679,16 @@ fn coherent_soft(c1: &[C], c0: &[C], known: &[u8]) -> Vec<f32> {
     let lead = known.len();
     let win: Vec<C> = (0..c1.len())
         .map(|k| {
-            let one = if k < lead { known[k] == 1 } else { c1[k].norm_sqr() >= c0[k].norm_sqr() };
-            if one { c1[k] } else { c0[k] }
+            let one = if k < lead {
+                known[k] == 1
+            } else {
+                c1[k].norm_sqr() >= c0[k].norm_sqr()
+            };
+            if one {
+                c1[k]
+            } else {
+                c0[k]
+            }
         })
         .collect();
     (lead..c1.len())

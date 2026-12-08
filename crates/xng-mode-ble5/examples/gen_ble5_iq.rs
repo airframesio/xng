@@ -71,9 +71,13 @@ impl Mixer {
 }
 
 fn main() {
-    let path = std::env::args().nth(1).unwrap_or_else(|| "ble5.cf32".into());
+    let path = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "ble5.cf32".into());
     let seconds = 0.6;
-    let mut m = Mixer { out: vec![Complex::new(0.0, 0.0); (seconds * RATE) as usize] };
+    let mut m = Mixer {
+        out: vec![Complex::new(0.0, 0.0); (seconds * RATE) as usize],
+    };
     let drone = Some([0xE4, 0x7A, 0x2C, 0x10, 0x20, 0x30]);
 
     // Three Remote ID advertising events, the aircraft moving north.
@@ -81,18 +85,37 @@ fn main() {
         let t = 0.02 + ev as f64 * 0.18;
         let announce = ExtPayload {
             adi: Some((1, 0x100 + ev as u16)),
-            aux_ptr: Some(AuxPtr { channel: 3, ca: true, offset_us: 6000, phy: 2 }),
+            aux_ptr: Some(AuxPtr {
+                channel: 3,
+                ca: true,
+                offset_us: 6000,
+                phy: 2,
+            }),
             tx_power: Some(8),
             ..Default::default()
         };
-        m.add(&announce.to_pdu(false, false), Phy::CodedS8, 37, t, 0.05, 23e3);
+        m.add(
+            &announce.to_pdu(false, false),
+            Phy::CodedS8,
+            37,
+            t,
+            0.05,
+            23e3,
+        );
         let data = ExtPayload {
             adv_a: drone,
             adi: Some((1, 0x100 + ev as u16)),
             adv_data: service_data(ev, &remote_id_pack(38.5816 + ev as f64 * 2e-4, -121.4944)),
             ..Default::default()
         };
-        m.add(&data.to_pdu(true, false), Phy::CodedS8, 3, t + 0.006, 0.05, 23e3);
+        m.add(
+            &data.to_pdu(true, false),
+            Phy::CodedS8,
+            3,
+            t + 0.006,
+            0.05,
+            23e3,
+        );
     }
 
     // A 400-byte advertisement in two PDUs: S=2 on channel 1, then LE 2M on
@@ -106,25 +129,48 @@ fn main() {
     let first = ExtPayload {
         adv_a: Some([0xC0, 0xFF, 0xEE, 0x00, 0x00, 0x01]),
         adi: Some((2, 0x222)),
-        aux_ptr: Some(AuxPtr { channel: 2, ca: false, offset_us: 9000, phy: 1 }),
+        aux_ptr: Some(AuxPtr {
+            channel: 2,
+            ca: false,
+            offset_us: 9000,
+            phy: 1,
+        }),
         adv_data: a.to_vec(),
         ..Default::default()
     };
-    m.add(&first.to_pdu(true, false), Phy::CodedS2, 1, 0.10, 0.2, -40e3);
-    let rest = ExtPayload { adi: Some((2, 0x222)), adv_data: b.to_vec(), ..Default::default() };
+    m.add(
+        &first.to_pdu(true, false),
+        Phy::CodedS2,
+        1,
+        0.10,
+        0.2,
+        -40e3,
+    );
+    let rest = ExtPayload {
+        adi: Some((2, 0x222)),
+        adv_data: b.to_vec(),
+        ..Default::default()
+    };
     m.add(&rest.to_pdu(false, false), Phy::Le2M, 2, 0.109, 0.2, -40e3);
 
     // An LE 1M extended advertiser: announcement on 37, data on channel 0.
     let ann = ExtPayload {
         adi: Some((0, 0x042)),
-        aux_ptr: Some(AuxPtr { channel: 0, ca: false, offset_us: 1500, phy: 0 }),
+        aux_ptr: Some(AuxPtr {
+            channel: 0,
+            ca: false,
+            offset_us: 1500,
+            phy: 0,
+        }),
         ..Default::default()
     };
     m.add(&ann.to_pdu(false, false), Phy::Le1M, 37, 0.30, 0.2, 10e3);
     let adv = ExtPayload {
         adv_a: Some([0x5C, 0x11, 0x22, 0x33, 0x44, 0x55]),
         adi: Some((0, 0x042)),
-        adv_data: vec![0x02, 0x01, 0x06, 0x09, 0x09, b'x', b'n', b'g', b'-', b't', b'e', b's', b't'],
+        adv_data: vec![
+            0x02, 0x01, 0x06, 0x09, 0x09, b'x', b'n', b'g', b'-', b't', b'e', b's', b't',
+        ],
         ..Default::default()
     };
     m.add(&adv.to_pdu(true, false), Phy::Le1M, 0, 0.3015, 0.2, 10e3);
@@ -141,10 +187,16 @@ fn main() {
     for v in &m.out {
         let (u, w) = (rnd().max(1e-12), rnd());
         let r = (-2.0 * u.ln()).sqrt() * 0.007;
-        let n = Complex::new((r * (6.283_185_307 * w).cos()) as f32, (r * (6.283_185_307 * w).sin()) as f32);
+        let n = Complex::new(
+            (r * (6.283_185_307 * w).cos()) as f32,
+            (r * (6.283_185_307 * w).sin()) as f32,
+        );
         let x = v + n;
         f.write_all(&x.re.to_le_bytes()).unwrap();
         f.write_all(&x.im.to_le_bytes()).unwrap();
     }
-    eprintln!("wrote {path}: {seconds} s at {RATE} S/s centred on {} MHz", CENTER / 1e6);
+    eprintln!(
+        "wrote {path}: {seconds} s at {RATE} S/s centred on {} MHz",
+        CENTER / 1e6
+    );
 }

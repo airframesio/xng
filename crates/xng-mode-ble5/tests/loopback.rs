@@ -62,13 +62,24 @@ fn payload(sid: u8, did: u16, data_len: usize) -> ExtPayload {
     }
 }
 
-fn run(phy: Phy, ch: u8, e: &ExtPayload, snr_db: f64, cfo: f64, ppm: f64, seed: u64) -> Vec<ExtAdvReport> {
+fn run(
+    phy: Phy,
+    ch: u8,
+    e: &ExtPayload,
+    snr_db: f64,
+    cfo: f64,
+    ppm: f64,
+    seed: u64,
+) -> Vec<ExtAdvReport> {
     let mut sig = modulate::modulate_adv(&e.to_pdu(true, false), phy, ch, RATE);
     if ppm != 0.0 {
         sig = modulate::clock_offset(&sig, ppm);
     }
     modulate::frequency_shift(&mut sig, cfo, RATE);
-    decode(ch, &channel(&sig, snr_db, 5000 + (seed as usize % 7) * 13, seed))
+    decode(
+        ch,
+        &channel(&sig, snr_db, 5000 + (seed as usize % 7) * 13, seed),
+    )
 }
 
 #[test]
@@ -107,13 +118,20 @@ fn le_1m_and_2m_clean() {
 
 #[test]
 fn coded_tolerates_carrier_offset() {
-    for (i, cfo) in [-180e3, -150e3, -70e3, 40e3, 110e3, 150e3, 180e3].into_iter().enumerate() {
+    for (i, cfo) in [-180e3, -150e3, -70e3, 40e3, 110e3, 150e3, 180e3]
+        .into_iter()
+        .enumerate()
+    {
         for phy in [Phy::CodedS8, Phy::CodedS2] {
             let e = payload(2, 0x200 + i as u16, 24);
             let r = run(phy, 37, &e, 20.0, cfo, 0.0, 10 + i as u64);
             assert_eq!(r.len(), 1, "{phy:?} at {cfo} Hz");
             assert_eq!(r[0].ext.as_ref(), Some(&e));
-            assert!((r[0].packet.cfo_hz as f64 - cfo).abs() < 8e3, "{phy:?} {cfo} measured {}", r[0].packet.cfo_hz);
+            assert!(
+                (r[0].packet.cfo_hz as f64 - cfo).abs() < 8e3,
+                "{phy:?} {cfo} measured {}",
+                r[0].packet.cfo_hz
+            );
         }
     }
 }
@@ -184,7 +202,12 @@ fn primary_announcement_then_auxiliary_data() {
     // ADV_EXT_IND on 37 pointing at channel 9, then the AUX_ADV_IND there.
     let announce = ExtPayload {
         adi: Some((6, 0x600)),
-        aux_ptr: Some(AuxPtr { channel: 9, ca: true, offset_us: 3000, phy: 2 }),
+        aux_ptr: Some(AuxPtr {
+            channel: 9,
+            ca: true,
+            offset_us: 3000,
+            phy: 2,
+        }),
         ..Default::default()
     };
     let sig = modulate::modulate_adv(&announce.to_pdu(false, false), Phy::CodedS8, 37, RATE);
@@ -207,9 +230,94 @@ fn two_packets_back_to_back() {
     let b = payload(7, 0x701, 12);
     let mut sig = modulate::modulate_adv(&a.to_pdu(true, false), Phy::CodedS8, 37, RATE);
     sig.extend(vec![Complex::new(0.0, 0.0); 600]);
-    sig.extend(modulate::modulate_adv(&b.to_pdu(true, false), Phy::CodedS8, 37, RATE));
+    sig.extend(modulate::modulate_adv(
+        &b.to_pdu(true, false),
+        Phy::CodedS8,
+        37,
+        RATE,
+    ));
     let r = decode(37, &channel(&sig, 15.0, 4000, 60));
     assert_eq!(r.len(), 2, "{r:?}");
     assert_eq!(r[0].ext.as_ref(), Some(&a));
     assert_eq!(r[1].ext.as_ref(), Some(&b));
+}
+
+#[test]
+fn packets_come_out_without_a_flush() {
+    // A live stream never ends: a packet must be reported once the samples
+    // that follow it arrive, not only at the end of a recording.
+    let e = payload(8, 0x800, 20);
+    let sig = modulate::modulate_adv(&e.to_pdu(true, false), Phy::CodedS8, 37, RATE);
+    let x = channel(&sig, 15.0, 6000, 70);
+    let f = ll::channel_freq_hz(37).unwrap() as f64;
+    let mut d = Ble5ChannelDecoder::with_config(RATE, 0.0, f, &Ble5Config::default()).unwrap();
+    let mut out = Vec::new();
+    for c in x.chunks(4096) {
+        out.extend(d.process(c));
+    }
+    // More noise, as the stream goes on.
+    out.extend(d.process(&channel(&[], 15.0, 8000, 71)));
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].ext.as_ref(), Some(&e));
+}
+
+#[test]
+fn long_range_remote_id_becomes_a_drone_message() {
+    use xng_types::{AppInfo, MessageBody, Mode, Provenance, StationIdentity};
+    let prov = || Provenance {
+        station: StationIdentity::new("T"),
+        app: AppInfo::xng(),
+        sdr: None,
+        channel: None,
+    };
+    // An Open Drone ID message pack: one Basic ID (serial number).
+    let mut basic = vec![0x02, 0x12];
+    basic.extend(b"1596F3LOOPBACK001");
+    basic.resize(25, 0);
+    let mut ad = vec![0u8, 0x16, 0xFA, 0xFF, 0x0D, 0x2A, 0xF2, 25, 1];
+    ad.extend(&basic);
+    ad[0] = ad.len() as u8 - 1;
+    let e = ExtPayload {
+        adv_a: Some([0xE0, 1, 2, 3, 4, 9]),
+        adi: Some((9, 0x900)),
+        adv_data: ad,
+        ..Default::default()
+    };
+    let r = run(Phy::CodedS8, 22, &e, 3.0, 12e3, 0.0, 80);
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        r[0].remote_id().map(|(c, m)| (c, m.len())),
+        Some((0x2A, 28))
+    );
+    let m = xng_mode_ble5::to_message(&r[0], chrono::Utc::now(), prov());
+    assert_eq!(m.mode, Mode::Ble5);
+    assert_eq!(m.frequency_hz, 2_450_000_000);
+    assert!(m.decode.crc_ok);
+    let MessageBody::Drone {
+        protocol, details, ..
+    } = &m.body
+    else {
+        panic!("not a drone message: {:?}", m.body);
+    };
+    assert_eq!(protocol, "open_drone_id");
+    assert_eq!(details["id"], "1596F3LOOPBACK001");
+    assert_eq!(details["transport"], "bt_long_range");
+    assert_eq!(details["sender"], "e0:01:02:03:04:09");
+    assert_eq!(details["link"]["phy"], "LE Coded S=8");
+    assert_eq!(details["link"]["channel"], 22);
+    assert_eq!(details["link"]["sid"], 9);
+
+    // The same advertiser without Remote ID is a Bluetooth message.
+    let plain = payload(9, 0x901, 12);
+    let r = run(Phy::CodedS8, 22, &plain, 10.0, 0.0, 0.0, 81);
+    let m = xng_mode_ble5::to_message(&r[0], chrono::Utc::now(), prov());
+    let MessageBody::Bluetooth { kind, details } = &m.body else {
+        panic!("not a Bluetooth message");
+    };
+    assert_eq!(kind, "aux_adv_ind");
+    assert_eq!(details["long_range"], true);
+    assert_eq!(
+        details["address"].as_str().map(str::to_ascii_lowercase),
+        Some("c4:5a:10:09:09:01".into())
+    );
 }

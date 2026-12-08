@@ -34,7 +34,13 @@ pub fn coded_block1(access_address: u32, s8: bool) -> Vec<u8> {
 
 /// The on-air symbols (one bit per GFSK symbol) of a packet carrying `pdu`
 /// (header + payload) on link-layer channel `channel`.
-pub fn packet_symbols(pdu: &[u8], phy: Phy, channel: u8, access_address: u32, crc_init: u32) -> Vec<u8> {
+pub fn packet_symbols(
+    pdu: &[u8],
+    phy: Phy,
+    channel: u8,
+    access_address: u32,
+    crc_init: u32,
+) -> Vec<u8> {
     let mut body = pdu.to_vec();
     body.extend(ll::crc_to_air(ll::crc24(crc_init, pdu)));
     ll::whiten(channel, &mut body);
@@ -150,9 +156,21 @@ mod tests {
         // 80 preamble + 296 block 1 + (pdu + crc) bits and 3 tail, coded.
         let pdu = [0x07u8, 0x03, 1, 2, 3];
         let n = (pdu.len() + 3) * 8 + 3;
-        let s8 = packet_symbols(&pdu, Phy::CodedS8, 37, ll::ADV_ACCESS_ADDRESS, ll::ADV_CRC_INIT);
+        let s8 = packet_symbols(
+            &pdu,
+            Phy::CodedS8,
+            37,
+            ll::ADV_ACCESS_ADDRESS,
+            ll::ADV_CRC_INIT,
+        );
         assert_eq!(s8.len(), 80 + 296 + n * 8);
-        let s2 = packet_symbols(&pdu, Phy::CodedS2, 37, ll::ADV_ACCESS_ADDRESS, ll::ADV_CRC_INIT);
+        let s2 = packet_symbols(
+            &pdu,
+            Phy::CodedS2,
+            37,
+            ll::ADV_ACCESS_ADDRESS,
+            ll::ADV_CRC_INIT,
+        );
         assert_eq!(s2.len(), 80 + 296 + n * 2);
         // Block 1 is the same up to the coding indicator.
         assert_eq!(s8[..80 + 256], s2[..80 + 256]);
@@ -161,7 +179,13 @@ mod tests {
 
     #[test]
     fn uncoded_preamble_follows_access_address() {
-        let s = packet_symbols(&[0x07, 0x00], Phy::Le1M, 37, ll::ADV_ACCESS_ADDRESS, ll::ADV_CRC_INIT);
+        let s = packet_symbols(
+            &[0x07, 0x00],
+            Phy::Le1M,
+            37,
+            ll::ADV_ACCESS_ADDRESS,
+            ll::ADV_CRC_INIT,
+        );
         // 0x8E89BED6 starts with a zero bit (0xD6 LSB).
         assert_eq!(&s[..10], &[0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
         assert_eq!(s.len(), 8 + 32 + 5 * 8);

@@ -53,7 +53,8 @@ impl Assembler {
     }
 
     pub fn push_at(&mut self, r: ExtAdvReport, now: Instant) -> Vec<ExtAdvReport> {
-        self.pending.retain(|_, p| now.duration_since(p.seen) < TIMEOUT);
+        self.pending
+            .retain(|_, p| now.duration_since(p.seen) < TIMEOUT);
         let Some(ext) = r.ext.clone() else {
             return vec![r];
         };
@@ -146,16 +147,36 @@ mod tests {
     }
 
     fn ptr(channel: u8) -> Option<AuxPtr> {
-        Some(AuxPtr { channel, ca: false, offset_us: 3000, phy: 2 })
+        Some(AuxPtr {
+            channel,
+            ca: false,
+            offset_us: 3000,
+            phy: 2,
+        })
     }
 
     #[test]
     fn three_pdu_train_reassembles_across_channels() {
         let mut a = Assembler::default();
         let addr = Some([0xC1, 2, 3, 4, 5, 6]);
-        let first = ExtPayload { adv_a: addr, adi: Some((1, 77)), aux_ptr: ptr(9), adv_data: vec![1; 200], ..Default::default() };
-        let mid = ExtPayload { adi: Some((1, 77)), aux_ptr: ptr(30), adv_data: vec![2; 200], ..Default::default() };
-        let last = ExtPayload { adi: Some((1, 77)), adv_data: vec![3; 50], ..Default::default() };
+        let first = ExtPayload {
+            adv_a: addr,
+            adi: Some((1, 77)),
+            aux_ptr: ptr(9),
+            adv_data: vec![1; 200],
+            ..Default::default()
+        };
+        let mid = ExtPayload {
+            adi: Some((1, 77)),
+            aux_ptr: ptr(30),
+            adv_data: vec![2; 200],
+            ..Default::default()
+        };
+        let last = ExtPayload {
+            adi: Some((1, 77)),
+            adv_data: vec![3; 50],
+            ..Default::default()
+        };
 
         let out = a.push(report(4, &first));
         assert_eq!(out.len(), 1);
@@ -175,8 +196,18 @@ mod tests {
     #[test]
     fn orphans_and_wrong_channels_pass_through() {
         let mut a = Assembler::default();
-        let first = ExtPayload { adv_a: Some([1; 6]), adi: Some((2, 5)), aux_ptr: ptr(9), adv_data: vec![1; 10], ..Default::default() };
-        let cont = ExtPayload { adi: Some((2, 5)), adv_data: vec![2; 10], ..Default::default() };
+        let first = ExtPayload {
+            adv_a: Some([1; 6]),
+            adi: Some((2, 5)),
+            aux_ptr: ptr(9),
+            adv_data: vec![1; 10],
+            ..Default::default()
+        };
+        let cont = ExtPayload {
+            adi: Some((2, 5)),
+            adv_data: vec![2; 10],
+            ..Default::default()
+        };
         // No start seen.
         let out = a.push(report(9, &cont));
         assert_eq!(out[0].kind, PduKind::AuxChainInd);
@@ -190,8 +221,18 @@ mod tests {
     #[test]
     fn trains_time_out() {
         let mut a = Assembler::default();
-        let first = ExtPayload { adv_a: Some([1; 6]), adi: Some((2, 5)), aux_ptr: ptr(9), adv_data: vec![1; 10], ..Default::default() };
-        let cont = ExtPayload { adi: Some((2, 5)), adv_data: vec![2; 10], ..Default::default() };
+        let first = ExtPayload {
+            adv_a: Some([1; 6]),
+            adi: Some((2, 5)),
+            aux_ptr: ptr(9),
+            adv_data: vec![1; 10],
+            ..Default::default()
+        };
+        let cont = ExtPayload {
+            adi: Some((2, 5)),
+            adv_data: vec![2; 10],
+            ..Default::default()
+        };
         let t0 = Instant::now();
         a.push_at(report(4, &first), t0);
         let out = a.push_at(report(9, &cont), t0 + Duration::from_secs(5));

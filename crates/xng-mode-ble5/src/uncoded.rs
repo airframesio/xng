@@ -79,7 +79,15 @@ impl GfskDemod {
             let b = |i: usize| ((t >> (2 - i)) & 1) as u8;
             // Average over the bits one further out.
             for outer in 0..4u8 {
-                let seq = [outer & 1, outer & 1, b(0), b(1), b(2), outer >> 1, outer >> 1];
+                let seq = [
+                    outer & 1,
+                    outer & 1,
+                    b(0),
+                    b(1),
+                    b(2),
+                    outer >> 1,
+                    outer >> 1,
+                ];
                 *slot += measure(&crate::modulate::gfsk(&seq, sps, 0.5), 3 * sps) / 4.0;
             }
         }
@@ -149,14 +157,20 @@ impl GfskDemod {
     fn step(&self, e: usize) -> C {
         let (w, h) = (self.win, self.win / 2);
         let a: C = self.buf[e - h..e - h + w].iter().sum();
-        let b: C = self.buf[e + self.sps - h..e + self.sps - h + w].iter().sum();
+        let b: C = self.buf[e + self.sps - h..e + self.sps - h + w]
+            .iter()
+            .sum();
         b * a.conj()
     }
 
     fn scan(&mut self, flushing: bool) -> Vec<RawPacket> {
         let mut out = Vec::new();
         let sps = self.sps;
-        let mask = if self.nbits == 64 { u64::MAX } else { (1u64 << self.nbits) - 1 };
+        let mask = if self.nbits == 64 {
+            u64::MAX
+        } else {
+            (1u64 << self.nbits) - 1
+        };
         let tail = ((MAX_PDU + 3) * 8 + 2) * sps;
         let ahead = 3 * sps;
         let start = sps;
@@ -206,9 +220,16 @@ impl GfskDemod {
                 }
             }
             if e % (256 * sps) == 0 {
-                let pw = self.buf[e - h..e - h + sps].iter().map(|v| v.norm_sqr() as f64).sum::<f64>()
+                let pw = self.buf[e - h..e - h + sps]
+                    .iter()
+                    .map(|v| v.norm_sqr() as f64)
+                    .sum::<f64>()
                     / sps as f64;
-                self.noise = if self.noise == 0.0 { pw } else { self.noise * 0.98 + pw * 0.02 };
+                self.noise = if self.noise == 0.0 {
+                    pw
+                } else {
+                    self.noise * 0.98 + pw * 0.02
+                };
             }
             if !hit || e < (self.nbits - 1) * sps + sps {
                 self.pos += 1;
@@ -294,7 +315,11 @@ impl GfskDemod {
             return None;
         }
         let dc = (sv - gain * sp) / nf;
-        let resid: f32 = vals.iter().map(|(v, p)| (v - dc - gain * p).powi(2)).sum::<f32>() / nf;
+        let resid: f32 = vals
+            .iter()
+            .map(|(v, p)| (v - dc - gain * p).powi(2))
+            .sum::<f32>()
+            / nf;
         Some((dc, gain, gain * gain * var_p / nf / resid.max(1e-6)))
     }
 
@@ -337,7 +362,9 @@ impl GfskDemod {
             metric = next;
             surv.push(dec);
         }
-        let mut state = (0..4).min_by(|&a, &b| metric[a].total_cmp(&metric[b])).unwrap();
+        let mut state = (0..4)
+            .min_by(|&a, &b| metric[a].total_cmp(&metric[b]))
+            .unwrap();
         // Step k decided b_k+1: walk back collecting b_n .. b_0.
         let mut bits = vec![0u8; n + 1];
         for k in (0..=n).rev() {
@@ -368,10 +395,17 @@ impl GfskDemod {
         let crc_ok = ll::crc_ok(ll::ADV_CRC_INIT, pdu, crc);
         let n = self.nbits;
         let a = last - (n - 1) * sps;
-        let power = self.buf[a..last + sps].iter().map(|v| v.norm_sqr() as f64).sum::<f64>()
+        let power = self.buf[a..last + sps]
+            .iter()
+            .map(|v| v.norm_sqr() as f64)
+            .sum::<f64>()
             / (n * sps) as f64;
         let noise = self.noise.max(1e-12);
-        let snr = if power > noise { 10.0 * ((power - noise) / noise).log10() } else { -20.0 };
+        let snr = if power > noise {
+            10.0 * ((power - noise) / noise).log10()
+        } else {
+            -20.0
+        };
         let symbol_rate = self.rate / sps as f64;
         Some((
             RawPacket {

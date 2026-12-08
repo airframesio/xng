@@ -120,6 +120,26 @@ pub struct SyncInfo {
 }
 
 impl SyncInfo {
+    fn to_bytes(&self) -> [u8; 18] {
+        let mut b = [0u8; 18];
+        let adjust = self.offset_us >= 2_457_600;
+        let off = self.offset_us - if adjust { 2_457_600 } else { 0 };
+        let (units, v) = if off % 30 == 0 && off / 30 <= 0x1FFF {
+            (0u16, off / 30)
+        } else {
+            (1, (off / 300).min(0x1FFF))
+        };
+        let w = v as u16 | units << 13 | (adjust as u16) << 14;
+        b[..2].copy_from_slice(&w.to_le_bytes());
+        b[2..4].copy_from_slice(&((self.interval_us / 1250) as u16).to_le_bytes());
+        b[4..9].copy_from_slice(&self.channel_map);
+        b[8] = (b[8] & 0x1F) | self.sca << 5;
+        b[9..13].copy_from_slice(&self.access_address.to_le_bytes());
+        b[13..16].copy_from_slice(&self.crc_init.to_le_bytes()[..3]);
+        b[16..18].copy_from_slice(&self.event_counter.to_le_bytes());
+        b
+    }
+
     fn parse(b: &[u8]) -> Self {
         let w = b[0] as u32 | (b[1] as u32) << 8;
         let units = if w & 0x2000 != 0 { 300 } else { 30 };
@@ -225,7 +245,7 @@ impl ExtPayload {
         Some(out)
     }
 
-    /// Serialize back to PDU payload bytes (SyncInfo is not re-encoded).
+    /// Serialize back to PDU payload bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut hdr = vec![0u8];
         let mut flags = 0u8;
@@ -250,13 +270,21 @@ impl ExtPayload {
             flags |= 0x10;
             hdr.extend(p.to_bytes());
         }
+        if let Some(si) = &self.sync_info {
+            flags |= 0x20;
+            hdr.extend(si.to_bytes());
+        }
         if let Some(t) = self.tx_power {
             flags |= 0x40;
             hdr.push(t as u8);
         }
         hdr.extend(&self.acad);
         hdr[0] = flags;
-        let hdr_len = if flags == 0 && self.acad.is_empty() { 0 } else { hdr.len() };
+        let hdr_len = if flags == 0 && self.acad.is_empty() {
+            0
+        } else {
+            hdr.len()
+        };
         let mut out = vec![(self.adv_mode_bits << 6) | (hdr_len as u8 & 0x3F)];
         if hdr_len > 0 {
             out.extend(hdr);
@@ -348,7 +376,10 @@ impl PduKind {
 }
 
 pub fn addr_string(a: &[u8; 6]) -> String {
-    a.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+    a.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 /// Address kind from the TxAdd/RxAdd bit and the two top address bits.
@@ -454,7 +485,12 @@ mod tests {
             adv_mode_bits: 0,
             adv_a: Some([0xC0, 0x11, 0x22, 0x33, 0x44, 0x55]),
             adi: Some((3, 0x5A5)),
-            aux_ptr: Some(AuxPtr { channel: 21, ca: true, offset_us: 2400, phy: 2 }),
+            aux_ptr: Some(AuxPtr {
+                channel: 21,
+                ca: true,
+                offset_us: 2400,
+                phy: 2,
+            }),
             tx_power: Some(-4),
             adv_data: vec![0x02, 0x01, 0x06, 0x05, 0x09, b'x', b'n', b'g', b'!'],
             ..Default::default()
@@ -474,8 +510,32 @@ mod tests {
     }
 
     #[test]
+    fn sync_info_round_trips() {
+        let si = SyncInfo {
+            offset_us: 2_457_600 + 4_500,
+            interval_us: 1_250_000,
+            channel_map: [0xFF, 0x0F, 0xF0, 0xAA, 0x15],
+            sca: 5,
+            access_address: 0x1234_ABCD,
+            crc_init: 0xC0FFEE,
+            event_counter: 0xBEEF,
+        };
+        let e = ExtPayload {
+            adi: Some((9, 1)),
+            sync_info: Some(si),
+            ..Default::default()
+        };
+        assert_eq!(ExtPayload::parse(&e.to_bytes()), Some(e));
+    }
+
+    #[test]
     fn aux_ptr_units() {
-        let p = AuxPtr { channel: 5, ca: false, offset_us: 600_000, phy: 1 };
+        let p = AuxPtr {
+            channel: 5,
+            ca: false,
+            offset_us: 600_000,
+            phy: 1,
+        };
         let b = p.to_bytes();
         assert_eq!(b[0] & 0x80, 0x80, "300 µs units for a long offset");
         assert_eq!(AuxPtr::parse(&b), p);
@@ -502,7 +562,10 @@ mod tests {
         let e = sample();
         assert_eq!(PduKind::classify(7, 37, Some(&e)), PduKind::AdvExtInd);
         assert_eq!(PduKind::classify(7, 21, Some(&e)), PduKind::AuxAdvInd);
-        let chain = ExtPayload { adi: Some((3, 0x5A5)), ..Default::default() };
+        let chain = ExtPayload {
+            adi: Some((3, 0x5A5)),
+            ..Default::default()
+        };
         assert_eq!(PduKind::classify(7, 9, Some(&chain)), PduKind::AuxChainInd);
         assert_eq!(PduKind::classify(3, 9, None), PduKind::AuxScanReq);
         assert_eq!(PduKind::classify(3, 38, None), PduKind::Legacy(3));
@@ -527,7 +590,10 @@ mod tests {
     fn address_types() {
         assert_eq!(addr_type(&[0xC0, 0, 0, 0, 0, 1], true), "random_static");
         assert_eq!(addr_type(&[0x40, 0, 0, 0, 0, 1], true), "random_resolvable");
-        assert_eq!(addr_type(&[0x00, 0, 0, 0, 0, 1], true), "random_non_resolvable");
+        assert_eq!(
+            addr_type(&[0x00, 0, 0, 0, 0, 1], true),
+            "random_non_resolvable"
+        );
         assert_eq!(addr_type(&[0xC0, 0, 0, 0, 0, 1], false), "public");
     }
 }

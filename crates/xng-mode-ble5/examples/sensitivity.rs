@@ -25,10 +25,16 @@ impl Rng {
 }
 
 fn main() {
-    let n: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100);
+    let n: u64 = std::env::args()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
     let ch = 20u8;
     println!("Es/N0 dB   S=8     S=2     1M      2M     ({n} packets each, 37-byte payload)");
-    let list: Vec<i32> = match std::env::var("ESN0") { Ok(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), _ => vec![-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16] };
+    let list: Vec<i32> = match std::env::var("ESN0") {
+        Ok(v) => v.split(',').map(|x| x.parse().unwrap()).collect(),
+        _ => vec![-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16],
+    };
     for esn0 in list {
         let mut row = format!("{esn0:>6}  ");
         for phy in [Phy::CodedS8, Phy::CodedS2, Phy::Le1M, Phy::Le2M] {
@@ -38,7 +44,8 @@ fn main() {
             let mut rng = Rng(0xC0FFEE ^ ((esn0 + 100) as u64) << 8 ^ phy as u64);
             let mut ok = 0;
             let freq = ll::channel_freq_hz(ch).unwrap() as f64;
-            let mut dec = Ble5ChannelDecoder::with_config(RATE, 0.0, freq, &Ble5Config::default()).unwrap();
+            let mut dec =
+                Ble5ChannelDecoder::with_config(RATE, 0.0, freq, &Ble5Config::default()).unwrap();
             for k in 0..n {
                 let e = ExtPayload {
                     adv_a: Some([0xC0, 1, 2, 3, (k >> 8) as u8, k as u8]),
