@@ -4775,6 +4775,7 @@ dependencies = [
  "xng-mode-aprs",
  "xng-mode-atcs",
  "xng-mode-dme",
+ "xng-mode-dronerf",
  "xng-mode-dsc",
  "xng-mode-eot",
  "xng-mode-flex",
@@ -4923,6 +4924,19 @@ version = "0.35.8"
 dependencies = [
  "chrono",
  "num-complex",
+ "serde",
+ "serde_json",
+ "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-dronerf"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "rustfft",
  "serde",
  "serde_json",
  "xng-dsp",

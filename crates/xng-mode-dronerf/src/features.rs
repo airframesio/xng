@@ -130,8 +130,12 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
     let fmean = fd.iter().sum::<f32>() / fd.len().max(1) as f32;
     let freq_dev_hz = (fd.iter().map(|f| (f - fmean) * (f - fmean)).sum::<f32>() / fd.len().max(1) as f32).sqrt();
 
-    let constant = env_cv < 0.30;
-    let chirp = if constant { chirp_rate(&fd, fs_b, bw_fine) } else { None };
+    // Noise inside the analysis filter (1.5 x bandwidth) adds 1/(2 SNR)
+    // to the squared envelope spread; take it off before the test.
+    let snr_f = (10f32.powf(burst.snr_db / 10.0) / 1.5).max(1.0);
+    let cv_signal = (env_cv * env_cv - 0.5 / snr_f).max(0.0).sqrt();
+    let constant = cv_signal < 0.30;
+    let chirp = if constant { chirp_rate(inner, fs_b, bw_fine) } else { None };
     let (ofdm_symbol_us, cp_corr) = if !constant && bw_fine > 1.0e6 {
         match cp_peak(inner, fs_b, bw_fine) {
             Some((t, c)) => (Some(t * 1e6), Some(c)),
@@ -271,31 +275,75 @@ fn occupied(y: &[Complex<f32>], fs_b: f64) -> Option<(f64, f64)> {
     Some((centre, width))
 }
 
-/// Chirp rate (Hz/s) if the instantaneous frequency ramps at one steady
-/// rate: LoRa symbols all sweep at BW²/2^SF, with one wrap per symbol.
-fn chirp_rate(fd: &[f32], fs_b: f64, bw: f64) -> Option<f64> {
-    let l = 8usize;
-    if fd.len() < 16 * l {
+/// Chirp rate (Hz/s) of a burst made of linear chirps (LoRa: every symbol
+/// sweeps at BW²/2^SF).
+///
+/// The product of a chirp with a delayed copy of itself is a tone whose
+/// frequency is the chirp rate times the delay. Cyclic shifts and symbol
+/// boundaries only jump that tone's phase, so an averaged spectrum of the
+/// product shows one line; FSK puts its energy at zero instead.
+fn chirp_rate(y: &[Complex<f32>], fs_b: f64, bw: f64) -> Option<f64> {
+    const LAG: usize = 16;
+    const NFFT: usize = 1024;
+    if y.len() < LAG + 2 * NFFT {
         return None;
     }
-    // Block means, then differences of neighbouring blocks.
-    let means: Vec<f32> = fd.chunks_exact(l).map(|c| c.iter().sum::<f32>() / l as f32).collect();
-    let mut slopes: Vec<f32> = means.windows(2).map(|w| w[1] - w[0]).collect();
-    let mid = slopes.len() / 2;
-    slopes.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    let med = slopes[mid];
-    // The ramp must be clear of zero and most steps must agree with it.
-    let tol = med.abs() * 0.5;
-    let agree = slopes.iter().filter(|s| (**s - med).abs() < tol).count() as f32 / slopes.len() as f32;
-    let rate = med as f64 * fs_b / l as f64;
-    // Symbol time bw / rate must be a plausible LoRa symbol (SF 5..12 at
-    // this bandwidth): rate between bw²/4096 and bw²/16.
-    let k = rate.abs();
-    if agree > 0.55 && k > bw * bw / 6000.0 && k < bw * bw / 12.0 {
-        Some(rate)
-    } else {
-        None
+    let z: Vec<Complex<f32>> = y.windows(LAG + 1).map(|w| w[LAG] * w[0].conj()).collect();
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(NFFT);
+    let mut psd = vec![0f32; NFFT];
+    let mut buf = vec![Complex::new(0.0, 0.0); NFFT];
+    for c in z.chunks_exact(NFFT).take(64) {
+        for (i, (b, &v)) in buf.iter_mut().zip(c).enumerate() {
+            let w = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / NFFT as f32).cos();
+            *b = v * w;
+        }
+        fft.process(&mut buf);
+        for (p, b) in psd.iter_mut().zip(&buf) {
+            *p += b.norm_sqr();
+        }
     }
+    // Tone frequency f = rate * LAG / fs_b (cycles/s), bin = f / fs_b * NFFT.
+    let bin_of = |rate: f64| rate * LAG as f64 / (fs_b * fs_b) * NFFT as f64;
+    // SF 5..10 at this bandwidth.
+    let lo = bin_of(bw * bw / 1500.0).floor().max(2.0) as usize;
+    let hi = (bin_of(bw * bw / 20.0).ceil() as usize).min(NFFT / 2 - 1);
+    if hi <= lo {
+        return None;
+    }
+    let mut best = (0usize, 0f32);
+    for k in (lo..=hi).chain(NFFT - hi..=NFFT - lo) {
+        if psd[k] > best.1 {
+            best = (k, psd[k]);
+        }
+    }
+    let mut sorted = psd.clone();
+    let mid = NFFT / 2;
+    sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    // The line must stand out of the product's own floor and beat the
+    // zero-frequency term an FSK burst would put there.
+    let dc = psd[0].max(psd[1]).max(psd[NFFT - 1]);
+    if best.1 < 30.0 * sorted[mid] || best.1 < 0.5 * dc {
+        return None;
+    }
+    // The line is one symbol wide, so take the centroid of its top half
+    // rather than the strongest bin.
+    let k = best.0 as isize;
+    let at = |i: isize| psd[i.rem_euclid(NFFT as isize) as usize];
+    let (mut lo_k, mut hi_k) = (k, k);
+    while k - lo_k < 32 && at(lo_k - 1) > 0.5 * best.1 {
+        lo_k -= 1;
+    }
+    while hi_k - k < 32 && at(hi_k + 1) > 0.5 * best.1 {
+        hi_k += 1;
+    }
+    let (mut num, mut den) = (0f64, 0f64);
+    for i in lo_k..=hi_k {
+        num += i as f64 * at(i) as f64;
+        den += at(i) as f64;
+    }
+    let centre = num / den;
+    let signed = if centre > (NFFT / 2) as f64 { centre - NFFT as f64 } else { centre };
+    Some(signed / NFFT as f64 * fs_b * fs_b / LAG as f64)
 }
 
 /// Symbol rate of an FSK burst: frequency transitions put a spectral line
@@ -331,7 +379,7 @@ fn symbol_rate(fd: &[f32], fs_b: f64, bw: f64) -> Option<f64> {
     let mut sorted = mag[lo..].to_vec();
     let mid = sorted.len() / 2;
     sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    if pv < 40.0 * sorted[mid] || pk + 1 >= mag.len() || pk == 0 {
+    if pv < 25.0 * sorted[mid] || pk + 1 >= mag.len() || pk == 0 {
         return None;
     }
     // Parabolic refinement of the peak.

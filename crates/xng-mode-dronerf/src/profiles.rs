@@ -90,27 +90,44 @@ impl ProfileDb {
         out
     }
 
-    /// Score every profile against everything seen in a capture: each
-    /// enrolled emitter is credited with its closest observed emitter,
-    /// weighted by how much of the enrolment it made up. Best first.
+    /// Score every profile against everything seen in a capture, best
+    /// first. The score is the geometric mean of two coverages: how much of
+    /// the profile was seen (each enrolled emitter credited with its
+    /// closest observed one) and how much of what was seen the profile
+    /// explains. Emitters weigh in by burst count and by how many
+    /// measurements they carry, so a profile that is one featureless
+    /// hopper cannot win on a capture full of other things.
     pub fn classify(&self, seen: &[Emitter]) -> Vec<(String, f64)> {
+        let weight = |e: &Emitter| (e.bursts as f64).sqrt() * measurements(e) as f64;
+        let cover = |of: &[Emitter], by: &[Emitter]| {
+            let (mut num, mut den) = (0.0, 0.0);
+            for q in of {
+                let w = weight(q);
+                num += w * by.iter().map(|o| similarity(o, q)).fold(0.0, f64::max);
+                den += w;
+            }
+            if den > 0.0 {
+                num / den
+            } else {
+                0.0
+            }
+        };
         let mut out: Vec<(String, f64)> = self
             .profiles
             .iter()
-            .map(|p| {
-                let (mut num, mut den) = (0.0, 0.0);
-                for q in &p.emitters {
-                    let w = (q.bursts as f64).sqrt();
-                    let s = seen.iter().map(|o| similarity(o, q)).fold(0.0, f64::max);
-                    num += w * s;
-                    den += w;
-                }
-                (p.name.clone(), if den > 0.0 { num / den } else { 0.0 })
-            })
+            .map(|p| (p.name.clone(), (cover(&p.emitters, seen) * cover(seen, &p.emitters)).sqrt()))
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
         out
     }
+}
+
+/// How many measurements an emitter carries.
+fn measurements(e: &Emitter) -> usize {
+    2 + [e.period_ms, e.baud, e.freq_dev_hz, e.chirp_rate_hz_s, e.ofdm_symbol_us, e.cp_corr, e.rise_us]
+        .iter()
+        .flatten()
+        .count()
 }
 
 fn clock_ppm(seen: &Emitter, enrolled: &Emitter) -> Option<f64> {
@@ -142,8 +159,14 @@ fn z_rel(x: Option<f64>, y: Option<f64>, sigma: f64) -> Option<f64> {
 /// How alike two emitters are, 0..1: exp(-z²/2) with z the RMS of the
 /// per-measurement differences, each in units of its own tolerance.
 pub fn similarity(a: &Emitter, b: &Emitter) -> f64 {
+    similarity_n(a, b).0
+}
+
+/// [`similarity`] and the number of measurements it compared: a match on
+/// seven measurements says more than a match on two.
+pub fn similarity_n(a: &Emitter, b: &Emitter) -> (f64, usize) {
     if a.modulation != b.modulation {
-        return 0.0;
+        return (0.0, 0);
     }
     let z = [
         z_rel(Some(a.bandwidth_hz), Some(b.bandwidth_hz), 0.12),
@@ -156,7 +179,7 @@ pub fn similarity(a: &Emitter, b: &Emitter) -> f64 {
             _ => Some(MISSING_Z),
         },
         z_rel(a.freq_dev_hz, b.freq_dev_hz, 0.12),
-        z_rel(a.chirp_rate_hz_s, b.chirp_rate_hz_s, 0.08),
+        z_rel(a.chirp_rate_hz_s, b.chirp_rate_hz_s, 0.12),
         z_rel(a.ofdm_symbol_us, b.ofdm_symbol_us, 0.02),
         match (a.cp_corr, b.cp_corr) {
             (Some(x), Some(y)) => Some((x - y) / 0.04),
@@ -167,9 +190,9 @@ pub fn similarity(a: &Emitter, b: &Emitter) -> f64 {
     ];
     let (d2, n) = z.iter().flatten().fold((0.0, 0.0), |acc, z| (acc.0 + z * z, acc.1 + 1.0));
     if n == 0.0 {
-        return 0.0;
+        return (0.0, 0);
     }
-    (-0.5 * d2 / n).exp()
+    ((-0.5 * d2 / n).exp(), n as usize)
 }
 
 /// Link family of an emitter from protocol facts alone (no profile needed).

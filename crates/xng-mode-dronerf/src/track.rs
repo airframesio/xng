@@ -155,6 +155,9 @@ pub fn emitters(bursts: &[BurstFeatures], window_s: f64) -> Vec<Emitter> {
                     // FSK symbol-rate lines can land on a multiple or a
                     // fraction of the rate: those are one emitter.
                     (Some(x), Some(y)) if b.modulation == Modulation::Fsk => harmonic_ratio(x, y).abs() < 0.04,
+                    // A chirp-rate line is a symbol wide; rates of
+                    // neighbouring spreading factors differ by 2.
+                    (Some(x), Some(y)) if b.modulation == Modulation::Chirp => (x / y).ln().abs() < 0.25,
                     (Some(x), Some(y)) => (x / y).ln().abs() < 0.04,
                     _ => true,
                 }

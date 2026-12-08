@@ -27,6 +27,10 @@ use profiles::{Match, ProfileDb};
 use segment::Segmenter;
 use serde::Serialize;
 use track::Emitter;
+use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
+
+/// `protocol` of the shared drone body for these detections.
+pub const PROTOCOL: &str = "rf_fingerprint";
 
 /// Length of one observation window, s: emitters are reported once per
 /// window.
@@ -334,7 +338,7 @@ pub fn details(d: &Detection) -> serde_json::Value {
         "id": d.id,
         "description": d.description(),
         "transport": "rf_fingerprint",
-        "link": d.link_family,
+        "link": { "family": d.link_family, "modulation": e.modulation.as_str() },
         "link_family": d.link_family,
         "confidence": round(d.confidence(), 100.0),
         "center_mhz": round(d.center_hz / 1e6, 1000.0),
@@ -424,5 +428,28 @@ pub fn enroll(
         source: source.to_string(),
         center_hz,
         emitters: em,
+    }
+}
+
+/// A detection as a normalized message: the shared drone body with
+/// `protocol` = [`PROTOCOL`], `kind` = `emitter`. The message frequency is
+/// the RF centre of the emitter's span.
+pub fn to_message(d: &Detection, level_dbfs: f32, source: Provenance) -> Message {
+    Message {
+        mode: Mode::DroneRf,
+        timestamp: chrono::Utc::now(),
+        frequency_hz: d.center_hz.max(0.0) as u64,
+        signal: SignalQuality {
+            rssi_db: Some(d.emitter.power_db as f32),
+            snr_db: Some(d.emitter.snr_db as f32),
+            noise_db: Some(level_dbfs),
+            ..Default::default()
+        },
+        // The dashboard only takes messages marked good; a detection that
+        // passed the emitter gates is one.
+        decode: DecodeQuality { crc_ok: true, fec_corrected: None, errors: None },
+        body: MessageBody::Drone { protocol: PROTOCOL.to_string(), kind: "emitter".to_string(), details: details(d) },
+        raw: None,
+        source,
     }
 }

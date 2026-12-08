@@ -107,7 +107,11 @@ fn main() {
             }
             let (em, _) = observe(&iq, fs);
             let rank = db.classify(&em);
-            println!("{}", serde_json::json!({"emitters": em.len(), "ranking": rank.iter().take(5).collect::<Vec<_>>()}));
+            let snr = em.iter().map(|e| e.snr_db).fold(f64::NAN, f64::max);
+            println!(
+                "{}",
+                serde_json::json!({"seen": em.iter().take(3).collect::<Vec<_>>(), "emitters": em.len(), "max_snr_db": if snr.is_finite() { Some(snr) } else { None }, "ranking": rank.iter().take(5).collect::<Vec<_>>()})
+            );
         }
         _ => {
             eprintln!("usage: dronerf_bench bursts|run|enroll|classify ...");

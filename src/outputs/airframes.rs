@@ -175,6 +175,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Meshtastic | Mode::MeshCore => None,
         // Navaid reports: shown locally; no Airframes ingest yet.
         Mode::Dme => None,
+        // Drone RF fingerprints: shown locally; fed via asf-2.0 only.
+        Mode::DroneRf => None,
         // Airband audio feeds the ATC aggregator (`--atc-feed`), not the
         // per-port message ingests.
         Mode::Airband => None,

@@ -69,6 +69,9 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// RF drone fingerprinting: make/model and link type of drones and
+    /// their controllers from the signal alone (wideband, no payload read).
+    DroneRf,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -104,6 +107,7 @@ impl Mode {
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::DroneRf => "drone-rf",
             Mode::Extern => "extern",
         }
     }
@@ -139,6 +143,7 @@ impl Mode {
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
+            Mode::DroneRf,
         ]
     }
 }
@@ -182,6 +187,7 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "drone-rf" | "dronerf" | "rf-fingerprint" | "drone-fingerprint" => Ok(Mode::DroneRf),
             other => Err(format!("unknown mode: {other}")),
         }
     }
