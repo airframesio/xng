@@ -140,10 +140,11 @@ pub struct AirframesToml {
     pub iridium: Option<AirframesModeToml>,
     /// Radiosondes (payload summaries to the sonde intake, UDP 5573).
     pub sonde: Option<AirframesModeToml>,
-    /// `ports` (default: one UDP/TCP/HTTP ingest per mode) or `quic`: every
-    /// feed as its own stream on one connection to the feed gateway (TLS
-    /// over TCP when UDP is blocked), per port while it is down. Also
-    /// `quic-only` and `tls`. Sondes always go per port.
+    /// `quic` (default): every feed as its own stream on one connection to
+    /// the feed gateway (TLS over TCP when UDP is blocked), per port while it
+    /// is down; or `ports`: one UDP/TCP/HTTP ingest per mode only (modes
+    /// with no per-port ingest are then not sent). Also `quic-only` and
+    /// `tls`. A mode with its own `host` (not Airframes) stays per port.
     pub transport: Option<String>,
     /// Feed gateway `host:port` (default feed.airframes.io:5580).
     pub quic_endpoint: Option<String>,
@@ -845,8 +846,11 @@ mode = "acars"
         assert_eq!(stdc.target.proto, crate::outputs::airframes::Proto::Gateway);
         assert_eq!(q.endpoint, "gw.example:5580");
         assert_eq!(q.transport, "auto");
-        // Default: per-port only.
+        // Default: the feed gateway too.
         let f: StationFile = toml::from_str(&toml.replace("transport = \"quic\"\n", "")).unwrap();
+        assert_eq!(airframes_router(&f).quic.expect("quic by default").transport, "auto");
+        // `ports` opts out: per-port only.
+        let f: StationFile = toml::from_str(&toml.replace("transport = \"quic\"", "transport = \"ports\"")).unwrap();
         assert!(airframes_router(&f).quic.is_none());
     }
 

@@ -195,13 +195,13 @@ struct OutputOpts {
     /// Station ident (e.g. XX-KSEA-ACARS1)
     #[arg(long)]
     station_id: Option<String>,
-    /// How --feed-airframes sends: `ports` (one UDP/TCP/HTTP ingest per
-    /// mode, the default) or `quic` (every feed as its own stream on one
-    /// connection to the feed gateway, TLS over TCP when UDP is blocked;
-    /// per-port while it is down). Also `quic-only` and `tls`.
+    /// How --feed-airframes sends: `quic` (the default: every feed as its
+    /// own stream on one connection to the feed gateway, TLS over TCP when
+    /// UDP is blocked; per-port while it is down) or `ports` (one
+    /// UDP/TCP/HTTP ingest per mode only). Also `quic-only` and `tls`.
     #[arg(long)]
     airframes_transport: Option<String>,
-    /// Feed gateway host:port for --airframes-transport quic
+    /// Feed gateway host:port for the quic transport
     /// (default feed.airframes.io:5580)
     #[arg(long)]
     airframes_quic_endpoint: Option<String>,

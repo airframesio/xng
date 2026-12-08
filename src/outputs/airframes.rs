@@ -442,7 +442,7 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRou
                 let Some(target) = router.resolve(msg.mode, sdr_id) else {
                     continue;
                 };
-                if let Some(up) = &uplink {
+                if let (Some(up), true) = (&uplink, via_gateway(target)) {
                     if quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
                         via_quic += 1;
                         continue;
@@ -494,7 +494,13 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRou
         }
     }
     tracing::info!("airframes output: {sent} message(s) sent per port, {via_quic} over the feed gateway, {gateway_dropped} not taken");
-    drain_writers(tcp, ais).await;
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let uplink_done = async {
+        if let Some(up) = uplink {
+            up.finish(deadline).await;
+        }
+    };
+    tokio::join!(drain_writers(tcp, ais), uplink_done);
     Ok(())
 }
 
@@ -538,6 +544,13 @@ fn instance_tag(router: &AirframesRouter) -> String {
         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
     }
     format!("{:08x}", h as u32)
+}
+
+/// Whether a route's messages may go through the feed gateway. A mode
+/// pointed at another host (a private ingest) keeps its per-port feed: the
+/// gateway relays only to Airframes.
+fn via_gateway(target: &AirframesTarget) -> bool {
+    target.proto == Proto::Gateway || target.host == AIRFRAMES_HOST
 }
 
 /// Offer a message to the feed gateway uplink. False: send it per port.
@@ -593,6 +606,15 @@ pub fn add_gateway_routes(router: &mut AirframesRouter, modes: &[(Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_hosts_stay_per_port() {
+        let t = |host: &str, proto| AirframesTarget { host: host.into(), port: 5550, proto, station_id: "X".into(), station_uuid: None };
+        assert!(via_gateway(&t(AIRFRAMES_HOST, Proto::Udp)));
+        assert!(via_gateway(&t("", Proto::Gateway)));
+        assert!(!via_gateway(&t("acars.example.net", Proto::Udp)));
+        assert!(!via_gateway(&t("10.0.0.5", Proto::Tcp)));
+    }
 
     #[test]
     fn auto_suffix_appends_and_swaps() {
