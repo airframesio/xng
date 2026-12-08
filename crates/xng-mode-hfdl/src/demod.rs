@@ -15,8 +15,29 @@ use std::f32::consts::PI;
 use xng_dsp::viterbi::Viterbi;
 
 pub const SYMBOL_RATE: f64 = 1_800.0;
-const CORR_A1: f32 = 0.4;
-const CORR_M1: f32 = 0.4;
+/// Differential A1 correlation that starts a lock. 0.4 until the
+/// repetition gate and the no-skip-on-failure rule made false locks cheap
+/// and harmless; 0.3 catches weaker preambles.
+const CORR_A1: f32 = 0.3;
+/// Coherent M1 match that accepts a lock on its own (as before).
+const M1_GATE: f32 = 0.2;
+/// Weaker M1 matches are accepted when the 135 preamble T symbols that
+/// follow also match: real bursts score T >= 0.4 on the off-air capture,
+/// noise locks mostly < 0.07 (0.10 keeps every weak frame of the sweep).
+const M1_WEAK: f32 = 0.15;
+const T_GATE: f32 = 0.10;
+/// Expected sign of the differential product of A chips j-1 and j
+/// (+1 same bit, -1 bit change); index 0 unused.
+const A_DIFF_SIGN: [f32; 127] = {
+    let a = fec::A_BITS.as_bytes();
+    let mut out = [0.0f32; 127];
+    let mut j = 1;
+    while j < 127 {
+        out[j] = if a[j] != a[j - 1] { -1.0 } else { 1.0 };
+        j += 1;
+    }
+    out
+};
 const PREAMBLE_SYMS: usize = 127 + 127 + 127 + 15 + 135;
 
 pub struct Burst {
@@ -102,10 +123,83 @@ pub struct HfdlDemod {
     buf: Vec<Complex<f32>>,
     start_abs: f64,
     cursor: f64,
-    noise: f32,
     state: State,
     level: f32,
     viterbi: Viterbi,
+    rep: RepGate,
+}
+
+/// Running A1/A2 repetition detector. The preamble sends the 127-chip A
+/// sequence twice back to back, so a window of 127 symbols correlates
+/// with the next 127 symbols whatever the carrier offset, multipath or
+/// data rate. The sums slide by one sample in O(1); the full differential
+/// A correlation (the expensive matched test) only runs where this
+/// normalized repetition is above `REP_GATE`, i.e. near real preambles
+/// instead of at every noise sample.
+struct RepGate {
+    lag: usize,
+    /// Absolute sample index the sums describe (window start), if valid.
+    at: Option<u64>,
+    r: Complex<f64>,
+    e1: f64,
+    e2: f64,
+    steps: u32,
+}
+
+/// Normalized repetition |R|/sqrt(E1 E2) a window must reach before the
+/// A correlator runs. Noise sits near 1/sqrt(847) ~ 0.035; a burst at
+/// SNR s peaks near s/(1+s) at the A1 start (0.5 at 0 dB, 0.24 at -5 dB)
+/// and falls off linearly over +-847 samples. 0.10-0.20 decode the same
+/// frames on the off-air sweep; 0.15 halves the correlator calls of 0.10.
+const REP_GATE: f64 = 0.15;
+
+impl RepGate {
+    fn metric(&mut self, buf: &[Complex<f32>], start_abs: u64, n: u64) -> Option<f64> {
+        let l = self.lag;
+        let rel = n.checked_sub(start_abs)? as usize;
+        if rel + 2 * l >= buf.len() {
+            return None;
+        }
+        let term = |i: usize| -> (Complex<f64>, f64, f64) {
+            let a = buf[i];
+            let b = buf[i + l];
+            let p = a * b.conj();
+            (
+                Complex::new(p.re as f64, p.im as f64),
+                a.norm_sqr() as f64,
+                b.norm_sqr() as f64,
+            )
+        };
+        match self.at {
+            Some(m) if m + 1 == n && self.steps < 8192 && rel >= 1 => {
+                let (pa, a1, a2) = term(rel - 1);
+                let (pb, b1, b2) = term(rel - 1 + l);
+                self.r += pb - pa;
+                self.e1 += b1 - a1;
+                self.e2 += b2 - a2;
+                self.steps += 1;
+            }
+            Some(m) if m == n => {}
+            _ => {
+                self.r = Complex::new(0.0, 0.0);
+                self.e1 = 0.0;
+                self.e2 = 0.0;
+                for i in rel..rel + l {
+                    let (p, a1, a2) = term(i);
+                    self.r += p;
+                    self.e1 += a1;
+                    self.e2 += a2;
+                }
+                self.steps = 0;
+            }
+        }
+        self.at = Some(n);
+        let den = (self.e1.max(0.0) * self.e2.max(0.0)).sqrt();
+        if den <= 1e-30 {
+            return Some(0.0);
+        }
+        Some(self.r.norm() / den)
+    }
 }
 
 impl HfdlDemod {
@@ -115,13 +209,20 @@ impl HfdlDemod {
             buf: Vec::new(),
             start_abs: 0.0,
             cursor: 0.0,
-            noise: 1e-6,
             state: State::Hunt,
             level: 0.0,
             // 133-output first in each coded pair, as off-air validation
             // showed for Aero; confirmed for HFDL against the sigidwiki
             // 21931 kHz capture (171-first yields no valid FCS).
             viterbi: Viterbi::new(7, 0o133, 0o171),
+            rep: RepGate {
+                lag: (127.0 * channel_rate / SYMBOL_RATE).round() as usize,
+                at: None,
+                r: Complex::new(0.0, 0.0),
+                e1: 0.0,
+                e2: 0.0,
+                steps: 0,
+            },
         }
     }
 
@@ -141,18 +242,35 @@ impl HfdlDemod {
     /// Differential correlation of the A sequence at `pos` (first symbol
     /// center): returns (metric, per-symbol rotation).
     fn a_diff_correlate(&self, pos: f64) -> Option<(f32, f32)> {
-        let a = fec::bits_of(fec::A_BITS);
+        // Hot path: run at nearly every sample while hunting. Indexing and
+        // interpolation are done inline (truncation instead of floor, no
+        // per-call allocation, hardware sqrt instead of hypot): this one
+        // function was ~90% of the HFDL CPU.
+        let rel0 = pos - self.start_abs;
+        if rel0 < 0.0 {
+            return None;
+        }
+        let last = rel0 + 126.0 * self.sps;
+        if last as usize + 1 >= self.buf.len() {
+            return None;
+        }
+        let buf = &self.buf[..];
+        let at = |t: f64| -> Complex<f32> {
+            let i = t as usize;
+            let f = (t - i as f64) as f32;
+            let a = buf[i];
+            a + (buf[i + 1] - a) * f
+        };
         let mut corr = Complex::new(0.0f32, 0.0);
         let mut norm = 0.0f32;
-        let mut prev = self.sample(pos)?;
+        let mut prev = at(rel0);
         for j in 1..127 {
-            let s = self.sample(pos + j as f64 * self.sps)?;
+            let s = at(rel0 + j as f64 * self.sps);
             let d = s * prev.conj();
             prev = s;
             // Expected differential: ±1 depending on bit change.
-            let sign = if a[j] != a[j - 1] { -1.0 } else { 1.0 };
-            corr += d * sign;
-            norm += d.norm();
+            corr += d * A_DIFF_SIGN[j];
+            norm += (d.re * d.re + d.im * d.im).sqrt();
         }
         // No per-point consistency gate here: at fractional samples per
         // symbol, some symbol-spaced samples interpolate across phase
@@ -264,30 +382,60 @@ impl HfdlDemod {
     }
 
     fn hunt(&mut self) -> Option<(f64, f32)> {
-        let span = 130.0 * self.sps;
+        // The repetition gate looks two A sequences (254 symbols) ahead.
+        let span = (2 * self.rep.lag) as f64 + 2.0 * self.sps;
         let end_abs = self.start_abs + self.buf.len() as f64 - span - 2.0;
         while self.cursor < end_abs {
             let pos = self.cursor;
             self.cursor += 1.0;
-            let rel = (pos - self.start_abs) as usize;
-            let p = self.buf[rel].norm_sqr();
-            // Asymmetric floor tracking: fall fast, rise very slowly, so
-            // sweeping across a burst cannot raise the gate above it.
-            if p < self.noise {
-                self.noise += 0.01 * (p - self.noise);
-            } else {
-                self.noise += 1e-5 * (p - self.noise);
-            }
-            if p < self.noise * 4.0 {
-                continue;
+            // The repetition gate replaces the old per-sample power gate
+            // (one sample over 4x a low-quantile floor), which passed
+            // almost every noise sample and still rejected some weak
+            // preamble samples. Slide its sums every sample (O(1)).
+            let n = pos.max(0.0) as u64;
+            let start = self.start_abs as u64;
+            let rep = self.rep.metric(&self.buf, start, n);
+            match rep {
+                Some(m) if m >= REP_GATE => {}
+                _ => continue,
             }
             if let Some((metric, theta)) = self.a_diff_correlate(pos) {
                 if metric > CORR_A1 {
+                    // The first sample over the threshold is usually not
+                    // the A1 start: the differential peak has a rising edge
+                    // tens of samples wide and sidelobes (multipath, the
+                    // tail of an earlier burst) hundreds of samples ahead
+                    // of it. Locking there (and refining only +-2 samples)
+                    // failed M1 and the hunt skipped past the real start,
+                    // losing strong bursts. Take the highest peak over the
+                    // next ~120 symbols instead (short of A2, 127 symbols
+                    // on), then +-0.5 sample around it.
+                    let win = (120.0 * self.sps).round() as usize;
                     let mut best = (metric, pos);
-                    for k in [-2.0f64, -1.0, -0.5, 0.5, 1.0, 2.0] {
-                        if let Some((m, _)) = self.a_diff_correlate(pos + k) {
+                    for k in 1..=win {
+                        if let Some((m, _)) = self.a_diff_correlate(pos + k as f64) {
                             if m > best.0 {
-                                best = (m, pos + k);
+                                best = (m, pos + k as f64);
+                            }
+                        }
+                    }
+                    // Never hunt this window again if the lock fails M1
+                    // (the step-back below may land behind the cursor).
+                    self.cursor = self.cursor.max(best.1 + 1.0);
+                    // If the peak is A2 (A1 faded or missed), step back.
+                    let lag = 127.0 * self.sps;
+                    if best.1 - lag >= self.start_abs {
+                        if let Some((m, _)) = self.a_diff_correlate(best.1 - lag) {
+                            if m > 0.7 * best.0 && m > CORR_A1 {
+                                best = (m, best.1 - lag);
+                            }
+                        }
+                    }
+                    let centre = best.1;
+                    for k in [-0.5f64, 0.5] {
+                        if let Some((m, _)) = self.a_diff_correlate(centre + k) {
+                            if m > best.0 {
+                                best = (m, centre + k);
                             }
                         }
                     }
@@ -428,14 +576,14 @@ impl HfdlDemod {
         for _ in 0..s.data_segments() {
             for _ in 0..30 {
                 let y = symbol(self, &mut eq, &mut tap_pos, None, false)?;
-                let mut ang = y.arg();
-                if flips[data_idx] == 1 {
-                    ang += PI;
-                }
+                let y = if flips[data_idx] == 1 { -y } else { y };
                 data_idx += 1;
-                // Per-bit soft decisions over the Gray ring.
+                // Per-bit soft decisions over the Gray ring, from the
+                // squared Euclidean distances (amplitude included: a
+                // faded or noise-dominated symbol near the origin gives
+                // a small value instead of a confident +-1).
                 for bit in 0..s.bps_per_sym {
-                    soft.push(gray_soft(ang, m_levels, bit));
+                    soft.push(gray_soft_euclid(y, m_levels, bit));
                 }
             }
             // Retrain on the embedded T segment; measure EVM here — the
@@ -512,7 +660,8 @@ impl HfdlDemod {
                 State::Collect { a1_pos, theta, mut needed_syms } => {
                     // Detect M1 once the preamble region is buffered.
                     if needed_syms.is_none() {
-                        let m1_end = a1_pos + 384.0 * self.sps;
+                        // Through the 135 preamble T symbols (validation below).
+                        let m1_end = a1_pos + (PREAMBLE_SYMS as f64 + 4.0) * self.sps;
                         if self.sample(m1_end).is_none() {
                             self.state = State::Collect { a1_pos, theta, needed_syms };
                             break;
@@ -531,13 +680,32 @@ impl HfdlDemod {
                         }
                         #[cfg(feature = "demod-debug")]
                         eprintln!("DBG m1: best {:?}", best.map(|(m, s)| (m, s.bps, s.double_slot)));
+                        // The 9 preamble T segments (135 known symbols right
+                        // after M1 and its 15-symbol tail) confirm marginal M1
+                        // matches: a noise lock that squeaks past a low M1
+                        // gate would otherwise hold the hunt for a whole
+                        // (possibly double-slot) burst. Not required for
+                        // clear M1 matches: on multipath the carrier estimate
+                        // can drift over the 396 symbols to T.
+                        let t_ok = {
+                            let t = fec::bits_of(fec::T_BITS);
+                            let t9: Vec<u8> = (0..135).map(|j| t[j % 15]).collect();
+                            let t_pos = a1_pos + 396.0 * self.sps;
+                            self.coherent_with_energy(t_pos, &t9, theta)
+                                .map(|(_, mt)| mt)
+                                .unwrap_or(0.0)
+                        };
+                        #[cfg(feature = "demod-debug")]
+                        eprintln!("DBG t: {t_ok}");
                         match best {
-                            Some((metric, s)) if metric > CORR_M1 * 0.5 => {
+                            Some((metric, s))
+                                if metric > M1_GATE || (metric > M1_WEAK && t_ok > T_GATE) =>
+                            {
                                 let total = PREAMBLE_SYMS + s.data_segments() * 45;
                                 needed_syms = Some((s, total));
                             }
                             _ => {
-                                self.cursor = a1_pos + 64.0;
+                                self.cursor = self.cursor.max(a1_pos + 64.0);
                                 self.state = State::Hunt;
                                 continue;
                             }
@@ -586,12 +754,17 @@ impl HfdlDemod {
                     };
                     #[cfg(feature = "demod-debug")]
                     eprintln!("DBG finish: ok={} ", fin.is_some());
+                    let decoded = fin.as_ref().map(clean).unwrap_or(false);
                     if let Some(b) = fin {
                         #[cfg(feature = "demod-debug")]
                         eprintln!("DBG payload head: {:02X?}", &b.payload[..16.min(b.payload.len())]);
                         out.push(b);
                     }
-                    self.cursor = end;
+                    // Skip the burst only when it decoded. A lock that
+                    // passed M1 but gave no valid PDU is often noise or a
+                    // sidelobe; jumping a whole burst length past it
+                    // swallowed real bursts behind it.
+                    self.cursor = if decoded { end } else { self.cursor.max(a1_pos + 64.0) };
                     self.state = State::Hunt;
                 }
             }
@@ -615,27 +788,26 @@ impl HfdlDemod {
 }
 
 /// Soft decision for bit position `bit` (MSB first) of a Gray M-PSK
-/// symbol at angle `ang`: min-distance difference between the nearest
-/// constellation points labelled 0 and 1 in that bit.
-fn gray_soft(ang: f32, m: u32, bit: u32) -> f32 {
+/// symbol `y` on the unit ring: (min distance^2 to a 0-labelled point -
+/// min distance^2 to a 1-labelled point) / 4, i.e. +-1 for a clean
+/// BPSK point and proportional to amplitude for weak ones (the max-log
+/// LLR up to the noise scale, which the Viterbi correlation metric does
+/// not need). Clamped at +-3 against impulsive noise.
+fn gray_soft_euclid(y: Complex<f32>, m: u32, bit: u32) -> f32 {
     let nbits = m.trailing_zeros();
     let mut d0 = f32::MAX;
     let mut d1 = f32::MAX;
     for n in 0..m {
         let label = n ^ (n >> 1);
-        let pa = std::f32::consts::TAU * n as f32 / m as f32;
-        let mut diff = (ang - pa).rem_euclid(std::f32::consts::TAU);
-        if diff > PI {
-            diff = std::f32::consts::TAU - diff;
-        }
-        let d = diff * diff;
+        let p = Complex::from_polar(1.0f32, std::f32::consts::TAU * n as f32 / m as f32);
+        let d = (y - p).norm_sqr();
         if (label >> (nbits - 1 - bit)) & 1 == 1 {
             d1 = d1.min(d);
         } else {
             d0 = d0.min(d);
         }
     }
-    ((d0 - d1) / 2.0).clamp(-1.0, 1.0)
+    ((d0 - d1) / 4.0).clamp(-3.0, 3.0)
 }
 
 #[cfg(test)]
