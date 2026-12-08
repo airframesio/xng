@@ -7,7 +7,10 @@
 //! and takes the best candidate when it is clear (the same rule the ingest
 //! server applies to a bare `freq_hz`). When several entries share a
 //! carrier nearby, the channel's label breaks the tie ("KSFO Tower" picks
-//! the KSFO tower entry). A configured `atc-frequency` always wins.
+//! the KSFO tower entry), and a label that names another candidate's service
+//! or facility outright overrules even a clear pick ("Melbourne Centre"
+//! over an aerodrome row on the same carrier). A configured `atc-frequency`
+//! always wins.
 //!
 //! The lookup also brings the entry's name, used as the feed label when the
 //! channel has none, and its streaming policy, so a frequency the network
@@ -73,7 +76,7 @@ pub fn pick(cands: &[Candidate], hint: Option<&str>) -> Resolution {
     };
     let clear = cands.len() == 1 || (first.confidence >= 0.5 && first.confidence - cands[1].confidence >= 0.2);
     let chosen = if clear {
-        Some(first)
+        Some(label_override(cands, hint).unwrap_or(first))
     } else {
         hint.and_then(|h| {
             let words = words(h);
@@ -90,6 +93,27 @@ pub fn pick(cands: &[Candidate], hint: Option<&str>) -> Resolution {
         Some(c) => Resolution::NotAllowed(c.clone()),
         None => Resolution::Ambiguous(cands.iter().take(5).cloned().collect()),
     }
+}
+
+/// Lowest confidence at which a label can still overrule a clear pick.
+const OVERRIDE_MIN_CONFIDENCE: f64 = 0.05;
+
+/// A label that names another candidate's service or facility outright
+/// ("Melbourne Centre" when the nearest entry is an aerodrome's Misc row on
+/// the same carrier): that candidate, if the label fits it at least a whole
+/// point better than the clear pick and the catalog still gives it some
+/// chance.
+fn label_override<'a>(cands: &'a [Candidate], hint: Option<&str>) -> Option<&'a Candidate> {
+    let words = words(hint?);
+    let first = hint_score(cands.first()?, &words);
+    cands
+        .iter()
+        .skip(1)
+        .filter(|c| c.confidence >= OVERRIDE_MIN_CONFIDENCE)
+        .map(|c| (hint_score(c, &words), c))
+        .filter(|(s, _)| *s >= 1.0 && *s >= first + 1.0)
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, c)| c)
 }
 
 fn words(s: &str) -> Vec<String> {
@@ -314,6 +338,26 @@ mod tests {
         assert!(matches!(pick(&tie, Some("Oakland ground")), Resolution::Matched(c) if c.id.contains("KOAK")));
         // A label that fits both equally settles nothing.
         assert!(matches!(pick(&tie, Some("Bay Area")), Resolution::Ambiguous(_)));
+    }
+
+    #[test]
+    fn labels_overrule_a_clear_pick_that_does_not_fit() {
+        let mut misc = cand("airport:YFSK:OTHER:125700", "OTHER", "YFSK", 0.8);
+        misc.name = Some("Misc".into());
+        let mut ctr = cand("acc:YMMM:CTR:125700", "CTR", "YMMM", 0.2);
+        ctr.name = Some("Melbourne Centre".into());
+        let both = [misc, ctr];
+        assert!(matches!(pick(&both, None), Resolution::Matched(c) if c.id.starts_with("airport:YFSK")));
+        assert!(matches!(pick(&both, Some("Melbourne Centre")), Resolution::Matched(c) if c.id == "acc:YMMM:CTR:125700"));
+        assert!(matches!(pick(&both, Some("YMMM")), Resolution::Matched(c) if c.id == "acc:YMMM:CTR:125700"));
+        // A label that fits the clear pick as well, or only by name words, does not.
+        assert!(matches!(pick(&both, Some("Melbourne")), Resolution::Matched(c) if c.id.starts_with("airport:YFSK")));
+        let app = [cand("airport:YMML:APP:123750", "APP", "YMML", 0.75), cand("acc:YMMM:CTR:123750", "CTR", "YMMM", 0.25)];
+        assert!(matches!(pick(&app, Some("YMML Approach")), Resolution::Matched(c) if c.id.contains("YMML")));
+        assert!(matches!(pick(&app, Some("Melbourne Centre")), Resolution::Matched(c) if c.id.contains("YMMM")));
+        // A candidate the catalog all but rules out is not picked by label.
+        let far = [cand("a:1", "TWR", "KSFO", 0.98), cand("a:2", "CTR", "ZOA", 0.02)];
+        assert!(matches!(pick(&far, Some("Oakland Center")), Resolution::Matched(c) if c.id == "a:1"));
     }
 
     #[test]
