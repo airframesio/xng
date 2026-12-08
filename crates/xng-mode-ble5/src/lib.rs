@@ -418,6 +418,16 @@ pub fn to_message(r: &ExtAdvReport, timestamp: DateTime<Utc>, source: Provenance
         errors: None,
     };
     let details = r.details();
+    // A reassembled train is its first PDU plus the data that followed (so
+    // it is not taken for a repeat of that PDU by the duplicate filter).
+    let raw = if r.fragments > 1 {
+        let own = r.ext.as_ref().map_or(0, |e| e.adv_data.len());
+        let mut v = r.packet.pdu.clone();
+        v.extend(&r.adv_data[own.min(r.adv_data.len())..]);
+        v
+    } else {
+        r.packet.pdu.clone()
+    };
     if let Some((counter, bytes)) = r.remote_id() {
         let transport = if r.packet.phy.is_coded() {
             xng_odid::Transport::BtLongRange
@@ -433,7 +443,7 @@ pub fn to_message(r: &ExtAdvReport, timestamp: DateTime<Utc>, source: Provenance
                 timestamp,
                 frequency_hz,
                 Some(r.packet.rssi_dbfs),
-                Some(r.packet.pdu.clone()),
+                Some(raw),
                 source,
             );
             msg.signal = signal;
@@ -460,7 +470,7 @@ pub fn to_message(r: &ExtAdvReport, timestamp: DateTime<Utc>, source: Provenance
         signal,
         decode,
         body: MessageBody::Bluetooth { kind: r.kind.slug(), details },
-        raw: Some(r.packet.pdu.clone()),
+        raw: Some(raw),
         source,
     }
 }

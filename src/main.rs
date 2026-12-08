@@ -33,7 +33,8 @@ struct Cli {
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
-    /// vdes, time, dme, meshtastic, meshcore, vor, or ils (localizer and glideslope)
+    /// vdes, time, dme, meshtastic, meshcore, vor, ils (localizer and glideslope),
+    /// or ble5 (Bluetooth 5 extended advertising and long range)
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -110,6 +111,10 @@ struct TuneOpts {
     /// Sonde: band to scan, lo-hi in MHz (default 400-406)
     #[arg(long)]
     sonde_band: Option<String>,
+    /// Bluetooth 5: decode only LE Coded (long range) packets, skipping
+    /// extended advertising on LE 1M and LE 2M (less CPU per channel)
+    #[arg(long)]
+    ble5_coded_only: bool,
 }
 
 impl TuneOpts {
@@ -164,6 +169,10 @@ impl TuneOpts {
     /// The library-level tune request these flags describe.
     fn tune(&self) -> tuning::Tune {
         self.install_lora();
+        xng_mode_ble5::set_config(xng_mode_ble5::Ble5Config {
+            uncoded: !self.ble5_coded_only,
+            ..Default::default()
+        });
         tuning::Tune {
             mode: self.mode.clone(),
             sample_rate: self.sample_rate,
