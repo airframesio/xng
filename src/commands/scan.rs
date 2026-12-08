@@ -60,8 +60,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Navtex => (768_000.0, vec![518_000, 490_000, 4_209_500]),
         // Radiosonde common RS41 frequencies (400–406 MHz; sondes also hop).
         Mode::Sonde => (2_400_000.0, k(&[402_700, 404_000, 405_000])),
-        // ADS-L on the EASA SRD860 868 MHz band.
-        Mode::AdsL => (2_000_000.0, k(&[868_200])),
+        // ADS-L on the EASA SRD860 band: both M-band channels (Traffic
+        // alternates between them) and the O-band channel.
+        Mode::AdsL => (2_000_000.0, k(&[868_200, 868_400, 869_525])),
         // ATCS rail data radio (900 MHz band, representative channels).
         Mode::Atcs => (2_400_000.0, k(&[896_000, 900_000])),
         // APRS / AX.25 packet — the whole 2-meter channel cluster fits one
@@ -118,7 +119,7 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Sarsat => k(&[406_025]),
         Mode::Dsc => vec![2_187_500],
         Mode::Navtex => vec![518_000],
-        Mode::AdsL => k(&[868_200]),
+        Mode::AdsL => k(&[868_200, 868_400]),
         Mode::Aprs => k(&[144_390]),
         Mode::Pocsag => k(&[929_000]),
         Mode::Eot => k(&[457_937]),
