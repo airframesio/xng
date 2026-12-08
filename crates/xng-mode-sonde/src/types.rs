@@ -155,6 +155,17 @@ pub const SONDE_TYPES: &[SondeType] = &[
         supported: true,
     },
     SondeType {
+        kind: "rs92",
+        models: "Vaisala RS92-SGP / RS92-D / RS92-AGP (position needs GPS orbits: \
+                 `rs92::set_nav_data`)",
+        symbol_rate: crate::rs92::BAUD,
+        coding: LineCoding::Manchester,
+        // 2A 2A 2A 10 as UART characters.
+        sync: crate::rs92::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
         kind: "srsc50",
         models: "Meteolabor SRS-C50",
         symbol_rate: 2400.0,

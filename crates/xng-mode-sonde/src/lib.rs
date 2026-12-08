@@ -52,6 +52,7 @@ pub mod narrow;
 pub mod ptu;
 pub mod report;
 pub mod rs;
+pub mod rs92;
 pub mod scanner;
 pub mod session;
 pub mod soft;
@@ -237,6 +238,8 @@ struct OtherTypes {
     meisei_tones: [Tones; 2],
     meisei: [meisei::MeiseiDecoder; 2],
     recent_meisei: std::collections::VecDeque<(&'static str, u32)>,
+    rs92_tones: Tones,
+    rs92: rs92::Rs92Decoder,
     dfm_fir: narrow::Fir,
     dfm_tones: Tones,
     dfm: dfm::DfmDecoder,
@@ -297,6 +300,7 @@ const LMS6_DEV_HZ: f64 = 2_500.0;
 const MRZ_DEV_HZ: f64 = 2_000.0;
 const MTS01_DEV_HZ: f64 = 550.0;
 const MEISEI_DEV_HZ: [f64; 2] = [3_600.0, 2_400.0];
+const RS92_DEV_HZ: f64 = 2_400.0;
 
 impl OtherTypes {
     fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
@@ -354,6 +358,8 @@ impl OtherTypes {
             meisei_tones: MEISEI_DEV_HZ.map(|dev| Tones::new(r48, dev, meisei::BAUD)),
             meisei: [meisei::MeiseiDecoder::new(), meisei::MeiseiDecoder::new()],
             recent_meisei: Default::default(),
+            rs92_tones: Tones::new(r48, RS92_DEV_HZ, rs92::BAUD),
+            rs92: rs92::Rs92Decoder::new(),
             c4800,
             dfm_tones: Tones::new(dfm_fir.rate(), DFM_DEV_HZ, dfm::BAUD),
             dfm_fir,
@@ -463,7 +469,7 @@ impl OtherTypes {
             out.extend(r.into_iter().map(SondeFrame::Report))
         };
 
-        // 4800 Bd: iMet-54, LMS6 and MRZ (Manchester chips).
+        // 4800 Bd: iMet-54, LMS6, MRZ and RS92 (Manchester chips).
         self.band.clear();
         self.c4800.process(narrow, &mut self.band);
         self.imet54_tones
@@ -475,6 +481,9 @@ impl OtherTypes {
         self.mrz_tones
             .symbols(&self.band, &mut self.freq, &mut self.soft);
         report(self.mrz.process(&self.soft), out);
+        self.rs92_tones
+            .symbols(&self.band, &mut self.freq, &mut self.soft);
+        report(self.rs92.process(&self.soft), out);
         let mut found: Vec<SondeReport> = Vec::new();
         for i in 0..2 {
             self.meisei_tones[i].symbols(&self.band, &mut self.freq, &mut self.soft);
