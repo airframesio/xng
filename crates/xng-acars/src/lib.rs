@@ -9,6 +9,7 @@
 mod bits;
 
 pub mod adsc;
+pub mod agm_uplink;
 pub mod airline5z;
 pub mod arinc622;
 pub mod arinc702;
@@ -99,6 +100,13 @@ pub enum AcarsApp {
     /// departure (DC1) and oceanic (OC1) clearances, flight system
     /// messages (FS1).
     FansText(Box<fans_text::FansText>),
+    /// D-ATIS or pre-departure clearance sent as free text behind a Type B
+    /// AGM header on label C1 (Jetstar/Qantas D-ATIS, Airservices
+    /// Australia and FAA / NAV CANADA layout PDCs).
+    AgmUplink(Box<agm_uplink::AgmUplink>),
+    /// Label HX: an ARINC 622 text uplink (D-ATIS, clearance, AFN) the
+    /// network could not deliver, sent back with its original label.
+    Undelivered(Box<agm_uplink::Undelivered>),
     /// Maintenance or engine monitoring report on H1: MDC pages, PLF faults,
     /// flight deck effects, APM/ACMF/ACMS snapshots, GE engine reports,
     /// Airbus ACMS headers.
@@ -268,6 +276,14 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             })
             .or_else(|| short_ops::parse(label, text).map(AcarsApp::ShortOps)),
     };
+    // D-ATIS and PDCs behind an AGM header (C1), undelivered text uplinks
+    // (HX).
+    if out.app.is_none() && label == "C1" {
+        out.app = agm_uplink::parse(text).map(|a| AcarsApp::AgmUplink(Box::new(a)));
+    }
+    if out.app.is_none() && label == "HX" {
+        out.app = agm_uplink::parse_undelivered(text).map(|u| AcarsApp::Undelivered(Box::new(u)));
+    }
     // Loadsheets travel on many labels (RA, C1, 2A, 10, 3L, 22, ...); try
     // them on any label whose text mentions one and nothing else decoded.
     if out.app.is_none() && loadsheet::may_be_loadsheet(text) {
@@ -328,6 +344,8 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
         AcarsApp::FansText(f) => Some(f.summary()),
+        AcarsApp::AgmUplink(a) => Some(a.summary()),
+        AcarsApp::Undelivered(u) => Some(u.summary()),
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::ShortOps(r) => Some(r.summary()),
