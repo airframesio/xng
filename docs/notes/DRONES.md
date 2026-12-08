@@ -111,6 +111,10 @@ wifi_beacon 208 mac=60:60:1f:aa:00:01 rssi=-71 freq=2437000000 f0190500...
 {"transport":"bt_legacy","mac":"aa:bb:cc:dd:ee:ff","rssi":-60,"hex":"0212..."}
 ```
 
+Lines should carry the transmitter address (`mac=`): it is the tracking
+key. A frame with neither an address nor an ID is decoded on its own and
+never merged with another.
+
 This is how an ESP32 or nRF sniffer on a serial port, or a capture replay,
 reaches every xng output today. Native capture belongs to the transport
 crates.
