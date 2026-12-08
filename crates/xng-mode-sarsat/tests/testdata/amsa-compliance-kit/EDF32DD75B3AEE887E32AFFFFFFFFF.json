@@ -1,0 +1,11 @@
+{"messageType":"User Location (Long)",
+"hexData":"EDF32DD75B3AEE887E32AFFFFFFFFF",
+"hexId":"DBE65BAEB675DD1",
+"countryCode":735,
+"userProtocolType":"Aviation",
+"aircraftRegistrationMarking":"HCCPM/1",
+"specificEltNumber":0,
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"000011111100011001010",
+"encodedPositionSource":"INTERNAL",
+"isLongMessageDefault":true}

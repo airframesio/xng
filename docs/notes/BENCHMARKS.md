@@ -54,7 +54,7 @@ Per-mode coverage matrix (✓ = present):
 
 Sensitivity targets, where measured: ADS-B ≥ 98% of readsb; AIS ≥
 AIS-catcher (87 vs its default model's 80, the same 87 as its model 2); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
-vendored captures; ACARS comparable to acarsdec (16 vs 17 clean); Iridium IDA
+vendored captures; ACARS ahead of acarsdec (18 vs 18 as recorded, 13 vs 7 with +2 dB noise); Iridium IDA
 exceeds gr-iridium (+32%).
 
 ## Results
@@ -71,7 +71,7 @@ exceeds gr-iridium (+32%).
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
 | UAT 978 | 879 CRC-OK | (live; no oracle on this capture) | live 50 s, KSMF (not vendored) | — |
-| ACARS (POA) | 16 CRC-OK | acarsdec 3.7 17 clean | Opflasher 3.0 MS/s (100k slice) | floor 13 |
+| ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
 
 ## ADS-B / Mode S
 
@@ -350,6 +350,23 @@ maintenance blocks (sublabels C36I–M / D57A–C). This is xng's first real-RF
 ACARS gate (previously ACARS was loopback + field-exact only — the long-deferred
 ACARS-4.3). *(An earlier draft reported "xng 13 vs acarsdec 9"; that undercounted
 acarsdec because its WAV was the full-band envelope, not the channel — corrected.)*
+
+**2026-12-08, coherent demod:** xng **18 CRC-OK, all clean** (acarsdec 3.7: 17
+clean + 1 corrected; xng 0.35.8 had 16 + 1 bad). With complex noise added to
+the IQ (carrier-to-noise of the bursts in the 100 kHz capture; acarsdec fed the
+12.5 kHz AM WAV made from the same noisy IQ), CRC-OK frames:
+
+| added noise | new xng | xng 0.35.8 | acarsdec 3.7 |
+|---|---|---|---|
+| none | 18 | 16 | 18 |
+| 6 dB | 17 | 7 | 14 |
+| 4 dB | 17 | 6 | 12 |
+| 2 dB | 13 | 4 | 7 |
+| 0 dB | 9 | 1 | 3 |
+| −2 dB | 4 | 0 | 1 |
+
+CPU for the 120 s slice: 0.25 s vs 0.21 s before (min of 5, 1 channel incl.
+DDC); the coherent AM stage runs on every sample, idle or not.
 
 Reproduce:
 

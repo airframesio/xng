@@ -1,0 +1,10 @@
+{"messageType":"Standard Location (Short)",
+"hexData":"020C0200007FDFFF128F7700000000",
+"hexId":"0418040000FFBFF",
+"countryCode":32,
+"protocolType":"Ship Security MMSI",
+"shipSecurityMmsi":8192,
+"fixedBits":"0000",
+"errorCorrectingCode1":"111000100101000111101",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true}

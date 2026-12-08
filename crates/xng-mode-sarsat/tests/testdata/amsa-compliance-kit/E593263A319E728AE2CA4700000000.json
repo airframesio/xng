@@ -1,0 +1,12 @@
+{"messageType":"User Location (Long)",
+"hexData":"E593263A319E728AE2CA4700000000",
+"hexId":"CB264C74633CE51",
+"countryCode":601,
+"userProtocolType":"Aviation",
+"aircraftRegistrationMarking":" ZS-BBH",
+"specificEltNumber":0,
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"010111000101100101001",
+"encodedPositionSource":"INTERNAL",
+"isLongMessageDefault":true,
+"nationalUse":"00000000000000000000000000000000"}

@@ -1,0 +1,13 @@
+{"messageType":"User Location (Long)",
+"hexData":"E0768553AE1D05BFD991FCFFFFFFFF",
+"hexId":"C0ED0AA75C3A0B7",
+"countryCode":519,
+"userProtocolType":"Serial",
+"beaconType":"Maritime (Float Free)",
+"cSCertNumberPresent":false,
+"serialNumber":174551,
+"nationalUse":"00001110100000101101",
+"auxiliaryRadioLocatingDevice":"Other device(s)",
+"errorCorrectingCode1":"111110110011001000111",
+"encodedPositionSource":"INTERNAL",
+"isLongMessageDefault":true}
