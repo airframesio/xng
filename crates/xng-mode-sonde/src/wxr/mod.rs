@@ -26,6 +26,7 @@
 //! reported when its id 1 frame (same serial and counter) also checked, or
 //! its serial is one already confirmed that way.
 
+use crate::fsk::CenteredSlicer;
 use crate::imet::nearest_day;
 use crate::report::{GpsFix, SondeReport};
 use chrono::{NaiveDate, NaiveTime, TimeZone, Utc};
@@ -177,84 +178,10 @@ pub fn decode(frame: &[u8], variant: Variant, date: Option<NaiveDate>) -> Option
     })
 }
 
-/// Bit slicer: zero-crossing timing, each bit the mean of the middle half
-/// of its period (the edges carry most of the intersymbol interference).
-///
-/// Frames are mostly zero bytes, so a running mean of the frequency would
-/// drift toward the low tone. The slicer takes the raw discriminator
-/// output and centers it between slowly decaying peak trackers of the two
-/// tones instead.
-pub struct Slicer {
-    sps: f64,
-    timing: f64,
-    prev: f32,
-    acc: f32,
-    n: u32,
-    gain: f64,
-    hi: f32,
-    lo: f32,
-}
-
-/// Per-bit decay of the tone peak trackers toward each other.
-const PEAK_DECAY: f32 = 0.0005;
-
-impl Slicer {
-    pub fn new(sample_rate: f64, baud: f64) -> Self {
-        Self {
-            sps: sample_rate / baud,
-            timing: 0.0,
-            prev: 0.0,
-            acc: 0.0,
-            n: 0,
-            gain: 0.05,
-            hi: 0.0,
-            lo: 0.0,
-        }
-    }
-
-    /// Feed discriminator samples (no DC removal needed); appends one soft
-    /// bit per bit period, centered between the tones.
-    pub fn process(&mut self, freq: &[f32], out: &mut Vec<f32>) {
-        let sps = self.sps;
-        for &raw in freq {
-            let f = raw - 0.5 * (self.hi + self.lo);
-            if f != 0.0 && self.prev != 0.0 && (f < 0.0) != (self.prev < 0.0) {
-                let mut err = self.timing;
-                if err > sps / 2.0 {
-                    err -= sps;
-                }
-                self.timing -= self.gain * err;
-            }
-            self.prev = f;
-            if self.timing >= 0.25 * sps && self.timing < 0.75 * sps {
-                self.acc += f;
-                self.n += 1;
-            }
-            self.timing += 1.0;
-            if self.timing >= sps {
-                self.timing -= sps;
-                let v = if self.n > 0 {
-                    self.acc / self.n as f32
-                } else {
-                    0.0
-                };
-                out.push(v);
-                // Track the tones on the uncentered bit value.
-                let u = v + 0.5 * (self.hi + self.lo);
-                let span = self.hi - self.lo;
-                self.hi = u.max(self.hi - PEAK_DECAY * span);
-                self.lo = u.min(self.lo + PEAK_DECAY * span);
-                self.acc = 0.0;
-                self.n = 0;
-            }
-        }
-    }
-}
-
 /// Streaming decoder for one variant, on discriminator samples.
 pub struct WxrDecoder {
     variant: Variant,
-    slicer: Slicer,
+    slicer: CenteredSlicer,
     soft: Vec<f32>,
     header: u64,
     reg: u64,
@@ -279,7 +206,9 @@ impl WxrDecoder {
     pub fn new(sample_rate: f64, variant: Variant) -> Self {
         Self {
             variant,
-            slicer: Slicer::new(sample_rate, variant.baud()),
+            // Edges carry most of the intersymbol interference: use the middle
+            // half of each bit.
+            slicer: CenteredSlicer::new(sample_rate, variant.baud(), 0.5),
             soft: Vec::new(),
             header: variant.header().iter().fold(0, |v, &b| (v << 8) | b as u64),
             reg: 0,

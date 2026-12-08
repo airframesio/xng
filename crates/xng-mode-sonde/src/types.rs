@@ -184,6 +184,16 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 64_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "cf06",
+        models: "Changfeng CF-06 (600 bit/s pilot sonde)",
+        symbol_rate: 599.0,
+        coding: LineCoding::Nrz,
+        // AA AA 2D D4 2E, MSB first.
+        sync: "1010101010101010001011011101010000101110",
+        bandwidth_hz: 9_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.

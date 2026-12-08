@@ -32,6 +32,7 @@
 //! sample frames (`rs41.txt`).
 
 pub mod calib;
+pub mod cf06;
 pub mod crc;
 pub mod demod;
 pub mod dfm;
@@ -256,10 +257,20 @@ struct OtherTypes {
     /// (only when the capture is).
     wide: Option<Ddc>,
     wide_iq: Vec<Complex<f32>>,
-    wide_prev: Complex<f32>,
+    wide_disc: fsk::RawDiscriminator,
     wide_freq: Vec<f32>,
     wxr: [wxr::WxrDecoder; 2],
+    /// CF-06 600 bit/s (tones about ±3.7 kHz, idling on the low one): its
+    /// own filter around the channel center, not the tracked carrier.
+    cf06_fir: narrow::Fir,
+    cf06_iq: Vec<Complex<f32>>,
+    cf06: cf06::Cf06Decoder,
 }
+
+/// One-sided cutoff of the CF-06 600 bit/s pre-filter: the tones plus a
+/// few kHz of frequency error (the decoder then centers the signal and
+/// filters it narrower).
+const CF06_CUTOFF_HZ: f64 = 9_000.0;
 
 /// Sample rate and one-sided passband of the WxR-301D channel: room for
 /// the scanner centering on either tone, else (96 kS/s captures) just the
@@ -312,6 +323,7 @@ impl OtherTypes {
             None
         };
         let wide_rate = wide.map_or(OTHER_RATE, |(r, _)| r);
+        let cf06_fir = narrow::Fir::new(rate, CF06_CUTOFF_HZ, dec(rate, 24_000.0));
         Ok(Self {
             ddc,
             iq: Vec::new(),
@@ -355,12 +367,15 @@ impl OtherTypes {
                 .map(|(r, pb)| Ddc::new(input_rate, r, freq_offset_hz, pb))
                 .transpose()?,
             wide_iq: Vec::new(),
-            wide_prev: Complex::new(0.0, 0.0),
+            wide_disc: fsk::RawDiscriminator::default(),
             wide_freq: Vec::new(),
             wxr: [
                 wxr::WxrDecoder::new(wide_rate, wxr::Variant::Plain),
                 wxr::WxrDecoder::new(wide_rate, wxr::Variant::Pn9),
             ],
+            cf06: cf06::Cf06Decoder::new(cf06_fir.rate()),
+            cf06_fir,
+            cf06_iq: Vec::new(),
         })
     }
 
@@ -409,11 +424,7 @@ impl OtherTypes {
             self.wide_iq.clear();
             wide.process(input, &mut self.wide_iq);
             // Raw discriminator: the WxR slicer centers it itself.
-            self.wide_freq.clear();
-            for &x in &self.wide_iq {
-                self.wide_freq.push((x * self.wide_prev.conj()).arg());
-                self.wide_prev = x;
-            }
+            self.wide_disc.process(&self.wide_iq, &mut self.wide_freq);
             for d in &mut self.wxr {
                 out.extend(
                     d.process(&self.wide_freq)
@@ -422,6 +433,15 @@ impl OtherTypes {
                 );
             }
         }
+
+        self.cf06_iq.clear();
+        self.cf06_fir.process(iq, &mut self.cf06_iq);
+        out.extend(
+            self.cf06
+                .process(&self.cf06_iq)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
 
         // Narrow paths: mix the tracked carrier to 0 Hz once for all.
         self.mixed.clear();
