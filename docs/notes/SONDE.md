@@ -1,6 +1,6 @@
 # Radiosondes — implementation notes
 
-**Types:** RS41 (below) and, since the multi-type work, Vaisala RS92, Graw DFM-06/09/17, Meteomodem M10/M20, InterMet iMet-4 and iMet-54/iMet-50, Lockheed Martin LMS6-403 and LMS6-1680, Meteo-Radiy MRZ-H1, Meteosis MTS01, Meisei iMS-100/RS-11G, Meteolabor SRS-C50/C34, Weathex WxR-301D (and its PN9 variant), Changfeng CF-06 and the Chinese 2400 bit/s family (CF-06AH, HT03G-1U/GTH3).
+**Types:** RS41 (below) and, since the multi-type work, Vaisala RS92, Graw DFM-06/09/17, Meteomodem M10/M20, InterMet iMet-4 and iMet-54/iMet-50, Lockheed Martin LMS6-403 and LMS6-1680, Vaisala RS92-NGP (1680 MHz), Meteo-Radiy MRZ-H1, Meteosis MTS01, Meisei iMS-100/RS-11G, Meteolabor SRS-C50/C34, Weathex WxR-301D (and its PN9 variant), Changfeng CF-06 and the Chinese 2400 bit/s family (CF-06AH, HT03G-1U/GTH3).
 Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
 `serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
 course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
@@ -16,17 +16,18 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 
 | Type | Module | Line coding | FEC | Real recording |
 |---|---|---|---|---|
-| RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 119/119 frames |
-| DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 94 reports, serial 637797 |
+| RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 120 frames (auto_rx 118) |
+| DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 96 frames, serial 637797 (auto_rx 95, all among xng's) |
 | M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
 | iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
 | LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
 | MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 30/30 frames, serial 5667-39155 |
-| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 53/54 frames, serial 10010365 |
+| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 54 frames (auto_rx 54), serial 10010365 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
-| Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 981 positions (auto_rx 584); iMS-100 1019 (auto_rx 1035) |
+| Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 1097 positions (auto_rx 585); iMS-100 1293 (auto_rx 1079) |
 | LMS6-1680 | `lms6/l1680.rs` | 9616 bit/s wide FSK (±50 kHz), UART 8N1 | CRC-16 (0x1021, init 0) | 122/122 GPS subframes, serial 7336976 |
-| RS92-SGP | `rs92/` | 4800 bd Manchester (2400 bit/s), UART 8N1 | RS(255,231) + block CRC-16 | 119 frames (auto_rx 120), PTU from frame 40 |
+| RS92-SGP | `rs92/` | 4800 bd Manchester (2400 bit/s), UART 8N1 | RS(255,231) + block CRC-16 | 120 frames (auto_rx 120), PTU from frame 40 |
+| RS92-NGP (1680 MHz) | `rs92/` (`Rs92Decoder::new_ngp`) | as RS92-SGP, wider deviation | as RS92-SGP | none public: the RS92-SGP recording sent again as NGP, 120/120 frames |
 | SRS-C50 / SRS-C34 | `srs/` | AFSK 2400 bd on FM, UART | Fletcher-16 per packet | SRS-C50: 64 positions from an FM-audio capture |
 | WxR-301D (+ PN9) | `wxr/` | 4800 bd NRZ (PN9: 5000 bd, whitened) | 16-bit checksum | 189 of 193 s (FM audio); PN9: synthetic only |
 | CF-06 (600 bit/s pilot) | `cf06/` | 599 bd NRZ | CRC-16/XMODEM, 2-bit repair | 87 frames (reference log 58) |
@@ -110,6 +111,22 @@ and runs only the 1680 MHz types. Its GPS fields sit where the LMS6-403
 frame has them; the full serial comes from the status subframe, so the
 first report of a reception may have none.
 
+RS92-NGP runs on the same 1680 MHz channel. It sends the RS92-SGP frame
+with a wider deviation (auto_rx gives it a 28 kHz FM bandwidth against
+12 kHz for the SGP) and drifts more, so its path follows the carrier up to
+±60 kHz from the channel center (`CarrierTracker::with_search`, tones at
+least 6 kHz apart), mixes it to 0 Hz, filters to ±18 kHz and reads it with
+a discriminator, which works whatever the exact deviation. Its calibration
+is scrambled, so its reports (subtype `RS92-NGP`) carry serial, frame
+number, GPS and auxiliary data but no weather and no calibrated frequency.
+No RS92-NGP recording is public: `tests/rs92_ngp.rs` sends the real
+RS92-SGP frames as NGP (±6 to ±14 kHz, 0 to 40 kHz off center, weak), and
+`examples/rs92_ngp_resend.rs` sends the RS92-SGP recording again (its
+frequency widened, noise included). That decodes all 120 frames at
+deviations 3 to 5 times the SGP's and 45 kHz off center, down to 3 dB
+under the noise in the 192 kHz channel (120 frames at -3 dB, 21 at -5 dB,
+none at -6 dB: the discriminator's threshold).
+
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least
 that wide: M10/M20 need the room (31 of 120 M10 frames at RS41's 48 kS/s /
@@ -130,8 +147,9 @@ Now:
    5.2 kHz filter, DFM has 4.0 kHz at 24 kS/s, MTS01 1.7 kHz at 12 kS/s
    and iMet-4 4.2 kHz at 24 kS/s (cutoffs one-sided).
 3. `ToneDetector` correlates each symbol with both tones (deviations
-   measured on the samples: DFM 2.7 kHz, iMet-54 2.35, LMS6 2.5, MRZ 2.0,
-   MTS01 0.55) and outputs the magnitude difference, so a symbol's energy
+   measured on the samples: iMet-54 2.35 kHz, LMS6 2.5, MRZ 2.0, MTS01
+   0.55; DFM correlates at 2.2 kHz although its tones peak at 2.85, because
+   its shaped transitions pull a symbol's mean frequency in) and outputs the magnitude difference, so a symbol's energy
    is collected before any decision. iMet-4 (audio tones on FM) keeps a
    discriminator, now behind its narrow filter, and one-bit matched tone
    filters on the audio.
@@ -149,14 +167,14 @@ frames decode:
 
 | Type (baud) | Before | Now |
 |---|---|---|
-| LMS6 (4800) | 22.7 dB | 5.8 dB |
+| LMS6 (4800) | 22.7 dB | 5.8 dB (4.5 dB, see below) |
 | iMet-54 (4800) | 31.6 dB | 6.4 dB |
 | MRZ (2400) | 27.3 dB | 7.8 dB |
-| DFM-09 (2500) | 24.9 dB | 8.9 dB |
+| DFM-09 (2500) | 24.9 dB | 8.9 dB (6.2 dB, see below) |
 | MTS01 (1200) | over 34 dB | 11.5 dB |
 | iMet-4 (1200) | 21.2 dB | 16.8 dB |
-| M10 (9600) | 6.5 dB | 5.4 dB (checksum repair) |
-| M20 (9600) | 12.2 dB | 11.1 dB (checksum repair) |
+| M10 (9600) | 6.5 dB | 12.6 dB at auto_rx's -10 dB threshold (7.6 dB, see below) |
+| M20 (9600) | 12.2 dB | 12.1 dB (7.3 dB, see below) |
 
 ```text
 cargo run --release -p xng-mode-sonde --example types_sweep -- \
@@ -172,6 +190,116 @@ times. auto_rx's M10/M20 decoder has no error correction.
 
 Cost: about 2.8 s of one core per 120 s of 96 kS/s signal with every type
 running (was 1.6 s).
+
+The M10 "Before" figure used the sweep's default -20 dB signal threshold;
+auto_rx's `generate_lowsnr.py` uses -10 dB for M10 (-15 dB for M20, -100
+for DFM and LMS6), and at -10 dB the old path needed 12.6 dB. Pass
+`--threshold-db` to match auto_rx.
+
+### Ahead of auto_rx on M10/M20, DFM and LMS6 (December 2026)
+
+These four were the types where radiosonde_auto_rx (master 99a617a,
+`decode.py`'s chains) still beat xng on weak signals. Changes:
+
+- **M10/M20**: a tone-detector path per rate alongside the discriminator
+  (`OtherTypes::m10_tones`), and a soft repair in `m10/mod.rs`: when the
+  16-bit checksum fails, the 16 weakest Manchester pairs are candidates;
+  flipping one flips two data bits, and since the checksum is linear over
+  GF(2) every single flip or pair whose effect equals the residual is tried.
+  A repaired frame is held 0.5 s, dropped if any path decodes that frame
+  cleanly, and sent only if it fits the last report (same serial, clock
+  moved by the elapsed time within 3 s, position within 200 m + 150 m/s and
+  altitude within 100 m + 60 m/s of it). Repaired frames with no earlier report are dropped.
+- **DFM**: the slicer samples the tone correlator half a symbol after a
+  zero crossing, where its window covers exactly one symbol
+  (`SymbolSlicer::process_peak`), instead of averaging it over a symbol
+  (which spread each value over the neighbours); correlation at 2.2 kHz;
+  and a frame clock: where the next frame is due (each 560 symbols, for up
+  to 8 frames after the last frame with a good data block) a capture opens
+  without looking at the header, and the Hamming checks, the plausibility
+  limits and the position continuity check decide. Header search elsewhere
+  still allows 3 of 32 half-bits wrong.
+- **LMS6**: the same clock on its 4160-symbol coded blocks (up to 8 blocks,
+  no header check); Reed-Solomon decides. Header search elsewhere allows 4
+  of 64, which alone lost most blocks below 6 dB.
+
+Tried and dropped: peak sampling for LMS6 (0.2 dB worse: its Viterbi
+decoder likes the averaged values), a two-symbol Manchester correlator for
+DFM (much worse: the real signal is not phase-continuous at any single
+deviation), squared magnitudes for DFM soft values (no change).
+
+Head-to-head with `xng decode` and auto_rx on the same noisy IQ (auto_rx's
+noise method and thresholds, 120 s of each auto_rx sample, 2 seeds per
+point; Eb/N0 where half of the clean capture's frames decode):
+
+| Type | xng before | xng now | auto_rx |
+|---|---|---|---|
+| M10 | 12.4 dB | **7.5 dB** | 8.9 dB |
+| M20 | 12.2 dB | **7.3 dB** | 8.6 dB |
+| DFM-09 | 8.8 dB | **6.2 dB** | 6.8 dB |
+| LMS6-403 | 5.9 dB | **4.5 dB** | 4.85 dB |
+
+`types_sweep` now counts only frames the clean capture also gave and
+prints any others as `wrong` (for DFM, reports built partly from packets a
+few frames old show up there; they are not decoding errors). At the
+threshold M10/M20 average 0.25 wrong frames per 120 s. Extra cost: about
+10% more CPU with M10/M20's tone paths.
+
+Combined with the v0.35.6 DFM frame clock and position checks, the DFM
+data blocks trust at most 4 corrected codewords: 8 gave 5.8 dB but about
+one position in a hundred off by a few hundred meters near the threshold;
+4 gives 6.2 dB and none in 4 seeds.
+
+### Frame counts at or above auto_rx on every sample (December 2026)
+
+Per-frame comparison on the clean samples (frame numbers, not report
+counts; auto_rx through `decode.py`'s fsk_demod chains, master 99a617a):
+
+| Type | xng | auto_rx | Notes |
+|---|---|---|---|
+| RS41 | 120 | 118 | frames 110 to 229, none missing |
+| RS92-SGP | 120 | 120 | the last frame is cut by the end of the file (below) |
+| DFM-09 | 96 | 95 | every auto_rx frame is among xng's; two pairs share a time (stale date packet), as in auto_rx |
+| iMS-100 | 1293 | 1079 | 4 auto_rx-only frames, 218 xng-only; positions agree on all 1075 shared |
+| RS-11G | 1097 | 585 | 1 auto_rx-only frame; positions agree on all shared |
+
+Earlier counts of 119/94 for RS41/DFM counted distinct reports, not frames.
+
+- **Carrier tracker (all narrowband types)**: the mixer follows each new
+  estimate at once (every 100 ms) instead of once per input chunk; the
+  first lock waits for a second tone at least 2x the noise floor (noise
+  alone stays under 1, a sonde at its decoding threshold is 2.5 or more);
+  and a strong signal (10x) more than 300 Hz from the estimate is taken at
+  once. Before, the tracker locked on a noise peak 2 kHz off before the
+  first MTS01 burst and was still settling when the burst's 27 ms header
+  went by, losing the first frame (53 of auto_rx's 54, now 54). Weak-signal
+  thresholds unchanged: DFM 6.2, LMS6 4.45, M10 7.6, M20 7.3, MTS01 11.4 dB.
+- **iMet-4 positions**: auto_rx's 118 positions on its sample include 110
+  with no satellites (lat -44, lon 124, 10 km up, for a sonde on the ground
+  in Adelaide); xng reports a position only with satellites (9), which is
+  correct.
+
+- **RS92**: a frame Reed-Solomon cannot rebuild (a long fade, or one cut
+  short) is still reported when its configuration block's CRC holds; each
+  other block is read only if its own CRC holds, as auto_rx does. At the
+  end of the stream the decoder's `finish` erases what never arrived and
+  reports such a frame (`SondeChannelDecoder::finish`, called from the
+  runtime's end-of-stream flush).
+- **Meisei**: the slicer samples the tone correlator at its peak
+  (`symbols_peak`, as for DFM): biphase-S changes tone in most chips, and
+  the averaged sample blurred each chip with its neighbours. That alone
+  took the iMS-100 sample from 1019 to 1294 frames (1293 after the tracker change below) and RS-11G from 981 to
+  1097. The sonde drifts about 2 kHz over this flight (+190 Hz to -1.5 kHz,
+  matching auto_rx's f_error); the carrier tracker follows it.
+- **Meisei first fix**: a fix with no recent fix to compare with needed
+  every block uncorrected. It now takes blocks with at most one correction
+  each (a hard-decision BCH fix one bit away whose two parity bits hold;
+  a Chase result always differs in three or more bits). Added noise on 300
+  s of the iMS-100 sample, frames that match the clean decode, 2 seeds:
+  11 dB 5/0 to 30/23, 12 dB 6/27 to 41/40, 13 dB 49/45 to 54/51 (40/40
+  and 54/52 after the tracker change below); one wrong position at 13 dB
+  seed 0, there before the change too (auto_rx: 12 dB 17/18, 14 dB 45).
+  Allowing two corrections added one frame and one more wrong position.
 
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →
@@ -498,8 +626,9 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
 - **No public recordings** for RS92-NGP (1680 MHz), CF-06AH, HT03G/GTH,
   the WxR-301D PN9 variant, SRS-C34, Windsond, PilotSonde and M2K2. The
   ones xng decodes (CF-06AH, HT03G, PN9, SRS-C34) are tested on frames
-  built from the protocol notes only. RS92-NGP's calibration is scrambled
-  and is not decoded.
+  built from the protocol notes only. RS92-NGP is tested on the RS92-SGP
+  recording sent again as NGP; its calibration is scrambled and is not
+  decoded (no weather).
 - **RS92 positions need GPS orbits** from the network (or a file); with
   none the frames carry serial, frame number, frequency and PTU only.
 - **Not decoded yet:** LMS6 PTU, MTS01 calibrated weather, iMet-54 and

@@ -856,11 +856,12 @@ impl ModeChannel {
                 let decoded = dec.process_frames(iq);
                 let seen = decoded.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = decoded
+                let msgs: Vec<Message> = decoded
                     .iter()
                     .map(|d| d.to_message(freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
             Self::Adsl(dec) => {
                 let frames = dec.process(iq);
@@ -1023,7 +1024,8 @@ impl ModeChannel {
             }
             crate::sonde_scan::publish_status(freq, scan.status());
             let seen = msgs.len() as u64;
-            out.push(ChannelOut { freq, level: scan.level_dbfs(), msgs, seen, ok: seen });
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level: scan.level_dbfs(), msgs, seen, ok });
             return;
         }
         if let Self::AcarsShared(dec) = self {
@@ -1079,9 +1081,38 @@ impl ModeChannel {
 }
 
 impl ModeChannel {
-    /// Flush whatever a decoder holds at end of stream (only DME buffers
-    /// results: its last pairs and an ident still being keyed).
+    /// Flush whatever a decoder holds at end of stream: DME's last pairs
+    /// and an ident still being keyed, a sonde frame cut short.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        if let Self::Sonde(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_sonde::CHANNEL_RATE);
+            let decoded = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = decoded.len() as u64;
+            let msgs: Vec<Message> = decoded.iter().map(|d| d.to_message(freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
+        if let Self::SondeScan(scan) = self {
+            // Each frame keeps the frequency of the channel that read it.
+            let mut msgs = Vec::new();
+            for f in scan.finish() {
+                let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
+                let m = f.decoded.to_message(f.freq_hz, f.level_dbfs, prov);
+                if let MessageBody::Sonde { kind, details } = &m.body {
+                    let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
+                    scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
+                }
+                msgs.push(m);
+            }
+            crate::sonde_scan::publish_status(freqs[0], scan.status());
+            let seen = msgs.len() as u64;
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
         if let Self::Dme(dec) = self {
             let freq = freqs[0];
             let prov = base.for_channel(base_index, freq, xng_mode_dme::CHANNEL_RATE);

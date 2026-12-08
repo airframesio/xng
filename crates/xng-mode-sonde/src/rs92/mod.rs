@@ -425,6 +425,9 @@ pub struct Rs92Decoder {
     /// Symbols from the stream start, kept until the first sync
     /// ([`Rs92Decoder::look_back`]).
     head: Option<Vec<f32>>,
+    /// RS92-NGP (1680 MHz): same frames, but the calibration is scrambled,
+    /// so no weather and no calibrated frequency.
+    ngp: bool,
 }
 
 /// Half-bit symbols per frame (frames follow each other without a gap).
@@ -449,6 +452,16 @@ impl Rs92Decoder {
             now: None,
             tap: None,
             head: Some(Vec::with_capacity(2 * FRAME_SYMS)),
+            ngp: false,
+        }
+    }
+
+    /// A decoder for RS92-NGP, the 1680 MHz RS92: reports carry subtype
+    /// `RS92-NGP` and no weather or calibrated frequency.
+    pub fn new_ngp() -> Self {
+        Self {
+            ngp: true,
+            ..Self::new()
         }
     }
 
@@ -565,12 +578,64 @@ impl Rs92Decoder {
                 }
             }
         }
-        let (g, n) = fixed?;
-        self.handle_frame(&g, n as u32)
+        // Past what Reed-Solomon can rebuild (a long fade, or a frame cut
+        // by the end of the stream), each block still carries its own CRC:
+        // report the blocks that check, as auto_rx does. The frame as a
+        // whole failed, so its report says so (`crc_ok` false).
+        if let Some((g, n)) = fixed {
+            return self.handle_frame(&g, n as u32);
+        }
+        // Only blocks received whole count: missing symbols read as 0xFF,
+        // and a block cut short could still pass its CRC.
+        let blank: Vec<bool> = {
+            let mut b = vec![false; f.len()];
+            for &(i, rel) in &weak {
+                b[i] = rel == 0.0;
+            }
+            b
+        };
+        if !frame_ok(&f) {
+            return None;
+        }
+        let mut r = self.handle_frame_received(&f, 0, &blank)?;
+        r.crc_ok = false;
+        Some(r)
+    }
+
+    /// End of stream: frames still being read are cut short. Their
+    /// missing symbols are erased (0) and the blocks that check are
+    /// reported.
+    pub fn finish(&mut self) -> Vec<SondeReport> {
+        let need = 2 * 10 * (FRAME_LEN - HEADER.len());
+        let mut out = Vec::new();
+        for (mut buf, inv) in std::mem::take(&mut self.captures) {
+            buf.resize(need, 0.0);
+            if let Some(r) = self.handle_chips(&buf, inv) {
+                out.push(r);
+            }
+        }
+        out
     }
 
     /// Handle one corrected frame.
     pub fn handle_frame(&mut self, f: &[u8], fec_corrected: u32) -> Option<SondeReport> {
+        self.handle_frame_received(f, fec_corrected, &[])
+    }
+
+    /// [`Self::handle_frame`], using only blocks none of whose bytes are
+    /// marked in `blank` (bytes never received).
+    fn handle_frame_received(
+        &mut self,
+        f: &[u8],
+        fec_corrected: u32,
+        blank: &[bool],
+    ) -> Option<SondeReport> {
+        fn received<'a>(f: &'a [u8], pos: usize, id: u8, blank: &[bool]) -> Option<&'a [u8]> {
+            let d = block(f, pos, id)?;
+            let span = pos - 2..(pos + d.len() + 2).min(blank.len());
+            (!blank.get(span).is_some_and(|b| b.contains(&true))).then_some(d)
+        }
+        let block = |f, pos, id| received(f, pos, id, blank);
         let cfg = block(f, POS_FRAME_NB, 0x65)?;
         let frame_nb = u16::from_le_bytes([cfg[0], cfg[1]]);
         let id = &cfg[POS_ID - POS_FRAME_NB..POS_ID - POS_FRAME_NB + 8];
@@ -598,7 +663,7 @@ impl Rs92Decoder {
         cal.add(cfg[k], &cfg[k + 1..]);
 
         let (temp_c, humidity_pct, pressure_hpa) = match (&cal.coeff, block(f, POS_PTU, 0x69)) {
-            (Some(c), Some(m)) => ptu(c, m),
+            (Some(c), Some(m)) if !self.ngp => ptu(c, m),
             _ => (None, None, None),
         };
         let raw = block(f, POS_GPS, 0x67).and_then(gps_raw);
@@ -632,7 +697,7 @@ impl Rs92Decoder {
         Some(SondeReport {
             kind: "rs92",
             serial: Some(serial),
-            subtype: Some("RS92".into()),
+            subtype: Some(if self.ngp { "RS92-NGP" } else { "RS92" }.into()),
             frame_num: Some(frame_nb as u32),
             gps_pos,
             datetime,
@@ -640,7 +705,7 @@ impl Rs92Decoder {
             humidity_pct,
             pressure_hpa,
             extra: Some(json!({
-                "freq_mhz": cal.freq_mhz(),
+                "freq_mhz": if self.ngp { None } else { cal.freq_mhz() },
                 "calibration_fragments": cal.have.count_ones(),
                 "sats_locked": raw.as_ref().map(|g| g.locked),
                 "sats_measured": raw.as_ref().map(|g| g.meas.len()),
@@ -715,6 +780,40 @@ mod tests {
             Utc.with_ymd_and_hms(2015, 10, 17, 12, 12, 51).unwrap() + Duration::milliseconds(760)
                 - Duration::seconds(GPS_UTC_LEAP_S)
         );
+    }
+
+    /// UART bits then Manchester chips (+1 high, -1 low), as sent.
+    fn chips(bytes: &[u8]) -> Vec<f32> {
+        let mut out = Vec::new();
+        for &b in bytes {
+            let mut bits = vec![0u8];
+            bits.extend((0..8).map(|i| (b >> i) & 1));
+            bits.push(1);
+            for bit in bits {
+                let v = if bit == 1 { 1.0 } else { -1.0 };
+                out.extend([v, -v]);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn frame_cut_by_the_end_of_stream_is_reported() {
+        let mut d = Rs92Decoder::new();
+        // Idle line, then the frame up to the middle of its GPS block:
+        // too much missing for Reed-Solomon, but the configuration and
+        // PTU blocks check.
+        let mut s = vec![1.0f32, -1.0].repeat(400);
+        s.extend(chips(&example()[..POS_GPS + 20]));
+        assert!(d.process(&s).is_empty());
+        let r = d.finish();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].serial.as_deref(), Some("K4953934"));
+        assert_eq!(r[0].frame_num, Some(0x18E8));
+        assert!(r[0].datetime.is_none());
+        // Reed-Solomon failed: the report says so.
+        assert!(!r[0].crc_ok);
+        assert!(d.finish().is_empty());
     }
 
     #[test]

@@ -135,11 +135,17 @@ fn signal_variance(x: &[Complex<f32>], threshold_db: f32) -> f64 {
         .filter(|v| v.norm() > thr)
         .map(|v| Complex::new(v.re as f64, v.im as f64))
         .collect();
-    assert!(!sel.is_empty(), "no samples above --threshold-db {threshold_db}; lower it");
+    assert!(
+        !sel.is_empty(),
+        "no samples above --threshold-db {threshold_db}; lower it"
+    );
     let n = sel.len() as f64;
     let mean = sel.iter().sum::<Complex<f64>>() / n;
     let var = sel.iter().map(|v| (v - mean).norm_sqr()).sum::<f64>() / n;
-    assert!(var.is_finite() && var > 0.0, "signal variance {var}; adjust --threshold-db");
+    assert!(
+        var.is_finite() && var > 0.0,
+        "signal variance {var}; adjust --threshold-db"
+    );
     var
 }
 
@@ -171,26 +177,51 @@ fn add_noise(
 }
 
 /// Distinct frames of `kind` the decoder recovers.
-fn decode_count(x: &[Complex<f32>], fs: f64, kind: &str) -> usize {
+fn decode_set(x: &[Complex<f32>], fs: f64, kind: &str) -> BTreeSet<Vec<u8>> {
     let mut dec = SondeChannelDecoder::new(fs, 0.0).expect("decoder");
     let mut seen = BTreeSet::new();
-    for chunk in x.chunks(8192) {
-        for f in dec.process_frames(chunk) {
-            match f {
-                SondeFrame::Report(r) if r.kind.starts_with(kind) => {
-                    // DFM keeps no raw bytes: the details tell frames apart.
-                    let mut key = r.raw.clone();
-                    key.extend_from_slice(r.details().to_string().as_bytes());
-                    seen.insert(key);
+    // Frames still being read when the capture ends count too.
+    let mut frames: Vec<SondeFrame> = x.chunks(8192).flat_map(|c| dec.process_frames(c)).collect();
+    frames.extend(dec.finish());
+    for f in frames {
+        match f {
+            SondeFrame::Report(r) if r.kind.starts_with(kind) => {
+                // DFM keeps no raw bytes: its time and fix tell frames
+                // apart (slow fields such as the battery voltage come
+                // from whichever configuration block arrived last).
+                // RS92 reports a frame Reed-Solomon could not rebuild by
+                // the blocks that check: the bytes of the others are noise,
+                // so its key is the checked frame number.
+                let mut key = if kind == "rs92" {
+                    format!("{:?} {:?}", r.serial, r.frame_num).into_bytes()
+                } else if kind == "mrz" {
+                    // Only the bytes the CRC covers (and the CRC): noise
+                    // in the others changes nothing.
+                    match xng_mode_sonde::mrz::crc_len(&r.raw) {
+                        Some(n) => r.raw[..n + 5].to_vec(),
+                        None => r.raw.clone(),
+                    }
+                } else if kind == "mts01" && r.raw.len() > 1 {
+                    // The byte after the sync is not covered by the CRC.
+                    r.raw[1..].to_vec()
+                } else {
+                    r.raw.clone()
+                };
+                if key.is_empty() {
+                    let fix = r.gps_pos.as_ref().map(|g| (g.lat, g.lon, g.alt_m));
+                    // Not the serial: a noisy run may miss the
+                    // configuration blocks that carry it.
+                    key = format!("{:?} {:?}", r.datetime, fix).into_bytes();
                 }
-                SondeFrame::Rs41(d) if kind == "rs41" && d.frame.crc.status => {
-                    seen.insert(d.frame.frame_num.to_le_bytes().to_vec());
-                }
-                _ => {}
+                seen.insert(key);
             }
+            SondeFrame::Rs41(d) if kind == "rs41" && d.frame.crc.status => {
+                seen.insert(d.frame.frame_num.to_le_bytes().to_vec());
+            }
+            _ => {}
         }
     }
-    seen.len()
+    seen
 }
 
 fn main() {
@@ -198,7 +229,13 @@ fn main() {
     let baud = a.baud.unwrap_or_else(|| default_baud(&a.kind));
     let clean = read_cf32(&a.input, a.seconds.map(|s| (s * a.rate) as usize));
     let var = signal_variance(&clean, a.threshold_db);
-    let reference = decode_count(&clean, a.rate, &a.kind);
+    let ref_set = decode_set(&clean, a.rate, &a.kind);
+    let reference = ref_set.len();
+    if std::env::var_os("TYPES_SWEEP_DUMP").is_some() {
+        for f in &ref_set {
+            eprintln!("ref: {}", String::from_utf8_lossy(f));
+        }
+    }
     println!(
         "# {} kind {} baud {} ({:.0} s), reference {} frames, {} seeds",
         a.input,
@@ -211,15 +248,27 @@ fn main() {
     let mut points = Vec::new();
     let mut e = a.from;
     while e <= a.to + 1e-9 {
-        let mut total = 0usize;
+        // Only frames the clean capture also gave count; any other frame
+        // the noisy run reports is a miscorrection or a false decode.
+        let (mut total, mut wrong) = (0usize, 0usize);
         for s in 0..a.seeds {
             let seed = 1 + s * 1000 + (e * 10.0).round() as u64;
             let noisy = add_noise(&clean, var, e, a.rate, baud, seed);
-            total += decode_count(&noisy, a.rate, &a.kind);
+            for f in decode_set(&noisy, a.rate, &a.kind) {
+                if ref_set.contains(&f) {
+                    total += 1;
+                } else {
+                    wrong += 1;
+                    if std::env::var_os("TYPES_SWEEP_DUMP").is_some() {
+                        eprintln!("wrong {e}: {}", String::from_utf8_lossy(&f));
+                    }
+                }
+            }
         }
         let avg = total as f64 / a.seeds as f64;
         let per = 1.0 - (avg / reference.max(1) as f64).min(1.0);
-        println!("{e:7.1}  {avg:9.2}  {per:.3}");
+        let bad = wrong as f64 / a.seeds as f64;
+        println!("{e:7.1}  {avg:9.2}  {per:.3}  wrong {bad:.2}");
         points.push((e, per));
         e += a.step;
     }

@@ -44,6 +44,18 @@ const MIN_SPLIT_HZ: f64 = 700.0;
 const SECOND_TONE: f32 = 0.08;
 /// Estimate smoothing per block.
 const TRACK_ALPHA: f64 = 0.5;
+/// A weaker tone this many times the noise floor (smoothed excess) is a
+/// signal beyond doubt: an estimate that far from the current one is taken
+/// at once. Before a sonde starts sending (MTS01 sends a burst every two
+/// seconds) the tracker can sit on a noise peak kHz away; noise never comes
+/// near this.
+const SNAP_FLOOR: f32 = 10.0;
+/// ... when it differs by more than this.
+const SNAP_HZ: f64 = 300.0;
+/// The first lock needs the weaker tone this far above the floor: noise
+/// alone stays under 1, a sonde at its decoding threshold is 2.5 or more.
+/// Unlocked, the channel stays at 0 Hz, where a channel is normally put.
+const LOCK_FLOOR: f32 = 2.0;
 
 /// Carrier estimate from the averaged spectrum.
 pub struct CarrierTracker {
@@ -55,10 +67,19 @@ pub struct CarrierTracker {
     blocks: u32,
     carrier_hz: f64,
     locked: bool,
+    search_hz: f64,
+    min_split_hz: f64,
 }
 
 impl CarrierTracker {
     pub fn new(rate: f64) -> Self {
+        Self::with_search(rate, SEARCH_HZ, MIN_SPLIT_HZ)
+    }
+
+    /// A tracker that looks for the carrier up to `search_hz` either side
+    /// of the channel center, for signals whose tones are at least
+    /// `min_split_hz` apart (wider channels and deviations).
+    pub fn with_search(rate: f64, search_hz: f64, min_split_hz: f64) -> Self {
         let n = ((FFT_N as f64) * rate / 96_000.0).round() as usize;
         let fft = FftPlanner::new().plan_fft_forward(n);
         let window = (0..n)
@@ -73,6 +94,8 @@ impl CarrierTracker {
             blocks: 0,
             carrier_hz: 0.0,
             locked: false,
+            search_hz,
+            min_split_hz,
         }
     }
 
@@ -86,11 +109,14 @@ impl CarrierTracker {
         self.locked
     }
 
-    pub fn push(&mut self, x: Complex<f32>) {
+    /// Add a sample; true when the estimate may have changed.
+    pub fn push(&mut self, x: Complex<f32>) -> bool {
         self.block.push(x);
         if self.block.len() == self.window.len() {
             self.update();
+            return true;
         }
+        false
     }
 
     fn update(&mut self) {
@@ -110,7 +136,7 @@ impl CarrierTracker {
         }
 
         let bin_hz = self.rate / n as f64;
-        let half = ((SEARCH_HZ / bin_hz) as i64).min(n as i64 / 2 - 1);
+        let half = ((self.search_hz / bin_hz) as i64).min(n as i64 / 2 - 1);
         let bins: Vec<(f64, f32)> = (-half..=half)
             .map(|k| {
                 let i = k.rem_euclid(n as i64) as usize;
@@ -148,7 +174,7 @@ impl CarrierTracker {
                 .max_by(|&a, &b| smooth[a].total_cmp(&smooth[b]))
         };
         let Some(p1) = argmax(&|_| false) else { return };
-        let split = (MIN_SPLIT_HZ / bin_hz) as usize;
+        let split = (self.min_split_hz / bin_hz) as usize;
         let Some(p2) = argmax(&|i: usize| i.abs_diff(p1) < split) else {
             return;
         };
@@ -170,7 +196,11 @@ impl CarrierTracker {
             bins[i].0 + f as f64 * bin_hz
         };
         let est = 0.5 * (refine(p1) + refine(p2));
-        if self.locked {
+        if !self.locked && smooth[p2] < LOCK_FLOOR * floor {
+            return;
+        }
+        let snap = smooth[p2] >= SNAP_FLOOR * floor && (est - self.carrier_hz).abs() > SNAP_HZ;
+        if self.locked && !snap {
             self.carrier_hz += TRACK_ALPHA * (est - self.carrier_hz);
         } else {
             self.carrier_hz = est;

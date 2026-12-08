@@ -687,13 +687,18 @@ impl MeiseiDecoder {
             return None;
         }
         // Every block taken as sent, else the fix must follow on from the
-        // last one: a wrong correction usually moves one field far.
+        // last one: a wrong correction usually moves one field far. With no
+        // recent fix to compare with, blocks that needed one correction
+        // each are enough (a wrong codeword one bit away from what was
+        // received, with both parity bits right, takes four or more bit
+        // errors), so a weak signal still gets its first fix.
         let all_sure = fixed.iter().all(|&n| sure(n));
         let dt_last = self
             .last_fix
             .map(|(c, ..)| cnt_diff(cnt, c) as f64 / 2.0)
             .filter(|dt| (0.0..=60.0).contains(dt));
-        if !all_sure {
+        let first_fix = dt_last.is_none() && fixed.iter().all(|&n| n <= 1);
+        if !all_sure && !first_fix {
             let (Some(dt), Some((_, lat, lon, alt, speed))) = (dt_last, self.last_fix) else {
                 return None;
             };

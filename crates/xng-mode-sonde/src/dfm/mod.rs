@@ -31,7 +31,7 @@ const HEADER_TOL: u32 = 3;
 /// A packet older than this many frames is stale for the current report.
 const MAX_AGE_FRAMES: f64 = 6.0;
 /// Codewords corrected in a data block above which it is not trusted.
-const MAX_CORRECTED: u32 = 8;
+const MAX_CORRECTED: u32 = 4;
 
 /// One DAT packet as received.
 #[derive(Debug, Clone)]

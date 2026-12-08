@@ -191,6 +191,14 @@ impl Tones {
         }
     }
 
+    /// As [`symbols`](Self::symbols), sampling the correlator at its peak.
+    fn symbols_peak(&mut self, iq: &[Complex<f32>], scratch: &mut Vec<f32>, soft: &mut Vec<f32>) {
+        scratch.clear();
+        self.det.process(iq, scratch);
+        soft.clear();
+        self.slicer.process_peak(scratch, soft);
+    }
+
     /// Filtered IQ in; soft symbols out (`scratch` is scratch).
     fn symbols(&mut self, iq: &[Complex<f32>], scratch: &mut Vec<f32>, soft: &mut Vec<f32>) {
         scratch.clear();
@@ -216,8 +224,24 @@ struct OtherTypes {
     /// M10 (9615 bd) and M20 / newer M10 (9600 bd).
     m10_slicers: [fsk::SymbolSlicer; 2],
     m10: [m10::M10Decoder; 2],
+    /// M10/M20 again from tone detectors on the carrier-tracked channel:
+    /// non-coherent detection keeps working below the discriminator's FM
+    /// threshold.
+    m10_tones: [Tones; 2],
+    m10t: [m10::M10Decoder; 2],
     /// Recent M10/M20 frames, so a frame both rates found is reported once.
     recent_m10: std::collections::VecDeque<Vec<u8>>,
+    /// Seconds of channel processed, and when recent clean (unrepaired)
+    /// M10/M20 frames ended.
+    m10_clock: f64,
+    /// Sample rate of the M10/M20 path.
+    m10_rate: f64,
+    m10_clean_at: std::collections::VecDeque<f64>,
+    /// Repaired frames waiting to see whether a path decodes the same
+    /// frame cleanly: (end time, bytes, bits flipped).
+    m10_pending: Vec<(f64, Vec<u8>, u32)>,
+    /// Last M10/M20 report sent, with the channel time it was sent at.
+    m10_last: Option<(f64, SondeReport)>,
     tracker: narrow::CarrierTracker,
     mixer: narrow::Mixer,
     mixed: Vec<Complex<f32>>,
@@ -293,13 +317,54 @@ const DFM_CUTOFF_HZ: f64 = 4_000.0;
 const MTS01_CUTOFF_HZ: f64 = 1_700.0;
 const IMET4_CUTOFF_HZ: f64 = 4_200.0;
 /// Tone offsets from the carrier (half the shift), measured on the
-/// radiosonde_auto_rx sample recordings.
-const DFM_DEV_HZ: f64 = 2_700.0;
+/// radiosonde_auto_rx sample recordings. DFM's tones peak at 2.85 kHz, but
+/// its shaped transitions pull a symbol's mean frequency in: correlating at
+/// 2.2 kHz decodes about 1 dB weaker signals.
+const DFM_DEV_HZ: f64 = 2_200.0;
 const IMET54_DEV_HZ: f64 = 2_350.0;
 const LMS6_DEV_HZ: f64 = 2_500.0;
 const MRZ_DEV_HZ: f64 = 2_000.0;
 const MTS01_DEV_HZ: f64 = 550.0;
 const MEISEI_DEV_HZ: [f64; 2] = [3_600.0, 2_400.0];
+/// M10/M20: modulation index about 1 at 9.6 kBd.
+const M10_DEV_HZ: f64 = 4_800.0;
+/// Frames ending closer than this are the same frame (they come once a
+/// second).
+const M10_SAME_FRAME_S: f64 = 0.3;
+/// How long a repaired M10/M20 frame waits for a clean copy.
+const M10_HOLD_S: f64 = 0.5;
+
+/// Whether a repaired M10/M20 report fits the last one sent: same serial,
+/// a clock that moved on by about the time between them, and a position a
+/// balloon could have reached. With no earlier report it is not trusted.
+fn m10_plausible(last: Option<&(f64, SondeReport)>, now: f64, r: &SondeReport) -> bool {
+    let Some((then, prev)) = last else {
+        return false;
+    };
+    let dt = (now - then).max(0.0);
+    if dt > 120.0 || prev.serial != r.serial || prev.kind != r.kind {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (prev.datetime, r.datetime) {
+        let gap = (b - a).num_milliseconds() as f64 / 1000.0;
+        if (gap - dt).abs() > 3.0 {
+            return false;
+        }
+    }
+    match (&prev.gps_pos, &r.gps_pos) {
+        (Some(a), Some(b)) => {
+            let k = 111_320.0;
+            let dy = (b.lat - a.lat) * k;
+            // Shorter way round across the antimeridian.
+            let dlon = (b.lon - a.lon + 540.0).rem_euclid(360.0) - 180.0;
+            let dx = dlon * k * a.lat.to_radians().cos();
+            let reach = 150.0 * dt + 200.0;
+            (dx * dx + dy * dy).sqrt() < reach && (b.alt_m - a.alt_m).abs() < 60.0 * dt + 100.0
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
 const RS92_DEV_HZ: f64 = 2_400.0;
 
 impl OtherTypes {
@@ -341,7 +406,17 @@ impl OtherTypes {
                 fsk::SymbolSlicer::new(rate, m10::BAUD_M20),
             ],
             m10: [m10::M10Decoder::new(), m10::M10Decoder::new()],
+            m10_tones: [
+                Tones::new(rate, M10_DEV_HZ, m10::BAUD_M10),
+                Tones::new(rate, M10_DEV_HZ, m10::BAUD_M20),
+            ],
+            m10t: [m10::M10Decoder::new(), m10::M10Decoder::new()],
             recent_m10: Default::default(),
+            m10_clock: 0.0,
+            m10_rate: rate,
+            m10_clean_at: Default::default(),
+            m10_pending: Vec::new(),
+            m10_last: None,
             tracker: narrow::CarrierTracker::new(rate),
             mixer: narrow::Mixer::new(rate),
             mixed: Vec::new(),
@@ -405,22 +480,17 @@ impl OtherTypes {
             None => channel,
         };
         self.disc.process(iq, &mut self.freq);
+        let mut m10_frames: Vec<(f64, m10::M10Frame)> = Vec::new();
+        let bauds = [m10::BAUD_M10, m10::BAUD_M20];
+        // Frame times on the sample clock: this call's start plus symbols
+        // into it, so a slicer settling on the other rate cannot drift.
+        let clock0 = self.m10_clock;
         for i in 0..2 {
             self.soft.clear();
             self.m10_slicers[i].process(&self.freq, &mut self.soft);
-            for (f, flips) in self.m10[i].process_counted(&self.soft) {
-                // Both rates can lock on one frame: report it once.
-                if self.recent_m10.contains(&f) {
-                    continue;
-                }
-                if let Some(mut r) = m10::decode(&f) {
-                    r.fec_corrected = flips;
-                    out.push(SondeFrame::Report(r));
-                }
-                if self.recent_m10.len() == 8 {
-                    self.recent_m10.pop_front();
-                }
-                self.recent_m10.push_back(f);
+            let s0 = self.m10[i].symbols_seen();
+            for f in self.m10[i].process_frames(&self.soft) {
+                m10_frames.push((clock0 + (f.end_symbol - s0) as f64 / bauds[i], f));
             }
         }
         out.extend(
@@ -455,14 +525,65 @@ impl OtherTypes {
 
         out.extend(self.cn2400.process(iq).into_iter().map(SondeFrame::Report));
 
-        // Narrow paths: mix the tracked carrier to 0 Hz once for all.
+        // Narrow paths: mix the tracked carrier to 0 Hz once for all
+        // (the M10/M20 tone paths too).
         self.mixed.clear();
         self.mixed.reserve(iq.len());
         for &x in iq {
-            self.tracker.push(x);
+            // Follow each new estimate at once (a search every 100 ms), so
+            // a burst sonde (MTS01) is mixed down right from its first frame.
+            if self.tracker.push(x) {
+                self.mixer.set(self.tracker.carrier_hz());
+            }
             self.mixed.push(self.mixer.mix(x));
         }
-        self.mixer.set(self.tracker.carrier_hz());
+        for i in 0..2 {
+            self.m10_tones[i].symbols(&self.mixed, &mut self.freq, &mut self.soft);
+            let s0 = self.m10t[i].symbols_seen();
+            for f in self.m10t[i].process_frames(&self.soft) {
+                m10_frames.push((clock0 + (f.end_symbol - s0) as f64 / bauds[i], f));
+            }
+        }
+        self.m10_clock += self.mixed.len() as f64 / self.m10_rate;
+        let mut emit = Vec::new();
+        for (t, f) in m10_frames {
+            if f.repaired {
+                // Hold it: a path that decodes this frame cleanly wins, and
+                // a frame repaired two ways is kept once.
+                if !self
+                    .m10_pending
+                    .iter()
+                    .any(|(p, _, _)| (p - t).abs() < M10_SAME_FRAME_S)
+                {
+                    self.m10_pending.push((t, f.bytes, f.flips));
+                }
+            } else {
+                self.m10_clean_at.push_back(t);
+                emit.push((t, f.bytes, 0));
+            }
+        }
+        let clock = self.m10_clock;
+        let clean_at = &self.m10_clean_at;
+        let mut keep = Vec::new();
+        let mut repaired = Vec::new();
+        for (t, bytes, flips) in self.m10_pending.drain(..) {
+            if clean_at.iter().any(|c| (c - t).abs() < M10_SAME_FRAME_S) {
+                continue;
+            }
+            if t + M10_HOLD_S > clock {
+                keep.push((t, bytes, flips));
+            } else {
+                repaired.push((t, bytes, flips));
+            }
+        }
+        self.m10_pending = keep;
+        // Pruned only now: every clean copy of this call has suppressed
+        // its repaired twin.
+        while self.m10_clean_at.len() > 16 {
+            self.m10_clean_at.pop_front();
+        }
+        self.emit_m10(emit, repaired, out);
+
         self.narrow.clear();
         self.pre.process(&self.mixed, &mut self.narrow);
         let narrow = &self.narrow;
@@ -487,7 +608,9 @@ impl OtherTypes {
         report(self.rs92.process(&self.soft), out);
         let mut found: Vec<SondeReport> = Vec::new();
         for i in 0..2 {
-            self.meisei_tones[i].symbols(&self.band, &mut self.freq, &mut self.soft);
+            // Sampled at the correlator peak: biphase-S puts a tone change
+            // in most chips, and an average over the neighbours blurs them.
+            self.meisei_tones[i].symbols_peak(&self.band, &mut self.freq, &mut self.soft);
             for r in self.meisei[i].process(&self.soft) {
                 // Both paths found it: keep the copy that needed fewer
                 // corrections.
@@ -516,7 +639,7 @@ impl OtherTypes {
         self.band.clear();
         self.dfm_fir.process(narrow, &mut self.band);
         self.dfm_tones
-            .symbols(&self.band, &mut self.freq, &mut self.soft);
+            .symbols_peak(&self.band, &mut self.freq, &mut self.soft);
         report(self.dfm.process(&self.soft), out);
 
         // MTS01 (1200 Bd) from the DFM band.
@@ -534,6 +657,58 @@ impl OtherTypes {
     }
 }
 
+impl OtherTypes {
+    /// Report M10/M20 frames: `clean` ones as they are, `repaired` ones
+    /// only when they agree with the report before them.
+    fn emit_m10(
+        &mut self,
+        mut emit: Vec<(f64, Vec<u8>, u32)>,
+        repaired: Vec<(f64, Vec<u8>, u32)>,
+        out: &mut Vec<SondeFrame>,
+    ) {
+        let n_clean = emit.len();
+        emit.extend(repaired);
+        // In the order received, so each repaired report is checked against
+        // the report before it at its own time.
+        let mut order: Vec<usize> = (0..emit.len()).collect();
+        order.sort_by(|&a, &b| emit[a].0.total_cmp(&emit[b].0));
+        let mut emit: Vec<Option<(f64, Vec<u8>, u32)>> = emit.into_iter().map(Some).collect();
+        for i in order {
+            let Some((t, f, flips)) = emit[i].take() else {
+                continue;
+            };
+            // Several paths can lock on one frame: report it once.
+            if self.recent_m10.contains(&f) {
+                continue;
+            }
+            if let Some(mut r) = m10::decode(&f) {
+                r.fec_corrected = flips;
+                // A repaired frame must agree with the last report: a
+                // wrong flip pair can satisfy a 16-bit checksum.
+                if i >= n_clean && !m10_plausible(self.m10_last.as_ref(), t, &r) {
+                    continue;
+                }
+                self.m10_last = Some((t, r.clone()));
+                out.push(SondeFrame::Report(r));
+            }
+            if self.recent_m10.len() == 16 {
+                self.recent_m10.pop_front();
+            }
+            self.recent_m10.push_back(f);
+        }
+    }
+
+    /// End of stream: report frames the decoders were still reading.
+    fn finish(&mut self, out: &mut Vec<SondeFrame>) {
+        out.extend(self.rs92.finish().into_iter().map(SondeFrame::Report));
+        // Repaired M10/M20 frames still held: no clean copy can come now.
+        let clean_at = &self.m10_clean_at;
+        let mut pending = std::mem::take(&mut self.m10_pending);
+        pending.retain(|(t, _, _)| !clean_at.iter().any(|c| (c - t).abs() < M10_SAME_FRAME_S));
+        self.emit_m10(Vec::new(), pending, out);
+    }
+}
+
 /// Sample rate of the 1680 MHz path: LMS6-1680 tones sit about ±50 kHz
 /// from the carrier.
 pub const LBAND_RATE: f64 = 192_000.0;
@@ -541,15 +716,32 @@ pub const LBAND_RATE: f64 = 192_000.0;
 pub const LBAND_PASSBAND_HZ: f64 = 90_000.0;
 /// Smoothing of the 1680 MHz channel power (per channel sample).
 const LBAND_LEVEL_ALPHA: f32 = 1e-3;
+/// RS92-NGP: how far from the channel center its carrier is looked for
+/// (the 1680 MHz sondes drift), the closest its tones can be, and the
+/// filter around it. Its deviation is wider than the 400 MHz RS92's
+/// (about ±10 kHz), so a discriminator after the filter reads it
+/// whatever the exact deviation.
+const NGP_SEARCH_HZ: f64 = 60_000.0;
+const NGP_MIN_SPLIT_HZ: f64 = 6_000.0;
+const NGP_CUTOFF_HZ: f64 = 18_000.0;
 
-/// The 1680 MHz types (LMS6-1680): a wide channel, FM discriminator and
-/// symbol slicer.
+/// The 1680 MHz types: LMS6-1680 (a wide channel, FM discriminator and
+/// symbol slicer) and RS92-NGP (the tracked carrier mixed to 0 Hz,
+/// filtered to its signal, then a discriminator).
 struct LBand {
     ddc: Ddc,
     disc: fsk::Discriminator,
     slicer: fsk::SymbolSlicer,
     lms1680: lms6::l1680::L1680Decoder,
+    ngp_tracker: narrow::CarrierTracker,
+    ngp_mixer: narrow::Mixer,
+    ngp_fir: narrow::Fir,
+    ngp_disc: fsk::Discriminator,
+    ngp_slicer: fsk::SymbolSlicer,
+    ngp: rs92::Rs92Decoder,
     iq: Vec<Complex<f32>>,
+    mixed: Vec<Complex<f32>>,
+    narrow: Vec<Complex<f32>>,
     freq: Vec<f32>,
     soft: Vec<f32>,
     /// Smoothed channel power (linear), for the RSSI.
@@ -564,12 +756,26 @@ impl LBand {
                 LBAND_RATE / 1000.0
             ));
         }
+        let ngp_fir = narrow::Fir::new(LBAND_RATE, NGP_CUTOFF_HZ, 4);
+        let ngp_rate = ngp_fir.rate();
         Ok(Self {
             ddc: Ddc::new(input_rate, LBAND_RATE, freq_offset_hz, LBAND_PASSBAND_HZ)?,
             disc: fsk::Discriminator::new(),
             slicer: fsk::SymbolSlicer::new(LBAND_RATE, lms6::l1680::BAUD),
             lms1680: lms6::l1680::L1680Decoder::new(),
+            ngp_tracker: narrow::CarrierTracker::with_search(
+                LBAND_RATE,
+                NGP_SEARCH_HZ,
+                NGP_MIN_SPLIT_HZ,
+            ),
+            ngp_mixer: narrow::Mixer::new(LBAND_RATE),
+            ngp_fir,
+            ngp_disc: fsk::Discriminator::new(),
+            ngp_slicer: fsk::SymbolSlicer::new(ngp_rate, rs92::BAUD),
+            ngp: rs92::Rs92Decoder::new_ngp(),
             iq: Vec::new(),
+            mixed: Vec::new(),
+            narrow: Vec::new(),
             freq: Vec::new(),
             soft: Vec::new(),
             level: 0.0,
@@ -585,11 +791,33 @@ impl LBand {
         self.disc.process(&self.iq, &mut self.freq);
         self.soft.clear();
         self.slicer.process(&self.freq, &mut self.soft);
-        self.lms1680
+        let mut out: Vec<SondeFrame> = self
+            .lms1680
             .process(&self.soft)
             .into_iter()
             .map(SondeFrame::Report)
-            .collect()
+            .collect();
+
+        self.mixed.clear();
+        // The estimate applies from the next sample on, whatever the
+        // chunk size, so a long first chunk is not mixed blind.
+        for &x in &self.iq {
+            self.ngp_tracker.push(x);
+            self.ngp_mixer.set(self.ngp_tracker.carrier_hz());
+            self.mixed.push(self.ngp_mixer.mix(x));
+        }
+        self.narrow.clear();
+        self.ngp_fir.process(&self.mixed, &mut self.narrow);
+        self.ngp_disc.process(&self.narrow, &mut self.freq);
+        self.soft.clear();
+        self.ngp_slicer.process(&self.freq, &mut self.soft);
+        out.extend(self.ngp.process(&self.soft).into_iter().map(SondeFrame::Report));
+        out
+    }
+
+    /// End of stream: an RS92-NGP frame still being read.
+    fn finish(&mut self, out: &mut Vec<SondeFrame>) {
+        out.extend(self.ngp.finish().into_iter().map(SondeFrame::Report));
     }
 }
 
@@ -685,6 +913,18 @@ impl SondeChannelDecoder {
                     out.push(SondeFrame::Rs41(d));
                 }
             }
+        }
+        out
+    }
+
+    /// End of stream: frames still being read when the input ended
+    /// (their missing part erased), from the types that can report a
+    /// partial frame.
+    pub fn finish(&mut self) -> Vec<SondeFrame> {
+        let mut out = Vec::new();
+        match &mut self.lband {
+            Some(lband) => lband.finish(&mut out),
+            None => self.others.finish(&mut out),
         }
         out
     }

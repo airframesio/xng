@@ -75,6 +75,18 @@ fn pack(bits: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// A checksum-verified frame from [`M10Decoder::process_frames`].
+pub struct M10Frame {
+    /// Frame bytes up to and including the checksum.
+    pub bytes: Vec<u8>,
+    /// One or two weak bits were flipped to make the checksum hold.
+    pub repaired: bool,
+    /// Manchester bits the repair flipped (0 for a clean frame).
+    pub flips: u32,
+    /// Symbols fed to the decoder when the frame ended.
+    pub end_symbol: u64,
+}
+
 /// Streaming M10/M20 decoder for one symbol rate.
 pub struct M10Decoder {
     header: Vec<u8>,
@@ -104,6 +116,11 @@ impl M10Decoder {
         }
     }
 
+    /// Symbols fed so far (frames' [`M10Frame::end_symbol`] counts these).
+    pub fn symbols_seen(&self) -> u64 {
+        self.seen
+    }
+
     /// Feed soft symbols; returns checksum-verified frames (bytes up to and
     /// including the checksum).
     pub fn process(&mut self, soft: &[f32]) -> Vec<Vec<u8>> {
@@ -113,6 +130,15 @@ impl M10Decoder {
     /// Like [`process`](Self::process), with the number of Manchester bits
     /// the checksum repair flipped in each frame (0 for a clean frame).
     pub fn process_counted(&mut self, soft: &[f32]) -> Vec<(Vec<u8>, u32)> {
+        self.process_frames(soft)
+            .into_iter()
+            .map(|f| (f.bytes, f.flips))
+            .collect()
+    }
+
+    /// As [`process`](Self::process), with whether each frame needed a
+    /// repair and the symbol count at which it ended.
+    pub fn process_frames(&mut self, soft: &[f32]) -> Vec<M10Frame> {
         let mut out = Vec::new();
         let hl = self.header.len();
         for &s in soft {
@@ -128,8 +154,13 @@ impl M10Decoder {
                 }
             });
             for buf in done {
-                if let Some(f) = frame_from_symbols(&buf) {
-                    out.push(f);
+                if let Some((bytes, flips)) = frame_from_symbols(&buf) {
+                    out.push(M10Frame {
+                        bytes,
+                        repaired: flips > 0,
+                        flips,
+                        end_symbol: self.seen,
+                    });
                 }
             }
             if self.window.len() == hl {
@@ -151,9 +182,9 @@ impl M10Decoder {
                 self.hold_until = self.seen + 8;
             }
         }
-        out.retain(|(f, _)| {
-            let dup = *f == self.last;
-            self.last = f.clone();
+        out.retain(|f| {
+            let dup = f.bytes == self.last;
+            self.last = f.bytes.clone();
             !dup
         });
         out
