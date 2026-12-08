@@ -2859,7 +2859,7 @@ function dronePopupRows(d, now) {
 const DRONE_CARD_KEYS = new Set(['id', 'protocol', 'kind', 'mode', 'transport', 'sender', 'counter', 'serial', 'manufacturer_code',
   'ua_type', 'description', 'status', 'lat', 'lon', 'alt_geo_m', 'alt_baro_m', 'height_m', 'height_ref', 'speed_mps',
   'vspeed_mps', 'track_deg', 'h_acc_m', 'fix_time', 'operator', 'emergency', 'confidence', 'freq_hz', 'rssi', 'snr',
-  'first_seen', 'seen', 'pos_seen', 'msgs', 'trail', 'video_url', 'category_eu', 'class_eu']);
+  'first_seen', 'seen', 'pos_seen', 'msgs', 'trail', 'video_url', 'category_eu', 'class_eu', 'anomalies']);
 function droneScalar(v) {
   if (v == null) return '';
   if (typeof v === 'object') return escapeHtml(JSON.stringify(v));
@@ -2906,6 +2906,7 @@ function renderDroneCard(el, d, now) {
     ['track', d.track_deg != null ? `${Math.round(d.track_deg)}°` : null],
     ['position accuracy', d.h_acc_m != null ? `&lt; ${escapeHtml(String(d.h_acc_m))} m` : null],
     ['EU category / class', d.category_eu ? escapeHtml(`${droneWords(d.category_eu)} / ${String(d.class_eu || '').toUpperCase()}`) : null],
+    ['anomalies', Array.isArray(d.anomalies) && d.anomalies.length ? `<span style="color:#e0af68">⚠ ${escapeHtml(d.anomalies.map(droneWords).join(', '))}</span>` : null],
     ['confidence', d.confidence != null ? `${Math.round(Number(d.confidence) * 100)}%` : null],
     ['frequency', d.freq_hz ? `${(d.freq_hz / 1e6).toFixed(3)} MHz` : null],
     ['RSSI', d.rssi != null ? `${Number(d.rssi).toFixed(0)} dB` : null],

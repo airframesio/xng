@@ -7348,6 +7348,7 @@ dependencies = [
  "xng-mode-uat",
  "xng-mode-vdes",
  "xng-mode-vdl2",
+ "xng-odid",
  "xng-proto",
  "xng-sdr",
  "xng-types",
@@ -7709,6 +7710,16 @@ dependencies = [
  "serde_json",
  "xng-acars",
  "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-odid"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
  "xng-types",
 ]
 
