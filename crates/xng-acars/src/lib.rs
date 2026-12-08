@@ -9,8 +9,10 @@
 mod bits;
 
 pub mod adsc;
+pub mod agm_uplink;
 pub mod airline5z;
 pub mod arinc622;
+pub mod arinc702;
 pub mod cpdlc;
 pub mod block;
 pub mod cfb;
@@ -29,6 +31,7 @@ pub mod oooi;
 pub mod position;
 pub mod qseries;
 pub mod reasm;
+pub mod short_ops;
 pub mod sublabel;
 pub mod wxobs;
 
@@ -74,6 +77,10 @@ pub enum AcarsApp {
     Cfb(cfb::Cfb),
     /// ARINC 702 flight plan (H1 `FPN/` preamble).
     FlightPlan(fpn::FlightPlan),
+    /// ARINC 702 FMS report on H1: RES responses, REQ element lists,
+    /// progress reports (PRG) and position reports with a `/DT`
+    /// destination, PWI winds and LDI takeoff data.
+    Fms(Box<arinc702::FmsReport>),
     /// Label 5Z "Airline Designated Downlink" (United telex / structured
     /// free-text).
     Airline5z(airline5z::Airline5z),
@@ -93,6 +100,13 @@ pub enum AcarsApp {
     /// departure (DC1) and oceanic (OC1) clearances, flight system
     /// messages (FS1).
     FansText(Box<fans_text::FansText>),
+    /// D-ATIS or pre-departure clearance sent as free text behind a Type B
+    /// AGM header on label C1 (Jetstar/Qantas D-ATIS, Airservices
+    /// Australia and FAA / NAV CANADA layout PDCs).
+    AgmUplink(Box<agm_uplink::AgmUplink>),
+    /// Label HX: an ARINC 622 text uplink (D-ATIS, clearance, AFN) the
+    /// network could not deliver, sent back with its original label.
+    Undelivered(Box<agm_uplink::Undelivered>),
     /// Maintenance or engine monitoring report on H1: MDC pages, PLF faults,
     /// flight deck effects, APM/ACMF/ACMS snapshots, GE engine reports,
     /// Airbus ACMS headers.
@@ -101,6 +115,11 @@ pub enum AcarsApp {
     /// Boeing AMDAR style `ABS`/`SB0`/`EB0`, `A3M`/`D3M` climb and descent
     /// reports, and `TRP`/`C1TRP` weather track reports.
     WeatherObs(wxobs::WeatherReport),
+    /// OOOI, door and operations reports on short labels (Delta header on
+    /// 24/30/32/39/44/4J/4T, one-line OOOI on 23/24, KLM ETA/RST, Finnair
+    /// slash reports, Air Canada 4R), the label 52 ground clock and a few
+    /// request and ground messages.
+    ShortOps(short_ops::ShortOps),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -205,6 +224,14 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
+            .or_else(|| arinc702::parse(body).map(|r| AcarsApp::Fms(Box::new(r))))
+            // Airbus ACMS weather (REP281/286 WX02) before the maintenance
+            // parsers, which would take the ACMS header
+            .or_else(|| {
+                wxobs::airbus_wx02(body)
+                    .and_then(|_| wxobs::parse(body))
+                    .map(AcarsApp::WeatherObs)
+            })
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| {
                 // 787 `- #EIEM07R0` uplinks: only the sublabel tells them apart.
@@ -236,10 +263,27 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         "RA" => gate::parse(text)
             .map(AcarsApp::Gate)
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
-        _ => qseries::classify(label)
+        _ => qseries::decode(label, text)
             .map(AcarsApp::QSeries)
-            .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
+            .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m))))
+            // A loadsheet behind a short-label header (label 30) is richer
+            // than the header alone, so it is tried first.
+            .or_else(|| {
+                loadsheet::may_be_loadsheet(text)
+                    .then(|| loadsheet::parse(text))
+                    .flatten()
+                    .map(|l| AcarsApp::Loadsheet(Box::new(l)))
+            })
+            .or_else(|| short_ops::parse(label, text).map(AcarsApp::ShortOps)),
     };
+    // D-ATIS and PDCs behind an AGM header (C1), undelivered text uplinks
+    // (HX).
+    if out.app.is_none() && label == "C1" {
+        out.app = agm_uplink::parse(text).map(|a| AcarsApp::AgmUplink(Box::new(a)));
+    }
+    if out.app.is_none() && label == "HX" {
+        out.app = agm_uplink::parse_undelivered(text).map(|u| AcarsApp::Undelivered(Box::new(u)));
+    }
     // Loadsheets travel on many labels (RA, C1, 2A, 10, 3L, 22, ...); try
     // them on any label whose text mentions one and nothing else decoded.
     if out.app.is_none() && loadsheet::may_be_loadsheet(text) {
@@ -254,7 +298,10 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
 
     // OOOI fields can be embedded in many labels' text (Q-series and several
     // airline-application labels); run the extractor on the original text.
-    out.oooi = oooi::decode(label, text);
+    out.oooi = oooi::decode(label, text).or_else(|| match &out.app {
+        Some(AcarsApp::ShortOps(r)) => r.oooi(),
+        _ => None,
+    });
     // Free-text position reports (labels 20/POS, 4J, H1 POS) → lat/lon.
     out.position = position::decode(label, text);
     // Winds-aloft / met from the 4J POSWX position-weather report.
@@ -286,6 +333,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
             fp.origin.as_deref().unwrap_or("?"),
             fp.destination.as_deref().unwrap_or("?"),
         )),
+        AcarsApp::Fms(r) => Some(r.summary()),
         AcarsApp::Airline5z(a) => Some(match a {
             airline5z::Airline5z::Text { text } => format!("5Z TXT {text}"),
             airline5z::Airline5z::Typed { message_type, description, .. } => {
@@ -296,8 +344,11 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
         AcarsApp::FansText(f) => Some(f.summary()),
+        AcarsApp::AgmUplink(a) => Some(a.summary()),
+        AcarsApp::Undelivered(u) => Some(u.summary()),
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
+        AcarsApp::ShortOps(r) => Some(r.summary()),
         AcarsApp::Miam { frame } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
                 "MIAM v{} {}{}{}",
