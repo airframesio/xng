@@ -272,6 +272,14 @@ pub enum MessageBody {
         kind: String,
         details: serde_json::Value,
     },
+    /// FANET frame; `kind` = tracking/ground_tracking/name/message/service/
+    /// landmarks/thermal/hw_info/remote_config/ack, `details` = address,
+    /// manufacturer and the decoded fields (position, altitude, aircraft
+    /// type, weather ...) plus the LoRa link (`lora`).
+    Fanet {
+        kind: String,
+        details: serde_json::Value,
+    },
     /// DME ground transponder report; `kind` = `ident` / `status`,
     /// `details` = channel, pairing, pair rates and the decoded ident (see
     /// `xng_mode_dme`).

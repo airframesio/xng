@@ -40,7 +40,7 @@ was copied (SoftRF is GPL-3, this crate is MIT/Apache-2.0). See
 | Dashboard plotting | yes — "beacons" map+table layer (glyph `🛩`) |
 | Self-generated modulator (loopback aid, `modulate.rs`) | yes (validation only, not a TX-grade encoder) |
 | Spec-faithful TX encoder | **not implemented** (deferred) |
-| FANET / OGNTP payload types | **not implemented** (follow-up) |
+| FANET / OGNTP payload types | **not implemented** here (FANET proper, on LoRa, is its own mode: see FANET.md) |
 | Real off-air IQ capture / CI fixture | **none** (no usable ADS-L recording exists) |
 
 ## Pipeline

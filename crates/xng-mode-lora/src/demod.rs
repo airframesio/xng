@@ -55,6 +55,9 @@ pub struct LoraFrame {
 struct Peak {
     bin: usize,
     pow: f32,
+    /// Peak plus its larger neighbor: a tone halfway between two bins puts
+    /// only 40 % of its power in each, 81 % in the pair.
+    pair: f32,
     total: f32,
     value: Complex<f32>,
     /// Interpolated bin (parabolic over neighbors), in [0, N).
@@ -185,6 +188,7 @@ impl Demodulator {
         Some(Peak {
             bin: best,
             pow: best_pow,
+            pair: best_pow + (a * a).max(c * c),
             total,
             value: self.scratch[best],
             fine: (best as f64 + delta as f64).rem_euclid(n as f64),
@@ -201,9 +205,22 @@ impl Demodulator {
         }
     }
 
+    /// A peak that noise alone rarely makes. Noise peaks near ln(N) times
+    /// the mean bin power and passes 2 ln(N) about once in N windows; a
+    /// chirp at the weakest decodable level (about 22 times the mean at
+    /// SF7) still passes almost every time. The peak is taken with its
+    /// larger neighbor, since before the offsets are known a chirp's tone
+    /// falls anywhere between two bins. What gets through by chance is
+    /// stopped by the checks that follow: the same bin three times running,
+    /// then the downchirps, the header checksum and the payload CRC.
     fn strong(&self, pk: &Peak) -> bool {
-        // Noise alone peaks near ln(N) times the mean bin power.
-        pk.pow > 6.0 * (self.n as f32).ln() * (pk.total / self.n as f32)
+        pk.pair > (2.0 * (self.n as f32).ln() + 1.0) * (pk.total / self.n as f32)
+    }
+
+    /// The weaker test for a symbol at a place where a frame is already
+    /// known to be: above what a typical noise window peaks at.
+    fn present(&self, pk: &Peak) -> bool {
+        pk.pair > ((self.n as f32).ln() + 1.0) * (pk.total / self.n as f32)
     }
 
     /// Feed 2x-rate samples; returns completed frames (CRC good or bad).
@@ -324,7 +341,9 @@ impl Demodulator {
                 return Ok(None);
             };
             let sb = self.signed(pk.bin as f64);
-            if sb.abs() <= 1.0 && self.strong(&pk) {
+            // On an aligned preamble the bin is what tells an upchirp from
+            // the sync word; one faded symbol must not end the walk early.
+            if sb.abs() <= 1.0 && self.present(&pk) {
                 pre.push(pk);
                 m += 1;
                 if m > 80 {
@@ -347,7 +366,7 @@ impl Demodulator {
             return Ok(None);
         };
         let resume = start + (m + 1) * sym;
-        if !self.strong(&down) || down.pow < down_as_up.pow {
+        if !self.present(&down) || down.pow < down_as_up.pow {
             return Err(resume);
         }
         // Up-peak offset u = d + f, down-peak v = f - d (bins).
@@ -407,6 +426,32 @@ impl Demodulator {
             cfo += (ur + vr) / 2.0;
             d += (ur - vr) / 2.0;
         }
+        // The phase measurement above cannot see one kind of error: timing
+        // half a chip out. Sampled on the other half-chip phase, a chirp's
+        // tone moves half a bin and flips sign at every wrap, which reads as
+        // a whole turn between symbols. A carrier offset near half a bin
+        // makes that wrong phase look like the right one. So score the
+        // estimate and its half-step neighbors by the power the preamble
+        // and the downchirps put exactly on their bin, and keep the best.
+        let mut best = (0.0f32, 0.0f64, 0.0f64);
+        for df in [0.0, -0.5, 0.5] {
+            for dd in [0.0, -0.5, 0.5] {
+                let shift = OVERSAMPLE as f64 * (d + dd);
+                let mut score = 0.0f32;
+                for k in 1..pre.len() {
+                    score += self.on_bin((start + k * sym) as f64 - shift, cfo + df, true);
+                }
+                for k in 2..4 {
+                    score += self.on_bin(s1_at + (k * sym) as f64 - shift, cfo + df, false);
+                }
+                // The estimate itself wins a tie.
+                if score > best.0 * 1.05 {
+                    best = (score, df, dd);
+                }
+            }
+        }
+        cfo += best.1;
+        d += best.2;
         let sync_val = |pk: &Peak| -> Option<u8> {
             let n = self.n as f64;
             let rel = (pk.fine - u).rem_euclid(n).round() % n;
@@ -440,6 +485,14 @@ impl Demodulator {
             bins: Vec::new(),
             snr_acc: (0.0, 0),
         }))
+    }
+
+    /// Power a chirp at `at` puts on bin 0 once `cfo` is removed.
+    fn on_bin(&mut self, at: f64, cfo: f64, up: bool) -> f32 {
+        match self.window(at, cfo, up) {
+            Some(_) => self.scratch[0].norm_sqr(),
+            None => 0.0,
+        }
     }
 
     fn demod_symbols(
@@ -489,7 +542,41 @@ impl Demodulator {
             return Ok(None);
         };
         let ldro = self.p.ldro();
-        let pl = decode_payload(&hb, &chirps, sf, ldro);
+        let mut pl = decode_payload(&hb, &chirps, sf, ldro);
+        if pl.crc_ok == Some(false) {
+            // At low SNR the preamble can leave the timing and carrier
+            // estimate a fraction of a bin out, which moves every payload
+            // chirp's peak toward a neighbor bin (the header, sent at
+            // reduced rate, does not care). Demodulate the payload again a
+            // quarter and half a bin either side; the CRC decides.
+            let n = self.n as u32;
+            'retry: for tenths in [0i32, -3, 3, -5, 5] {
+                let bins: Vec<u32> = if tenths == 0 {
+                    chirps.clone()
+                } else {
+                    let cfo = fs.cfo + tenths as f64 / 10.0;
+                    let mut v = Vec::with_capacity(nsym);
+                    for k in 8..8 + nsym {
+                        match self.window(fs.data_start + k as f64 * fs.step, cfo, true) {
+                            Some(pk) => v.push(pk.bin as u32),
+                            None => continue 'retry,
+                        }
+                    }
+                    v
+                };
+                for shift in [0, 1, n - 1] {
+                    if tenths == 0 && shift == 0 {
+                        continue;
+                    }
+                    let moved: Vec<u32> = bins.iter().map(|c| (c + shift) % n).collect();
+                    let alt = decode_payload(&hb, &moved, sf, ldro);
+                    if alt.crc_ok == Some(true) {
+                        pl = alt;
+                        break 'retry;
+                    }
+                }
+            }
+        }
         let snr = if fs.snr_acc.1 > 0 {
             fs.snr_acc.0 / fs.snr_acc.1 as f64
         } else {

@@ -539,7 +539,7 @@ impl ModeChannel {
             ))),
             // LoRa mesh: the preset (SF/BW) comes from --lora-preset or the
             // mode's default for the tuned carrier.
-            Mode::Meshtastic | Mode::MeshCore => {
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => {
                 // `freq` is already the channel's own frequency.
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
@@ -562,7 +562,7 @@ impl ModeChannel {
     /// capture); every other mode has a fixed passband.
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::capture_passband_hz(mode, freq as f64),
             // 1680 MHz sondes (LMS6-1680) swing about ±50 kHz.
             Mode::Sonde if freq >= 1_000_000_000 => xng_mode_sonde::LBAND_PASSBAND_HZ,
             _ => Self::passband_hz(mode),
@@ -590,7 +590,7 @@ impl ModeChannel {
             Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
             Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
             Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,

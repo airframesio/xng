@@ -1,20 +1,22 @@
-//! Native LoRa receiver with Meshtastic and MeshCore packet decoding.
+//! Native LoRa receiver with Meshtastic, MeshCore and FANET packet decoding.
 //!
 //! ```text
 //! capture IQ → [Ddc] (mix + decimate to 2 × BW)
 //!            → [demod::Demodulator] per spreading factor (preamble, sync
 //!               word, carrier/timing estimate, FFT dechirp)
 //!            → [coding] (Gray, deinterleave, Hamming, dewhiten, CRC)
-//!            → LoRa payload → [meshtastic] / [meshcore] by sync word
+//!            → LoRa payload → [meshtastic] / [meshcore] / [fanet] by sync word
 //!            → xng_types::Message
 //! ```
 //!
 //! LoRa itself is a Semtech physical layer; the coding steps follow the
 //! published reverse engineering (see PROVENANCE.md). Meshtastic uses sync
-//! word 0x2B, MeshCore the "private" 0x12; that picks the packet parser.
+//! word 0x2B, MeshCore the "private" 0x12 and FANET 0xF1; that picks the
+//! packet parser.
 
 pub mod coding;
 pub mod demod;
+pub mod fanet;
 pub mod meshcore;
 pub mod meshtastic;
 mod meshtastic_tables;
@@ -120,8 +122,50 @@ pub fn named_preset(name: &str) -> Option<Preset> {
         "meshcore-us" | "meshcore-usa" => mc("meshcore-us", &[7]),
         "meshcore-eu" | "meshcore-uk" => mc("meshcore-eu", &[7, 8]),
         "meshcore-anz" | "meshcore-au" | "meshcore-nz" => mc("meshcore-anz", &[7]),
+        // FANET zones: always SF7; the bandwidth follows the region.
+        "fanet" | "fanet-eu" | "fanet-eu868" | "fanet-in866" => fanet_preset("fanet-eu", 250_000.0),
+        "fanet-us" | "fanet-us920" | "fanet-au" | "fanet-au920" => {
+            fanet_preset("fanet-us", 500_000.0)
+        }
+        "fanet-as" | "fanet-as920" | "fanet-kr" | "fanet-kr923" | "fanet-il" | "fanet-il918" => {
+            fanet_preset("fanet-as", 125_000.0)
+        }
         _ => None,
     }
+}
+
+fn fanet_preset(name: &str, bw_hz: f64) -> Option<Preset> {
+    Some(Preset {
+        name: name.into(),
+        sfs: vec![7],
+        bw_hz,
+    })
+}
+
+/// FANET frequencies by zone, Hz: Europe (default), India, the Americas /
+/// Australia / New Zealand, Korea / Asia, Israel.
+pub const FANET_EU_HZ: f64 = 868_200_000.0;
+pub const FANET_IN_HZ: f64 = 866_200_000.0;
+pub const FANET_US_HZ: f64 = 920_800_000.0;
+pub const FANET_AS_HZ: f64 = 923_200_000.0;
+pub const FANET_IL_HZ: f64 = 918_500_000.0;
+
+/// FANET preset for a carrier: the zone whose frequency is nearest
+/// (250 kHz in the 863 to 870 MHz band, 500 kHz at 920.8 MHz, 125 kHz at
+/// 923.2 and 918.5 MHz).
+pub fn fanet_preset_for(carrier_hz: f64) -> Preset {
+    let zones = [
+        (FANET_EU_HZ, "fanet-eu"),
+        (FANET_IN_HZ, "fanet-eu"),
+        (FANET_US_HZ, "fanet-us"),
+        (FANET_AS_HZ, "fanet-as"),
+        (FANET_IL_HZ, "fanet-as"),
+    ];
+    let (_, name) = zones
+        .iter()
+        .min_by(|a, b| (a.0 - carrier_hz).abs().total_cmp(&(b.0 - carrier_hz).abs()))
+        .unwrap();
+    named_preset(name).unwrap()
 }
 
 /// Preset for a channel: the configured one, else the mode's default
@@ -140,6 +184,7 @@ pub fn preset_for(mode: Mode, carrier_hz: f64, cfg: &LoraConfig) -> Preset {
                     named_preset("meshcore-us").unwrap()
                 }
             }
+            Mode::Fanet => fanet_preset_for(carrier_hz),
             _ => named_preset("LongFast").unwrap(),
         });
     if !cfg.sfs.is_empty() {
@@ -201,17 +246,16 @@ impl LoraChannelDecoder {
         cfg: &LoraConfig,
     ) -> Result<Self, String> {
         let rate = preset.bw_hz * demod::OVERSAMPLE as f64;
-        let ddc = if (input_rate - rate).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
-            None
-        } else {
-            // Pass the chirp band plus a small margin for carrier offset.
-            Some(Ddc::new(
-                input_rate,
-                rate,
-                freq_offset_hz,
-                preset.bw_hz * 0.55,
-            )?)
-        };
+        // Pass the chirp band plus a small margin for carrier offset. A
+        // capture already at 2 x BW goes through the filter too: the
+        // demodulator works at one sample per chip, and noise from the outer
+        // half of the capture would fold onto the chirps (3 dB).
+        let ddc = Some(Ddc::new(
+            input_rate,
+            rate,
+            freq_offset_hz,
+            preset.bw_hz * 0.55,
+        )?);
         let demods = preset
             .sfs
             .iter()
@@ -267,18 +311,28 @@ impl LoraChannelDecoder {
             .unwrap_or(-100.0)
     }
 
-    /// Decode a LoRa payload by its sync word. Either network is decoded
+    /// Decode a LoRa payload by its sync word. Every network is decoded
     /// whatever the session's mode; other sync words (LoRaWAN, private
-    /// networks) are not mesh traffic and are dropped.
+    /// networks) are dropped.
     pub fn decode_payload(&self, f: demod::LoraFrame) -> Option<MeshFrame> {
         let mode = match f.sync_word {
             meshtastic::SYNC_WORD => Mode::Meshtastic,
             meshcore::SYNC_WORD => Mode::MeshCore,
+            fanet::SYNC_WORD => Mode::Fanet,
             _ => return None,
         };
         let (kind, mut details) = match mode {
             Mode::MeshCore => {
                 let d = meshcore::decode(&f.payload, &self.mc_channels)?;
+                (d.kind, d.details)
+            }
+            Mode::Fanet => {
+                // FANET always sends a payload CRC; a frame without one is
+                // another network on the same sync word.
+                if f.crc_ok != Some(true) {
+                    return None;
+                }
+                let d = fanet::decode(&f.payload)?;
                 (d.kind, d.details)
             }
             _ => {
@@ -345,6 +399,10 @@ pub fn to_message(
 ) -> Message {
     let body = match f.mode {
         Mode::MeshCore => MessageBody::MeshCore {
+            kind: f.kind.clone(),
+            details: f.details.clone(),
+        },
+        Mode::Fanet => MessageBody::Fanet {
             kind: f.kind.clone(),
             details: f.details.clone(),
         },

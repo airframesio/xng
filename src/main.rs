@@ -33,7 +33,8 @@ struct Cli {
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
-    /// vdes, time, dme, meshtastic, meshcore, vor, or ils (localizer and glideslope)
+    /// vdes, time, dme, meshtastic, meshcore, fanet, vor, or ils (localizer and
+    /// glideslope)
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -73,7 +74,8 @@ struct TuneOpts {
     /// VDL2 only: reject bursts whose carrier offset exceeds this many ppm
     #[arg(long)]
     max_ppm: Option<f64>,
-    /// Meshtastic/MeshCore: LoRa preset (LongFast, MediumFast, ShortTurbo, ...
+    /// Meshtastic/MeshCore/FANET: LoRa preset (fanet-eu, fanet-us, fanet-as;
+    /// LongFast, MediumFast, ShortTurbo, ...
     /// or meshcore-us, meshcore-eu, meshcore-anz). Default: LongFast for
     /// meshtastic; meshcore-us, or meshcore-eu in the 868 MHz band
     #[arg(long)]
@@ -513,7 +515,7 @@ enum Command {
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
         /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot,
-        /// flex, vdes, time, meshtastic, meshcore
+        /// flex, vdes, time, meshtastic, meshcore, fanet
         #[arg(short, long, default_value = "acars")]
         mode: String,
         /// Capture sample rate in Hz (the mode's plan default when omitted)
