@@ -112,6 +112,39 @@ impl SymbolSlicer {
     }
 }
 
+impl SymbolSlicer {
+    /// For a sliding one-symbol correlator (such as
+    /// [`ToneDetector`](crate::narrow::ToneDetector)): same timing
+    /// recovery, but each symbol is the correlator's output half a symbol
+    /// after the zero crossing, where its window covers exactly that symbol,
+    /// instead of an average that spreads over the neighbours.
+    pub fn process_peak(&mut self, corr: &[f32], out: &mut Vec<f32>) {
+        let sps = self.sps;
+        let half = sps / 2.0;
+        for &f in corr {
+            if f != 0.0 && self.prev != 0.0 && (f < 0.0) != (self.prev < 0.0) {
+                let mut err = self.timing;
+                if err > half {
+                    err -= sps;
+                }
+                self.timing -= self.gain * err;
+            }
+            self.prev = f;
+            let before = self.timing;
+            self.timing += 1.0;
+            // Interpolate between this sample and the last at the midpoint.
+            if before < half && self.timing >= half {
+                let a = ((half - before) as f32).clamp(0.0, 1.0);
+                out.push(self.acc + a * (f - self.acc));
+            }
+            self.acc = f;
+            if self.timing >= sps {
+                self.timing -= sps;
+            }
+        }
+    }
+}
+
 /// Count of sign mismatches between soft symbols and a 0/1 pattern.
 pub fn hamming_to_pattern(soft: &[f32], pattern: &[u8], inverted: bool) -> u32 {
     soft.iter()

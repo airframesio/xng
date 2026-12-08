@@ -73,6 +73,16 @@ fn pack(bits: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// A checksum-verified frame from [`M10Decoder::process_frames`].
+pub struct M10Frame {
+    /// Frame bytes up to and including the checksum.
+    pub bytes: Vec<u8>,
+    /// One or two weak bits were flipped to make the checksum hold.
+    pub repaired: bool,
+    /// Symbols fed to the decoder when the frame ended.
+    pub end_symbol: u64,
+}
+
 /// Streaming M10/M20 decoder for one symbol rate.
 pub struct M10Decoder {
     header: Vec<u8>,
@@ -105,6 +115,15 @@ impl M10Decoder {
     /// Feed soft symbols; returns checksum-verified frames (bytes up to and
     /// including the checksum).
     pub fn process(&mut self, soft: &[f32]) -> Vec<Vec<u8>> {
+        self.process_frames(soft)
+            .into_iter()
+            .map(|f| f.bytes)
+            .collect()
+    }
+
+    /// As [`process`](Self::process), with whether each frame needed a
+    /// repair and the symbol count at which it ended.
+    pub fn process_frames(&mut self, soft: &[f32]) -> Vec<M10Frame> {
         let mut out = Vec::new();
         let hl = self.header.len();
         for &s in soft {
@@ -120,8 +139,12 @@ impl M10Decoder {
                 }
             });
             for buf in done {
-                if let Some(f) = frame_from_symbols(&buf) {
-                    out.push(f);
+                if let Some((bytes, repaired)) = frame_from_symbols(&buf) {
+                    out.push(M10Frame {
+                        bytes,
+                        repaired,
+                        end_symbol: self.seen,
+                    });
                 }
             }
             if self.window.len() == hl {
@@ -144,8 +167,8 @@ impl M10Decoder {
             }
         }
         out.retain(|f| {
-            let dup = *f == self.last;
-            self.last = f.clone();
+            let dup = f.bytes == self.last;
+            self.last = f.bytes.clone();
             !dup
         });
         out
@@ -153,15 +176,15 @@ impl M10Decoder {
 }
 
 /// Try the pairing offsets around the header end; return the first frame
-/// whose checksum holds.
-fn frame_from_symbols(sym: &[f32]) -> Option<Vec<u8>> {
+/// whose checksum holds. When none does, try to repair one or two weak
+/// Manchester bits ([`repair`]).
+fn frame_from_symbols(sym: &[f32]) -> Option<(Vec<u8>, bool)> {
+    let mut soft_pairs = Vec::with_capacity(4);
     for start in 0..4 {
         // Manchester bit = sign of (second half - first half); its polarity
         // does not matter because the differential step compares bits.
-        let man: Vec<bool> = sym[start..]
-            .chunks_exact(2)
-            .map(|p| p[1] - p[0] >= 0.0)
-            .collect();
+        let pairs: Vec<f32> = sym[start..].chunks_exact(2).map(|p| p[1] - p[0]).collect();
+        let man: Vec<bool> = pairs.iter().map(|d| *d >= 0.0).collect();
         let bits: Vec<u8> = man.windows(2).map(|w| (w[0] == w[1]) as u8).collect();
         for skip in 0..3 {
             if bits.len() < skip + 8 * MAX_FRAME {
@@ -169,11 +192,98 @@ fn frame_from_symbols(sym: &[f32]) -> Option<Vec<u8>> {
             }
             let bytes = pack(&bits[skip..skip + 8 * MAX_FRAME]);
             if let Some(n) = check_frame(&bytes) {
-                return Some(bytes[..n + 2].to_vec());
+                return Some((bytes[..n + 2].to_vec(), false));
+            }
+        }
+        soft_pairs.push(pairs);
+    }
+    for pairs in &soft_pairs {
+        for skip in 0..3 {
+            if let Some(f) = repair(pairs, skip) {
+                return Some((f, true));
             }
         }
     }
     None
+}
+
+/// Weakest Manchester bits considered for a repair.
+const REPAIR_CANDIDATES: usize = 16;
+
+/// Checksum residual of a frame of `len` bytes before the checksum:
+/// computed checksum xor the transmitted one. Linear in the bits.
+fn residual(bytes: &[u8], len: usize) -> u16 {
+    checksum(&bytes[..len - 1]) ^ u16::from_be_bytes([bytes[len - 1], bytes[len]])
+}
+
+/// Repair a frame whose checksum fails by flipping one or two of its least
+/// reliable Manchester bits. A flipped Manchester bit flips the two data
+/// bits on either side of it (differential coding), and the checksum is
+/// linear, so each candidate's effect on the residual is computed once and
+/// a match is searched among singles and pairs. Only frames whose length
+/// and type bytes are a known M10/M20 combination are tried, which keeps a
+/// noise capture from being "repaired" into a frame.
+fn repair(pairs: &[f32], skip: usize) -> Option<Vec<u8>> {
+    let man: Vec<bool> = pairs.iter().map(|d| *d >= 0.0).collect();
+    let bits: Vec<u8> = man.windows(2).map(|w| (w[0] == w[1]) as u8).collect();
+    if bits.len() < skip + 8 * MAX_FRAME {
+        return None;
+    }
+    let mut bytes = pack(&bits[skip..skip + 8 * MAX_FRAME]);
+    let len = match (bytes[0], bytes[1]) {
+        (0x64, 0x9F | 0x8F | 0xAF) => 0x64,
+        (0x45, 0x20) => 0x45,
+        _ => return None,
+    };
+    let target = residual(&bytes, len);
+    // Manchester bit k flips data bits k - 1 and k; frame bit i is data bit
+    // skip + i. Leave the length and type bytes (frame bits 0..16) alone.
+    let nbits = 8 * (len + 1);
+    let first = skip + 16 + 1;
+    let last = skip + nbits; // flips data bits last - 1 and last (dropped if past the frame)
+    let mut cand: Vec<usize> = (first..=last.min(pairs.len() - 1)).collect();
+    cand.sort_by(|&a, &b| pairs[a].abs().total_cmp(&pairs[b].abs()));
+    cand.truncate(REPAIR_CANDIDATES);
+    let flip_effect = |k: usize| -> u16 {
+        let mut e = vec![0u8; len + 1];
+        for d in [k - 1, k] {
+            if d < skip {
+                continue;
+            }
+            let i = d - skip;
+            if i < nbits {
+                e[i / 8] ^= 0x80 >> (i % 8);
+            }
+        }
+        residual(&e, len)
+    };
+    let effects: Vec<u16> = cand.iter().map(|&k| flip_effect(k)).collect();
+    let apply = |bytes: &mut Vec<u8>, k: usize| {
+        for d in [k - 1, k] {
+            if d >= skip && d - skip < nbits {
+                let i = d - skip;
+                bytes[i / 8] ^= 0x80 >> (i % 8);
+            }
+        }
+    };
+    let mut fix: Option<Vec<usize>> = None;
+    'search: for (a, &ea) in effects.iter().enumerate() {
+        if ea != 0 && ea == target {
+            fix = Some(vec![cand[a]]);
+            break;
+        }
+        for (b, &eb) in effects.iter().enumerate().skip(a + 1) {
+            if ea ^ eb == target && ea ^ eb != 0 {
+                fix = Some(vec![cand[a], cand[b]]);
+                break 'search;
+            }
+        }
+    }
+    for k in fix? {
+        apply(&mut bytes, k);
+    }
+    let n = check_frame(&bytes)?;
+    Some(bytes[..n + 2].to_vec())
 }
 
 fn be(b: &[u8]) -> u32 {

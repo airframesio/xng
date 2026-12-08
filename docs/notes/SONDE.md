@@ -96,8 +96,9 @@ Now:
    5.2 kHz filter, DFM has 4.0 kHz at 24 kS/s, MTS01 1.7 kHz at 12 kS/s
    and iMet-4 4.2 kHz at 24 kS/s (cutoffs one-sided).
 3. `ToneDetector` correlates each symbol with both tones (deviations
-   measured on the samples: DFM 2.7 kHz, iMet-54 2.35, LMS6 2.5, MRZ 2.0,
-   MTS01 0.55) and outputs the magnitude difference, so a symbol's energy
+   measured on the samples: iMet-54 2.35 kHz, LMS6 2.5, MRZ 2.0, MTS01
+   0.55; DFM correlates at 2.2 kHz although its tones peak at 2.85, because
+   its shaped transitions pull a symbol's mean frequency in) and outputs the magnitude difference, so a symbol's energy
    is collected before any decision. iMet-4 (audio tones on FM) keeps a
    discriminator, now behind its narrow filter, and one-bit matched tone
    filters on the audio.
@@ -115,14 +116,14 @@ frames decode:
 
 | Type (baud) | Before | Now |
 |---|---|---|
-| LMS6 (4800) | 22.7 dB | 5.8 dB |
+| LMS6 (4800) | 22.7 dB | 5.8 dB (4.5 dB, see below) |
 | iMet-54 (4800) | 31.6 dB | 6.4 dB |
 | MRZ (2400) | 27.3 dB | 7.8 dB |
-| DFM-09 (2500) | 24.9 dB | 8.9 dB |
+| DFM-09 (2500) | 24.9 dB | 8.9 dB (6.2 dB, see below) |
 | MTS01 (1200) | over 34 dB | 11.5 dB |
 | iMet-4 (1200) | 21.2 dB | 16.8 dB |
-| M10 (9600) | 6.5 dB | 6.4 dB (unchanged path) |
-| M20 (9600) | 12.2 dB | 12.1 dB (unchanged path) |
+| M10 (9600) | 6.5 dB | 12.6 dB at auto_rx's -10 dB threshold (7.6 dB, see below) |
+| M20 (9600) | 12.2 dB | 12.1 dB (7.3 dB, see below) |
 
 ```text
 cargo run --release -p xng-mode-sonde --example types_sweep -- \
@@ -131,6 +132,59 @@ cargo run --release -p xng-mode-sonde --example types_sweep -- \
 
 Cost: about 2.8 s of one core per 120 s of 96 kS/s signal with every type
 running (was 1.6 s).
+
+The M10 "Before" figure used the sweep's default -20 dB signal threshold;
+auto_rx's `generate_lowsnr.py` uses -10 dB for M10 (-15 dB for M20, -100
+for DFM and LMS6), and at -10 dB the old path needed 12.6 dB. Pass
+`--threshold-db` to match auto_rx.
+
+### Ahead of auto_rx on M10/M20, DFM and LMS6 (December 2026)
+
+These four were the types where radiosonde_auto_rx (master 99a617a,
+`decode.py`'s chains) still beat xng on weak signals. Changes:
+
+- **M10/M20**: a tone-detector path per rate alongside the discriminator
+  (`OtherTypes::m10_tones`), and a soft repair in `m10/mod.rs`: when the
+  16-bit checksum fails, the 16 weakest Manchester pairs are candidates;
+  flipping one flips two data bits, and since the checksum is linear over
+  GF(2) every single flip or pair whose effect equals the residual is tried.
+  A repaired frame is held 0.5 s, dropped if any path decodes that frame
+  cleanly, and sent only if it fits the last report (same serial, clock
+  moved by the elapsed time within 3 s, position within 150 m/s and climb
+  within 60 m/s of it). Repaired frames with no earlier report are dropped.
+- **DFM**: the slicer samples the tone correlator half a symbol after a
+  zero crossing, where its window covers exactly one symbol
+  (`SymbolSlicer::process_peak`), instead of averaging it over a symbol
+  (which spread each value over the neighbours); correlation at 2.2 kHz;
+  and a flywheel: where the next frame is due (a whole number of 560-symbol
+  periods, up to 8, after the last frame with a good data block, ±6
+  symbols) a header with up to 10 of 32 half-bits wrong still opens a
+  capture, and the Hamming checks pick the right one.
+- **LMS6**: the same flywheel on its 4160-symbol coded blocks (up to 18 of
+  64 header symbols wrong, ±10 symbols, 4 blocks); Reed-Solomon picks the
+  capture. Header search alone, at 4 of 64, lost most blocks below 6 dB.
+
+Tried and dropped: peak sampling for LMS6 (0.2 dB worse: its Viterbi
+decoder likes the averaged values), a two-symbol Manchester correlator for
+DFM (much worse: the real signal is not phase-continuous at any single
+deviation), squared magnitudes for DFM soft values (no change).
+
+Head-to-head with `xng decode` and auto_rx on the same noisy IQ (auto_rx's
+noise method and thresholds, 120 s of each auto_rx sample, 2 seeds per
+point; Eb/N0 where half of the clean capture's frames decode):
+
+| Type | xng before | xng now | auto_rx |
+|---|---|---|---|
+| M10 | 12.4 dB | **7.5 dB** | 8.9 dB |
+| M20 | 12.2 dB | **7.3 dB** | 8.6 dB |
+| DFM-09 | 8.8 dB | **6.1 dB** | 6.8 dB |
+| LMS6-403 | 5.9 dB | **4.5 dB** | 4.85 dB |
+
+`types_sweep` now counts only frames the clean capture also gave and
+prints any others as `wrong` (for DFM, reports built partly from packets a
+few frames old show up there; they are not decoding errors). At the
+threshold M10/M20 average 0.25 wrong frames per 120 s. Extra cost: about
+10% more CPU with M10/M20's tone paths.
 
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →

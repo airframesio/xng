@@ -28,6 +28,15 @@ pub const RAW_HEADER: &str = "10011010100110010101101001010101";
 
 /// Mismatched header half-bits still accepted.
 const HEADER_TOL: u32 = 3;
+/// Mismatched header half-bits accepted where the next frame is due (a
+/// whole number of frame periods after the last good one).
+const FLYWHEEL_TOL: u32 = 10;
+/// Symbols either side of the due position searched that way.
+const FLYWHEEL_SLACK: u64 = 6;
+/// Frame periods after the last good frame that the flywheel still runs.
+const FLYWHEEL_FRAMES: u64 = 8;
+/// Symbols per frame (two per bit).
+const FRAME_SYMS: u64 = 2 * FRAME_BITS as u64;
 /// A packet older than this many frames is stale for the current report.
 const MAX_AGE_FRAMES: f64 = 6.0;
 /// Codewords corrected in a data block above which it is not trusted.
@@ -61,6 +70,11 @@ pub struct DfmDecoder {
     header: Vec<u8>,
     window: Vec<f32>,
     captures: Vec<(bool, Vec<f32>)>,
+    /// Where the body of the last frame with a good data block started,
+    /// and its polarity.
+    last_good: Option<(u64, bool)>,
+    /// Set by [`handle_frame`](Self::handle_frame) when a data block passes.
+    frame_good: bool,
     /// When set, every demodulated frame's bits are kept here.
     pub tap: Option<Vec<Vec<u8>>>,
     hold_until: u64,
@@ -85,6 +99,8 @@ impl DfmDecoder {
             header: bits_from_str(RAW_HEADER),
             window: Vec::new(),
             captures: Vec::new(),
+            last_good: None,
+            frame_good: false,
             tap: None,
             hold_until: 0,
             symbols_seen: 0,
@@ -117,8 +133,20 @@ impl DfmDecoder {
                 }
             });
             for (inv, buf) in done {
+                let start = self.symbols_seen - body as u64;
+                // Another capture of a frame already decoded.
+                if self
+                    .last_good
+                    .is_some_and(|(at, _)| start.abs_diff(at) <= 2 * FLYWHEEL_SLACK)
+                {
+                    continue;
+                }
+                self.frame_good = false;
                 if let Some(r) = self.frame_from_symbols(&buf, inv) {
                     out.push(r);
+                }
+                if self.frame_good {
+                    self.last_good = Some((start, inv));
                 }
             }
             if self.window.len() == hl {
@@ -130,7 +158,22 @@ impl DfmDecoder {
             }
             let d = hamming_to_pattern(&self.window, &self.header, false);
             let di = hamming_to_pattern(&self.window, &self.header, true);
-            if d <= HEADER_TOL || di <= HEADER_TOL {
+            // The body would start at the next symbol.
+            let start = self.symbols_seen;
+            let due = self.last_good.and_then(|(at, inv)| {
+                let k = (start + FRAME_SYMS / 2).saturating_sub(at) / FRAME_SYMS;
+                ((1..=FLYWHEEL_FRAMES).contains(&k)
+                    && start.abs_diff(at + k * FRAME_SYMS) <= FLYWHEEL_SLACK)
+                    .then_some(inv)
+            });
+            if let Some(inv) = due {
+                // Try every offset near the due position that looks at all
+                // like the header; the Hamming checks pick the right one.
+                let dd = if inv { di } else { d };
+                if dd <= FLYWHEEL_TOL {
+                    self.captures.push((inv, Vec::with_capacity(body)));
+                }
+            } else if d <= HEADER_TOL || di <= HEADER_TOL {
                 self.captures.push((di < d, Vec::with_capacity(body)));
                 // Do not re-trigger on the same header.
                 self.hold_until = self.symbols_seen + 8;
@@ -177,6 +220,7 @@ impl DfmDecoder {
         if !(dat_ok(&raw.dat1) || dat_ok(&raw.dat2)) {
             return None;
         }
+        self.frame_good = true;
         if raw.conf.ok() {
             self.handle_conf(&raw.conf);
         }
