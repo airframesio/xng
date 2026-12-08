@@ -1,0 +1,223 @@
+//! Corpus tests: every capture in `tests/data` must decode to exactly what an
+//! independent implementation (`tests/data/gen_fixtures.py`) and the Open
+//! Drone ID reference C library say is in it.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::io::BufReader;
+use xng_mode_rid_bt::adv::format_addr;
+use xng_mode_rid_bt::{CaptureReader, CaptureStats, Origin, Phy, ReceiverStats, RidBtFrame, RidBtReceiver, Transport};
+
+fn data(name: &str) -> String {
+    format!("{}/tests/data/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn decode(name: &str) -> (Vec<RidBtFrame>, ReceiverStats, CaptureStats) {
+    let file = std::fs::File::open(data(name)).unwrap();
+    let mut reader = CaptureReader::new(BufReader::new(file)).unwrap();
+    let mut rx = RidBtReceiver::new();
+    let mut frames = Vec::new();
+    while let Some(batch) = reader.next_batch().unwrap() {
+        frames.extend(batch.iter().filter_map(|a| rx.push(a)));
+    }
+    (frames, rx.stats, reader.stats())
+}
+
+/// The public Open Drone ID long range sample (nRF Sniffer, LE Coded S=8,
+/// AUX_ADV_IND on secondary channels), checked packet by packet.
+#[test]
+fn opendroneid_bt5_long_range_sample() {
+    let expected: Vec<Value> = std::fs::read_to_string(data("odid_bt5_lr_sample.expected.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(expected.len(), 274);
+    let (frames, stats, cap) = decode("odid_bt5_lr_sample.pcapng");
+
+    // Every packet whose CRC the sniffer passed is a frame, in order, with
+    // the same counter, payload, channel and signal level.
+    let good: Vec<&Value> = expected.iter().filter(|e| e["crc_ok"] == true).collect();
+    assert_eq!(good.len(), 244);
+    assert_eq!(frames.len(), good.len());
+    for (f, e) in frames.iter().zip(&good) {
+        assert_eq!(f.counter as u64, e["counter"].as_u64().unwrap());
+        assert_eq!(hex(&f.payload), e["payload"].as_str().unwrap());
+        assert_eq!(f.channel.map(u64::from), e["channel"].as_u64());
+        assert_eq!(f.rssi_dbm.map(|r| r as f64), e["rssi_dbm"].as_f64());
+        assert_eq!(f.sender.map(|a| format_addr(&a)).as_deref(), Some("e0:7d:ea:eb:2f:1c"));
+        assert_eq!(f.transport, Transport::Bt5LongRange);
+        assert_eq!(f.phy, Phy::CodedS8);
+        assert_eq!(f.origin, Origin::LinkLayer);
+        // The reference C library saw this exact pack.
+        assert!(e["c"].is_object(), "pack not in the C reference output");
+    }
+    assert!(frames.windows(2).all(|w| w[0].time < w[1].time));
+    assert_eq!(frames[0].frequency_hz(), Some(2_424_000_000)); // channel 10
+
+    // 30 packets failed the CRC; 28 of them still show the Remote ID header.
+    assert_eq!(cap.records, 274);
+    assert_eq!(cap.crc_bad, 30);
+    assert_eq!(stats.crc_bad, 28);
+    assert_eq!(stats.frames, 244);
+    assert_eq!((stats.duplicates, stats.unknown_app, stats.truncated), (0, 0, 0));
+
+    // The counter shows 34 broadcasts lost between the first and the last
+    // good frame: the 30 damaged ones, less any before or after the good
+    // span, plus those the sniffer never captured at all.
+    let span = frames.last().unwrap().counter.wrapping_sub(frames[0].counter) as u64 + 256;
+    assert_eq!(stats.missed, 34);
+    assert_eq!(stats.missed + stats.frames, span + 1);
+}
+
+/// The CRC this crate computes agrees with the sniffer's own verdict on every
+/// packet of the real capture, good and bad.
+#[test]
+fn crc_matches_the_sniffer_on_every_packet() {
+    use xng_mode_rid_bt::ll::adv_crc_ok;
+    let raw = std::fs::read(data("odid_bt5_lr_sample.pcapng")).unwrap();
+    let (mut o, mut n, mut bad) = (0usize, 0, 0);
+    while o + 8 <= raw.len() {
+        let btype = u32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+        let len = u32::from_le_bytes(raw[o + 4..o + 8].try_into().unwrap()) as usize;
+        if btype == 6 {
+            let cap = u32::from_le_bytes(raw[o + 20..o + 24].try_into().unwrap()) as usize;
+            let p = &raw[o + 28..o + 28 + cap];
+            // 17 bytes of sniffer headers, access address, coding indicator.
+            let (pdu, crc) = p[22..].split_at(p.len() - 22 - 3);
+            let flag = p[8] & 1 == 1;
+            assert_eq!(adv_crc_ok(pdu, crc), flag, "packet {n}");
+            n += 1;
+            bad += !flag as u32;
+        }
+        o += len;
+    }
+    assert_eq!((n, bad), (274, 30));
+}
+
+fn check_synthetic(name: &str, transport: Transport, origin: Origin, missed: Option<u64>) {
+    let all: Value = serde_json::from_str(&std::fs::read_to_string(data("synthetic.expected.json")).unwrap()).unwrap();
+    let exp = &all[name];
+    let want = exp["frames"].as_array().unwrap();
+    let (frames, stats, _) = decode(name);
+    assert_eq!(frames.len(), want.len(), "{name}: frame count");
+    for (i, (f, e)) in frames.iter().zip(want).enumerate() {
+        assert_eq!(f.sender.map(|a| hex(&a)).as_deref(), e["sender"].as_str(), "{name} #{i}");
+        assert_eq!(f.counter as u64, e["counter"].as_u64().unwrap(), "{name} #{i}");
+        assert_eq!(hex(&f.payload), e["payload"].as_str().unwrap(), "{name} #{i}");
+        if let Some(r) = e["rssi_dbm"].as_f64() {
+            assert_eq!(f.rssi_dbm.map(|x| x as f64), Some(r), "{name} #{i}");
+        }
+        assert_eq!(f.transport, transport, "{name} #{i}");
+        assert_eq!(f.origin, origin, "{name} #{i}");
+        assert!(f.sender_random);
+    }
+    if let Some(m) = missed {
+        assert_eq!(stats.missed, m, "{name}: missed");
+    }
+    assert_eq!(stats.duplicates, exp["duplicates"].as_u64().unwrap(), "{name}: duplicates");
+    assert_eq!(stats.crc_bad, exp["crc_bad"].as_u64().unwrap(), "{name}: bad CRC");
+}
+
+#[test]
+fn bt4_legacy_sniffle_three_channels() {
+    check_synthetic("bt4_legacy_sniffle.pcap", Transport::Bt4Legacy, Origin::LinkLayer, Some(0));
+    let (frames, stats, cap) = decode("bt4_legacy_sniffle.pcap");
+    // 24 events x 3 channels + 24 unrelated advertisements.
+    assert_eq!((cap.records, stats.advertisements), (96, 96));
+    assert_eq!(frames[0].channel, Some(37));
+    assert_eq!(frames[0].frequency_hz(), Some(2_402_000_000));
+    assert_eq!(frames[0].phy, Phy::Le1M);
+    // Two drones, told apart by address.
+    let mut by_sender = BTreeMap::new();
+    for f in &frames {
+        *by_sender.entry(f.sender.unwrap()).or_insert(0) += 1;
+    }
+    assert_eq!(by_sender.values().copied().collect::<Vec<_>>(), [12, 12]);
+}
+
+#[test]
+fn bt4_legacy_bare_link_layer_checks_the_crc_itself() {
+    // The one frame with a bad CRC shows up as one missed broadcast.
+    check_synthetic("bt4_legacy_ll.pcap", Transport::Bt4Legacy, Origin::LinkLayer, Some(1));
+    let (frames, _, cap) = decode("bt4_legacy_ll.pcap");
+    assert_eq!(cap.crc_bad, 1);
+    // Big-endian nanosecond pcap: timestamps survive.
+    assert!((frames[1].time.unwrap() - frames[0].time.unwrap() - 0.11).abs() < 1e-6);
+}
+
+#[test]
+fn bt4_legacy_btmon_trace() {
+    check_synthetic("bt4_legacy_btmon.btsnoop", Transport::Bt4Legacy, Origin::Hci, Some(0));
+    let (frames, _, cap) = decode("bt4_legacy_btmon.btsnoop");
+    assert_eq!(cap.records, 48, "commands are read and ignored");
+    assert!((frames[0].time.unwrap() - 1_760_000_000.0).abs() < 1e-3);
+}
+
+#[test]
+fn bt4_legacy_android_snoop_log() {
+    check_synthetic("bt4_legacy_android.btsnoop", Transport::Bt4Legacy, Origin::Hci, Some(0));
+}
+
+#[test]
+fn bt5_long_range_host_reports_are_reassembled() {
+    // These are the first 40 good packs of the real capture, whose counters
+    // already skip the broadcasts lost on air.
+    check_synthetic("bt5_lr_hci.pcap", Transport::Bt5LongRange, Origin::Hci, None);
+    let (frames, _, cap) = decode("bt5_lr_hci.pcap");
+    assert_eq!(cap.records, 80);
+    assert!(frames.iter().all(|f| f.payload.len() == 228 && f.phy == Phy::Coded));
+}
+
+#[test]
+fn bt4_legacy_old_nrf_sniffer_padding() {
+    check_synthetic("bt4_legacy_nrf_v2.pcap", Transport::Bt4Legacy, Origin::LinkLayer, Some(0));
+}
+
+/// A capture cut off mid-record (a sniffer that was killed) still yields
+/// everything before the cut, and garbage never panics.
+#[test]
+fn truncated_and_corrupt_input() {
+    let raw = std::fs::read(data("odid_bt5_lr_sample.pcapng")).unwrap();
+    for cut in [raw.len() - 1, raw.len() - 150, 1000, 300, 40] {
+        // A cut inside the file header is an error, not a panic.
+        let Ok(mut reader) = CaptureReader::new(&raw[..cut]) else { continue };
+        let mut n = 0;
+        while let Some(b) = reader.next_batch().unwrap() {
+            n += b.len();
+        }
+        assert!(n <= 274);
+        if cut > raw.len() - 200 {
+            assert_eq!(n, 273);
+        }
+    }
+    assert!(CaptureReader::new(&b"not a capture file"[..]).is_err());
+    assert!(CaptureReader::new(&b""[..]).is_err());
+
+    // Flip bytes all over each fixture: errors are fine, panics are not.
+    for name in ["bt4_legacy_sniffle.pcap", "bt5_lr_hci.pcap", "bt4_legacy_btmon.btsnoop", "odid_bt5_lr_sample.pcapng"] {
+        let raw = std::fs::read(data(name)).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        for _ in 0..300 {
+            let mut bad = raw.clone();
+            for _ in 0..8 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let i = (seed as usize) % bad.len();
+                bad[i] ^= (seed >> 32) as u8;
+            }
+            let Ok(mut reader) = CaptureReader::new(&bad[..]) else { continue };
+            let mut rx = RidBtReceiver::new();
+            while let Ok(Some(batch)) = reader.next_batch() {
+                for a in &batch {
+                    rx.push(a);
+                }
+            }
+        }
+    }
+}
