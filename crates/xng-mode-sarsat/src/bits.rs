@@ -13,6 +13,8 @@
 /// * 15 hex chars (60 bits) — short message. Bit 25 (format flag) is unknown
 ///   from the 15-hex form, so it is represented by a `?` placeholder; the 60
 ///   protocol/ID bits begin at index 26.
+/// * 22 hex chars (88 bits) — short message after the frame sync (T.001
+///   bits 25-112), starting at index 25 like the long form.
 /// * 30 hex chars (120 bits) — long message. The 120 transmitted bits begin at
 ///   index 25 (the format flag).
 ///
@@ -20,7 +22,7 @@
 /// in amsa-code/fgb-decoder.
 pub fn hex_to_bits(hex: &str) -> Option<String> {
     let hex = hex.trim();
-    if hex.len() != 15 && hex.len() != 30 {
+    if hex.len() != 15 && hex.len() != 22 && hex.len() != 30 {
         return None;
     }
     let mut bits = String::with_capacity(hex.len() * 4);

@@ -18,6 +18,7 @@
 //! for the protocol notes and the reference-decoder comparison.
 
 pub mod ble;
+pub mod classic;
 pub mod gfsk;
 pub mod pcap;
 
@@ -220,6 +221,99 @@ pub fn ble_to_message(f: &BleFrame, frequency_hz: u64, noise_dbfs: Option<f32>, 
     };
     let fec = (f.repaired_bits > 0).then_some(f.repaired_bits as u32);
     ble_report_to_message(&f.report, frequency_hz, signal, fec, source)
+}
+
+/// BR channel number (0–78, `2402 + k` MHz) for a carrier within ±300 kHz
+/// of a channel centre.
+pub fn classic_channel_for_freq(freq_hz: u64) -> Option<u8> {
+    let k = ((freq_hz as f64 - 2_402_000_000.0) / 1e6).round();
+    let centre = 2_402_000_000.0 + k * 1e6;
+    ((0.0..=78.0).contains(&k) && (freq_hz as f64 - centre).abs() <= 300_000.0).then_some(k as u8)
+}
+
+/// Bluetooth Classic receiver for one 1 MHz channel: capture IQ in,
+/// rate-limited sightings out (see [`classic::demod::ClassicTracker`]).
+pub struct ClassicChannelDecoder {
+    tuner: ChannelTuner,
+    demod: classic::demod::ClassicDemod,
+    tracker: classic::demod::ClassicTracker,
+    /// Access codes found (any LAP), including unconfirmed ones.
+    pub frames_seen: u64,
+    /// Sightings reported.
+    pub frames_ok: u64,
+}
+
+impl ClassicChannelDecoder {
+    /// `channel_freq_hz` only labels the sightings with the BR channel
+    /// number; any frequency can be watched.
+    pub fn new(input_rate: f64, freq_offset_hz: f64, channel_freq_hz: u64) -> Result<Self, String> {
+        let tuner = ChannelTuner::new(input_rate, freq_offset_hz)?;
+        let demod = classic::demod::ClassicDemod::new(tuner.sps());
+        let tracker = classic::demod::ClassicTracker::new(tuner.rate, classic_channel_for_freq(channel_freq_hz));
+        Ok(Self { tuner, demod, tracker, frames_seen: 0, frames_ok: 0 })
+    }
+
+    pub fn channel_rate(&self) -> f64 {
+        self.tuner.rate
+    }
+
+    pub fn level_dbfs(&self) -> f32 {
+        self.demod.level_dbfs()
+    }
+
+    pub fn noise_dbfs(&self) -> Option<f32> {
+        self.demod.noise_dbfs()
+    }
+
+    /// Seconds between repeated reports of one piconet (default 5).
+    pub fn set_report_interval(&mut self, seconds: f64) {
+        self.tracker.report_interval_s = seconds;
+    }
+
+    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<classic::demod::Sighting> {
+        let iq = self.tuner.tune(input);
+        let raw = self.demod.process(iq);
+        self.collect(raw)
+    }
+
+    pub fn flush(&mut self) -> Vec<classic::demod::Sighting> {
+        let raw = self.demod.flush();
+        self.collect(raw)
+    }
+
+    fn collect(&mut self, raw: Vec<classic::demod::RawClassic>) -> Vec<classic::demod::Sighting> {
+        self.frames_seen += raw.len() as u64;
+        let out: Vec<_> = raw.iter().flat_map(|r| self.tracker.observe(r)).collect();
+        self.frames_ok += out.len() as u64;
+        out
+    }
+}
+
+/// Normalized message for a Bluetooth Classic sighting. `crc_ok` is set
+/// when a payload CRC verified the content; a piconet known only from
+/// repeated access codes is reported with `crc_ok` false.
+pub fn classic_to_message(
+    s: &classic::demod::Sighting,
+    frequency_hz: u64,
+    noise_dbfs: Option<f32>,
+    source: Provenance,
+) -> Message {
+    Message {
+        mode: Mode::BtClassic,
+        timestamp: Utc::now(),
+        frequency_hz,
+        signal: SignalQuality {
+            rssi_db: Some(s.rssi_dbfs),
+            snr_db: s.snr_db,
+            noise_db: noise_dbfs,
+            freq_skew_hz: Some(s.freq_offset_hz),
+            ..Default::default()
+        },
+        decode: DecodeQuality { crc_ok: s.verified, fec_corrected: None, errors: None },
+        body: MessageBody::Bluetooth { kind: s.kind.to_string(), details: s.details.clone() },
+        raw: None,
+        source,
+    }
 }
 
 /// Read interleaved IQ in one of the common recording formats.

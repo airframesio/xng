@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4CB4AB808661A68A132CFF00000000",
+"hexId":"996957010CC34D1",
+"countryCode":203,
+"userProtocolType":"Maritime",
+"shipMmsiLast6Digits":"675980",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"010000100110010110011",
+"emergencyCodePresent":true,
+"activationType":"Automatic and Manual",
+"natureOfDistress":"Maritime Emergency Codes(spare) 1111"}

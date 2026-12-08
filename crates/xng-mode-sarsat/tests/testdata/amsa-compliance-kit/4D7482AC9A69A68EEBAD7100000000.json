@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4D7482AC9A69A68EEBAD7100000000",
+"hexId":"9AE9055934D34D1",
+"countryCode":215,
+"userProtocolType":"Maritime",
+"shipMmsiLast6Digits":"362000",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"110111010111010110101",
+"emergencyCodePresent":true,
+"activationType":"Automatic and Manual",
+"natureOfDistress":"Maritime Emergency Codes(Fire/explosion) 0001"}
