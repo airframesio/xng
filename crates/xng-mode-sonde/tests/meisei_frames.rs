@@ -147,3 +147,19 @@ fn dump_subframes() {
         println!("{l}");
     }
 }
+
+#[test]
+fn weather_matches_auto_rx() {
+    // auto_rx: iMS-100 11:36:31 humidity 48.4 % (temperature not yet: its
+    // table slots come later in the rotation).
+    let rs = replay(include_str!("data/meisei_ims100.txt"));
+    let r = find(&rs, 10646);
+    assert!((r.humidity_pct.unwrap() - 48.4).abs() < 0.06);
+    assert_eq!(r.temp_c, None);
+    // auto_rx: RS-11G 11:39:08 -4.5 °C, 19.2 %; 11:38:39 29.6 %.
+    let rs = replay(include_str!("data/meisei_rs11g.txt"));
+    let r = find(&rs, 6446);
+    assert!((r.temp_c.unwrap() + 4.5).abs() < 0.05);
+    assert!((r.humidity_pct.unwrap() - 19.2).abs() < 0.05);
+    assert!((find(&rs, 6388).humidity_pct.unwrap() - 29.6).abs() < 0.05);
+}

@@ -281,7 +281,11 @@ pub fn decode(frame: &[u8], date: Option<NaiveDate>, fec_corrected: u32) -> Opti
         .iter()
         .all(|&o| be32(&frame[o..]) == NO_SENSOR);
     // Short (56-byte) frames lack these bytes and count as iMet-54.
-    let imet50 = empty_ptu && status & 0x0F0F == 0 && frame.get(0x2C..0x52).is_some_and(|b| b.iter().all(|&b| b == 0));
+    let imet50 = empty_ptu
+        && status & 0x0F0F == 0
+        && frame
+            .get(0x2C..0x52)
+            .is_some_and(|b| b.iter().all(|&b| b == 0));
 
     let when = match date {
         Some(d) => Utc.from_utc_datetime(&d.and_time(tod)),

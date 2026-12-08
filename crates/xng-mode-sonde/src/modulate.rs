@@ -49,7 +49,10 @@ pub fn modulate_iq(
     const SPAN: f64 = 2.0; // Gaussian pulse support in symbols, each side
 
     // NRZ levels: 1 → +1, 0 → -1.
-    let levels: Vec<f64> = bits.iter().map(|&b| if b == 1 { 1.0 } else { -1.0 }).collect();
+    let levels: Vec<f64> = bits
+        .iter()
+        .map(|&b| if b == 1 { 1.0 } else { -1.0 })
+        .collect();
 
     let a = (2.0 * std::f64::consts::PI / (2.0f64.ln()).sqrt()) * BT;
     let erf = |x: f64| {
@@ -60,7 +63,11 @@ pub fn modulate_iq(
                 + 0.254829592)
                 * t
                 * (-x * x).exp();
-        if x < 0.0 { -y } else { y }
+        if x < 0.0 {
+            -y
+        } else {
+            y
+        }
     };
     // Integrated Gaussian phase pulse q(t), 0 → 1/2 over one symbol.
     let q = |t: f64| -> f64 {

@@ -77,7 +77,7 @@ fn dfm09_reports() {
 // One report per second from 05:32:24 (the first full set) to 05:32:53,
 // less the seconds whose cycle carried no packet 8 and the first set held
 // back by the frame counter check.
-const REPORTS: usize = 25;
+const REPORTS: usize = 26;
 const LAST_TIME: &str = "2019-02-10T05:32:53.000Z";
 const LAST_COUNTER: u32 = 113;
 const LAST_SATS: u32 = 6;

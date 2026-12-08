@@ -112,6 +112,112 @@ impl SymbolSlicer {
     }
 }
 
+/// Bit slicer for raw (uncentered) discriminator output: zero-crossing
+/// timing, each bit the mean over a centered part of its period, centered
+/// between slowly decaying peak trackers of the two tones.
+///
+/// For signals that idle on one tone or send mostly one bit value (WxR-301D
+/// frames are mostly zero bytes, CF-06 idles on its low tone), where a
+/// running mean of the frequency (as [`Discriminator`] removes) drifts
+/// toward that tone.
+pub struct CenteredSlicer {
+    sps: f64,
+    /// Part of each bit integrated, starting this far into it.
+    from: f64,
+    to: f64,
+    timing: f64,
+    prev: f32,
+    acc: f32,
+    n: u32,
+    gain: f64,
+    hi: f32,
+    lo: f32,
+}
+
+/// Per-bit decay of the tone peak trackers toward each other.
+const PEAK_DECAY: f32 = 0.0005;
+
+impl CenteredSlicer {
+    /// `window`: the centered fraction of each bit to integrate (1 = all).
+    pub fn new(sample_rate: f64, baud: f64, window: f64) -> Self {
+        let sps = sample_rate / baud;
+        let w = window.clamp(0.05, 1.0);
+        Self {
+            sps,
+            from: (0.5 - w / 2.0) * sps,
+            to: (0.5 + w / 2.0) * sps,
+            timing: 0.0,
+            prev: 0.0,
+            acc: 0.0,
+            n: 0,
+            gain: 0.05,
+            hi: 0.0,
+            lo: 0.0,
+        }
+    }
+
+    /// Midpoint of the two tones as tracked so far (radians/sample).
+    pub fn center(&self) -> f32 {
+        0.5 * (self.hi + self.lo)
+    }
+
+    /// Feed raw discriminator samples; appends one soft bit per bit period
+    /// (positive = high tone).
+    pub fn process(&mut self, freq: &[f32], out: &mut Vec<f32>) {
+        let sps = self.sps;
+        for &raw in freq {
+            let f = raw - 0.5 * (self.hi + self.lo);
+            if f != 0.0 && self.prev != 0.0 && (f < 0.0) != (self.prev < 0.0) {
+                let mut err = self.timing;
+                if err > sps / 2.0 {
+                    err -= sps;
+                }
+                self.timing -= self.gain * err;
+            }
+            self.prev = f;
+            if self.timing >= self.from && self.timing < self.to {
+                self.acc += f;
+                self.n += 1;
+            }
+            self.timing += 1.0;
+            if self.timing >= sps {
+                self.timing -= sps;
+                let v = if self.n > 0 {
+                    self.acc / self.n as f32
+                } else {
+                    0.0
+                };
+                out.push(v);
+                // Track the tones on the uncentered bit value.
+                let u = v + 0.5 * (self.hi + self.lo);
+                let span = self.hi - self.lo;
+                self.hi = u.max(self.hi - PEAK_DECAY * span);
+                self.lo = u.min(self.lo + PEAK_DECAY * span);
+                self.acc = 0.0;
+                self.n = 0;
+            }
+        }
+    }
+}
+
+/// Raw FM discriminator (radians/sample, nothing removed).
+#[derive(Default)]
+pub struct RawDiscriminator {
+    prev: Complex<f32>,
+}
+
+impl RawDiscriminator {
+    /// Replace `out` with one frequency sample per input sample.
+    pub fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<f32>) {
+        out.clear();
+        out.reserve(input.len());
+        for &x in input {
+            out.push((x * self.prev.conj()).arg());
+            self.prev = x;
+        }
+    }
+}
+
 impl SymbolSlicer {
     /// For a sliding one-symbol correlator (such as
     /// [`ToneDetector`](crate::narrow::ToneDetector)): same timing

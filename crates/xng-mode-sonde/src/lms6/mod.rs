@@ -41,16 +41,6 @@ pub const BAUD: f64 = 4800.0;
 /// per symbol, second output of each pair inverted.
 pub const RAW_HEADER: &str = "0101011000001000000111001001011100011010101001110011110100111110";
 const HEADER_TOL: u32 = 4;
-/// Mismatches accepted where the next block is due (a whole number of
-/// block lengths after the last good one): the position is known, so a
-/// weak header is still worth a decode attempt.
-const FLYWHEEL_TOL: u32 = 18;
-/// Symbols either side of the due position searched that way.
-const FLYWHEEL_SLACK: u64 = 10;
-/// Block lengths after the last good block that the flywheel still runs.
-const FLYWHEEL_BLOCKS: u64 = 4;
-/// Symbols per coded block: 260 bytes, two symbols per bit.
-const BLOCK_SYMS: u64 = 2 * 8 * (RS_N + 5) as u64;
 /// Block sync after the zero byte, as decoded bytes.
 const SYNC: [u8; 4] = [0x58, 0xF3, 0x3F, 0xB8];
 const RS_N: usize = 255;
@@ -60,6 +50,10 @@ const RS_K: usize = 223;
 const BLOCK_BITS: usize = RS_N * 8 + 8;
 /// Data frame length and its CRC position.
 pub const FRAME_LEN: usize = 223;
+/// Symbols from one block's start to the next (260 bytes, rate 1/2).
+const BLOCK_SYMS: u64 = 2 * 8 * (RS_N + 5) as u64;
+/// Blocks read on the block clock alone after the last good one.
+const COAST_BLOCKS: u32 = 8;
 const CRC_POS: usize = 221;
 /// Semicircles: 2^31 = 180°.
 pub(crate) const SEMI: f64 = (1u64 << 30) as f64 / 90.0;
@@ -193,9 +187,12 @@ pub struct Lms6Decoder {
     stream: Vec<u8>,
     /// Symbol index where the last good block started.
     last_block_at: Option<u64>,
-    /// Polarity of the last good block.
-    last_inv: bool,
     last_frame: Vec<u8>,
+    /// Blocks follow each other without a gap: after a good block the
+    /// next one starts exactly one block later (polarity, symbol index),
+    /// and it is read even when noise hides its sync.
+    next_block: Option<(bool, u64)>,
+    coasted: u32,
     /// Time that places the GPS time of week (normally now).
     pub now: Option<DateTime<Utc>>,
     /// Every CRC-checked frame, when set (fixture dumps).
@@ -220,8 +217,9 @@ impl Lms6Decoder {
             rs: ReedSolomon::with_generator(0x187, 11, RS_N - RS_K, 112),
             stream: Vec::new(),
             last_block_at: None,
-            last_inv: false,
             last_frame: Vec::new(),
+            next_block: None,
+            coasted: 0,
             now: None,
             tap: None,
         }
@@ -247,31 +245,45 @@ impl Lms6Decoder {
             });
             for (buf, inv) in done {
                 let start = self.seen - need as u64;
-                self.block(&buf, inv, start, &mut out);
+                let good = self.block(&buf, inv, start, &mut out);
+                if good {
+                    self.coasted = 0;
+                    self.next_block = Some((inv, start + BLOCK_SYMS));
+                } else if self.next_block.is_some_and(|(_, n)| n == start) {
+                    self.coasted += 1;
+                    self.next_block =
+                        (self.coasted < COAST_BLOCKS).then_some((inv, start + BLOCK_SYMS));
+                }
             }
             if self.window.len() == hl {
                 self.window.remove(0);
             }
             self.window.push(s);
-            if self.window.len() < hl || self.seen < self.hold_until {
+            if self.window.len() < hl {
+                continue;
+            }
+            // Read the predicted block unless its sync was already found.
+            let header_start = self.seen - hl as u64;
+            if let Some((inv, n)) = self.next_block {
+                if header_start == n {
+                    let near = self.captures.iter().any(|c| {
+                        let at = self.seen - c.0.len() as u64;
+                        at.abs_diff(n) <= 16
+                    });
+                    if !near {
+                        let mut buf = Vec::with_capacity(need);
+                        buf.extend_from_slice(&self.window);
+                        self.captures.push((buf, inv));
+                        self.hold_until = self.seen + 8;
+                    }
+                }
+            }
+            if self.seen < self.hold_until {
                 continue;
             }
             let d = hamming_to_pattern(&self.window, &self.header, false);
             let di = hamming_to_pattern(&self.window, &self.header, true);
-            let win_start = self.seen - hl as u64;
-            let due = self.last_block_at.is_some_and(|at| {
-                let k = (win_start + BLOCK_SYMS / 2).saturating_sub(at) / BLOCK_SYMS;
-                (1..=FLYWHEEL_BLOCKS).contains(&k)
-                    && win_start.abs_diff(at + k * BLOCK_SYMS) <= FLYWHEEL_SLACK
-            });
-            if due && d.min(di) <= FLYWHEEL_TOL {
-                // Try every offset in the window; the block decoder keeps the
-                // first that passes Reed-Solomon. The polarity is the last
-                // good block's.
-                let mut buf = Vec::with_capacity(need);
-                buf.extend_from_slice(&self.window);
-                self.captures.push((buf, self.last_inv));
-            } else if d.min(di) <= HEADER_TOL {
+            if d.min(di) <= HEADER_TOL {
                 let mut buf = Vec::with_capacity(need);
                 buf.extend_from_slice(&self.window);
                 self.captures.push((buf, di < d));
@@ -282,18 +294,12 @@ impl Lms6Decoder {
     }
 
     /// Decode one captured block and scan the message stream for frames.
-    fn block(&mut self, sym: &[f32], inv: bool, start: u64, out: &mut Vec<SondeReport>) {
-        // Another capture of a block already decoded.
-        if self
-            .last_block_at
-            .is_some_and(|at| start.abs_diff(at) <= 2 * FLYWHEEL_SLACK)
-        {
-            return;
-        }
+    /// Returns whether the block passed Reed-Solomon.
+    fn block(&mut self, sym: &[f32], inv: bool, start: u64, out: &mut Vec<SondeReport>) -> bool {
         // Undo the polarity and the inverted second output, scale to ±1.
         let scale = sym.iter().map(|x| x.abs()).sum::<f32>() / sym.len() as f32;
         if scale <= 0.0 {
-            return;
+            return false;
         }
         let soft: Vec<f32> = sym
             .iter()
@@ -322,12 +328,12 @@ impl Lms6Decoder {
                 .sum::<u32>()
                 > 4
         {
-            return;
+            return false;
         }
         let mut cw = bytes[4..4 + RS_N].to_vec();
         let Ok(fixed) = self.rs.correct(&mut cw, &[]) else {
             self.stream.clear();
-            return;
+            return false;
         };
         // Blocks follow each other every 260 bytes (4160 symbols); after a
         // gap the old stream no longer continues.
@@ -338,7 +344,6 @@ impl Lms6Decoder {
             self.stream.clear();
         }
         self.last_block_at = Some(start);
-        self.last_inv = inv;
         self.stream.extend_from_slice(&cw[..RS_K]);
         let mut i = 0;
         while i + FRAME_LEN <= self.stream.len() {
@@ -360,6 +365,7 @@ impl Lms6Decoder {
         // Keep the tail: a frame may continue in the next block.
         let keep = self.stream.len().saturating_sub(i).min(FRAME_LEN - 1);
         self.stream.drain(..self.stream.len() - keep);
+        true
     }
 }
 

@@ -32,6 +32,7 @@
 //! sample frames (`rs41.txt`).
 
 pub mod calib;
+pub mod cf06;
 pub mod crc;
 pub mod demod;
 pub mod dfm;
@@ -51,14 +52,17 @@ pub mod narrow;
 pub mod ptu;
 pub mod report;
 pub mod rs;
+pub mod rs92;
 pub mod scanner;
 pub mod session;
 pub mod soft;
 pub mod softdec;
 pub mod softfec;
+pub mod srs;
 pub mod track;
 pub mod types;
 pub mod whitening;
+pub mod wxr;
 pub mod xdata;
 
 use chrono::Utc;
@@ -234,8 +238,8 @@ struct OtherTypes {
     m10_rate: f64,
     m10_clean_at: std::collections::VecDeque<f64>,
     /// Repaired frames waiting to see whether a path decodes the same
-    /// frame cleanly: (end time, bytes).
-    m10_pending: Vec<(f64, Vec<u8>)>,
+    /// frame cleanly: (end time, bytes, bits flipped).
+    m10_pending: Vec<(f64, Vec<u8>, u32)>,
     /// Last M10/M20 report sent, with the channel time it was sent at.
     m10_last: Option<(f64, SondeReport)>,
     tracker: narrow::CarrierTracker,
@@ -258,6 +262,8 @@ struct OtherTypes {
     meisei_tones: [Tones; 2],
     meisei: [meisei::MeiseiDecoder; 2],
     recent_meisei: std::collections::VecDeque<(&'static str, u32)>,
+    rs92_tones: Tones,
+    rs92: rs92::Rs92Decoder,
     dfm_fir: narrow::Fir,
     dfm_tones: Tones,
     dfm: dfm::DfmDecoder,
@@ -267,7 +273,40 @@ struct OtherTypes {
     imet_fir: narrow::Fir,
     imet_fm: narrow::FmDemod,
     imet: imet::ImetDecoder,
+    /// SRS-C50/C34 audio FSK, from the whole channel's discriminator
+    /// (its 4.8 kHz tone plus the deviation does not fit the narrow
+    /// streams).
+    srs: srs::SrsDecoder,
+    /// Weathex WxR-301D (4800 Bd) and its PN9 variant (5000 Bd): about
+    /// 64 kHz wide, and mostly at the low tone (frames are mostly zero
+    /// bytes), so the band scanner may center on that tone rather than the
+    /// carrier. They get a channel of their own, wide enough for either
+    /// (only when the capture is).
+    wide: Option<Ddc>,
+    wide_iq: Vec<Complex<f32>>,
+    wide_disc: fsk::RawDiscriminator,
+    wide_freq: Vec<f32>,
+    wxr: [wxr::WxrDecoder; 2],
+    /// CF-06 600 bit/s (tones about ±3.7 kHz, idling on the low one): its
+    /// own filter around the channel center, not the tracked carrier.
+    cf06_fir: narrow::Fir,
+    cf06_iq: Vec<Complex<f32>>,
+    cf06: cf06::Cf06Decoder,
+    /// CF-06AH and HT03G (2400 bit/s), from the whole channel.
+    cn2400: cf06::cn2400::Cn2400Decoder,
 }
+
+/// One-sided cutoff of the CF-06 600 bit/s pre-filter: the tones plus a
+/// few kHz of frequency error (the decoder then centers the signal and
+/// filters it narrower).
+const CF06_CUTOFF_HZ: f64 = 9_000.0;
+
+/// Sample rate and one-sided passband of the WxR-301D channel: room for
+/// the scanner centering on either tone, else (96 kS/s captures) just the
+/// signal.
+const WXR_RATE: f64 = 192_000.0;
+const WXR_PASSBAND_HZ: f64 = 80_000.0;
+const WXR_NARROW_PASSBAND_HZ: f64 = 40_000.0;
 
 /// Narrow filter cutoffs (one-sided, Hz): about the deviation plus half
 /// the symbol rate (Carson), with room for the carrier estimate. iMet-4's
@@ -324,6 +363,7 @@ fn m10_plausible(last: Option<&(f64, SondeReport)>, now: f64, r: &SondeReport) -
         _ => false,
     }
 }
+const RS92_DEV_HZ: f64 = 2_400.0;
 
 impl OtherTypes {
     fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
@@ -344,6 +384,15 @@ impl OtherTypes {
             dec(dfm_fir.rate(), 12_000.0),
         );
         let imet_fir = narrow::Fir::new(r48, IMET4_CUTOFF_HZ, dec(r48, 24_000.0));
+        let wide = if input_rate >= WXR_RATE - 1e-6 {
+            Some((WXR_RATE, WXR_PASSBAND_HZ))
+        } else if input_rate >= OTHER_RATE - 1e-6 {
+            Some((OTHER_RATE, WXR_NARROW_PASSBAND_HZ))
+        } else {
+            None
+        };
+        let wide_rate = wide.map_or(OTHER_RATE, |(r, _)| r);
+        let cf06_fir = narrow::Fir::new(rate, CF06_CUTOFF_HZ, dec(rate, 24_000.0));
         Ok(Self {
             ddc,
             iq: Vec::new(),
@@ -382,6 +431,8 @@ impl OtherTypes {
             meisei_tones: MEISEI_DEV_HZ.map(|dev| Tones::new(r48, dev, meisei::BAUD)),
             meisei: [meisei::MeiseiDecoder::new(), meisei::MeiseiDecoder::new()],
             recent_meisei: Default::default(),
+            rs92_tones: Tones::new(r48, RS92_DEV_HZ, rs92::BAUD),
+            rs92: rs92::Rs92Decoder::new(),
             c4800,
             dfm_tones: Tones::new(dfm_fir.rate(), DFM_DEV_HZ, dfm::BAUD),
             dfm_fir,
@@ -392,6 +443,21 @@ impl OtherTypes {
             imet_fm: narrow::FmDemod::new(imet_fir.rate()),
             imet: imet::ImetDecoder::new(imet_fir.rate()),
             imet_fir,
+            srs: srs::SrsDecoder::new(rate),
+            // Optional (WxR only): a rate its filter can't serve leaves the
+            // other types running.
+            wide: wide.and_then(|(r, pb)| Ddc::new(input_rate, r, freq_offset_hz, pb).ok()),
+            wide_iq: Vec::new(),
+            wide_disc: fsk::RawDiscriminator::default(),
+            wide_freq: Vec::new(),
+            wxr: [
+                wxr::WxrDecoder::new(wide_rate, wxr::Variant::Plain),
+                wxr::WxrDecoder::new(wide_rate, wxr::Variant::Pn9),
+            ],
+            cf06: cf06::Cf06Decoder::new(cf06_fir.rate()),
+            cn2400: cf06::cn2400::Cn2400Decoder::new(rate),
+            cf06_fir,
+            cf06_iq: Vec::new(),
         })
     }
 
@@ -411,15 +477,6 @@ impl OtherTypes {
             }
             None => channel,
         };
-        // Mix the tracked carrier to 0 Hz once for the tone paths.
-        self.mixed.clear();
-        self.mixed.reserve(iq.len());
-        for &x in iq {
-            self.tracker.push(x);
-            self.mixed.push(self.mixer.mix(x));
-        }
-        self.mixer.set(self.tracker.carrier_hz());
-
         self.disc.process(iq, &mut self.freq);
         let mut m10_frames: Vec<(f64, m10::M10Frame)> = Vec::new();
         let bauds = [m10::BAUD_M10, m10::BAUD_M20];
@@ -430,6 +487,47 @@ impl OtherTypes {
                 m10_frames.push((f.end_symbol as f64 / bauds[i], f));
             }
         }
+        out.extend(
+            self.srs
+                .process(&self.freq)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+
+        if let Some(wide) = &mut self.wide {
+            self.wide_iq.clear();
+            wide.process(input, &mut self.wide_iq);
+            // Raw discriminator: the WxR slicer centers it itself.
+            self.wide_disc.process(&self.wide_iq, &mut self.wide_freq);
+            for d in &mut self.wxr {
+                out.extend(
+                    d.process(&self.wide_freq)
+                        .into_iter()
+                        .map(SondeFrame::Report),
+                );
+            }
+        }
+
+        self.cf06_iq.clear();
+        self.cf06_fir.process(iq, &mut self.cf06_iq);
+        out.extend(
+            self.cf06
+                .process(&self.cf06_iq)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
+
+        out.extend(self.cn2400.process(iq).into_iter().map(SondeFrame::Report));
+
+        // Narrow paths: mix the tracked carrier to 0 Hz once for all
+        // (the M10/M20 tone paths too).
+        self.mixed.clear();
+        self.mixed.reserve(iq.len());
+        for &x in iq {
+            self.tracker.push(x);
+            self.mixed.push(self.mixer.mix(x));
+        }
+        self.mixer.set(self.tracker.carrier_hz());
         for i in 0..2 {
             self.m10_tones[i].symbols(&self.mixed, &mut self.freq, &mut self.soft);
             for f in self.m10t[i].process_frames(&self.soft) {
@@ -445,13 +543,13 @@ impl OtherTypes {
                 if !self
                     .m10_pending
                     .iter()
-                    .any(|(p, _)| (p - t).abs() < M10_SAME_FRAME_S)
+                    .any(|(p, _, _)| (p - t).abs() < M10_SAME_FRAME_S)
                 {
-                    self.m10_pending.push((t, f.bytes));
+                    self.m10_pending.push((t, f.bytes, f.flips));
                 }
             } else {
                 self.m10_clean_at.push_back(t);
-                emit.push(f.bytes);
+                emit.push((f.bytes, 0));
             }
         }
         while self.m10_clean_at.len() > 16 {
@@ -461,25 +559,26 @@ impl OtherTypes {
         let clean_at = &self.m10_clean_at;
         let mut keep = Vec::new();
         let mut repaired = Vec::new();
-        for (t, bytes) in self.m10_pending.drain(..) {
+        for (t, bytes, flips) in self.m10_pending.drain(..) {
             if clean_at.iter().any(|c| (c - t).abs() < M10_SAME_FRAME_S) {
                 continue;
             }
             if t + M10_HOLD_S > clock {
-                keep.push((t, bytes));
+                keep.push((t, bytes, flips));
             } else {
-                repaired.push(bytes);
+                repaired.push((bytes, flips));
             }
         }
         self.m10_pending = keep;
         let n_clean = emit.len();
         emit.extend(repaired);
-        for (i, f) in emit.into_iter().enumerate() {
+        for (i, (f, flips)) in emit.into_iter().enumerate() {
             // Several paths can lock on one frame: report it once.
             if self.recent_m10.contains(&f) {
                 continue;
             }
-            if let Some(r) = m10::decode(&f) {
+            if let Some(mut r) = m10::decode(&f) {
+                r.fec_corrected = flips;
                 // A repaired frame must agree with the last report: a
                 // wrong flip pair can satisfy a 16-bit checksum.
                 if i >= n_clean && !m10_plausible(self.m10_last.as_ref(), clock, &r) {
@@ -501,7 +600,7 @@ impl OtherTypes {
             out.extend(r.into_iter().map(SondeFrame::Report))
         };
 
-        // 4800 Bd: iMet-54, LMS6 and MRZ (Manchester chips).
+        // 4800 Bd: iMet-54, LMS6, MRZ and RS92 (Manchester chips).
         self.band.clear();
         self.c4800.process(narrow, &mut self.band);
         self.imet54_tones
@@ -513,6 +612,9 @@ impl OtherTypes {
         self.mrz_tones
             .symbols(&self.band, &mut self.freq, &mut self.soft);
         report(self.mrz.process(&self.soft), out);
+        self.rs92_tones
+            .symbols(&self.band, &mut self.freq, &mut self.soft);
+        report(self.rs92.process(&self.soft), out);
         let mut found: Vec<SondeReport> = Vec::new();
         for i in 0..2 {
             self.meisei_tones[i].symbols(&self.band, &mut self.freq, &mut self.soft);

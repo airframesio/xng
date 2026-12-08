@@ -154,6 +154,77 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 8_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "rs92",
+        models: "Vaisala RS92-SGP / RS92-D / RS92-AGP (position needs GPS orbits: \
+                 `rs92::set_nav_data`)",
+        symbol_rate: crate::rs92::BAUD,
+        coding: LineCoding::Manchester,
+        // 2A 2A 2A 10 as UART characters.
+        sync: crate::rs92::RAW_HEADER,
+        bandwidth_hz: 10_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "srsc50",
+        models: "Meteolabor SRS-C50",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Afsk,
+        // `00 FF` as UART characters (tones: 3000 Hz = 1, 4800 Hz = 0).
+        sync: crate::srs::RAW_HEADER,
+        bandwidth_hz: 16_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "srsc34",
+        models: "Meteolabor SRS-C34",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Afsk,
+        sync: crate::srs::RAW_HEADER,
+        bandwidth_hz: 16_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "wxr301d",
+        models: "Weathex WxR-301D (4800 Bd; the PN9 variant runs at 5000 Bd \
+                 with sync AA AA AA C1 94)",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // AA AA AA 2D D4, MSB first.
+        sync: "1010101010101010101010100010110111010100",
+        bandwidth_hz: 64_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "cf06",
+        models: "Changfeng CF-06 (600 bit/s pilot sonde)",
+        symbol_rate: 599.0,
+        coding: LineCoding::Nrz,
+        // AA AA 2D D4 2E, MSB first.
+        sync: "1010101010101010001011011101010000101110",
+        bandwidth_hz: 9_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "cf06ah",
+        models: "Aerospace Newsky CF-06AH (no public recording: tested on synthetic frames)",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Nrz,
+        // AA AA 2D D4 63, each byte LSB first.
+        sync: "0101010101010101101101000010101111000110",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "ht03g",
+        models: "Huayuntianyi HT03G-1U / GTH3, Changwang GTH family (no public recording: \
+                 tested on synthetic frames)",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Nrz,
+        sync: "0101010101010101101101000010101111000110",
+        bandwidth_hz: 12_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.
@@ -176,6 +247,14 @@ mod tests {
             bits.push('1');
         }
         assert_eq!(by_kind("imet54").unwrap().sync, bits);
+    }
+
+    #[test]
+    fn kinds_are_unique() {
+        let mut k: Vec<_> = SONDE_TYPES.iter().map(|t| t.kind).collect();
+        k.sort();
+        k.dedup();
+        assert_eq!(k.len(), SONDE_TYPES.len());
     }
 
     #[test]

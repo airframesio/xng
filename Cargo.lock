@@ -4727,7 +4727,7 @@ dependencies = [
 
 [[package]]
 name = "xng"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "anyhow",
  "base64",
@@ -4799,7 +4799,7 @@ dependencies = [
 
 [[package]]
 name = "xng-acars"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "base64",
  "crc",
@@ -4812,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "xng-dsp"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "crc",
  "num-complex",
@@ -4821,7 +4821,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-acars"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4834,7 +4834,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-adsb"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4845,7 +4845,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-adsl"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4857,7 +4857,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-aero"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4871,7 +4871,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-airband"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4883,7 +4883,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-ais"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4894,7 +4894,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-aprs"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4906,7 +4906,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-atcs"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4918,7 +4918,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dme"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4930,7 +4930,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dsc"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4942,7 +4942,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-eot"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4954,7 +4954,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-flex"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4966,7 +4966,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-hfdl"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -4979,7 +4979,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-iridium"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "crc",
@@ -4995,7 +4995,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-lora"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "aes 0.8.4",
  "base64",
@@ -5013,7 +5013,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-navaid"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5026,7 +5026,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-navtex"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5038,7 +5038,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-pocsag"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5050,7 +5050,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-sarsat"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-sonde"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5075,7 +5075,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-stdc"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5088,7 +5088,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-time"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5100,7 +5100,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-uat"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5112,7 +5112,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-vdes"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5123,7 +5123,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-vdl2"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5137,7 +5137,7 @@ dependencies = [
 
 [[package]]
 name = "xng-proto"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "prost",
@@ -5148,7 +5148,7 @@ dependencies = [
 
 [[package]]
 name = "xng-sdr"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "num-complex",
  "pkg-config",
@@ -5159,7 +5159,7 @@ dependencies = [
 
 [[package]]
 name = "xng-types"
-version = "0.35.3"
+version = "0.35.6"
 dependencies = [
  "chrono",
  "serde",
