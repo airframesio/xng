@@ -289,6 +289,13 @@ pub enum MessageBody {
         ident: Option<String>,
         details: serde_json::Value,
     },
+    /// Bluetooth packet. `kind` = the PDU in lower case (`adv_ext_ind`,
+    /// `aux_adv_ind`, `aux_chain_ind`, ...); `details` = PHY, channel,
+    /// addresses and the decoded advertising data (see `xng_mode_ble5`).
+    Bluetooth {
+        kind: String,
+        details: serde_json::Value,
+    },
     /// Drone / UAS detection from any source: broadcast Remote ID (Open Drone
     /// ID over Bluetooth or Wi-Fi), vendor telemetry, mesh position reports,
     /// or a position-less RF detection (video downlink, control link,

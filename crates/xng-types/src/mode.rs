@@ -60,6 +60,9 @@ pub enum Mode {
     Meshtastic,
     /// MeshCore LoRa mesh packets (sync word 0x12).
     MeshCore,
+    /// Bluetooth 5 extended advertising and LE Coded PHY ("long range"),
+    /// including broadcast Remote ID over Bluetooth 5 (2.4 GHz).
+    Ble5,
     /// DME / TACAN ground transponders (962–1213 MHz pulse pairs, receive
     /// only): pair rate, Morse ident, channel and VOR/ILS pairing.
     Dme,
@@ -101,6 +104,7 @@ impl Mode {
             Mode::Airband => "airband",
             Mode::Meshtastic => "meshtastic",
             Mode::MeshCore => "meshcore",
+            Mode::Ble5 => "ble5",
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
@@ -136,6 +140,7 @@ impl Mode {
             Mode::Airband,
             Mode::Meshtastic,
             Mode::MeshCore,
+            Mode::Ble5,
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
@@ -179,6 +184,7 @@ impl std::str::FromStr for Mode {
             "airband" | "voice" | "atc" => Ok(Mode::Airband),
             "meshtastic" | "mesh" => Ok(Mode::Meshtastic),
             "meshcore" => Ok(Mode::MeshCore),
+            "ble5" | "bt5" | "ble-lr" | "ble-coded" | "ble-ext" => Ok(Mode::Ble5),
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),

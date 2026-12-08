@@ -4774,6 +4774,7 @@ dependencies = [
  "xng-mode-ais",
  "xng-mode-aprs",
  "xng-mode-atcs",
+ "xng-mode-ble5",
  "xng-mode-dme",
  "xng-mode-dsc",
  "xng-mode-eot",
@@ -4914,6 +4915,19 @@ dependencies = [
  "serde",
  "serde_json",
  "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-ble5"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-dsp",
+ "xng-odid",
  "xng-types",
 ]
 
