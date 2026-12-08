@@ -1,0 +1,15 @@
+[package]
+name = "xng-wifi"
+description = "IEEE 802.11 frame input for xng: pcap/pcapng and radiotap reading, MAC header and information-element parsing, FCS check, Linux monitor-mode capture, and an 802.11b DSSS receiver for SDR IQ"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono = { workspace = true }
+num-complex = { workspace = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

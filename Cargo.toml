@@ -37,6 +37,7 @@ xng-mode-ais = { path = "crates/xng-mode-ais" }
 xng-mode-adsb = { path = "crates/xng-mode-adsb" }
 xng-proto = { path = "crates/xng-proto" }
 xng-acars = { path = "crates/xng-acars" }
+xng-odid = { path = "crates/xng-odid" }
 xng-mode-vdl2 = { path = "crates/xng-mode-vdl2" }
 xng-mode-aero = { path = "crates/xng-mode-aero" }
 xng-mode-stdc = { path = "crates/xng-mode-stdc" }
@@ -59,6 +60,9 @@ xng-mode-airband = { path = "crates/xng-mode-airband" }
 xng-mode-lora = { path = "crates/xng-mode-lora" }
 xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
+xng-wifi = { path = "crates/xng-wifi" }
+xng-mode-rid-wifi = { path = "crates/xng-mode-rid-wifi" }
+xng-mode-rid-nan = { path = "crates/xng-mode-rid-nan" }
 prost = "0.13"
 tonic = "0.12"
 quinn = "0.11"
@@ -134,6 +138,7 @@ xng-mode-ais.workspace = true
 xng-mode-adsb.workspace = true
 xng-proto.workspace = true
 xng-acars.workspace = true
+xng-odid.workspace = true
 xng-mode-vdl2.workspace = true
 xng-mode-aero.workspace = true
 xng-mode-stdc.workspace = true
@@ -156,6 +161,8 @@ xng-mode-lora.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
 xng-mode-airband.workspace = true
+xng-wifi.workspace = true
+xng-mode-rid-wifi.workspace = true
 prost.workspace = true
 tonic.workspace = true
 quinn.workspace = true
