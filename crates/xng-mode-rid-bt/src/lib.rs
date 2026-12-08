@@ -17,6 +17,7 @@
 pub mod ad;
 pub mod adv;
 pub mod capture;
+pub mod decoder;
 pub mod hci;
 pub mod ll;
 pub mod receiver;
@@ -24,4 +25,5 @@ pub mod receiver;
 pub use ad::{find_remote_id, RidServiceData};
 pub use adv::{Advertisement, Origin, Phy};
 pub use capture::{CaptureReader, CaptureStats};
+pub use decoder::RidBtDecoder;
 pub use receiver::{ReceiverStats, RidBtFrame, RidBtReceiver, Transport};

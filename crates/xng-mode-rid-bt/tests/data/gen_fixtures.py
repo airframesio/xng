@@ -9,10 +9,10 @@ Inputs (not vendored; fetch them next to this script to regenerate):
 
   odid_bt5_lr_sample.pcapng   opendroneid/wireshark-dissector (Apache-2.0),
                               already in this directory
-  c_packs.jsonl, c_msgs.jsonl output of opendroneid-core-c for every pack
-                              and message of the public sample captures, as
-                              published in Mattbusel/remoteid tests/data
-                              (c_reference_packs.jsonl, c_reference_messages.jsonl)
+  c_packs.jsonl               output of opendroneid-core-c for every pack of
+                              the public sample captures, as published in
+                              Mattbusel/remoteid tests/data
+                              (c_reference_packs.jsonl)
 
 Outputs:
 
@@ -147,13 +147,18 @@ def main():
                     good_packs.append((adv[5], payload))
             out.write(json.dumps(row) + "\n")
 
-    # --- synthetic Bluetooth 4 traffic from C-validated messages
+    # --- synthetic Bluetooth 4 traffic from the messages in those packs
+    # The distinct messages inside the real capture's good-CRC packs, in order
+    # of first appearance: real on-air content that the C library accepted.
     msgs = []
-    for line in open(f"{SRC}/c_msgs.jsonl"):
-        j = json.loads(line)
-        if len(j["hex"]) == 50 and j["hex"] not in [m.hex() for m in msgs]:
-            msgs.append(bytes.fromhex(j["hex"]))
-    msgs = msgs[:24]
+    for _, payload in good_packs:
+        for k in range(payload[2]):
+            m = payload[3 + 25 * k : 28 + 25 * k]
+            if m not in msgs:
+                msgs.append(m)
+    # A Bluetooth 4 transmitter cycles through its messages.
+    distinct = len(msgs)
+    msgs = [msgs[i % distinct] for i in range(24)]
     drones = [bytes.fromhex("c0ffee123456"), bytes.fromhex("0211223344aa")]
     expected = {}
     t0 = 1_760_000_000.0
@@ -192,13 +197,13 @@ def main():
     expected["bt4_legacy_sniffle.pcap"] = {"frames": exp_events, "duplicates": 2 * len(events) - 1, "crc_bad": 1}
 
     # DLT 251 (no pseudo-header: the reader must check the CRC itself),
-    # big-endian, nanosecond timestamps. Event 3 has a bad CRC.
+    # big-endian, nanosecond timestamps. Event 13 has a bad CRC.
     f = bytearray(pcap_header(251, be=True, nanos=True))
     exp = []
     for n, (t, addr, c, m, rssi) in enumerate(events):
         pdu = legacy_pdu(addr, rid_ad(c, m))
         crc = crc24(pdu)
-        if n == 3:
+        if n == 13:
             crc = bytes([crc[0] ^ 1]) + crc[1:]
         else:
             exp.append({"sender": addr.hex(), "counter": c, "payload": m.hex()})

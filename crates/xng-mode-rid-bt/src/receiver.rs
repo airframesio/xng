@@ -47,7 +47,9 @@ pub struct RidBtFrame {
     /// The transport's message counter.
     pub counter: u8,
     /// Broadcasts from this transmitter that the counter says were sent but
-    /// not received since the previous accepted frame.
+    /// not received since the previous accepted frame. A lower bound on
+    /// Bluetooth 4, where it takes a few frames to learn how a transmitter
+    /// counts.
     pub missed: u32,
     /// One 25-byte Open Drone ID message, or a message pack.
     pub payload: Vec<u8>,
@@ -85,6 +87,8 @@ pub struct ReceiverStats {
 const DUPLICATE_WINDOW_S: f64 = 0.015;
 /// After this long without a frame the counter history is no evidence of loss.
 const COUNTER_MEMORY_S: f64 = 10.0;
+/// Cross-type single steps in a row that mark a shared legacy counter.
+const SHARED_COUNTER_EVIDENCE: u8 = 3;
 /// Transmitters remembered before the oldest are forgotten.
 const MAX_SENDERS: usize = 4096;
 
@@ -99,8 +103,11 @@ struct Stream {
 struct Sender {
     /// Last frame per message type (0xFF = message pack / extended).
     by_type: HashMap<u8, Stream>,
-    /// Counter of the last frame of any type.
-    last_counter: Option<(u8, Option<f64>)>,
+    /// Counter and message type of the last frame of any type.
+    last_counter: Option<(u8, Option<f64>, u8)>,
+    /// Consecutive frames of differing types whose counters stepped by one:
+    /// evidence that this transmitter runs one counter across all types.
+    shared_streak: u8,
     last_seen: Option<f64>,
 }
 
@@ -170,6 +177,22 @@ impl RidBtReceiver {
         }
         let sender = self.senders.entry((adv.sender, adv.sender_random)).or_default();
 
+        // Legacy transmitters either count per message type or run one
+        // counter across all types. Three frames of differing types in a row
+        // that step by one settle it for this transmitter.
+        let overall = sender.last_counter.and_then(|(c, t, ty)| {
+            let d = rid.counter.wrapping_sub(c);
+            if ty != stream_key {
+                match d {
+                    1 => sender.shared_streak = sender.shared_streak.saturating_add(1),
+                    0 | 128..=255 => sender.shared_streak = 0,
+                    _ => {}
+                }
+            }
+            gap(c, t, rid.counter, adv.time)
+        });
+        let shared = sender.shared_streak >= SHARED_COUNTER_EVIDENCE;
+
         let mut missed = 0;
         if let Some(prev) = sender.by_type.get(&stream_key) {
             let same = prev.counter == rid.counter && prev.payload == rid.payload;
@@ -182,20 +205,20 @@ impl RidBtReceiver {
                 }
             }
             let by_type = gap(prev.counter, prev.time, rid.counter, adv.time);
-            let overall = sender.last_counter.and_then(|(c, t)| gap(c, t, rid.counter, adv.time));
             missed = match (by_type, overall) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) => a,
-                // Only the per-type history can show loss for a transmitter
-                // that counts per type; without it, claim nothing.
                 (None, _) => 0,
             };
+        }
+        if shared {
+            missed = overall.unwrap_or(0);
         }
         sender.by_type.insert(
             stream_key,
             Stream { counter: rid.counter, time: adv.time, payload: rid.payload.to_vec() },
         );
-        sender.last_counter = Some((rid.counter, adv.time));
+        sender.last_counter = Some((rid.counter, adv.time, stream_key));
         sender.last_seen = adv.time.or(sender.last_seen);
 
         self.stats.frames += 1;

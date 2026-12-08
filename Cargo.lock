@@ -4784,6 +4784,7 @@ dependencies = [
  "xng-mode-navaid",
  "xng-mode-navtex",
  "xng-mode-pocsag",
+ "xng-mode-rid-bt",
  "xng-mode-sarsat",
  "xng-mode-sonde",
  "xng-mode-stdc",
@@ -5046,6 +5047,17 @@ dependencies = [
  "serde",
  "serde_json",
  "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-rid-bt"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "xng-odid",
  "xng-types",
 ]
 

@@ -33,7 +33,9 @@ struct Cli {
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
-    /// vdes, time, dme, meshtastic, meshcore, vor, or ils (localizer and glideslope)
+    /// vdes, time, dme, meshtastic, meshcore, vor, or ils (localizer and glideslope);
+    /// rid-bt (drone Remote ID over Bluetooth) decodes a pcap, pcapng or
+    /// btsnoop capture given to `decode`, or `-` for one piped on stdin
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -659,6 +661,12 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Devices { filter } => commands::devices::run(&filter),
         Command::Decode { file, format, tune, output, airband } => {
+            // Remote ID over Bluetooth reads a packet capture, not IQ.
+            if tune.mode.parse() == Ok(xng_types::Mode::RidBt) {
+                anyhow::ensure!(format.is_none(), "--format is for IQ files; rid-bt reads pcap, pcapng or btsnoop");
+                let (outputs, station_ident) = output.build()?;
+                return commands::rid_bt::run(&file, station_ident, outputs);
+            }
             // "-" reads IQ from stdin (ECO-15): KiwiSDR/GNU Radio/rx_sdr pipes.
             let is_stdin = file.as_os_str() == "-";
             let fmt = match format.as_deref() {

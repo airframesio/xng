@@ -221,3 +221,101 @@ fn truncated_and_corrupt_input() {
         }
     }
 }
+
+/// End to end against the reference: every good pack of the real capture is
+/// accepted or rejected exactly as `opendroneid-core-c` does, and yields the
+/// same number of messages of each type.
+#[test]
+fn long_range_sample_decodes_like_the_c_library() {
+    use xng_odid::OdidMessage as M;
+    let expected: Vec<Value> = std::fs::read_to_string(data("odid_bt5_lr_sample.expected.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|e| e["crc_ok"] == true)
+        .collect();
+    let (frames, _, _) = decode("odid_bt5_lr_sample.pcapng");
+    let (mut accepted, mut rejected) = (0, 0);
+    for (f, e) in frames.iter().zip(&expected) {
+        let c = &e["c"];
+        let got = xng_odid::Frame::parse(xng_odid::Transport::BtLongRange, f.sender, Some(f.counter), &f.payload);
+        // The C decoder returns the bytes consumed, or a negative error.
+        if c["result"].as_i64().unwrap() <= 0 {
+            assert!(got.is_err(), "counter {}: the C library rejects this pack", f.counter);
+            rejected += 1;
+            continue;
+        }
+        let msgs = got.unwrap_or_else(|e| panic!("counter {}: {e}", f.counter)).messages;
+        let count = |pick: fn(&M) -> bool| msgs.iter().filter(|m| pick(m)).count() as u64;
+        assert_eq!(count(|m| matches!(m, M::BasicId(_))), c["basic"].as_u64().unwrap());
+        assert_eq!(count(|m| matches!(m, M::Location(_))), c["location"].as_u64().unwrap());
+        assert_eq!(count(|m| matches!(m, M::Auth(_))), c["auth"].as_u64().unwrap());
+        assert_eq!(count(|m| matches!(m, M::SelfId(_))), c["selfid"].as_u64().unwrap());
+        assert_eq!(count(|m| matches!(m, M::System(_))), c["system"].as_u64().unwrap());
+        assert_eq!(count(|m| matches!(m, M::OperatorId(_))), c["operator"].as_u64().unwrap());
+        accepted += 1;
+    }
+    // 19 packs at the start of the capture announce zero messages.
+    assert_eq!((accepted, rejected), (225, 19));
+}
+
+/// The whole path to normalized messages, as `xng decode --mode rid-bt` runs it.
+#[test]
+fn messages_follow_the_drone_schema() {
+    use xng_types::{AppInfo, MessageBody, Mode, Provenance, StationIdentity};
+    let source = Provenance { station: StationIdentity::new("TEST"), app: AppInfo::xng(), sdr: None, channel: None };
+    let run = |name: &str| {
+        let file = std::fs::File::open(data(name)).unwrap();
+        let mut reader = CaptureReader::new(BufReader::new(file)).unwrap();
+        let mut dec = xng_mode_rid_bt::RidBtDecoder::new();
+        let mut out = Vec::new();
+        while let Some(batch) = reader.next_batch().unwrap() {
+            out.extend(batch.iter().filter_map(|a| dec.push(a, chrono::Utc::now(), &source)));
+        }
+        (out, dec.undecodable)
+    };
+
+    let (msgs, undecodable) = run("odid_bt5_lr_sample.pcapng");
+    assert_eq!((msgs.len(), undecodable), (225, 19));
+    let last = msgs.last().unwrap();
+    assert_eq!(last.mode, Mode::RidBt);
+    assert!(last.decode.crc_ok);
+    assert_eq!(last.timestamp.format("%Y-%m-%dT%H:%M").to_string(), "2023-10-04T03:42");
+    assert!(last.frequency_hz >= 2_404_000_000 && last.frequency_hz <= 2_478_000_000);
+    assert_eq!(last.raw.as_ref().map(Vec::len), Some(228));
+    let MessageBody::Drone { protocol, kind, details } = &last.body else { panic!("not a drone message") };
+    assert_eq!((protocol.as_str(), kind.as_str()), ("open_drone_id", "pack"));
+    assert_eq!(details["id"], "SSEVTFG93700070");
+    assert_eq!(details["transport"], "bt_long_range");
+    assert_eq!(details["sender"], "e0:7d:ea:eb:2f:1c");
+    assert_eq!(details["operator"]["id"], "FIN87astrdge12kxyz8");
+    assert_eq!(details["description"], "Drone ID demo");
+    let link = &details["link"];
+    assert_eq!(link["bearer"], "bluetooth");
+    assert_eq!(link["advertising"], "extended");
+    assert_eq!(link["phy"], "le_coded_s8");
+    assert_eq!(link["address_type"], "public"); // TxAdd is clear in the capture
+    assert_eq!(link["source"], "link_layer");
+    assert!(link["channel"].as_u64().unwrap() <= 36);
+    assert_eq!(last.signal.rssi_db.map(|r| r < -20.0 && r > -110.0), Some(true));
+
+    // Bluetooth 4: one message per advertisement, so the identity arrives in
+    // one frame and the position in another; the position still names its
+    // aircraft.
+    let (msgs, _) = run("bt4_legacy_btmon.btsnoop");
+    assert_eq!(msgs.len(), 24);
+    let located = msgs
+        .iter()
+        .filter_map(|m| match &m.body {
+            MessageBody::Drone { kind, details, .. } if kind == "location" => Some(details),
+            _ => None,
+        })
+        .last()
+        .expect("a location message");
+    assert_eq!(located["id"], "SSEVTFG93700070");
+    assert_eq!(located["transport"], "bt_legacy");
+    assert_eq!(located["link"]["advertising"], "legacy");
+    assert_eq!(located["link"]["source"], "hci");
+    assert!(located["link"].get("channel").is_none(), "a host trace has no channel");
+    assert!(msgs.iter().all(|m| m.frequency_hz == 0));
+}

@@ -69,6 +69,9 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// Drone Remote ID over Bluetooth (ASTM F3411 / EN 4709-002 Open Drone
+    /// ID in Bluetooth 4 legacy and Bluetooth 5 long range advertisements).
+    RidBt,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -104,6 +107,7 @@ impl Mode {
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::RidBt => "rid-bt",
             Mode::Extern => "extern",
         }
     }
@@ -182,6 +186,7 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "rid-bt" | "ridbt" | "rid-bluetooth" | "remoteid-bt" | "remote-id-bt" => Ok(Mode::RidBt),
             other => Err(format!("unknown mode: {other}")),
         }
     }
@@ -200,6 +205,14 @@ mod tests {
             let parsed: Mode = mode.as_str().parse().unwrap();
             assert_eq!(parsed, *mode);
         }
+    }
+
+    #[test]
+    fn rid_bt_names() {
+        assert_eq!("rid-bt".parse::<Mode>(), Ok(Mode::RidBt));
+        assert_eq!("RID-Bluetooth".parse::<Mode>(), Ok(Mode::RidBt));
+        assert_eq!(Mode::RidBt.as_str(), "rid-bt");
+        assert_eq!(serde_json::to_string(&Mode::RidBt).unwrap(), "\"rid_bt\"");
     }
 
     #[test]
