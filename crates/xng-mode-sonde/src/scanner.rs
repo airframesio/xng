@@ -54,6 +54,17 @@ const USABLE: f64 = 0.8;
 pub const SIGNAL_GONE_S: f64 = 10.0;
 /// Two signals closer than this are the same sonde (Hz).
 const SAME_SIGNAL_HZ: f64 = 8_000.0;
+/// Smoothing width (Hz) and threshold (dB over the smoothed floor) of the
+/// weak wide-signal detector.
+const WIDE_SMOOTH_HZ: f64 = 8_000.0;
+const WIDE_THRESHOLD_DB: f32 = 2.0;
+/// A smoothed run must span this much (Hz): smoothing alone makes any
+/// bump about WIDE_SMOOTH_HZ wide, a sonde is wider still.
+const WIDE_MIN_EXTENT_HZ: f64 = 9_000.0;
+/// A signal whose top bins hold less than this share of its power is
+/// spread (a sonde with spectral lines), not a carrier.
+const CARRIER_BINS: usize = 3;
+const SPREAD_MAX: f64 = 0.8;
 /// Snap a center this close to a 10 kHz step onto it (Hz).
 const SNAP_HZ: f64 = 2_500.0;
 
@@ -447,25 +458,71 @@ impl SondeScanner {
         sorted.sort_by(f32::total_cmp);
         let floor = sorted[sorted.len() / 2];
         self.floor_db = floor;
-        self.peaks = find_peaks(&db, floor, self.cfg.threshold_db)
+        let bin_hz = self.bin_hz();
+        // A sonde's FSK spectrum is several kilohertz wide at any strength.
+        // Shape width: bins within 6 dB of the top. A carrier (even a
+        // strong one, whose window sidelobes spread over many bins above
+        // the floor) stays about two bins wide.
+        // Some sondes (M10/M20) also carry strong spectral lines that make
+        // the 6 dB width look narrow; their power is still spread, where a
+        // carrier's sits in its top few bins.
+        let shaped = |a: usize, b: usize| -> Option<(f32, f64)> {
+            let top = db[a..b].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let width = db[a..b].iter().filter(|&&v| v >= top - 6.0).count() as f64 * bin_hz;
+            let extent = (b - a) as f64 * bin_hz;
+            if extent > self.cfg.max_width_hz {
+                return None;
+            }
+            if width >= self.cfg.min_width_hz {
+                return Some((top, width));
+            }
+            let mut lin: Vec<f64> = db[a..b]
+                .iter()
+                .map(|&v| 10f64.powf(v as f64 / 10.0))
+                .collect();
+            let total: f64 = lin.iter().sum();
+            lin.sort_by(|x, y| y.total_cmp(x));
+            let peak: f64 = lin.iter().take(CARRIER_BINS).sum();
+            (extent >= self.cfg.min_width_hz && peak < SPREAD_MAX * total).then_some((top, extent))
+        };
+        let mut found: Vec<(f64, f32, f64)> = find_peaks(&db, floor, self.cfg.threshold_db)
             .into_iter()
-            .filter_map(|(a, b, centroid, top)| {
-                // Shape width: bins within 6 dB of the top. A carrier (even
-                // a strong one, whose window sidelobes spread over many bins
-                // above the floor) stays about two bins wide; a sonde's FSK
-                // spectrum is several kilohertz wide at any strength.
-                let width =
-                    db[a..b].iter().filter(|&&v| v >= top - 6.0).count() as f64 * self.bin_hz();
-                let extent = (b - a) as f64 * self.bin_hz();
-                if width < self.cfg.min_width_hz || extent > self.cfg.max_width_hz {
-                    return None;
-                }
-                let f = self.bin_freq((self.bin_lo as f64) + centroid);
-                Some(Peak {
-                    freq_hz: f.round() as u64,
-                    snr_db: top - floor,
-                    width_hz: width,
-                })
+            .filter_map(|(a, b, centroid, _)| {
+                let (top, width) = shaped(a, b)?;
+                Some((centroid, top - floor, width))
+            })
+            .collect();
+        // Weak wide signals (M10/M20 spread over 20 kHz, DFM, LMS6) sit
+        // only a few dB over the floor in any one bin. Averaged over about
+        // 8 kHz the noise varies far less, so a lower threshold there finds
+        // them without opening decoders on noise.
+        let smooth = smooth_db(&db, ((WIDE_SMOOTH_HZ / bin_hz).round() as usize).max(1));
+        let mut ss = smooth.clone();
+        ss.sort_by(f32::total_cmp);
+        // Lower quartile: in a narrow capture a wide sonde can fill half
+        // the bins, which lifts the median. Smoothed, noise bins hardly
+        // spread, so the quartile is the floor.
+        let sfloor = ss[ss.len() / 4];
+        for (a, b, centroid, top) in find_peaks(&smooth, sfloor, WIDE_THRESHOLD_DB) {
+            if found
+                .iter()
+                .any(|f| (f.0 - centroid).abs() * bin_hz < SAME_SIGNAL_HZ)
+            {
+                continue;
+            }
+            if (b - a) as f64 * bin_hz < WIDE_MIN_EXTENT_HZ {
+                continue;
+            }
+            if let Some((_, width)) = shaped(a, b) {
+                found.push((centroid, top - sfloor, width));
+            }
+        }
+        self.peaks = found
+            .into_iter()
+            .map(|(centroid, snr_db, width_hz)| Peak {
+                freq_hz: self.bin_freq((self.bin_lo as f64) + centroid).round() as u64,
+                snr_db,
+                width_hz,
             })
             .collect();
         self.track();
@@ -612,6 +669,19 @@ fn snap(f: f64) -> u64 {
 /// Runs of bins above `floor + threshold` (one quiet bin may split a run
 /// without ending it): `(first, end, power centroid, top dB)` in bin units
 /// relative to `db`.
+/// Moving average of a dB spectrum over `n` bins, in linear power.
+fn smooth_db(db: &[f32], n: usize) -> Vec<f32> {
+    let lin: Vec<f64> = db.iter().map(|&v| 10f64.powf(v as f64 / 10.0)).collect();
+    let h = n / 2;
+    (0..lin.len())
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(h), (i + h + 1).min(lin.len()));
+            let m = lin[a..b].iter().sum::<f64>() / (b - a) as f64;
+            (10.0 * m.max(1e-30).log10()) as f32
+        })
+        .collect()
+}
+
 fn find_peaks(db: &[f32], floor: f32, threshold: f32) -> Vec<(usize, usize, f64, f32)> {
     let level = floor + threshold;
     let mut out = Vec::new();
