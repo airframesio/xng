@@ -546,18 +546,20 @@ pub struct AfskAudioDemod {
     bp: Vec<f32>,
     bp_hist: Vec<f32>,
     bp_pos: usize,
-    lp: Vec<f32>,
+    /// Length of the 1.4-bit moving-average low-pass after mixing: on the
+    /// WA8LMF test CD a flat window beat a Hann window, mostly on the
+    /// de-emphasized track.
+    lp_len: usize,
+    lp_scale: f64,
     pos: usize,
     // Oscillators.
-    mark_ph: f32,
-    space_ph: f32,
-    mark_inc: f32,
-    space_inc: f32,
-    // Mixed products rings (I/Q for each tone).
-    mi: Vec<f32>,
-    mq: Vec<f32>,
-    si: Vec<f32>,
-    sq: Vec<f32>,
+    mark_osc: (f64, f64),
+    space_osc: (f64, f64),
+    mark_rot: (f64, f64),
+    space_rot: (f64, f64),
+    // Mixed products (mark I/Q, space I/Q): rings and their running sums.
+    ring: [Vec<f32>; 4],
+    sums: [f64; 4],
     mark_agc: Agc,
     space_agc: Agc,
     slicers: Vec<Slicer>,
@@ -568,10 +570,35 @@ pub struct AfskAudioDemod {
     stats: AfskStats,
 }
 
-/// One-bit (well, 1.4-bit) moving-average low-pass: on the WA8LMF test CD a
-/// flat window beat a Hann window, mostly on the de-emphasized track.
-fn boxcar(len: usize) -> Vec<f32> {
-    vec![1.0 / len as f32; len]
+/// Dot product in eight independent lanes, so the compiler can use SIMD
+/// (a plain `zip().sum()` on f32 must add in order and runs scalar).
+#[inline]
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0.0f32; 8];
+    let (ac, ar) = a.split_at(a.len() / 8 * 8);
+    let (bc, br) = b[..a.len()].split_at(ac.len());
+    for (x, y) in ac.chunks_exact(8).zip(bc.chunks_exact(8)) {
+        for k in 0..8 {
+            acc[k] += x[k] * y[k];
+        }
+    }
+    let tail: f32 = ar.iter().zip(br).map(|(x, y)| x * y).sum();
+    acc.iter().sum::<f32>() + tail
+}
+
+/// Unit phasor turning by `cycles` of a full turn per step.
+fn phasor(cycles: f64) -> (f64, f64) {
+    let (s, c) = (std::f64::consts::TAU * cycles).sin_cos();
+    (c, s)
+}
+
+fn rotate(a: (f64, f64), r: (f64, f64)) -> (f64, f64) {
+    (a.0 * r.0 - a.1 * r.1, a.0 * r.1 + a.1 * r.0)
+}
+
+fn renorm(a: (f64, f64)) -> (f64, f64) {
+    let m = (a.0 * a.0 + a.1 * a.1).sqrt();
+    (a.0 / m, a.1 / m)
 }
 
 fn bandpass(rate: f32, lo: f32, hi: f32, len: usize) -> Vec<f32> {
@@ -614,16 +641,15 @@ impl AfskAudioDemod {
             bp: bandpass(rate, 800.0, 2600.0, bp_len),
             bp_hist: vec![0.0; 2 * bp_len],
             bp_pos: 0,
-            lp: boxcar(lp_len),
+            lp_len,
+            lp_scale: 1.0 / lp_len as f64,
             pos: 0,
-            mark_ph: 0.0,
-            space_ph: 0.0,
-            mark_inc: 2.0 * PI * MARK_HZ / rate,
-            space_inc: 2.0 * PI * SPACE_HZ / rate,
-            mi: vec![0.0; 2 * lp_len],
-            mq: vec![0.0; 2 * lp_len],
-            si: vec![0.0; 2 * lp_len],
-            sq: vec![0.0; 2 * lp_len],
+            mark_osc: (1.0, 0.0),
+            space_osc: (1.0, 0.0),
+            mark_rot: phasor(f64::from(MARK_HZ) / f64::from(rate)),
+            space_rot: phasor(f64::from(SPACE_HZ) / f64::from(rate)),
+            ring: std::array::from_fn(|_| vec![0.0; lp_len]),
+            sums: [0.0; 4],
             mark_agc: Agc::new(rate),
             space_agc: Agc::new(rate),
             slicers,
@@ -682,7 +708,7 @@ impl AfskAudioDemod {
     /// bit repair.
     pub fn process_marked(&mut self, audio: &[f32]) -> Vec<(Vec<u8>, bool)> {
         let mut out = Vec::new();
-        let lp_len = self.lp.len();
+        let lp_len = self.lp_len;
         let window = (self.rate * 0.05) as u64;
         for &x in audio {
             self.n += 1;
@@ -691,39 +717,31 @@ impl AfskAudioDemod {
             self.bp_hist[self.bp_pos] = x;
             self.bp_hist[self.bp_pos + blen] = x;
             self.bp_pos = (self.bp_pos + 1) % blen;
-            let y: f32 = self
-                .bp
-                .iter()
-                .zip(&self.bp_hist[self.bp_pos..self.bp_pos + blen])
-                .map(|(h, v)| h * v)
-                .sum();
+            let y = dot(&self.bp, &self.bp_hist[self.bp_pos..self.bp_pos + blen]);
             // Mix to baseband for each tone.
-            let (ms, mc) = self.mark_ph.sin_cos();
-            let (ss, sc) = self.space_ph.sin_cos();
-            self.mark_ph += self.mark_inc;
-            if self.mark_ph > 2.0 * PI {
-                self.mark_ph -= 2.0 * PI;
+            // Oscillators as rotating phasors (f64, renormalized now and
+            // then), cheaper than a sin_cos per sample.
+            let (mc, ms) = (self.mark_osc.0 as f32, self.mark_osc.1 as f32);
+            let (sc, ss) = (self.space_osc.0 as f32, self.space_osc.1 as f32);
+            self.mark_osc = rotate(self.mark_osc, self.mark_rot);
+            self.space_osc = rotate(self.space_osc, self.space_rot);
+            if self.n % 4096 == 0 {
+                self.mark_osc = renorm(self.mark_osc);
+                self.space_osc = renorm(self.space_osc);
             }
-            self.space_ph += self.space_inc;
-            if self.space_ph > 2.0 * PI {
-                self.space_ph -= 2.0 * PI;
-            }
+            // 1.4-bit boxcar low-pass as running sums (f64 so the sums do
+            // not drift over hours of audio).
             let p = self.pos;
-            self.mi[p] = y * mc;
-            self.mi[p + lp_len] = y * mc;
-            self.mq[p] = y * ms;
-            self.mq[p + lp_len] = y * ms;
-            self.si[p] = y * sc;
-            self.si[p + lp_len] = y * sc;
-            self.sq[p] = y * ss;
-            self.sq[p + lp_len] = y * ss;
+            let vals = [y * mc, y * ms, y * sc, y * ss];
+            for (k, v) in vals.into_iter().enumerate() {
+                let old = std::mem::replace(&mut self.ring[k][p], v);
+                self.sums[k] += f64::from(v) - f64::from(old);
+            }
             self.pos = (p + 1) % lp_len;
-            let w = self.pos..self.pos + lp_len;
-            let dot = |v: &[f32]| -> f32 { self.lp.iter().zip(v).map(|(h, x)| h * x).sum() };
-            let a = dot(&self.mi[w.clone()]);
-            let b = dot(&self.mq[w.clone()]);
-            let c = dot(&self.si[w.clone()]);
-            let d = dot(&self.sq[w]);
+            let a = (self.sums[0] * self.lp_scale) as f32;
+            let b = (self.sums[1] * self.lp_scale) as f32;
+            let c = (self.sums[2] * self.lp_scale) as f32;
+            let d = (self.sums[3] * self.lp_scale) as f32;
             let mark = (a * a + b * b).sqrt();
             let space = (c * c + d * d).sqrt();
             let mark_n = self.mark_agc.update(mark);

@@ -135,8 +135,10 @@ at the ends of that range, so one front end feeds several cheap slicers:
    50 ms).
 
 `AfskAudioDemod::process_marked` also says which frames needed repair, and
-`stats()` counts clean and repaired frames. Speed: about 100x real time per
-channel on one x86 core (Dire Wolf `atest`: about 100x too).
+`stats()` counts clean and repaired frames. Speed: about 225x real time per
+channel on one x86 core for 44.1 kHz audio, 370x with repair off (Dire Wolf
+`atest`: about 100x). The FIR runs in eight SIMD-friendly lanes, the post-mix
+low-pass is a running sum and the oscillators are rotating phasors.
 
 `examples/aprs_wav.rs` decodes a 16-bit WAV through the audio demodulator
 (`--hex`, `--no-repair`); `examples/aprs_iq_file.rs` decodes 38.4 kS/s cf32
