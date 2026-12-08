@@ -711,15 +711,32 @@ pub const LBAND_RATE: f64 = 192_000.0;
 pub const LBAND_PASSBAND_HZ: f64 = 90_000.0;
 /// Smoothing of the 1680 MHz channel power (per channel sample).
 const LBAND_LEVEL_ALPHA: f32 = 1e-3;
+/// RS92-NGP: how far from the channel center its carrier is looked for
+/// (the 1680 MHz sondes drift), the closest its tones can be, and the
+/// filter around it. Its deviation is wider than the 400 MHz RS92's
+/// (about ±10 kHz), so a discriminator after the filter reads it
+/// whatever the exact deviation.
+const NGP_SEARCH_HZ: f64 = 60_000.0;
+const NGP_MIN_SPLIT_HZ: f64 = 6_000.0;
+const NGP_CUTOFF_HZ: f64 = 18_000.0;
 
-/// The 1680 MHz types (LMS6-1680): a wide channel, FM discriminator and
-/// symbol slicer.
+/// The 1680 MHz types: LMS6-1680 (a wide channel, FM discriminator and
+/// symbol slicer) and RS92-NGP (the tracked carrier mixed to 0 Hz,
+/// filtered to its signal, then a discriminator).
 struct LBand {
     ddc: Ddc,
     disc: fsk::Discriminator,
     slicer: fsk::SymbolSlicer,
     lms1680: lms6::l1680::L1680Decoder,
+    ngp_tracker: narrow::CarrierTracker,
+    ngp_mixer: narrow::Mixer,
+    ngp_fir: narrow::Fir,
+    ngp_disc: fsk::Discriminator,
+    ngp_slicer: fsk::SymbolSlicer,
+    ngp: rs92::Rs92Decoder,
     iq: Vec<Complex<f32>>,
+    mixed: Vec<Complex<f32>>,
+    narrow: Vec<Complex<f32>>,
     freq: Vec<f32>,
     soft: Vec<f32>,
     /// Smoothed channel power (linear), for the RSSI.
@@ -734,12 +751,26 @@ impl LBand {
                 LBAND_RATE / 1000.0
             ));
         }
+        let ngp_fir = narrow::Fir::new(LBAND_RATE, NGP_CUTOFF_HZ, 4);
+        let ngp_rate = ngp_fir.rate();
         Ok(Self {
             ddc: Ddc::new(input_rate, LBAND_RATE, freq_offset_hz, LBAND_PASSBAND_HZ)?,
             disc: fsk::Discriminator::new(),
             slicer: fsk::SymbolSlicer::new(LBAND_RATE, lms6::l1680::BAUD),
             lms1680: lms6::l1680::L1680Decoder::new(),
+            ngp_tracker: narrow::CarrierTracker::with_search(
+                LBAND_RATE,
+                NGP_SEARCH_HZ,
+                NGP_MIN_SPLIT_HZ,
+            ),
+            ngp_mixer: narrow::Mixer::new(LBAND_RATE),
+            ngp_fir,
+            ngp_disc: fsk::Discriminator::new(),
+            ngp_slicer: fsk::SymbolSlicer::new(ngp_rate, rs92::BAUD),
+            ngp: rs92::Rs92Decoder::new_ngp(),
             iq: Vec::new(),
+            mixed: Vec::new(),
+            narrow: Vec::new(),
             freq: Vec::new(),
             soft: Vec::new(),
             level: 0.0,
@@ -755,11 +786,31 @@ impl LBand {
         self.disc.process(&self.iq, &mut self.freq);
         self.soft.clear();
         self.slicer.process(&self.freq, &mut self.soft);
-        self.lms1680
+        let mut out: Vec<SondeFrame> = self
+            .lms1680
             .process(&self.soft)
             .into_iter()
             .map(SondeFrame::Report)
-            .collect()
+            .collect();
+
+        self.mixed.clear();
+        for &x in &self.iq {
+            self.ngp_tracker.push(x);
+            self.mixed.push(self.ngp_mixer.mix(x));
+        }
+        self.ngp_mixer.set(self.ngp_tracker.carrier_hz());
+        self.narrow.clear();
+        self.ngp_fir.process(&self.mixed, &mut self.narrow);
+        self.ngp_disc.process(&self.narrow, &mut self.freq);
+        self.soft.clear();
+        self.ngp_slicer.process(&self.freq, &mut self.soft);
+        out.extend(self.ngp.process(&self.soft).into_iter().map(SondeFrame::Report));
+        out
+    }
+
+    /// End of stream: an RS92-NGP frame still being read.
+    fn finish(&mut self, out: &mut Vec<SondeFrame>) {
+        out.extend(self.ngp.finish().into_iter().map(SondeFrame::Report));
     }
 }
 
@@ -864,8 +915,9 @@ impl SondeChannelDecoder {
     /// partial frame.
     pub fn finish(&mut self) -> Vec<SondeFrame> {
         let mut out = Vec::new();
-        if self.lband.is_none() {
-            self.others.finish(&mut out);
+        match &mut self.lband {
+            Some(lband) => lband.finish(&mut out),
+            None => self.others.finish(&mut out),
         }
         out
     }

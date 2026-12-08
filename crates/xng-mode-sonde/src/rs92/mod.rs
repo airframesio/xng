@@ -425,6 +425,9 @@ pub struct Rs92Decoder {
     /// Symbols from the stream start, kept until the first sync
     /// ([`Rs92Decoder::look_back`]).
     head: Option<Vec<f32>>,
+    /// RS92-NGP (1680 MHz): same frames, but the calibration is scrambled,
+    /// so no weather and no calibrated frequency.
+    ngp: bool,
 }
 
 /// Half-bit symbols per frame (frames follow each other without a gap).
@@ -449,6 +452,16 @@ impl Rs92Decoder {
             now: None,
             tap: None,
             head: Some(Vec::with_capacity(2 * FRAME_SYMS)),
+            ngp: false,
+        }
+    }
+
+    /// A decoder for RS92-NGP, the 1680 MHz RS92: reports carry subtype
+    /// `RS92-NGP` and no weather or calibrated frequency.
+    pub fn new_ngp() -> Self {
+        Self {
+            ngp: true,
+            ..Self::new()
         }
     }
 
@@ -624,7 +637,7 @@ impl Rs92Decoder {
         cal.add(cfg[k], &cfg[k + 1..]);
 
         let (temp_c, humidity_pct, pressure_hpa) = match (&cal.coeff, block(f, POS_PTU, 0x69)) {
-            (Some(c), Some(m)) => ptu(c, m),
+            (Some(c), Some(m)) if !self.ngp => ptu(c, m),
             _ => (None, None, None),
         };
         let raw = block(f, POS_GPS, 0x67).and_then(gps_raw);
@@ -658,7 +671,7 @@ impl Rs92Decoder {
         Some(SondeReport {
             kind: "rs92",
             serial: Some(serial),
-            subtype: Some("RS92".into()),
+            subtype: Some(if self.ngp { "RS92-NGP" } else { "RS92" }.into()),
             frame_num: Some(frame_nb as u32),
             gps_pos,
             datetime,
@@ -666,7 +679,7 @@ impl Rs92Decoder {
             humidity_pct,
             pressure_hpa,
             extra: Some(json!({
-                "freq_mhz": cal.freq_mhz(),
+                "freq_mhz": if self.ngp { None } else { cal.freq_mhz() },
                 "calibration_fragments": cal.have.count_ones(),
                 "sats_locked": raw.as_ref().map(|g| g.locked),
                 "sats_measured": raw.as_ref().map(|g| g.meas.len()),

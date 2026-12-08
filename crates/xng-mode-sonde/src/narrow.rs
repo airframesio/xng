@@ -55,10 +55,19 @@ pub struct CarrierTracker {
     blocks: u32,
     carrier_hz: f64,
     locked: bool,
+    search_hz: f64,
+    min_split_hz: f64,
 }
 
 impl CarrierTracker {
     pub fn new(rate: f64) -> Self {
+        Self::with_search(rate, SEARCH_HZ, MIN_SPLIT_HZ)
+    }
+
+    /// A tracker that looks for the carrier up to `search_hz` either side
+    /// of the channel center, for signals whose tones are at least
+    /// `min_split_hz` apart (wider channels and deviations).
+    pub fn with_search(rate: f64, search_hz: f64, min_split_hz: f64) -> Self {
         let n = ((FFT_N as f64) * rate / 96_000.0).round() as usize;
         let fft = FftPlanner::new().plan_fft_forward(n);
         let window = (0..n)
@@ -73,6 +82,8 @@ impl CarrierTracker {
             blocks: 0,
             carrier_hz: 0.0,
             locked: false,
+            search_hz,
+            min_split_hz,
         }
     }
 
@@ -110,7 +121,7 @@ impl CarrierTracker {
         }
 
         let bin_hz = self.rate / n as f64;
-        let half = ((SEARCH_HZ / bin_hz) as i64).min(n as i64 / 2 - 1);
+        let half = ((self.search_hz / bin_hz) as i64).min(n as i64 / 2 - 1);
         let bins: Vec<(f64, f32)> = (-half..=half)
             .map(|k| {
                 let i = k.rem_euclid(n as i64) as usize;
@@ -148,7 +159,7 @@ impl CarrierTracker {
                 .max_by(|&a, &b| smooth[a].total_cmp(&smooth[b]))
         };
         let Some(p1) = argmax(&|_| false) else { return };
-        let split = (MIN_SPLIT_HZ / bin_hz) as usize;
+        let split = (self.min_split_hz / bin_hz) as usize;
         let Some(p2) = argmax(&|i: usize| i.abs_diff(p1) < split) else {
             return;
         };

@@ -1,6 +1,6 @@
 # Radiosondes — implementation notes
 
-**Types:** RS41 (below) and, since the multi-type work, Vaisala RS92, Graw DFM-06/09/17, Meteomodem M10/M20, InterMet iMet-4 and iMet-54/iMet-50, Lockheed Martin LMS6-403 and LMS6-1680, Meteo-Radiy MRZ-H1, Meteosis MTS01, Meisei iMS-100/RS-11G, Meteolabor SRS-C50/C34, Weathex WxR-301D (and its PN9 variant), Changfeng CF-06 and the Chinese 2400 bit/s family (CF-06AH, HT03G-1U/GTH3).
+**Types:** RS41 (below) and, since the multi-type work, Vaisala RS92, Graw DFM-06/09/17, Meteomodem M10/M20, InterMet iMet-4 and iMet-54/iMet-50, Lockheed Martin LMS6-403 and LMS6-1680, Vaisala RS92-NGP (1680 MHz), Meteo-Radiy MRZ-H1, Meteosis MTS01, Meisei iMS-100/RS-11G, Meteolabor SRS-C50/C34, Weathex WxR-301D (and its PN9 variant), Changfeng CF-06 and the Chinese 2400 bit/s family (CF-06AH, HT03G-1U/GTH3).
 Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
 `serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
 course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
@@ -27,6 +27,7 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 1097 positions (auto_rx 585); iMS-100 1294 (auto_rx 1079) |
 | LMS6-1680 | `lms6/l1680.rs` | 9616 bit/s wide FSK (±50 kHz), UART 8N1 | CRC-16 (0x1021, init 0) | 122/122 GPS subframes, serial 7336976 |
 | RS92-SGP | `rs92/` | 4800 bd Manchester (2400 bit/s), UART 8N1 | RS(255,231) + block CRC-16 | 120 frames (auto_rx 120), PTU from frame 40 |
+| RS92-NGP (1680 MHz) | `rs92/` (`Rs92Decoder::new_ngp`) | as RS92-SGP, wider deviation | as RS92-SGP | none public: the RS92-SGP recording sent again as NGP, 120/120 frames |
 | SRS-C50 / SRS-C34 | `srs/` | AFSK 2400 bd on FM, UART | Fletcher-16 per packet | SRS-C50: 64 positions from an FM-audio capture |
 | WxR-301D (+ PN9) | `wxr/` | 4800 bd NRZ (PN9: 5000 bd, whitened) | 16-bit checksum | 189 of 193 s (FM audio); PN9: synthetic only |
 | CF-06 (600 bit/s pilot) | `cf06/` | 599 bd NRZ | CRC-16/XMODEM, 2-bit repair | 87 frames (reference log 58) |
@@ -109,6 +110,22 @@ capture of at least 192 kS/s (the tones sit about ±50 kHz from the carrier)
 and runs only the 1680 MHz types. Its GPS fields sit where the LMS6-403
 frame has them; the full serial comes from the status subframe, so the
 first report of a reception may have none.
+
+RS92-NGP runs on the same 1680 MHz channel. It sends the RS92-SGP frame
+with a wider deviation (auto_rx gives it a 28 kHz FM bandwidth against
+12 kHz for the SGP) and drifts more, so its path follows the carrier up to
+±60 kHz from the channel center (`CarrierTracker::with_search`, tones at
+least 6 kHz apart), mixes it to 0 Hz, filters to ±18 kHz and reads it with
+a discriminator, which works whatever the exact deviation. Its calibration
+is scrambled, so its reports (subtype `RS92-NGP`) carry serial, frame
+number, GPS and auxiliary data but no weather and no calibrated frequency.
+No RS92-NGP recording is public: `tests/rs92_ngp.rs` sends the real
+RS92-SGP frames as NGP (±6 to ±14 kHz, 0 to 40 kHz off center, weak), and
+`examples/rs92_ngp_resend.rs` sends the RS92-SGP recording again (its
+frequency widened, noise included). That decodes all 120 frames at
+deviations 3 to 5 times the SGP's and 45 kHz off center, down to 3 dB
+under the noise in the 192 kHz channel (120 frames at -3 dB, 21 at -5 dB,
+none at -6 dB: the discriminator's threshold).
 
 The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
 own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least
@@ -594,8 +611,9 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
 - **No public recordings** for RS92-NGP (1680 MHz), CF-06AH, HT03G/GTH,
   the WxR-301D PN9 variant, SRS-C34, Windsond, PilotSonde and M2K2. The
   ones xng decodes (CF-06AH, HT03G, PN9, SRS-C34) are tested on frames
-  built from the protocol notes only. RS92-NGP's calibration is scrambled
-  and is not decoded.
+  built from the protocol notes only. RS92-NGP is tested on the RS92-SGP
+  recording sent again as NGP; its calibration is scrambled and is not
+  decoded (no weather).
 - **RS92 positions need GPS orbits** from the network (or a file); with
   none the frames carry serial, frame number, frequency and PTU only.
 - **Not decoded yet:** LMS6 PTU, MTS01 calibrated weather, iMet-54 and
