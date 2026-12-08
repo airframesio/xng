@@ -4917,6 +4917,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-atv"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-types",
+]
+
+[[package]]
 name = "xng-mode-dme"
 version = "0.35.8"
 dependencies = [
