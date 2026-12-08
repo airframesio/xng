@@ -489,7 +489,11 @@ re!(
     r"^MPF/\s*/AN\.?([A-Z0-9-]*)\s*/FI([A-Z0-9]*)\s*/DM(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)/DA([A-Z0-9]{0,4})\s*/DS([A-Z0-9]{0,4})\s*/"
 );
 re!(PFR_RECORD, r"(/WN|/FR|,)(\d{10}(?:\d{2}| {2})\d{8})");
-re!(PFR_CUT_HEAD, r"(?:/W|/WN|/F|/FR|,|/)[\d ]*$");
+// The start of a record cut at the end of a block, after the line break
+// that ended the record before it.
+re!(PFR_CUT_HEAD, r"[\r\n] *((?:/W|/WN|/F|/FR|,|/)[\d ]*)$");
+// Receivers end lines with CR, LF, CRLF or LFCR.
+re!(PFR_LINE_END, r"[\r\n] *$");
 
 /// The longest text one ACARS block carries.
 const PFR_SINGLE_BLOCK: usize = 220;
@@ -498,7 +502,7 @@ fn parse_post_flight(text: &str) -> Option<MaintenanceReport> {
     let h = PFR_HEADER.captures(text)?;
     let n = |i: usize| h[i].parse::<u32>().unwrap_or(99);
     let body = &text[h.get(0)?.end() - 1..];
-    let has_cr = text.contains('\r');
+    let has_break = body.contains(['\r', '\n']);
     let heads: Vec<_> = PFR_RECORD.captures_iter(body).collect();
     let mut faults = Vec::new();
     let mut kind = "";
@@ -519,17 +523,15 @@ fn parse_post_flight(text: &str) -> Option<MaintenanceReport> {
             .map_or(body.len(), |c| c.get(0).unwrap().start());
         if i + 1 == heads.len() {
             let mut seg = &body[at..];
-            if has_cr {
-                // Drop the start of a record the block cut off.
-                if let Some(cut) = PFR_CUT_HEAD.find(seg) {
-                    if cut.start() > 0 && seg.as_bytes()[cut.start() - 1] == b'\r' {
-                        end = at + cut.start();
-                        seg = &seg[..cut.start()];
-                    }
-                }
+            // Drop the start of a record the block cut off.
+            if let Some(cut) = PFR_CUT_HEAD.captures(seg).and_then(|c| c.get(1)) {
+                end = at + cut.start();
+                seg = &seg[..cut.start()];
             }
-            let complete = if has_cr {
-                seg.trim_end_matches([' ', '\n']).ends_with('\r')
+            // A complete record ends with a line break; a text without any
+            // (a source that dropped them) is whole when longer than one block.
+            let complete = if has_break {
+                PFR_LINE_END.is_match(seg)
             } else {
                 text.len() > PFR_SINGLE_BLOCK
             };
@@ -591,7 +593,8 @@ fn parse_airbus_record(record: &str) -> Option<Fault> {
     let phase = &c[6];
     Some(Fault {
         kind: if &c[1] == "WN" { "warning" } else { "failure" },
-        code: Some(reference.to_owned()),
+        // The ATA reference is in `ata`.
+        code: None,
         ata_chapter: Some(chapter.to_owned()),
         ata: Some(format!(
             "{}-{}-{}",
@@ -3556,5 +3559,24 @@ mod tests {
         assert_eq!(r.faults.len(), 1);
         // #CFB sublabel copies are unwrapped first.
         assert_eq!(parse(&format!("#CFB{head}")).unwrap().faults.len(), 2);
+    }
+
+    #[test]
+    fn post_flight_report_line_endings() {
+        let head = "MPF/               /AN.N562UW/FIAAL792D   /DM261207204900/DAKSEA/DSKPHL/WN26120722200027000006F/CTL";
+        assert_eq!(parse(&format!("{head}\n")).unwrap().faults.len(), 1);
+        let r = parse(&format!(
+            "{head}\n,26120722210030310006ANTI ICE STBY PITOT\n"
+        ))
+        .unwrap();
+        assert_eq!(r.faults.len(), 2);
+        assert_eq!(r.faults[0].code, None);
+        let r = parse(&format!("{head}\r\n,261207230200220000")).unwrap();
+        assert_eq!(r.faults.len(), 1);
+        // LF breaks and a torn head: the tear is not a reporting system.
+        let lf = PFR_A321.replace('\r', "\n");
+        let r = parse(&format!("{}\n,261207230200220000", lf.trim_end())).unwrap();
+        assert_eq!(r.faults.len(), 14);
+        assert_eq!(r.faults[13].reported_by, ["LGCIU 2"]);
     }
 }
