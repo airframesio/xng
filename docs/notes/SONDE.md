@@ -22,7 +22,7 @@ type: `crates/xng-mode-sonde/PROVENANCE.md`.
 | iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
 | LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
 | MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 30/30 frames, serial 5667-39155 |
-| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 53/54 frames, serial 10010365 |
+| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 54 frames (auto_rx 54), serial 10010365 |
 | iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
 | Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 1097 positions (auto_rx 585); iMS-100 1294 (auto_rx 1079) |
 | LMS6-1680 | `lms6/l1680.rs` | 9616 bit/s wide FSK (±50 kHz), UART 8N1 | CRC-16 (0x1021, init 0) | 122/122 GPS subframes, serial 7336976 |
@@ -247,6 +247,20 @@ counts; auto_rx through `decode.py`'s fsk_demod chains, master 99a617a):
 | RS-11G | 1097 | 585 | 1 auto_rx-only frame; positions agree on all shared |
 
 Earlier counts of 119/94 for RS41/DFM counted distinct reports, not frames.
+
+- **Carrier tracker (all narrowband types)**: the mixer follows each new
+  estimate at once (every 100 ms) instead of once per input chunk; the
+  first lock waits for a second tone at least 2x the noise floor (noise
+  alone stays under 1, a sonde at its decoding threshold is 2.5 or more);
+  and a strong signal (10x) more than 300 Hz from the estimate is taken at
+  once. Before, the tracker locked on a noise peak 2 kHz off before the
+  first MTS01 burst and was still settling when the burst's 27 ms header
+  went by, losing the first frame (53 of auto_rx's 54, now 54). Weak-signal
+  thresholds unchanged: DFM 6.2, LMS6 4.45, M10 7.6, M20 7.3, MTS01 11.4 dB.
+- **iMet-4 positions**: auto_rx's 118 positions on its sample include 110
+  with no satellites (lat -44, lon 124, 10 km up, for a sonde on the ground
+  in Adelaide); xng reports a position only with satellites (9), which is
+  correct.
 
 - **RS92**: a frame Reed-Solomon cannot rebuild (a long fade, or one cut
   short) is still reported when its configuration block's CRC holds; each
