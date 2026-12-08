@@ -129,7 +129,7 @@ static IS_CLOCK6: LazyLock<Regex> = LazyLock::new(|| re(&format!("^{CLOCK6}$")))
 
 static DELTA_HEADER: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?s)^(?P<day>0[1-9]|[12]\d|3[01]| {0,2})(?:[01]\d|2[0-3])(?P<label>[0-9A-Z]{2}) (?:(?P<origin>[A-Z]{3,4}) (?P<destination>[A-Z]{3,4}))?\d(?: /FN (?P<flight>\d{1,4}))?(?P<rest>(?: .*)?)$",
+        r"(?s)^(?P<day>0[1-9]|[12]\d|3[01]| {1,2})(?P<hour>[01]\d|2[0-3])(?P<label>[0-9A-Z]{2}) (?:(?P<origin>[A-Z]{3,4}) (?P<destination>[A-Z]{3,4}))?(?P<n>\d)(?: /FN (?P<flight>\d{1,4}))?(?P<rest>(?: .*)?)$",
     )
 });
 static REPUBLIC_DOOR: LazyLock<Regex> = LazyLock::new(|| {
@@ -139,14 +139,14 @@ static REPUBLIC_DOOR: LazyLock<Regex> = LazyLock::new(|| {
 });
 static DELTA_DOOR: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"^(?P<flight>\d{{4}})?(?P<kind>[PCG])(?P<state>[OC])(?P<time>{CLOCK6}) (?P<door>\S.*)$"
+        r"^(?P<flight>\d{{4}})?(?P<kind>[PCG])(?P<state>[OC])(?P<time>{CLOCK6}) (?P<door>[A-Z0-9]+(?: [A-Z]+)?)(?: +(?P<tail>\S.*))?$"
     ))
 });
 static IN_TIME: LazyLock<Regex> = LazyLock::new(|| re(&format!(r" ?IN TIME :({CLOCK6})")));
 
 static ONE_LINE_OOOI: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?s)^(?P<event>OUT|OFF|ONN|INN)0[12](?P<flight>[A-Z0-9]{1,10})/(?P<fday>\d{2})(?P<day>\d{2})(?P<rtime>\d{4})(?P<origin>[A-Z0-9]{4})(?P<destination>[A-Z0-9]{4}) ?(?P<time>\d{6})(?P<rest>.*)$",
+        r"(?s)^(?P<event>OUT|OFF|ONN|INN)0[12](?P<flight>[A-Z0-9]{1,10})/(?P<fday>0[1-9]|[12]\d|3[01])(?P<day>0[1-9]|[12]\d|3[01])(?P<rtime>\d{4})(?P<origin>[A-Z0-9]{4})(?P<destination>[A-Z0-9]{4}) ?(?P<time>\d{6})(?P<rest>.*)$",
     )
 });
 static STATION_OOOI: LazyLock<Regex> = LazyLock::new(|| {
@@ -166,7 +166,7 @@ static KLM_ETA_TAIL: LazyLock<Regex> = LazyLock::new(|| {
 });
 static FINNAIR: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^/(?P<flight>[A-Z0-9]{{3,7}})/(?P<event>OUT|OFF|ONN|INN|ETA)0\d/(?P<day>0[1-9]|[12]\d|3[01])(?:0[1-9]|1[0-2])\d{{2}}/(?P<origin>[A-Z]{{4}})/(?P<destination>[A-Z]{{4}}) ?/(?:[A-Z]{{4}})?/(?P<code>[A-Z0-9]{{4}}) (?P<time>{CLOCK4})/(?P<rest>.*)$"
+        r"(?s)^/(?P<flight>[A-Z0-9]{{3,7}})/(?P<event>OUT|OFF|ONN|INN|ETA)0\d/(?P<day>0[1-9]|[12]\d|3[01])(?P<month>0[1-9]|1[0-2])(?P<year>\d{{2}})/(?P<origin>[A-Z]{{4}})/(?P<destination>[A-Z]{{4}}) ?/(?P<station>[A-Z]{{4}})?/(?P<code>[A-Z0-9]{{4}}) (?P<time>{CLOCK4})/(?P<rest>.*)$"
     ))
 });
 static CLOCK52: LazyLock<Regex> = LazyLock::new(|| {
@@ -181,7 +181,7 @@ static PSO: LazyLock<Regex> = LazyLock::new(|| {
 });
 static AC_STATUS: LazyLock<Regex> = LazyLock::new(|| {
     re(&format!(
-        r"(?s)^(?P<header>C3\S{{4}}) 1(?P<code>OS[A-Z]FL) (?P<flight>[A-Z]{{2}}\d{{4}})/\d{{2}}/(?P<day>\d{{2}}) (?P<origin>[A-Z]{{3}}) (?P<destination>[A-Z]{{3}}) (?P<number>\d{{3}}) (?P<time>{CLOCK4})Z ?(?P<rest>.*)$"
+        r"(?s)^(?P<header>C3\S{{4}}) 1(?P<code>OS[A-Z]FL) (?P<flight>[A-Z]{{2}}\d{{4}})/(?:0[1-9]|[12]\d|3[01])/(?P<day>0[1-9]|[12]\d|3[01]) (?P<origin>[A-Z]{{3}}) (?P<destination>[A-Z]{{3}}) (?P<number>\d{{3}}) (?P<time>{CLOCK4})Z ?(?P<rest>.*)$"
     ))
 });
 static AC_APU_OFF: LazyLock<Regex> = LazyLock::new(|| {
@@ -211,6 +211,15 @@ fn oooi_description(event: &str) -> &'static str {
         "on" => "Landing Report",
         "in" => "In Gate Report",
         _ => "ETA Report",
+    }
+}
+
+fn days_in_month(y: i32, m: u32) -> u32 {
+    match m {
+        4 | 6 | 9 | 11 => 30,
+        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 => 28,
+        _ => 31,
     }
 }
 
@@ -260,6 +269,7 @@ fn delta(label: &str, text: &str) -> Option<ShortOps> {
         ..ShortOps::default()
     };
     let mut body_flight = None;
+    let mut extra: Vec<String> = Vec::new();
     if label == "4J" {
         if let Some(d) = REPUBLIC_DOOR.captures(rest) {
             r.door = s(&d, "door");
@@ -267,10 +277,14 @@ fn delta(label: &str, text: &str) -> Option<ShortOps> {
             r.time = s(&d, "time");
         } else {
             let d = DELTA_DOOR.captures(rest)?;
-            r.door = Some(d["door"].trim().to_string());
+            r.door = s(&d, "door");
             r.door_state = Some(if &d["state"] == "O" { "OPEN" } else { "CLSD" }.to_string());
             r.time = s(&d, "time");
             body_flight = s(&d, "flight");
+            extra.push(d["kind"].to_string());
+            if let Some(t) = d.name("tail") {
+                extra.push(t.as_str().trim().to_string());
+            }
         }
         r.event = Some("door");
         r.description = "Door Event";
@@ -285,7 +299,13 @@ fn delta(label: &str, text: &str) -> Option<ShortOps> {
         .or(body_flight)
         .filter(|f| !f.bytes().all(|b| b == b'0'))
         .map(|f| f.trim_start_matches('0').to_string());
+    // The hour and the digit after the airports are not understood.
+    r.unknown(&c["hour"]);
+    r.unknown(&c["n"]);
     if r.event.is_some() {
+        for e in &extra {
+            r.unknown(e);
+        }
         return Some(r);
     }
     if label == "4T" {
@@ -391,6 +411,12 @@ fn klm(text: &str, code: &str) -> Option<ShortOps> {
 
 fn finnair(text: &str) -> Option<ShortOps> {
     let c = FINNAIR.captures(text)?;
+    let year = 2000 + c["year"].parse::<i32>().ok()?;
+    let month: u32 = c["month"].parse().ok()?;
+    let day: u32 = c["day"].parse().ok()?;
+    if day > days_in_month(year, month) {
+        return None;
+    }
     let event = event_of(&c["event"]);
     let mut r = ShortOps {
         kind: "finnair",
@@ -399,7 +425,8 @@ fn finnair(text: &str) -> Option<ShortOps> {
         time: s(&c, "time"),
         departure: s(&c, "origin"),
         arrival: s(&c, "destination"),
-        day: c["day"].parse().ok(),
+        day: Some(day),
+        date: Some(format!("{year:04}-{month:02}-{day:02}")),
         ..ShortOps::default()
     };
     let flight = c["flight"].to_string();
@@ -407,6 +434,11 @@ fn finnair(text: &str) -> Option<ShortOps> {
         r.callsign = Some(flight);
     } else {
         r.flight = Some(flight);
+    }
+    if let Some(st) = c.name("station") {
+        if st.as_str() != &c["destination"] {
+            r.unknown(st.as_str());
+        }
     }
     r.unknown(&c["code"]);
     let rest = c["rest"].trim();
@@ -421,7 +453,7 @@ fn clock(text: &str) -> Option<ShortOps> {
     let year = 2000 + c[1].parse::<i32>().ok()?;
     let month: u32 = c[2].parse().ok()?;
     let day: u32 = c[3].parse().ok()?;
-    if weekday(year, month, day) != c[4].parse::<u32>().ok()? {
+    if day > days_in_month(year, month) || weekday(year, month, day) != c[4].parse::<u32>().ok()? {
         return None;
     }
     Some(ShortOps {

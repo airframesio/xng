@@ -53,6 +53,18 @@ fn decode_matches_shared_fixtures() {
 }
 
 #[test]
+fn rejects_are_not_decoded() {
+    let mut failures = Vec::new();
+    for r in fixtures()["rejects"].as_array().unwrap() {
+        let (label, text) = (r["label"].as_str().unwrap(), r["text"].as_str().unwrap());
+        if let Some(AcarsApp::ShortOps(got)) = decode(label, text, true).app {
+            failures.push(format!("{}: decoded as {got:?}", r["why"]));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn oooi_fields_fill_from_short_reports() {
     let d = decode("24", "INN01YX4410/08080559KLGAKDSM055912 61", true);
     let o = d.oooi.unwrap();
