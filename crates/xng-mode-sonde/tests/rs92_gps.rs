@@ -38,3 +38,27 @@ fn example_frame_position() {
     let speed = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
     assert!(speed < 60.0, "{speed}");
 }
+
+#[test]
+fn doppler_is_signed_24_bit() {
+    let f: Vec<u8> = (0..FRAME.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&FRAME[i..i + 2], 16).unwrap())
+        .collect();
+    let mut g = f[0x48..0x48 + 122].to_vec();
+    let before = rs92::gps_raw(&g).unwrap();
+    let prn = before.meas[0].prn;
+    // Find that satellite's slot and set its Doppler to -1.
+    let slot = (0..12)
+        .find(|&i| {
+            let mut h = g.clone();
+            h[0x1A + 8 * i + 4..0x1A + 8 * i + 7].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+            rs92::gps_raw(&h).unwrap().meas[0].rate != before.meas[0].rate
+        })
+        .unwrap();
+    g[0x1A + 8 * slot + 4..0x1A + 8 * slot + 7].copy_from_slice(&[0xFF, 0xFF, 0xFF]);
+    let after = rs92::gps_raw(&g).unwrap();
+    assert_eq!(after.meas[0].prn, prn);
+    let rate = after.meas[0].rate.unwrap();
+    assert!(rate > 0.0 && rate < 1.0, "{rate}");
+}

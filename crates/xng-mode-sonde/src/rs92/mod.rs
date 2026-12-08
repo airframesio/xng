@@ -243,7 +243,9 @@ pub fn gps_raw(g: &[u8]) -> Option<GpsRaw> {
             continue;
         }
         let delta = u32::from_le_bytes([d[4], d[5], d[6], 0]);
-        let rate = (delta != 0x55_5555).then(|| -(delta as f64) * CHIP_M / DOPPLER_STEPS);
+        // Signed 24-bit count; 0x555555 means no Doppler.
+        let signed = ((delta << 8) as i32 >> 8) as f64;
+        let rate = (delta != 0x55_5555).then(|| -signed * CHIP_M / DOPPLER_STEPS);
         let range = -(chips as i32 as f64) * CHIP_M;
         let p = prn[i];
         if ambiguous[i] {

@@ -476,7 +476,8 @@ pub fn solve_within(nav: &NavData, tow: f64, meas: &[Measurement], limit: f64) -
             let mut a = Vec::new();
             let mut b = Vec::new();
             for (k, (m, o)) in used.iter().enumerate() {
-                let rate = m.rate?;
+                // Satellites without a Doppler count are left out.
+                let Some(rate) = m.rate else { continue };
                 let tau = (m.range - x[3]) / C;
                 let vs = o.velocity(tow - tau);
                 let d = sub(sats[k], ecef);
@@ -485,6 +486,9 @@ pub fn solve_within(nav: &NavData, tow: f64, meas: &[Measurement], limit: f64) -
                 let los_vs = u[0] * vs[0] + u[1] * vs[1] + u[2] * vs[2];
                 a.push([-u[0], -u[1], -u[2], 1.0]);
                 b.push(rate - los_vs);
+            }
+            if a.len() < 4 {
+                return None;
             }
             let (v, _) = solve4(&a, &b)?;
             Some([v[0], v[1], v[2]])
