@@ -34,5 +34,6 @@ SOURCES += main.cpp $J/mskdemodulator.cpp $J/oqpskdemodulator.cpp $J/coarsefreqe
 HEADERS += $J/jconvolutionalcodec.h $J/fftwrapper.h $J/fftrwrapper.h $J/mskdemodulator.h $J/oqpskdemodulator.h $J/coarsefreqestimate.h $J/aerol.h $J/databasetext.h $J/arincparse.h $J/gui_classes/qspectrumdisplay.h $J/DSP.h
 LIBS += -L/usr/local/lib -lcorrect -l${QCP:-qcustomplot} -lacars-2
 PRO
-qmake harness.pro >/dev/null && make -j"$(nproc)" >/dev/null 2>&1
+qmake harness.pro >/dev/null
+make -j"$(nproc)" >/dev/null 2>&1
 echo "built $WORK/harness/jaero-harness"

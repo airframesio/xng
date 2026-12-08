@@ -42,7 +42,7 @@ fn main() {
         }
     }
     eprintln!(
-        "valid_acars={ok} cpu_ms={} audio_s={:.1}",
+        "valid_acars={ok} elapsed_ms={} audio_s={:.1}",
         t.elapsed().as_millis(),
         samples.len() as f64 / rate
     );

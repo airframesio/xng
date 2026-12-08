@@ -439,6 +439,7 @@ impl OqpskDemod {
                     if self.is_locked {
                         if self.mse > LOCK_MSE_HOLD || self.quad.norm() < LOCK_QUAD_HOLD {
                             self.is_locked = false;
+                            self.cfo_strikes = 0;
                         }
                     } else if self.mse < LOCK_MSE
                         && (self.quad.norm() > LOCK_QUAD

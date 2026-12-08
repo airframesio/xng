@@ -62,7 +62,7 @@ int main(int argc,char**argv){
         app.processEvents();
     }
     app.processEvents();
-    fprintf(stderr,"valid_acars=%d cpu_ms=%lld audio_s=%.1f\n",sink.n,(long long)t.elapsed(),pcm.size()/2/48000.0);
+    fprintf(stderr,"valid_acars=%d elapsed_ms=%lld audio_s=%.1f\n",sink.n,(long long)t.elapsed(),pcm.size()/2/48000.0);
     return 0;
 }
 #include "main.moc"

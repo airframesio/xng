@@ -49,7 +49,8 @@ Roughly, the point where half the traffic is lost moved from σ ≈ 3200 to
 at 10.5 kbps (about 2.3 dB; JAERO between 2000 and 2500, where it drops
 out entirely).
 
-Decode CPU (user seconds, clean files, one run): 600 bps file xng 1.46 s
+Decode CPU (user seconds from `time`, clean files, one run; compare.sh's
+`elapsed_ms` is wall time): 600 bps file xng 1.46 s
 (before 1.16 s), JAERO 3.87 s; 10.5k file xng 5.45 s (before 3.77 s),
 JAERO 10.68 s. xng runs the 600, 1200 and 10 500 bps chains on every
 channel at once; JAERO runs the one rate it was set to.
