@@ -316,15 +316,22 @@ impl Flight {
     }
 }
 
-/// Distance, bearing and elevation from the station to a point.
-fn look_angles(station: [f64; 3], p: &TrackPoint) -> Value {
+/// Ground distance (m), bearing and elevation (degrees) from the station to
+/// a point.
+pub fn look(station: [f64; 3], lat: f64, lon: f64, alt: f64) -> (f64, f64, f64) {
     let [slat, slon, salt] = station;
-    let ground = predict::distance_m(slat, slon, p.lat, p.lon);
-    let (e, n) = predict::offset_m(slat, slon, p.lat, p.lon);
+    let ground = predict::distance_m(slat, slon, lat, lon);
+    let (e, n) = predict::offset_m(slat, slon, lat, lon);
     let bearing = (e.atan2(n).to_degrees() + 360.0) % 360.0;
     // Earth curvature drops the far end by d^2 / 2R.
     let drop = ground * ground / (2.0 * 6_371_000.0);
-    let elevation = ((p.alt - salt - drop) / ground.max(1.0)).atan().to_degrees();
+    let elevation = ((alt - salt - drop) / ground.max(1.0)).atan().to_degrees();
+    (ground, bearing, elevation)
+}
+
+/// Distance, bearing and elevation from the station to a point.
+fn look_angles(station: [f64; 3], p: &TrackPoint) -> Value {
+    let (ground, bearing, elevation) = look(station, p.lat, p.lon, p.alt);
     json!({
         "distance_km": (ground / 100.0).round() / 10.0,
         "bearing": bearing.round(),
@@ -411,6 +418,16 @@ impl Tracker {
             tracing::info!("sonde {}: {} at {:.0} m ({:.5}, {:.5})", fl.serial, e.kind, e.alt, e.lat, e.lon);
         }
         (id, ev)
+    }
+
+    /// The flight a serial is on now.
+    pub fn current_flight(&self, serial: &str) -> Option<&Flight> {
+        self.current.get(serial).and_then(|id| self.flights.get(id))
+    }
+
+    /// Flights in memory.
+    pub fn flights(&self) -> impl Iterator<Item = &Flight> {
+        self.flights.values()
     }
 
     /// Periodic housekeeping: `signal_lost` events, and flights quiet for

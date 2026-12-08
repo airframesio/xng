@@ -112,13 +112,13 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         "batt": details.get("battery_v").and_then(Value::as_f64),
         // Calibrated once the sonde's calibration table is in (about 51
         // frames after first hearing it); until then auto_rx's "unknown"
-        // values. Pressure only when measured (RS41-SGP), not the value
+        // values. Pressure only when measured, not the RS41's value
         // computed from GPS altitude.
         "temp": details.get("temp_c").and_then(Value::as_f64).unwrap_or(-273.0),
         "humidity": details.get("humidity_pct").and_then(Value::as_f64).unwrap_or(-1.0),
         "pressure": details
             .get("pressure_hpa")
-            .filter(|_| details.get("pressure_source").and_then(Value::as_str) == Some("sensor"))
+            .filter(|_| details.get("pressure_source").and_then(Value::as_str) != Some("computed"))
             .and_then(Value::as_f64)
             .unwrap_or(-1.0),
         "software_name": "xng",
@@ -253,6 +253,14 @@ mod tests {
         assert_eq!(v["ozone_ppbv"], json!(61.5));
         if let MessageBody::Sonde { details, .. } = &mut msg.body {
             details["pressure_source"] = json!("sensor");
+        }
+        assert_eq!(
+            format_payload_summary(&msg, "X").unwrap()["pressure"],
+            json!(300.2)
+        );
+        // Other types (M20, RS92, iMet-4) send a measured pressure with no source.
+        if let MessageBody::Sonde { details, .. } = &mut msg.body {
+            details.as_object_mut().unwrap().remove("pressure_source");
         }
         assert_eq!(
             format_payload_summary(&msg, "X").unwrap()["pressure"],
