@@ -422,7 +422,13 @@ pub struct Rs92Decoder {
     pub now: Option<DateTime<Utc>>,
     /// Every corrected frame, when set (fixture dumps).
     pub tap: Option<Vec<Vec<u8>>>,
+    /// Symbols from the stream start, kept until the first sync
+    /// ([`Rs92Decoder::look_back`]).
+    head: Option<Vec<f32>>,
 }
+
+/// Half-bit symbols per frame (frames follow each other without a gap).
+const FRAME_SYMS: usize = 2 * 10 * FRAME_LEN;
 
 impl Default for Rs92Decoder {
     fn default() -> Self {
@@ -442,6 +448,7 @@ impl Rs92Decoder {
             last_frame: None,
             now: None,
             tap: None,
+            head: Some(Vec::with_capacity(2 * FRAME_SYMS)),
         }
     }
 
@@ -451,6 +458,13 @@ impl Rs92Decoder {
         let sl = self.sync.len();
         let need = 2 * 10 * (FRAME_LEN - HEADER.len());
         for &s in soft {
+            if let Some(h) = &mut self.head {
+                if h.len() < 2 * FRAME_SYMS {
+                    h.push(s);
+                } else {
+                    self.head = None;
+                }
+            }
             let mut done = Vec::new();
             self.captures.retain_mut(|(buf, inv)| {
                 buf.push(s);
@@ -478,10 +492,39 @@ impl Rs92Decoder {
             let d = hamming_to_pattern(&self.window_buf, &self.sync, false);
             let di = hamming_to_pattern(&self.window_buf, &self.sync, true);
             if d.min(di) <= HEADER_TOL && self.captures.len() < 4 {
+                if let Some(r) = self.look_back(di < d) {
+                    out.push(r);
+                }
                 self.captures.push((Vec::with_capacity(need), di < d));
             }
         }
         out
+    }
+
+    /// At the first sync of the stream, read the frame before it from the
+    /// stream start: frames follow each other without a gap, so it began
+    /// exactly one frame earlier. When the stream began inside it, the
+    /// missing symbols are 0 and their bytes are erased (up to 24 can be
+    /// rebuilt by the Reed-Solomon code).
+    fn look_back(&mut self, inv: bool) -> Option<SondeReport> {
+        let head = self.head.take()?;
+        let p = head.len() as isize;
+        let from = p - FRAME_SYMS as isize;
+        if from >= 0 {
+            return None;
+        }
+        let need = 2 * 10 * (FRAME_LEN - HEADER.len());
+        let chips: Vec<f32> = (0..need as isize)
+            .map(|k| {
+                let i = from + k;
+                if i >= 0 && i < p {
+                    head[i as usize]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        self.handle_chips(&chips, inv)
     }
 
     /// Chips after the header to bytes (with per-byte reliabilities), then
@@ -506,7 +549,14 @@ impl Rs92Decoder {
         let mut fixed = None;
         let mut order = weak.clone();
         order.sort_by(|a, b| a.1.total_cmp(&b.1));
-        for n_er in [0usize, 8, 16, 22] {
+        // Bytes with no signal at all (before the stream start) are always
+        // erased.
+        let blank = weak.iter().filter(|w| w.1 == 0.0).count();
+        for n_er in [0usize, 8, 16, 22, 24] {
+            let n_er = n_er.max(blank);
+            if n_er > 24 {
+                break;
+            }
             let mut g = f.clone();
             let er: Vec<usize> = order.iter().take(n_er).map(|w| w.0).collect();
             if let Some(n) = correct(&self.rs, &mut g, &er) {
