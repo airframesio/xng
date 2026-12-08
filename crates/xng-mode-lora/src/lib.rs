@@ -210,6 +210,9 @@ pub struct MeshFrame {
     pub mode: Mode,
     pub kind: String,
     pub details: serde_json::Value,
+    /// For a FANET frame from a device that flies as a UAV: the detection
+    /// in the common drone schema (`xng_types::drone`), as `(kind, details)`.
+    pub drone: Option<(String, serde_json::Value)>,
 }
 
 /// Decodes one LoRa channel out of a wideband capture.
@@ -223,7 +226,15 @@ pub struct LoraChannelDecoder {
     mc_channels: Vec<meshcore::Channel>,
     /// Frames whose payload CRC failed (counted, not emitted).
     pub crc_failures: u64,
+    /// FANET names heard, by address, to label a UAV whose name frame
+    /// came before or after its position.
+    fanet_names: std::collections::HashMap<String, String>,
+    /// FANET addresses that have reported aircraft type UAV.
+    fanet_uavs: std::collections::HashSet<String>,
 }
+
+/// Most FANET devices to remember per channel.
+const FANET_MEMORY: usize = 4096;
 
 impl LoraChannelDecoder {
     pub fn new(
@@ -288,6 +299,8 @@ impl LoraChannelDecoder {
             mt_channels,
             mc_channels,
             crc_failures: 0,
+            fanet_names: Default::default(),
+            fanet_uavs: Default::default(),
         })
     }
 
@@ -359,7 +372,94 @@ impl LoraChannelDecoder {
             mode,
             kind,
             details,
+            drone: None,
         })
+    }
+
+    /// Drone detection for a FANET frame: tracking with aircraft type UAV,
+    /// or the name or ground state of a device already seen flying as one.
+    fn fanet_drone(&mut self, kind: &str, d: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+        use xng_types::drone as key;
+        let addr = d.get("address")?.as_str()?.to_string();
+        if kind == "name" {
+            let name = d.get("name")?.as_str()?.to_string();
+            if !name.is_empty() && (self.fanet_names.len() < FANET_MEMORY || self.fanet_names.contains_key(&addr)) {
+                self.fanet_names.insert(addr.clone(), name);
+            }
+        }
+        let is_uav = kind == "tracking" && d.get("aircraft_type_id").and_then(|v| v.as_u64()) == Some(7);
+        if is_uav && self.fanet_uavs.len() < FANET_MEMORY {
+            self.fanet_uavs.insert(addr.clone());
+        }
+        if !self.fanet_uavs.contains(&addr) || d.get("error").is_some() {
+            return None;
+        }
+        let mut o = serde_json::Map::new();
+        o.insert(key::ID.into(), json!(addr));
+        o.insert(key::TRANSPORT.into(), json!("lora"));
+        o.insert(key::UA_TYPE.into(), json!("uav"));
+        if let Some(n) = self.fanet_names.get(&addr) {
+            o.insert(key::DESCRIPTION.into(), json!(n));
+        }
+        if let Some(m) = d.get("manufacturer") {
+            o.insert("manufacturer".into(), m.clone());
+        }
+        let num = |k: &str| d.get(k).and_then(|v| v.as_f64());
+        let placed = d.get("position_valid").is_none();
+        match kind {
+            // The type changed: the device no longer flies as a UAV.
+            "tracking" if !is_uav => {
+                self.fanet_uavs.remove(&addr);
+                return None;
+            }
+            "tracking" => {
+                o.insert(key::STATUS.into(), json!("airborne"));
+                if let (true, Some(lat), Some(lon)) = (placed, num("lat"), num("lon")) {
+                    o.insert(key::LAT.into(), json!(lat));
+                    o.insert(key::LON.into(), json!(lon));
+                }
+                // FANET altitude is GPS height above mean sea level; 0 is
+                // what a device without one sends.
+                if let Some(a) = num("alt_m").filter(|a| *a > 0.0) {
+                    o.insert("alt_msl_m".into(), json!(a));
+                }
+                if let Some(a) = num("alt_qne_m") {
+                    o.insert(key::ALT_BARO_M.into(), json!(a));
+                }
+                if let Some(v) = num("speed_kmh") {
+                    o.insert(key::SPEED_MPS.into(), json!((v / 3.6 * 10.0).round() / 10.0));
+                }
+                if let Some(v) = num("climb_ms") {
+                    o.insert(key::VSPEED_MPS.into(), json!(v));
+                }
+                if let Some(v) = num("heading_deg") {
+                    o.insert(key::TRACK_DEG.into(), json!(v));
+                }
+                if let Some(v) = d.get("online_tracking") {
+                    o.insert("online_tracking".into(), v.clone());
+                }
+            }
+            "ground_tracking" => {
+                o.insert(key::STATUS.into(), json!("ground"));
+                if let (true, Some(lat), Some(lon)) = (placed, num("lat"), num("lon")) {
+                    o.insert(key::LAT.into(), json!(lat));
+                    o.insert(key::LON.into(), json!(lon));
+                }
+                if d.get("distress").is_some() {
+                    o.insert(key::EMERGENCY.into(), json!(true));
+                }
+            }
+            "name" => {}
+            "hw_info" => {
+                for k in ["device_type", "firmware_build", "icao"] {
+                    if let Some(v) = d.get(k) {
+                        o.insert(k.into(), v.clone());
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((kind.to_string(), serde_json::Value::Object(o)))
     }
 
     /// Feed capture IQ; returns every frame whose CRC verifies.
@@ -382,12 +482,34 @@ impl LoraChannelDecoder {
                 self.crc_failures += 1;
                 continue;
             }
-            if let Some(m) = self.decode_payload(f) {
+            if let Some(mut m) = self.decode_payload(f) {
+                if m.mode == Mode::Fanet {
+                    m.drone = self.fanet_drone(&m.kind, &m.details);
+                }
                 out.push(m);
             }
         }
         out
     }
+}
+
+/// The drone detection a frame carries, if any, as its own message in the
+/// common drone schema (FANET UAV trackers today).
+pub fn to_drone_message(
+    f: &MeshFrame,
+    frequency_hz: u64,
+    level_dbfs: f32,
+    source: Provenance,
+) -> Option<Message> {
+    let (kind, details) = f.drone.clone()?;
+    let mut m = to_message(f, frequency_hz, level_dbfs, source);
+    m.body = MessageBody::Drone {
+        protocol: "fanet".into(),
+        kind,
+        details,
+    };
+    m.raw = None;
+    Some(m)
 }
 
 /// Convert a decoded frame into the normalized message model.

@@ -2644,6 +2644,22 @@ mod tests {
         assert_eq!(b["snr"], 7.3);
         assert_eq!(b["msgs"], 1);
 
+        // The decoder also reports a UAV tracker in the common drone
+        // schema: it joins the drones without disturbing the beacon.
+        let mut dm = msg(Mode::Fanet, MessageBody::Drone {
+            protocol: "fanet".into(),
+            kind: "tracking".into(),
+            details: json!({ "id": "072A10", "transport": "lora", "ua_type": "uav", "description": "Survey UAV 2",
+                "status": "airborne", "lat": 46.66, "lon": 7.78, "alt_msl_m": 820.0, "speed_mps": 15.0 }),
+        });
+        dm.frequency_hz = 868_200_000;
+        update(&mut d, &dm);
+        let u = &d.drones["fanet:072A10"];
+        assert_eq!(u["description"], "Survey UAV 2");
+        assert_eq!(u["mode"], "fanet");
+        assert_eq!(u["trail"].as_array().unwrap().len(), 1);
+        assert_eq!(d.beacons["fanet:072A10"]["msgs"], 1);
+
         // A text message attaches to the device it came from.
         update(&mut d, &fanet_msg(FrameBuilder::new(3, 0x07, 0x2A10).payload(b"\0returning").build()));
         assert_eq!(d.beacons["fanet:072A10"]["text"], "returning");

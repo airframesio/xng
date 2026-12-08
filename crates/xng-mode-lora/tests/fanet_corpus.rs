@@ -213,3 +213,70 @@ fn sync_word_selects_fanet_and_bad_crc_is_dropped() {
     let mut dec = LoraChannelDecoder::new(Mode::Fanet, 500e3, 0.0, 868.2e6).unwrap();
     assert!(run(&mut dec, &n).is_empty());
 }
+
+/// A tracker flying as aircraft type UAV is also a drone detection in the
+/// common drone schema: its tracking, its name and its ground state. Other
+/// aircraft types are not, and a device that changes type stops being one.
+#[test]
+fn uav_trackers_are_drone_detections() {
+    use xng_mode_lora::fanet::{tracking_payload, FrameBuilder};
+    use xng_mode_lora::to_drone_message;
+    let name = FrameBuilder::new(2, 0x07, 0x2A10).payload(b"Survey UAV 2").build();
+    let uav = FrameBuilder::new(1, 0x07, 0x2A10)
+        .payload(&tracking_payload(46.66, 7.78, 820, 7, true, 54.0, 1.5, 90.0))
+        .build();
+    let glider = FrameBuilder::new(1, 0x11, 0x0042)
+        .payload(&tracking_payload(46.70, 7.80, 1500, 1, true, 36.0, -1.0, 180.0))
+        .build();
+    let mut ground = fanet::encode_absolute_position(46.66, 7.78).to_vec();
+    ground.push(0x10);
+    let ground = FrameBuilder::new(7, 0x07, 0x2A10).payload(&ground).build();
+    let retyped = FrameBuilder::new(1, 0x07, 0x2A10)
+        .payload(&tracking_payload(46.66, 7.78, 820, 1, true, 30.0, 0.0, 90.0))
+        .build();
+    let frames: Vec<&[u8]> = vec![&name, &uav, &glider, &name, &ground, &retyped, &name];
+    let x = capture(&frames, 250e3, 500e3, 0.0, 15.0, 1, 0xD20E);
+    let mut dec = LoraChannelDecoder::new(Mode::Fanet, 500e3, 0.0, 868.2e6).unwrap();
+    let got = run(&mut dec, &x);
+    assert_eq!(got.len(), frames.len());
+
+    // The name comes before anything says the device is a UAV.
+    assert!(got[0].drone.is_none());
+    let (kind, d) = got[1].drone.clone().expect("UAV tracking is a drone detection");
+    assert_eq!(kind, "tracking");
+    assert_eq!(d["id"], "072A10");
+    assert_eq!(d["transport"], "lora");
+    assert_eq!(d["ua_type"], "uav");
+    assert_eq!(d["description"], "Survey UAV 2");
+    assert_eq!(d["status"], "airborne");
+    assert!((d["lat"].as_f64().unwrap() - 46.66).abs() < 1e-4);
+    assert!((d["lon"].as_f64().unwrap() - 7.78).abs() < 1e-4);
+    assert_eq!(d["alt_msl_m"], 820.0);
+    assert_eq!(d["speed_mps"], 15.0);
+    assert_eq!(d["vspeed_mps"], 1.5);
+    assert!((d["track_deg"].as_f64().unwrap() - 90.0).abs() < 1.0);
+
+    assert!(got[2].drone.is_none(), "a paraglider is not a drone");
+    assert_eq!(got[3].drone.as_ref().unwrap().0, "name");
+    assert_eq!(got[4].drone.as_ref().unwrap().1["status"], "ground");
+    assert!(got[5].drone.is_none(), "no longer flying as a UAV");
+    assert!(got[6].drone.is_none());
+
+    let source = || xng_types::Provenance {
+        station: xng_types::StationIdentity::new("T"),
+        app: xng_types::AppInfo::xng(),
+        sdr: None,
+        channel: None,
+    };
+    let m = to_drone_message(&got[1], 868_200_000, -30.0, source()).unwrap();
+    assert!(m.decode.crc_ok);
+    assert_eq!(m.mode, Mode::Fanet);
+    match m.body {
+        xng_types::MessageBody::Drone { protocol, kind, details } => {
+            assert_eq!((protocol.as_str(), kind.as_str()), ("fanet", "tracking"));
+            assert_eq!(details["id"], "072A10");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(to_drone_message(&got[2], 868_200_000, -30.0, source()).is_none());
+}

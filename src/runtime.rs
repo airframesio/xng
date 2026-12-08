@@ -968,9 +968,13 @@ impl ModeChannel {
                 let ok = frames.len() as u64;
                 let seen = ok + (dec.crc_failures - bad_before);
                 let level = dec.level_dbfs();
+                // A FANET frame from a UAV is also a drone detection.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| {
+                        std::iter::once(xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                            .chain(xng_mode_lora::to_drone_message(f, freq, level, prov.clone()))
+                    })
                     .collect();
                 (msgs, seen, ok)
             }

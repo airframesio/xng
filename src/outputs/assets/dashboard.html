@@ -3155,6 +3155,12 @@ function render() {
   }
   for (const b of (s.beacons || [])) {
     const fanet = b.mode === 'fanet';
+    // A FANET UAV is drawn once, by the Drones layer.
+    if (fanet && (s.drones || []).some(d => d.protocol === 'fanet' && d.id === b.id && d.lat != null)) {
+      const stale = markers.get('b' + b.mode + ':' + b.id);
+      if (stale) { stale.layer.removeLayer(stale.marker); markers.delete('b' + b.mode + ':' + b.id); }
+      continue;
+    }
     const label = escapeHtml(fanet ? fanetLabel(b) : String(b.id || b.mode || ''));
     const sonde = b.mode === 'sonde';
     const moving = sonde || fanet;

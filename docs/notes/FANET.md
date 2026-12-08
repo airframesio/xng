@@ -80,6 +80,21 @@ a day, so a device is labelled even when its name frame came first. A
 ground state of "need medical help" or a distress call also raises a
 cross-mode alert.
 
+### UAVs as drones
+
+A tracker that flies as aircraft type 7 (UAV) is also reported in the
+common drone schema, as a second message with a `drone` body and
+`protocol: fanet`, so it sits in the dashboard's **Drones** layer and tab
+next to Remote ID detections. The message carries `id` (the FANET address),
+`transport: lora`, `ua_type: uav`, `description` (the device name once
+heard), `status`, `lat`, `lon`, `alt_msl_m`, `alt_baro_m` when the QNE
+offset is sent, `speed_mps`, `vspeed_mps` and `track_deg`. Name, hardware
+info and ground tracking frames from a device already seen flying as a UAV
+update the same drone. A device that later reports another aircraft type
+stops being reported as one. FANET has no operator position and no serial
+number, so those keys are never set. On the map the drone marker replaces
+the FANET beacon for that device; the FANET tab still lists it.
+
 ## Reference decoders
 
 Read for protocol facts and behavior only. No code was copied or ported;
