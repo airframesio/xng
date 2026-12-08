@@ -35,6 +35,7 @@ one level deep), plus `mode`, `protocol`, `kind`, `freq_hz`, `rssi`, `snr`,
 `first_seen`, `seen`, `pos_seen`, `msgs` and `trail`. When a source first
 knows a drone only by its transmitter address and later learns its ID, the
 address-keyed entity is folded into the ID-keyed one (`details.sender`).
+A drone declaring an emergency is also in the cross-mode `alerts` list.
 
 The page shows a Drones map layer (heading-rotated marker, trail, and the
 operator's position where reported), a Drones tab in the entities table,
@@ -86,6 +87,13 @@ timestamps in seconds since 2019-01-01 UTC.
 - IDs: serial numbers are checked against ANSI/CTA-2063-A and the
   manufacturer code is exposed; UTM IDs print as UUIDs; session IDs expose
   their scheme byte (1 = IETF DRIP, 2 = IEEE 1609.2).
+- Anomalies: the tracker flags a track whose consecutive positions are
+  further apart than the fastest encodable aircraft could fly
+  (`position_jump`) or whose operator is reported more than 50 km from the
+  aircraft (`operator_far`), and a frame that breaks the content rules the
+  reference decoder enforces (`malformed_frame`: duplicate single-instance
+  messages in a pack, impossible authentication headers). They appear as `details.anomalies` and on the
+  detail card. A flag is a reason to look twice, not proof of a spoof.
 - `Location::fix_time`: resolves the hour of the fix from reception time,
   including the rollover just after the hour.
 
@@ -102,6 +110,10 @@ the transport's message counter) is required:
 wifi_beacon 208 mac=60:60:1f:aa:00:01 rssi=-71 freq=2437000000 f0190500...
 {"transport":"bt_legacy","mac":"aa:bb:cc:dd:ee:ff","rssi":-60,"hex":"0212..."}
 ```
+
+Lines should carry the transmitter address (`mac=`): it is the tracking
+key. A frame with neither an address nor an ID is decoded on its own and
+never merged with another.
 
 This is how an ESP32 or nRF sniffer on a serial port, or a capture replay,
 reaches every xng output today. Native capture belongs to the transport
@@ -147,7 +159,4 @@ numbers); RFC 9575 (DRIP authentication formats); the MAVLink
 
 - DRIP / signature verification of authentication data (the pages are
   reassembled and exposed, not verified).
-- Plausibility flags (position jumps, operator implausibly far away) for
-  spotting spoofed broadcasts.
 - An encoder, MAVLink `OPEN_DRONE_ID_*` input, the French pre-EU format.
-- Drone emergencies in the cross-mode distress list.

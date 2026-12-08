@@ -252,11 +252,19 @@ async fn pump_lines<R: tokio::io::AsyncRead + Unpin>(
     let mut lines = BufReader::new(reader).lines();
     let mut poll = tokio::time::interval(std::time::Duration::from_millis(100));
     let mut count = 0;
+    // Open Drone ID lines are stateful (a sender's ID arrives separately
+    // from its position); the state lives exactly as long as this input.
+    let mut odid = super::extern_odid::Input::default();
     loop {
         tokio::select! {
             line = lines.next_line() => match line? {
                 Some(line) => {
-                    if let Some(msg) = parse_line(&line, format, station) {
+                    let msg = if format == ExternFormat::Odid {
+                        odid.parse_line(&line, station)
+                    } else {
+                        parse_line(&line, format, station)
+                    };
+                    if let Some(msg) = msg {
                         bus.publish(msg);
                         count += 1;
                     }
