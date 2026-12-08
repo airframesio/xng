@@ -371,9 +371,9 @@ impl OtherTypes {
             imet: imet::ImetDecoder::new(imet_fir.rate()),
             imet_fir,
             srs: srs::SrsDecoder::new(rate),
-            wide: wide
-                .map(|(r, pb)| Ddc::new(input_rate, r, freq_offset_hz, pb))
-                .transpose()?,
+            // Optional (WxR only): a rate its filter can't serve leaves the
+            // other types running.
+            wide: wide.and_then(|(r, pb)| Ddc::new(input_rate, r, freq_offset_hz, pb).ok()),
             wide_iq: Vec::new(),
             wide_disc: fsk::RawDiscriminator::default(),
             wide_freq: Vec::new(),

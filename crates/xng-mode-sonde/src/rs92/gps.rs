@@ -50,17 +50,54 @@ pub struct Orbit {
 }
 
 /// Seconds `t - t0` within a week, wrapped to ±half a week.
-fn wrap(mut dt: f64) -> f64 {
-    while dt > HALF_WEEK {
-        dt -= 2.0 * HALF_WEEK;
+/// Bounded: a malformed (huge or non-finite) time can't loop forever.
+fn wrap(dt: f64) -> f64 {
+    if !dt.is_finite() {
+        return dt;
     }
-    while dt < -HALF_WEEK {
-        dt += 2.0 * HALF_WEEK;
+    let week = 2.0 * HALF_WEEK;
+    let r = dt.rem_euclid(week);
+    if r > HALF_WEEK {
+        r - week
+    } else {
+        r
     }
-    dt
 }
 
 impl Orbit {
+    /// Times within a week and orbit elements in range; malformed files
+    /// are dropped rather than fed to the solver.
+    fn sane(&self) -> bool {
+        let week = 2.0 * HALF_WEEK;
+        let fin = [
+            self.af0,
+            self.af1,
+            self.af2,
+            self.tgd,
+            self.sqrt_a,
+            self.e,
+            self.i0,
+            self.idot,
+            self.omega0,
+            self.omega_dot,
+            self.w,
+            self.m0,
+            self.delta_n,
+            self.cuc,
+            self.cus,
+            self.crc,
+            self.crs,
+            self.cic,
+            self.cis,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        fin && (0.0..week).contains(&self.toe)
+            && (0.0..week).contains(&self.toc)
+            && (4000.0..6000.0).contains(&self.sqrt_a)
+            && (0.0..0.1).contains(&self.e)
+    }
+
     /// ECEF position (m) at GPS time of week `t`, and the satellite clock
     /// offset (s, relativistic term included, TGD removed).
     pub fn position(&self, t: f64) -> ([f64; 3], f64) {
@@ -219,6 +256,7 @@ impl NavData {
                 healthy: v[21] == 0.0,
             });
         }
+        orbits.retain(Orbit::sane);
         (!orbits.is_empty()).then_some(NavData {
             orbits,
             almanac: false,
@@ -268,6 +306,7 @@ impl NavData {
                 ..Default::default()
             });
         }
+        orbits.retain(Orbit::sane);
         (!orbits.is_empty()).then_some(NavData {
             orbits,
             almanac: true,

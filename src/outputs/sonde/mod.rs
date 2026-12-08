@@ -386,8 +386,9 @@ pub fn spawn(
     }));
     if sonde_session {
         let setting = cfg.gps_orbits.clone().unwrap_or_else(|| "auto".into());
+        let rx = bus.subscribe();
         tasks.push(tokio::spawn(async move {
-            gps_nav::run(setting).await;
+            gps_nav::run(setting, rx).await;
             Ok(())
         }));
     }

@@ -109,6 +109,18 @@ pub fn crc16(data: &[u8]) -> u16 {
     r
 }
 
+/// Smallest data length the decoder reads from each block: blocks sit end
+/// to end (data, CRC, next id and length), so a block's length is the gap
+/// to the next one. A block that checks but is shorter is not read.
+fn min_len(id: u8) -> usize {
+    match id {
+        0x65 => POS_PTU - POS_FRAME_NB - 4,
+        0x69 => POS_GPS - POS_PTU - 4,
+        0x67 => POS_AUX - POS_GPS - 4,
+        _ => 3,
+    }
+}
+
 /// Data of the block with `id` at `pos` (its id/length bytes just before)
 /// when its length and CRC hold.
 fn block(f: &[u8], pos: usize, id: u8) -> Option<&[u8]> {
@@ -116,6 +128,9 @@ fn block(f: &[u8], pos: usize, id: u8) -> Option<&[u8]> {
         return None;
     }
     let len = 2 * *f.get(pos - 1)? as usize;
+    if len < min_len(id) {
+        return None;
+    }
     let data = f.get(pos..pos + len)?;
     let crc = u16::from_le_bytes([*f.get(pos + len)?, *f.get(pos + len + 1)?]);
     (crc16(data) == crc).then_some(data)

@@ -297,8 +297,19 @@ impl SrsDecoder {
     pub fn handle_packet(&mut self, p: &[u8]) -> Option<SondeReport> {
         let id = p[2];
         let v = u32::from_be_bytes([p[3], p[4], p[5], p[6]]);
+        // After 30 s of silence another sonde may be on the channel: its
+        // identity and values must come from its own packets.
+        let last = self.latest.iter().flatten().map(|x| x.at).max();
+        if last.is_some_and(|at| (self.samples - at) as f64 > 30.0 * self.rate) {
+            self.latest = [None; 256];
+            self.serial = None;
+        }
         if id == 0x64 {
-            self.serial = Some(v & 0xFFFF);
+            let serial = v & 0xFFFF;
+            if self.serial.is_some_and(|s| s != serial) {
+                self.latest = [None; 256];
+            }
+            self.serial = Some(serial);
         }
         self.latest[id as usize] = Some(Value32 {
             v,
@@ -344,9 +355,14 @@ impl SrsDecoder {
                 && (-100.0..=50_000.0).contains(&alt))
             .then_some((lat, lon, alt))
         };
+        // The mask is the time of the position's own cycle: a time carried
+        // forward from an earlier second would unscramble to a plausible
+        // wrong position, so scrambled positions need this second's time.
+        let fresh_time = since == 0 && (self.samples - t.at) as f64 <= 1.0 * self.rate;
         let (pos, scrambled) = match read(0) {
             Some(p) => (Some(p), false),
-            None => (read(xor_mask(time_v)), true),
+            None if fresh_time => (read(xor_mask(time_v)), true),
+            None => (None, true),
         };
         let float = |id: u8| {
             self.recent(id, 2.0)

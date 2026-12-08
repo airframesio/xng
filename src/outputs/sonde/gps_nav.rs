@@ -10,6 +10,7 @@
 //!   unpacked) or a SEM almanac, read again every hour.
 //!
 //! `XNG_GPS_NAV=<file>` in the environment wins over all of these.
+//! Orbits not refreshed for 2 days (an almanac: 21) are dropped.
 
 use std::io::Read;
 use std::time::Duration;
@@ -84,17 +85,40 @@ fn load(agent: &ureq::Agent, setting: &str) -> Result<(NavData, String), String>
     Err(last)
 }
 
-/// Keep the RS92 decoders' orbits fresh. Runs until the process ends.
-pub async fn run(setting: String) {
+/// Orbits older than this with every refresh failing are dropped, so stale
+/// data is never used as current (ephemerides are good for hours, an
+/// almanac for a few weeks).
+fn max_age(almanac: bool) -> Duration {
+    Duration::from_secs(if almanac { 21 } else { 2 } * 86_400)
+}
+
+/// Wait until the message bus closes (the decoding sessions ended).
+async fn bus_closed<T: Clone>(rx: &mut tokio::sync::broadcast::Receiver<T>) {
+    use tokio::sync::broadcast::error::RecvError;
+    loop {
+        if let Err(RecvError::Closed) = rx.recv().await {
+            return;
+        }
+    }
+}
+
+/// Keep the RS92 decoders' orbits fresh until `rx`'s bus closes.
+pub async fn run<T: Clone>(setting: String, mut rx: tokio::sync::broadcast::Receiver<T>) {
     if setting == "off" || std::env::var_os("XNG_GPS_NAV").is_some() {
         return;
     }
     let agent = ureq::AgentBuilder::new()
         .timeout(Duration::from_secs(30))
         .build();
+    // When the orbits in use were loaded, and whether they are an almanac.
+    let mut loaded: Option<(std::time::Instant, bool)> = None;
     loop {
         let (a, s) = (agent.clone(), setting.clone());
-        let wait = match tokio::task::spawn_blocking(move || load(&a, &s)).await {
+        let res = tokio::select! {
+            r = tokio::task::spawn_blocking(move || load(&a, &s)) => r,
+            _ = bus_closed(&mut rx) => return,
+        };
+        let wait = match res {
             Ok(Ok((nav, src))) => {
                 tracing::info!(
                     "sonde GPS orbits: {} {} from {src}",
@@ -107,6 +131,7 @@ pub async fn run(setting: String) {
                 );
                 let almanac = nav.almanac;
                 rs92::set_nav_data(Some(nav));
+                loaded = Some((std::time::Instant::now(), almanac));
                 if almanac && setting == "auto" {
                     RETRY
                 } else {
@@ -122,7 +147,19 @@ pub async fn run(setting: String) {
                 RETRY
             }
         };
-        tokio::time::sleep(wait).await;
+        if let Some((at, almanac)) = loaded {
+            if at.elapsed() > max_age(almanac) {
+                tracing::warn!(
+                    "sonde GPS orbits expired; RS92 positions stop until a refresh works"
+                );
+                rs92::set_nav_data(None);
+                loaded = None;
+            }
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = bus_closed(&mut rx) => return,
+        }
     }
 }
 
