@@ -872,7 +872,7 @@ fn parse_wx_pos(rest: &str) -> Option<WeatherReport> {
     if let Some(g) = re(&GMT, r"\bGMT:\s*(\d{2}):?(\d{2})(?::?(\d{2}))?\b").captures(rest) {
         let (hh, mm): (u32, u32) = (g[1].parse().ok()?, g[2].parse().ok()?);
         let ss: u32 = g.get(3).map_or(0, |s| s.as_str().parse().unwrap_or(0));
-        if hh <= 23 && mm <= 59 {
+        if hh <= 23 && mm <= 59 && ss <= 59 {
             o.time = Some(hh * 3600 + mm * 60 + ss);
         }
     }
