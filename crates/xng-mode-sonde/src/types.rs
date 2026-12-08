@@ -135,6 +135,16 @@ pub const SONDE_TYPES: &[SondeType] = &[
         supported: true,
     },
     SondeType {
+        kind: "rs92-ngp",
+        models: "Vaisala RS92-NGP (1680 MHz; reported as kind rs92, subtype RS92-NGP; \
+                 no weather: its calibration is scrambled)",
+        symbol_rate: crate::rs92::BAUD,
+        coding: LineCoding::Manchester,
+        sync: crate::rs92::RAW_HEADER,
+        bandwidth_hz: 36_000.0,
+        supported: true,
+    },
+    SondeType {
         kind: "ims100",
         models: "Meisei iMS-100",
         symbol_rate: 2400.0,
