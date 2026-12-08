@@ -777,6 +777,7 @@ pub fn summary(msg: &Message) -> String {
         MessageBody::MeshCore { kind, details } => mesh_summary("MESHCORE", kind, details),
         MessageBody::Dme { kind, details } => dme_summary(kind, details),
         MessageBody::Navaid { kind, ident, details } => navaid_summary(kind, ident.as_deref(), details),
+        MessageBody::Bluetooth { kind, details } => bluetooth_summary(msg.mode, kind, details),
         MessageBody::Undecoded => format!("FRAME ({} raw bytes)", msg.raw.as_ref().map_or(0, |r| r.len())),
     }
 }
@@ -864,6 +865,56 @@ fn navaid_summary(kind: &str, ident: Option<&str>, d: &serde_json::Value) -> Str
     }
     if let Some(st) = d.get("status").and_then(|v| v.as_str()) {
         s.push_str(&format!(" [{}]", st.replace('_', " ")));
+    }
+    s
+}
+
+/// "BLE adv_ind C4:11:22:33:44:55 (random static) "Tag" [Apple] ch37 #tracker"
+/// "BT piconet LAP 5F2A1C UAP 4E DM1 lt_addr 1"
+fn bluetooth_summary(mode: xng_types::Mode, kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    if mode == xng_types::Mode::BtClassic {
+        let mut s = format!("BT {kind}");
+        if let Some(a) = st("bd_addr") {
+            s.push_str(&format!(" {a}"));
+        } else if let Some(lap) = st("lap") {
+            s.push_str(&format!(" LAP {lap}"));
+            if let Some(uap) = st("uap") {
+                s.push_str(&format!(" UAP {uap}"));
+            }
+        }
+        if let Some(t) = st("packet_type") {
+            s.push_str(&format!(" {t}"));
+        }
+        if let Some(c) = d.get("class_of_device").and_then(|c| c.get("major")).and_then(|v| v.as_str()) {
+            s.push_str(&format!(" ({c})"));
+        }
+        if let Some(n) = st("name") {
+            s.push_str(&format!(" \"{n}\""));
+        }
+        return s;
+    }
+    let mut s = format!("BLE {kind}");
+    if let Some(a) = st("address") {
+        s.push_str(&format!(" {a}"));
+    }
+    if let Some(t) = st("address_type") {
+        s.push_str(&format!(" ({})", t.replace('_', " ")));
+    }
+    if let Some(a) = st("advertiser_address").or_else(|| st("target_address")) {
+        s.push_str(&format!(" > {a}"));
+    }
+    if let Some(n) = st("name") {
+        s.push_str(&format!(" \"{n}\""));
+    }
+    if let Some(v) = st("vendor") {
+        s.push_str(&format!(" [{v}]"));
+    }
+    if let Some(c) = d.get("channel").and_then(|v| v.as_u64()) {
+        s.push_str(&format!(" ch{c}"));
+    }
+    for t in d.get("tags").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|t| t.as_str()) {
+        s.push_str(&format!(" #{t}"));
     }
     s
 }

@@ -4917,6 +4917,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-bluetooth"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
 name = "xng-mode-dme"
 version = "0.35.8"
 dependencies = [
