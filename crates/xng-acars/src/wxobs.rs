@@ -738,7 +738,9 @@ fn parse_c1trp(text: &str) -> Option<WeatherReport> {
 fn parse_wx02(text: &str) -> Option<WeatherReport> {
     static HEADER: OnceLock<Regex> = OnceLock::new();
     static LINE: OnceLock<Regex> = OnceLock::new();
-    let ls: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches('\r')).collect();
+    // Lines end in CRLF, LF or a bare CR.
+    let norm = text.replace("\r\n", "\n");
+    let ls: Vec<&str> = norm.split(['\r', '\n']).collect();
     let h = re(&HEADER, r"^/?WX02[A-Z]{2}(\d{2})([A-Z]{4})([A-Z]{4})(.*)$").captures(ls[0])?;
     // lat/lon in thousandths (blank signs and zeros when not known), HHMM,
     // altitude in tens of feet, temperature in tenths (blank when not
@@ -906,6 +908,16 @@ mod tests {
         assert_eq!(r.observations[0].temperature, Some(-54.0));
         assert_eq!(r.observations[0].time, Some(2880));
         assert_eq!(r.observations[0].altitude, 34000);
+    }
+
+    #[test]
+    fn wx02_bare_cr_lines() {
+        let crlf = "A320,012345,1,1,TB000000/REP286,00,00,4//WX02EN08KATLKBOS\r\nN34012W08401214071503M0602700410XXXX25::J8PSZ\r\nN34101W08392214081702M0922720450XXXX25::B0NXW\r\n";
+        let a = parse(crlf).unwrap();
+        let b = parse(&crlf.replace("\r\n", "\r")).unwrap();
+        assert_eq!(a.observations.len(), 2);
+        assert_eq!(b.observations.len(), 2);
+        assert_eq!(a.observations[1].altitude, b.observations[1].altitude);
     }
 
     #[test]
