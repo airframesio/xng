@@ -749,7 +749,7 @@ mod round4 {
     }
 
     static AFR2F: LazyLock<Regex> =
-        LazyLock::new(|| re(r"^(\d{4})([+-]\d{4})([+-]\d{1,5})/-?\d{1,5}(?:\s|$)"));
+        LazyLock::new(|| re(r"^(\d{4})([+-]\d{1,4})([+-]\d{1,5})/-?\d{1,5}(?:\s|$)"));
 
     /// Air France `0557+3976-7211/41348` (hundredths of a degree).
     pub fn air_france_2f(text: &str) -> Option<Position> {
