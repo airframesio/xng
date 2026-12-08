@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"50F52490DDCC2689B79F4000000000",
+"hexId":"A1EA4921BB984D1",
+"countryCode":271,
+"userProtocolType":"Maritime",
+"radioCallsign":"TCWT",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"001101101111001111101",
+"emergencyCodePresent":false,
+"activationType":"Manual Activation Only",
+"natureOfDistress":"Default(0000)"}

@@ -1,0 +1,12 @@
+{"messageType":"User Location (Long)",
+"hexData":"E0DDADC0AAAB468B0074F200000000",
+"hexId":"C1BB5B8155568D1",
+"countryCode":525,
+"userProtocolType":"Radio Call Sign",
+"radioCallsign":"YC5655",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"011000000000111010011",
+"encodedPositionSource":"INTERNAL",
+"isLongMessageDefault":true,
+"nationalUse":"00000000000000000000000000000000"}
