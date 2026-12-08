@@ -259,8 +259,12 @@ impl Location {
         let ts = self.timestamp_s?;
         let rx = received.timestamp_millis();
         let hour_ms = 3_600_000;
-        let in_hour = rx.div_euclid(hour_ms) * hour_ms + (ts as f64 * 1000.0).round() as i64;
-        let fix = if in_hour <= rx + CLOCK_SLACK_MS { in_hour } else { in_hour - hour_ms };
+        // The hour is taken at the latest instant the fix may lie (reception
+        // plus the slack), so a fix stamped just after the hour by a clock
+        // slightly ahead of ours is not pushed an hour back.
+        let latest = rx + CLOCK_SLACK_MS;
+        let in_hour = latest.div_euclid(hour_ms) * hour_ms + (ts as f64 * 1000.0).round() as i64;
+        let fix = if in_hour <= latest { in_hour } else { in_hour - hour_ms };
         chrono::DateTime::from_timestamp_millis(fix)
     }
 }
