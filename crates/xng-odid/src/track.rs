@@ -81,9 +81,11 @@ impl DroneState {
     }
 
     /// The best identifier of the aircraft: serial number, else CAA
-    /// registration, else UTM UUID, else session ID.
+    /// registration, else UTM UUID, else session ID, else an untyped ID.
     pub fn uas_id(&self) -> Option<&str> {
-        [IdType::SerialNumber, IdType::CaaRegistration, IdType::UtmUuid, IdType::SpecificSession]
+        // Some transmitters send an identifier with the ID type left at
+        // "none"; it still identifies them, so it is the last resort.
+        [IdType::SerialNumber, IdType::CaaRegistration, IdType::UtmUuid, IdType::SpecificSession, IdType::None]
             .into_iter()
             .find_map(|t| self.basic(t))
             .map(|b| b.id.as_str())

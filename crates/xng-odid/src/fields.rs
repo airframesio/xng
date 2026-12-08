@@ -251,18 +251,17 @@ pub struct Location {
 
 impl Location {
     /// The fix time as an absolute UTC instant, taking the hour from the
-    /// reception time: the nearest hour that puts the fix closest to
-    /// `received` (so a fix sent just before the hour and received just
-    /// after it lands in the previous hour).
+    /// reception time: the latest hour that does not put the fix in the
+    /// future (allowing a few seconds of clock difference). A fix sent just
+    /// before the hour and received just after it lands in the previous hour.
     pub fn fix_time(&self, received: chrono::DateTime<chrono::Utc>) -> Option<chrono::DateTime<chrono::Utc>> {
+        const CLOCK_SLACK_MS: i64 = 5_000;
         let ts = self.timestamp_s?;
         let rx = received.timestamp_millis();
         let hour_ms = 3_600_000;
-        let base = rx.div_euclid(hour_ms) * hour_ms + (ts as f64 * 1000.0).round() as i64;
-        let best = [base - hour_ms, base, base + hour_ms]
-            .into_iter()
-            .min_by_key(|t| (t - rx).abs())?;
-        chrono::DateTime::from_timestamp_millis(best)
+        let in_hour = rx.div_euclid(hour_ms) * hour_ms + (ts as f64 * 1000.0).round() as i64;
+        let fix = if in_hour <= rx + CLOCK_SLACK_MS { in_hour } else { in_hour - hour_ms };
+        chrono::DateTime::from_timestamp_millis(fix)
     }
 }
 

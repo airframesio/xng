@@ -518,7 +518,8 @@ enum Command {
     /// Wrap an external decoder (second-class): normalize its JSON
     /// output onto the xng bus and outputs
     Extern {
-        /// Input format: dumphfdl, dumpvdl2, or acarsdec
+        /// Input format: dumphfdl, dumpvdl2, acarsdec, or odid (Open Drone
+        /// ID frames as hex lines from an external Remote ID receiver)
         #[arg(long)]
         format: String,
         #[command(flatten)]
