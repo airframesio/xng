@@ -3,7 +3,7 @@
 //! Every Wi-Fi-borne mode (Remote ID beacons, NAN service discovery, vendor
 //! drone IDs) starts from the same thing: an 802.11 MPDU plus what the
 //! receiver knew about it (time, channel, signal level, whether the FCS
-//! held). This crate produces that [`WifiFrame`] from three sources and
+//! held). This crate produces that [`WifiFrame`] from four sources and
 //! knows nothing about what the frames mean:
 //!
 //! ```text
@@ -18,11 +18,14 @@
 //!   front of each frame.
 //! * [`capture`] opens a monitor-mode interface on Linux (AF_PACKET) and can
 //!   hop channels.
+//! * [`dsss`] demodulates 802.11b DSSS 1 and 2 Mb/s frames from IQ, so an
+//!   SDR with 20 MHz of bandwidth can stand in for a Wi-Fi adapter.
 //!
 //! See PROVENANCE.md for the sourcing of each protocol fact.
 
 pub mod capture;
 pub mod channels;
+pub mod dsss;
 pub mod pcap;
 pub mod radiotap;
 
