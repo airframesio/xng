@@ -9,7 +9,8 @@
 //! - [`parse_message`] / [`parse_messages`]: bytes to typed [`OdidMessage`]s,
 //!   with a message pack flattened into its members.
 //! - [`Tracker`]: folds what one transmitter sends over time (IDs, position,
-//!   operator, authentication pages) into a single [`DroneState`].
+//!   operator, authentication pages) into a single [`DroneState`], and flags
+//!   broadcasts that contradict themselves ([`Anomaly`]).
 //! - [`to_message`]: the normalized [`xng_types::Message`] with the common
 //!   drone details every xng output and the dashboard read.
 //!
@@ -25,7 +26,7 @@ mod track;
 pub use fields::*;
 pub use message::{to_message, PROTOCOL};
 pub use parse::{parse_message, parse_messages, OdidError};
-pub use track::{AuthData, DroneState, Tracker};
+pub use track::{Anomaly, AuthData, DroneState, Tracker};
 
 /// Size of one Open Drone ID message on every transport.
 pub const MESSAGE_LEN: usize = 25;
