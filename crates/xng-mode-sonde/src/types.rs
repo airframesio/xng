@@ -154,6 +154,36 @@ pub const SONDE_TYPES: &[SondeType] = &[
         bandwidth_hz: 8_000.0,
         supported: true,
     },
+    SondeType {
+        kind: "srsc50",
+        models: "Meteolabor SRS-C50",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Afsk,
+        // `00 FF` as UART characters (tones: 3000 Hz = 1, 4800 Hz = 0).
+        sync: crate::srs::RAW_HEADER,
+        bandwidth_hz: 16_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "srsc34",
+        models: "Meteolabor SRS-C34",
+        symbol_rate: 2400.0,
+        coding: LineCoding::Afsk,
+        sync: crate::srs::RAW_HEADER,
+        bandwidth_hz: 16_000.0,
+        supported: true,
+    },
+    SondeType {
+        kind: "wxr301d",
+        models: "Weathex WxR-301D (4800 Bd; the PN9 variant runs at 5000 Bd \
+                 with sync AA AA AA C1 94)",
+        symbol_rate: 4800.0,
+        coding: LineCoding::Nrz,
+        // AA AA AA 2D D4, MSB first.
+        sync: "1010101010101010101010100010110111010100",
+        bandwidth_hz: 64_000.0,
+        supported: true,
+    },
 ];
 
 /// Look up a type by `kind`.
@@ -176,6 +206,14 @@ mod tests {
             bits.push('1');
         }
         assert_eq!(by_kind("imet54").unwrap().sync, bits);
+    }
+
+    #[test]
+    fn kinds_are_unique() {
+        let mut k: Vec<_> = SONDE_TYPES.iter().map(|t| t.kind).collect();
+        k.sort();
+        k.dedup();
+        assert_eq!(k.len(), SONDE_TYPES.len());
     }
 
     #[test]

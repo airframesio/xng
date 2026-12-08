@@ -60,6 +60,7 @@ pub mod srs;
 pub mod track;
 pub mod types;
 pub mod whitening;
+pub mod wxr;
 pub mod xdata;
 
 use chrono::Utc;
@@ -248,7 +249,24 @@ struct OtherTypes {
     /// (its 4.8 kHz tone plus the deviation does not fit the narrow
     /// streams).
     srs: srs::SrsDecoder,
+    /// Weathex WxR-301D (4800 Bd) and its PN9 variant (5000 Bd): about
+    /// 64 kHz wide, and mostly at the low tone (frames are mostly zero
+    /// bytes), so the band scanner may center on that tone rather than the
+    /// carrier. They get a channel of their own, wide enough for either
+    /// (only when the capture is).
+    wide: Option<Ddc>,
+    wide_iq: Vec<Complex<f32>>,
+    wide_prev: Complex<f32>,
+    wide_freq: Vec<f32>,
+    wxr: [wxr::WxrDecoder; 2],
 }
+
+/// Sample rate and one-sided passband of the WxR-301D channel: room for
+/// the scanner centering on either tone, else (96 kS/s captures) just the
+/// signal.
+const WXR_RATE: f64 = 192_000.0;
+const WXR_PASSBAND_HZ: f64 = 80_000.0;
+const WXR_NARROW_PASSBAND_HZ: f64 = 40_000.0;
 
 /// Narrow filter cutoffs (one-sided, Hz): about the deviation plus half
 /// the symbol rate (Carson), with room for the carrier estimate. iMet-4's
@@ -286,6 +304,14 @@ impl OtherTypes {
             dec(dfm_fir.rate(), 12_000.0),
         );
         let imet_fir = narrow::Fir::new(r48, IMET4_CUTOFF_HZ, dec(r48, 24_000.0));
+        let wide = if input_rate >= WXR_RATE - 1e-6 {
+            Some((WXR_RATE, WXR_PASSBAND_HZ))
+        } else if input_rate >= OTHER_RATE - 1e-6 {
+            Some((OTHER_RATE, WXR_NARROW_PASSBAND_HZ))
+        } else {
+            None
+        };
+        let wide_rate = wide.map_or(OTHER_RATE, |(r, _)| r);
         Ok(Self {
             ddc,
             iq: Vec::new(),
@@ -325,6 +351,16 @@ impl OtherTypes {
             imet: imet::ImetDecoder::new(imet_fir.rate()),
             imet_fir,
             srs: srs::SrsDecoder::new(rate),
+            wide: wide
+                .map(|(r, pb)| Ddc::new(input_rate, r, freq_offset_hz, pb))
+                .transpose()?,
+            wide_iq: Vec::new(),
+            wide_prev: Complex::new(0.0, 0.0),
+            wide_freq: Vec::new(),
+            wxr: [
+                wxr::WxrDecoder::new(wide_rate, wxr::Variant::Plain),
+                wxr::WxrDecoder::new(wide_rate, wxr::Variant::Pn9),
+            ],
         })
     }
 
@@ -368,6 +404,24 @@ impl OtherTypes {
                 .into_iter()
                 .map(SondeFrame::Report),
         );
+
+        if let Some(wide) = &mut self.wide {
+            self.wide_iq.clear();
+            wide.process(input, &mut self.wide_iq);
+            // Raw discriminator: the WxR slicer centers it itself.
+            self.wide_freq.clear();
+            for &x in &self.wide_iq {
+                self.wide_freq.push((x * self.wide_prev.conj()).arg());
+                self.wide_prev = x;
+            }
+            for d in &mut self.wxr {
+                out.extend(
+                    d.process(&self.wide_freq)
+                        .into_iter()
+                        .map(SondeFrame::Report),
+                );
+            }
+        }
 
         // Narrow paths: mix the tracked carrier to 0 Hz once for all.
         self.mixed.clear();

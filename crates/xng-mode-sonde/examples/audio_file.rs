@@ -3,14 +3,16 @@
 //! only.
 //!
 //! `cargo run --release -p xng-mode-sonde --example audio_file -- <file.wav> <type>`
-//! where `type` is `srs` (Meteolabor SRS-C50/C34). Set `HEX=1` to print
-//! the checked packets instead (fixture dumps). Set `IQ=<out.cf32>` to also
-//! write the audio as FM IQ at 96 kS/s with 3 kHz peak deviation, so the
+//! where `type` is `srs` (Meteolabor SRS-C50/C34), `wxr` (Weathex WxR-301D)
+//! or `wxr-pn9` (its PN9 variant). Set `HEX=1` to print the checked packets
+//! instead (fixture dumps). Set `IQ=<out.cf32>` to also write the audio as
+//! FM IQ at 96 kS/s (peak deviation `IQ_DEV` Hz, default 3000), so the
 //! whole channel chain (and the CLI) can be tested on it.
 
 use num_complex::Complex;
 use std::io::Write;
 use xng_mode_sonde::srs::SrsDecoder;
+use xng_mode_sonde::wxr::{Variant, WxrDecoder};
 
 /// Mono PCM samples (first channel) and the sample rate of a WAV file.
 fn read_wav(path: &str) -> (Vec<f32>, f64) {
@@ -104,6 +106,31 @@ fn main() {
                 }
             }
             eprintln!("{} packets, {n} reports", tap.len());
+        }
+        "wxr" | "wxr-pn9" => {
+            let v = if kind == "wxr" {
+                Variant::Plain
+            } else {
+                Variant::Pn9
+            };
+            let mut d = WxrDecoder::new(rate, v);
+            d.tap = Some(Vec::new());
+            for r in d.process(&audio) {
+                n += 1;
+                if !hex {
+                    println!("{} {}", r.kind, r.details());
+                }
+            }
+            let tap = d.tap.take().unwrap();
+            if hex {
+                for p in &tap {
+                    println!(
+                        "{}",
+                        p.iter().map(|b| format!("{b:02X}")).collect::<String>()
+                    );
+                }
+            }
+            eprintln!("{} frames, {n} reports", tap.len());
         }
         _ => panic!("unknown type {kind}"),
     }
