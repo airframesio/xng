@@ -152,3 +152,15 @@ fn embraer_mm_rejects_bad_day_and_null_island() {
         maintenance::parse("MM05584612080000.000000/0.000000\r\n055641152102 13\r\n").unwrap();
     assert_eq!(zero.latitude, None);
 }
+
+#[test]
+fn wrapped_c1_with_bare_cr() {
+    let text = fixture_text("a330_r02_no_digit_line").replace("\r\n", "\r");
+    let lf = maintenance::parse(&fixture_text("a330_r02_no_digit_line")).unwrap();
+    let cr = maintenance::parse(&text).unwrap();
+    assert!(lf.tail.is_some());
+    assert_eq!(
+        (cr.tail, cr.timestamp, cr.departure),
+        (lf.tail, lf.timestamp, lf.departure)
+    );
+}

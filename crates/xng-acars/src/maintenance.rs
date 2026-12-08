@@ -1445,7 +1445,12 @@ fn parse_wrapped(text: &str) -> Option<MaintenanceReport> {
     if num::<u32>(&w[2])? != report % 100 {
         return None;
     }
-    let body = &text[w.get(0)?.end()..];
+    // The body's line patterns only know LF: a bare CR (or LF CR) is one.
+    let body = text[w.get(0)?.end()..]
+        .replace("\r\n", "\n")
+        .replace("\n\r", "\n")
+        .replace('\r', "\n");
+    let body = body.as_str();
     let mut r = parse_delta_239(body).unwrap_or_default();
     r.family = "airbus_acms";
     r.report = format!("REP{}", &w[4]);
