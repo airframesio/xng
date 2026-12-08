@@ -923,6 +923,12 @@ async fn session(
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reauth_pending = false;
     let renew_before = renew_before_s(feeder_id);
+    // After a failed renewal: when to try again (1, 2, 4 ... 5 min apart).
+    // A rejected sign-in is not tried again on this connection: the server
+    // ends it when the token expires, and the reconnect waits for a login.
+    let mut renew_not_before = Instant::now();
+    let mut renew_wait = Duration::from_secs(60);
+    let mut renew_rejected = false;
     // A token refresh in flight; audio keeps flowing while it runs.
     let mut refresh: Option<tokio::task::JoinHandle<anyhow::Result<AccessToken>>> = None;
 
@@ -1044,7 +1050,7 @@ async fn session(
                 if token.remaining_s().is_some_and(|r| r < renew_before) {
                     reauth_pending = true;
                 }
-                if reauth_pending && refresh.is_none() {
+                if reauth_pending && refresh.is_none() && !renew_rejected && Instant::now() >= renew_not_before {
                     if let TokenSource::Saved(path) = tokens {
                         let path = path.clone();
                         refresh = Some(tokio::task::spawn_blocking(move || atc_auth::refresh(&path)));
@@ -1058,9 +1064,18 @@ async fn session(
                         token = t;
                         link.send_json(p::REAUTH, &json!({"token": token.token}))?;
                         reauth_pending = false;
+                        renew_wait = Duration::from_secs(60);
                         tracing::debug!("atc feed: access token refreshed");
                     }
-                    Err(e) => tracing::warn!("atc feed: token refresh failed: {e:#}"),
+                    Err(e) if atc_auth::is_signed_out(&e) => {
+                        renew_rejected = true;
+                        tracing::warn!("atc feed: token refresh rejected ({e:#}); feeding until the token expires");
+                    }
+                    Err(e) => {
+                        renew_not_before = Instant::now() + renew_wait;
+                        tracing::warn!("atc feed: token refresh failed ({e:#}); trying again in {}s", renew_wait.as_secs());
+                        renew_wait = (renew_wait * 2).min(Duration::from_secs(300));
+                    }
                 }
             }
             _ = ping_tick.tick() => {

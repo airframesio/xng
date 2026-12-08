@@ -94,7 +94,9 @@ pub fn save(path: &Path, c: &Credentials) -> anyhow::Result<()> {
             o.mode(0o600);
         }
         let mut f = o.open(&tmp)?;
-        if let Err(e) = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(c)?) {
+        // Flushed to disk before the rename: a power cut must not leave an
+        // empty file in place of a rotated refresh token.
+        if let Err(e) = std::io::Write::write_all(&mut f, &serde_json::to_vec_pretty(c)?).and_then(|_| f.sync_all()) {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
