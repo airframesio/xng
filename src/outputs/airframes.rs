@@ -180,6 +180,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Airband => None,
         // Navaid monitoring goes out over asf-2.0 only.
         Mode::Vor | Mode::Ils => None,
+        // Drone link detections stay local: no Airframes ingest.
+        Mode::DroneLink => None,
         Mode::Extern => None,
     }
 }

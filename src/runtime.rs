@@ -32,6 +32,7 @@ use xng_mode_sonde::SondeChannelDecoder;
 use xng_mode_time::TimeChannelDecoder;
 use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
+use xng_mode_dronelink::DroneLinkDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
 use xng_mode_uat::UatChannelDecoder;
 use xng_sdr::{IqSource, SdrError};
@@ -429,12 +430,36 @@ pub(crate) enum ModeChannel {
     Dme(Box<DmeChannelDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
     Navaid(Box<NavaidChannelDecoder>),
+    /// Encrypted drone link detection over the whole capture.
+    DroneLink(Box<DroneLinkDecoder>),
     /// Placeholder for one airband channel; `collapse_airband` folds every
     /// placeholder of a session into one [`ModeChannel::AirbandSet`].
     AirbandPending,
     /// Every airband channel of a session behind one shared front end (a
     /// multi-channel decoder like `AcarsShared`, driven by `process_shared`).
     AirbandSet(Box<crate::airband::set::AirbandSet>),
+}
+
+/// A drone link report as a message. The periodic capture summary is
+/// logged instead: it describes the capture, not a drone.
+fn drone_link_message(ev: &xng_mode_dronelink::LinkEvent, freq: u64, prov: &Provenance) -> Option<Message> {
+    match ev {
+        xng_mode_dronelink::LinkEvent::Link(_) => Some(xng_mode_dronelink::to_message(ev, freq, prov.clone())),
+        xng_mode_dronelink::LinkEvent::Status(s) => {
+            tracing::info!(
+                "drone-link {:.3} MHz: {} link(s), {:.0} bursts/s, left out: {} Wi-Fi, {} Bluetooth, {} analog video, {} unclassified; floor {:.1} dBFS/bin",
+                freq as f64 / 1e6,
+                s.links,
+                s.bursts_per_s,
+                s.rejected_wifi,
+                s.rejected_bluetooth,
+                s.rejected_analog_video,
+                s.unclassified,
+                s.noise_floor_db
+            );
+            None
+        }
+    }
 }
 
 impl ModeChannel {
@@ -553,6 +578,13 @@ impl ModeChannel {
                 }
                 Ok(Self::Navaid(Box::new(d)))
             }
+            // Drone links are found across the whole capture, like ADS-B.
+            Mode::DroneLink => {
+                if offset.abs() > 1e-6 {
+                    return Err("drone link detection watches the whole capture: pass the capture centre as the one channel (e.g. -c 2440M --channels 2440)".into());
+                }
+                Ok(Self::DroneLink(Box::new(DroneLinkDecoder::new(sample_rate, freq)?)))
+            }
             other => Err(format!("mode {other} has no native core yet")),
         }
     }
@@ -577,7 +609,7 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::DroneLink => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -626,6 +658,7 @@ impl ModeChannel {
             Self::Lora(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
+            Self::DroneLink(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
     }
@@ -668,6 +701,7 @@ impl ModeChannel {
             Self::Lora(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
+            Self::DroneLink(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
         }
@@ -799,6 +833,17 @@ impl ModeChannel {
                     .map(|e| xng_mode_hfdl::to_message(e, freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
+            }
+            // Each confirmed link is one message per evaluation; all count
+            // as good (nothing is decoded, so nothing can fail a check).
+            Self::DroneLink(dec) => {
+                let msgs: Vec<Message> = dec
+                    .process(iq)
+                    .iter()
+                    .filter_map(|e| drone_link_message(e, freq, prov))
+                    .collect();
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
             }
             Self::Adsb(dec) => {
                 let frames = dec.process(iq);
@@ -1111,6 +1156,18 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::DroneLink(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, dec.sample_rate());
+            let msgs: Vec<Message> = dec
+                .finish(None)
+                .iter()
+                .filter_map(|e| drone_link_message(e, freq, &prov))
+                .collect();
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level: dec.level_dbfs(), msgs, seen, ok: seen });
             return;
         }
         if let Self::Dme(dec) = self {
