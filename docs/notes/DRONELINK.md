@@ -162,4 +162,27 @@ from the method the monitors above document; it is not one of those tools,
 which take a radio rather than a file. Recorded captures are scored the same
 way with `--corpus`.
 
-BENCH_RESULTS
+Last run (`bench/dronelink/results.json`), 69 synthetic captures:
+
+| | xng | baseline |
+|---|---|---|
+| Captures with a link (65): link reported | 65 | 40 |
+| ... and the right family named | 65 | names none |
+| Wrong family reported | 0 | |
+| Captures without a link (Wi-Fi, Bluetooth, LTE, noise): false alarm | 0 of 4 | 1 of 4 (Bluetooth as FHSS) |
+| Time to report | 2.0 s | 0.12 s and up |
+
+The links were at 4 to 20 dB (hopping control links, 10 MS/s) and 0 to 14 dB
+(wideband OFDM, 20 MS/s) over the noise in their own bandwidth. xng named
+every one, so this corpus does not yet show where it stops: the weakest
+levels here are above its limit. The baseline misses high-duty hoppers
+(ExpressLRS at 150 Hz and the 868/915 MHz rates are on air more than 75 % of
+the time, outside its FHSS class), reads weak 10 MHz OFDM as FHSS or
+telemetry, and cannot see a 20 MHz carrier that fills a 20 MS/s capture. It
+alarms sooner because it needs only three 40 ms blocks.
+
+Read this with care. The signals are synthetic, and the detector was
+developed against the same generator that wrote them, so the table shows
+that the method is consistent, not how it does on real drones. The baseline
+is our reading of a documented method, not a run of any reference tool.
+Off-air recordings through `--corpus` are the test that counts.

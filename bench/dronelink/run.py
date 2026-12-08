@@ -2,6 +2,10 @@
 """Drone link benchmark: xng-mode-dronelink on a labelled corpus.
 
   python3 bench/dronelink/run.py <workdir> [--quick] [--corpus manifest.csv]
+                                  [--scenarios a,b,...] [--append]
+
+--scenarios runs only the named synthetic scenarios; --append adds to the
+rows already in <workdir>/results.json (to run the corpus in parts).
 
 Synthetic corpus (always): every scenario of `dronelink_bench list` at a
 range of signal levels, plus signals that are not drone links (Wi-Fi,
@@ -67,7 +71,7 @@ def score(expect, x, base):
 
 
 def main():
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    args = [a for i, a in enumerate(sys.argv[1:], 1) if not a.startswith("--") and sys.argv[i - 1] not in ("--corpus", "--scenarios")]
     if not args:
         sys.exit(__doc__)
     work = args[0]
@@ -76,7 +80,14 @@ def main():
     subprocess.run(["cargo", "build", "--release", "-p", "xng-mode-dronelink", "--example", "dronelink_bench"],
                    check=True, cwd=ROOT)
     rows = []
+    out = os.path.join(work, "results.json")
+    if "--append" in sys.argv and os.path.exists(out):
+        with open(out) as f:
+            rows = json.load(f)["captures"]
     scenarios = json.loads(sh(BENCH, "list"))
+    if "--scenarios" in sys.argv:
+        want = sys.argv[sys.argv.index("--scenarios") + 1].split(",")
+        scenarios = [s for s in scenarios if s["name"] in want]
     for sc in scenarios:
         wide = sc["name"] in WIDE
         rate = 20_000_000 if wide or sc["name"] == "bluetooth" else 10_000_000
@@ -122,7 +133,7 @@ def main():
         "xng_false_alarms": sum(r["xng_detected"] for r in others),
         "baseline_false_alarms": sum(bool(r["baseline_alarm"]) for r in others),
     }
-    with open(os.path.join(work, "results.json"), "w") as f:
+    with open(out, "w") as f:
         json.dump({"summary": summary, "captures": rows}, f, indent=1)
     print(json.dumps(summary, indent=1))
 
