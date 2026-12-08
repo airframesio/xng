@@ -155,13 +155,20 @@ frames decode:
 | DFM-09 (2500) | 24.9 dB | 8.9 dB |
 | MTS01 (1200) | over 34 dB | 11.5 dB |
 | iMet-4 (1200) | 21.2 dB | 16.8 dB |
-| M10 (9600) | 6.5 dB | 6.4 dB (unchanged path) |
-| M20 (9600) | 12.2 dB | 12.1 dB (unchanged path) |
+| M10 (9600) | 6.5 dB | 5.4 dB (checksum repair) |
+| M20 (9600) | 12.2 dB | 11.1 dB (checksum repair) |
 
 ```text
 cargo run --release -p xng-mode-sonde --example types_sweep -- \
     --input dfm09_96k_float.bin --kind dfm --from 4 --to 14 --step 0.5 --seeds 3 --seconds 60
 ```
+
+M10/M20 checksum repair: the 16-bit checksum is linear, so when it fails
+the decoder flips up to two of the 16 least reliable Manchester bits whose
+combined effect on the checksum matches (each Manchester bit feeds two data
+bits through the differential step). Only frames whose length and type bytes
+already read as M10 or M20 are repaired; random frames pass about 1 in 500
+times. auto_rx's M10/M20 decoder has no error correction.
 
 Cost: about 2.8 s of one core per 120 s of 96 kS/s signal with every type
 running (was 1.6 s).
@@ -497,10 +504,16 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
   none the frames carry serial, frame number, frequency and PTU only.
 - **Not decoded yet:** LMS6 PTU, MTS01 calibrated weather, iMet-54 and
   RS92 auxiliary (ozone) payloads beyond their raw bytes.
-- **XDATA beyond ozone is raw.** OIF411 ozone packets are decoded (the
-  partial pressure assumes a 28.5 s/100 ml pump flow time and no background
-  current); CFH, COBALD and other instruments are named and passed on as
-  their raw text.
+- **M10 humidity** uses the U.P.S.I. sensor's published transfer function
+  and moves the reading from the sensor's temperature to the air's; auto_rx
+  adds an empirical cold correction below 0 C that xng does not have, so
+  the two differ in the cold upper air.
+- **XDATA:** OIF411 measurement and ID packets, the V7 ECC ozone interface
+  (RS41 type 0x01 and iMet-4 extra-data packets) and CFH's raw fields are
+  decoded; the ozone partial pressure assumes a 28.5 s/100 ml pump flow time
+  and no background current. COBALD and other instruments are named and
+  passed on as their raw text; SondeHub gets every packet (`xdata`) and
+  decodes them itself, as with auto_rx.
 - **Calibrated values checked on one ground capture.** The flight-level
   humidity pressure correction and the RS41-SGP pressure polynomial follow
   the published method but have no in-flight recording in the repo yet.
@@ -535,6 +548,18 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
 - Vaisala RS41-SG / RS41-SGP radiosonde.
 - `crates/xng-mode-sonde/PROVENANCE.md` — sourcing policy and per-component
   oracle notes.
+
+## Chase tools, rotator and alerts
+
+`[outputs.sonde.udp]` sends the payload summary to any hosts (default the
+local broadcast on 55673, like auto_rx) for Chasemapper and OziMux.
+`[outputs.sonde.rotator]` points an antenna through hamlib's `rotctld`
+(`P az el`) at the sonde heard most recently, moves past a threshold, and
+parks after a quiet spell. `[outputs.sonde.email]` sends alerts over SMTP
+(TLS, STARTTLS or plain): new sonde, encrypted sonde, launch, burst,
+landing, signal lost, and a sonde coming down near the station (its
+predicted or actual landing within `nearby-km`). Settings are in the
+module docs of `src/outputs/sonde/{udp,rotator,email}.rs`.
 
 ## Payload summary extras
 

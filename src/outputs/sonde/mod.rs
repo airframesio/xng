@@ -16,15 +16,22 @@
 //!
 //! [outputs.sonde.aprs]           # off unless present
 //! callsign = "KE7ABC-11"
+//!
+//! [outputs.sonde.udp]            # Horus UDP for Chasemapper ([`udp`])
+//! [outputs.sonde.rotator]        # rotctld ([`rotator`])
+//! [outputs.sonde.email]          # alerts ([`email`])
 //! ```
 
 pub mod aprs;
+pub mod email;
 pub mod export;
 pub mod frame;
 pub mod gps_nav;
 pub mod predict;
+pub mod rotator;
 pub mod sondehub;
 pub mod tracker;
+pub mod udp;
 pub mod web;
 
 use std::path::PathBuf;
@@ -61,6 +68,12 @@ pub struct SondeOutputs {
     pub gps_orbits: Option<String>,
     pub sondehub: Option<SondeHubToml>,
     pub aprs: Option<AprsToml>,
+    /// Horus UDP payload summaries (Chasemapper, OziMux).
+    pub udp: Option<udp::UdpToml>,
+    /// Antenna rotator through rotctld.
+    pub rotator: Option<rotator::RotatorToml>,
+    /// Email alerts.
+    pub email: Option<email::EmailToml>,
 }
 
 /// `[outputs.sonde.sondehub]`: SondeHub uploads (off unless present).
@@ -152,7 +165,11 @@ impl SondeOutputs {
     /// Anything that needs the sonde tracker running even without a sonde
     /// session (e.g. a station whose sonde sessions are added later).
     pub fn configured(&self) -> bool {
-        self.sondehub.as_ref().is_some_and(|s| s.enabled) || self.aprs.as_ref().is_some_and(|a| a.enabled)
+        self.sondehub.as_ref().is_some_and(|s| s.enabled)
+            || self.aprs.as_ref().is_some_and(|a| a.enabled)
+            || self.udp.as_ref().is_some_and(|u| u.enabled)
+            || self.rotator.as_ref().is_some_and(|r| r.enabled)
+            || self.email.as_ref().is_some_and(|e| e.enabled)
     }
 
     /// The station position, else the receiver position.
@@ -173,6 +190,14 @@ impl SondeOutputs {
         }
         self.sondehub_settings(None)?;
         self.aprs_settings(None)?;
+        // The station may come from the receiver position later; check the rest.
+        let any_station = Some([0.0, 0.0, 0.0]);
+        if let Some(r) = &self.rotator {
+            r.settings(self.station_position(None).or(any_station))?;
+        }
+        if let Some(e) = &self.email {
+            e.settings(self.station_position(None).or(any_station))?;
+        }
         Ok(())
     }
 
@@ -237,6 +262,35 @@ pub fn tracker_lock() -> MutexGuard<'static, Tracker> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// A flight event, with what the alerting outputs need to describe it.
+#[derive(Debug, Clone)]
+pub struct Alert {
+    pub serial: String,
+    pub model: String,
+    pub freq_mhz: f64,
+    pub encrypted: bool,
+    pub event: tracker::FlightEvent,
+}
+
+static ALERTS: OnceLock<broadcast::Sender<Alert>> = OnceLock::new();
+
+/// Flight events as they happen (launch, burst, landing, ...).
+pub fn alerts() -> &'static broadcast::Sender<Alert> {
+    ALERTS.get_or_init(|| broadcast::channel(256).0)
+}
+
+fn raise(t: &Tracker, serial: &str, event: tracker::FlightEvent) {
+    if let Some(fl) = t.current_flight(serial) {
+        let _ = alerts().send(Alert {
+            serial: fl.serial.clone(),
+            model: fl.model.clone(),
+            freq_mhz: fl.freq_mhz,
+            encrypted: fl.encrypted,
+            event,
+        });
+    }
+}
+
 /// Feed the tracker from the bus, saving flights to disk.
 async fn run_tracker(mut rx: broadcast::Receiver<Arc<Message>>) {
     let mut save = tokio::time::interval(Duration::from_secs(30));
@@ -248,7 +302,11 @@ async fn run_tracker(mut rx: broadcast::Receiver<Arc<Message>>) {
             m = rx.recv(), if !closed => match m {
                 Ok(m) => {
                     if let Some(f) = SondeFrame::from_message(&m) {
-                        tracker_lock().push(&f);
+                        let mut t = tracker_lock();
+                        let (_, events) = t.push(&f);
+                        for e in events {
+                            raise(&t, &f.serial, e);
+                        }
                     }
                     continue;
                 }
@@ -266,6 +324,7 @@ async fn run_tracker(mut rx: broadcast::Receiver<Arc<Message>>) {
             let mut t = tracker_lock();
             for (serial, e) in t.tick(now) {
                 tracing::info!("sonde {serial}: {} at {:.0} m", e.kind, e.alt);
+                raise(&t, &serial, e);
             }
             let flights: Vec<_> = t.take_dirty().into_iter().map(|f| {
                 let s = t.summary_of(&f, now);
@@ -354,6 +413,41 @@ pub fn spawn(
         Ok(None) => {}
         Err(e) => tracing::error!("aprs: {e}"),
     }
+    if let Some(u) = cfg.udp.as_ref().filter(|u| u.enabled) {
+        let rx = bus.subscribe();
+        let targets = u.targets();
+        let station = u.station.clone().or_else(|| cfg.callsign.clone()).unwrap_or_else(|| "xng".into());
+        tasks.push(tokio::spawn(async move {
+            udp::run(rx, targets, station).await;
+            Ok(())
+        }));
+    }
+    let station = cfg.station_position(receiver);
+    if let Some(r) = &cfg.rotator {
+        match r.settings(station) {
+            Ok(Some(s)) => {
+                let rx = bus.subscribe();
+                tasks.push(tokio::spawn(async move {
+                    rotator::run(rx, s).await;
+                    Ok(())
+                }));
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!("rotator: {e}"),
+        }
+    }
+    if let Some(e) = &cfg.email {
+        match e.settings(station) {
+            Ok(Some(s)) => {
+                tasks.push(tokio::spawn(async move {
+                    email::run(s).await;
+                    Ok(())
+                }));
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!("sonde email: {e}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -436,6 +530,7 @@ mod tests {
                 rssi: None,
                 encrypted: false,
                 local_id: false,
+                xdata: None,
             }
         };
         let earth = 6_371_000.0f64;

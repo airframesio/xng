@@ -266,6 +266,20 @@ Verified:
   second). No other sample yields an M10/M20 frame; RS41 119/119 and DFM 94
   unchanged.
 
+Weather (`m10/ptu.rs`): main temperature from the Shibaura PB5-41E bead
+thermistor's published R/T table (Steinhart-Hart fitted here, within
+0.006 C from -50 to 40 C) and the three divider ranges (series 12.1k,
+36.5k, 475k; parallel none, 330k, 2M; frame layout as noted in rs1729/RS
+and ra-firmware). M10 humidity from the U.P.S.I. sensor's published
+transfer function (C/C55 = 0.8955 + 0.002 RH) and the 555 counts at
+0x32/0x35, moved from the sensor's NTC temperature (R25 2.2k, B 3650) to
+the air temperature by the saturation vapor pressure ratio (Magnus). M20
+humidity, humidity sensor temperature and pressure: formulas from DF9DQ's
+ra-firmware `src/modem/m20payload.c` and `m20private.h` (BSD-3-Clause,
+notice above), rewritten in Rust. Checked on the auto_rx samples
+(`tests/m10_frames.rs`): M10 23.6 C / 48 % on the ground, M20 19.8 C /
+63 % / 1010.5 hPa at Adelaide.
+
 ## InterMet iMet-1-RS / iMet-4 (`imet/`)
 
 Facts: InterMet's "Appendix A - Binary Radiosonde Packet Definition"

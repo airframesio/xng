@@ -68,6 +68,25 @@ pub fn sonde_fix(details: &Value) -> Option<SondeFix> {
     })
 }
 
+/// XDATA packets in auto_rx's form: each as sent (type, chain, fields), '#'
+/// between. SondeHub decodes the instruments from this.
+pub fn xdata_text(details: &Value) -> Option<String> {
+    let text: Vec<String> = details
+        .get("xdata")?
+        .as_array()?
+        .iter()
+        .filter_map(|p| {
+            Some(format!(
+                "{:02X}{:02X}{}",
+                p.get("instrument_id")?.as_u64()?,
+                p.get("chain")?.as_u64()?,
+                p.get("raw")?.as_str()?
+            ))
+        })
+        .collect();
+    (!text.is_empty()).then(|| text.join("#"))
+}
+
 /// One payload summary for a sonde message with a GPS fix, else `None`.
 pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> {
     let MessageBody::Sonde { kind, details } = &msg.body else {
@@ -112,13 +131,13 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         "batt": details.get("battery_v").and_then(Value::as_f64),
         // Calibrated once the sonde's calibration table is in (about 51
         // frames after first hearing it); until then auto_rx's "unknown"
-        // values. Pressure only when measured (RS41-SGP), not the value
+        // values. Pressure only when measured, not the RS41's value
         // computed from GPS altitude.
         "temp": details.get("temp_c").and_then(Value::as_f64).unwrap_or(-273.0),
         "humidity": details.get("humidity_pct").and_then(Value::as_f64).unwrap_or(-1.0),
         "pressure": details
             .get("pressure_hpa")
-            .filter(|_| details.get("pressure_source").and_then(Value::as_str) == Some("sensor"))
+            .filter(|_| details.get("pressure_source").and_then(Value::as_str) != Some("computed"))
             .and_then(Value::as_f64)
             .unwrap_or(-1.0),
         "software_name": "xng",
@@ -151,20 +170,8 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         v["burst"] = json!(true);
     }
     if let Some(packets) = details.get("xdata").and_then(Value::as_array) {
-        // auto_rx's form: each packet as sent (type, chain, fields), '#' between.
-        let text: Vec<String> = packets
-            .iter()
-            .filter_map(|p| {
-                Some(format!(
-                    "{:02X}{:02X}{}",
-                    p.get("instrument_id")?.as_u64()?,
-                    p.get("chain")?.as_u64()?,
-                    p.get("raw")?.as_str()?
-                ))
-            })
-            .collect();
-        if !text.is_empty() {
-            v["xdata"] = json!(text.join("#"));
+        if let Some(text) = xdata_text(details) {
+            v["xdata"] = json!(text);
         }
         if let Some(ppbv) = packets.iter().find_map(|p| {
             p.get("ozone")?
@@ -253,6 +260,14 @@ mod tests {
         assert_eq!(v["ozone_ppbv"], json!(61.5));
         if let MessageBody::Sonde { details, .. } = &mut msg.body {
             details["pressure_source"] = json!("sensor");
+        }
+        assert_eq!(
+            format_payload_summary(&msg, "X").unwrap()["pressure"],
+            json!(300.2)
+        );
+        // Other types (M20, RS92, iMet-4) send a measured pressure with no source.
+        if let MessageBody::Sonde { details, .. } = &mut msg.body {
+            details.as_object_mut().unwrap().remove("pressure_source");
         }
         assert_eq!(
             format_payload_summary(&msg, "X").unwrap()["pressure"],
