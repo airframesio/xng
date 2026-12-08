@@ -547,6 +547,22 @@ contact-email = "me@example.com" # optional, lets SondeHub admins reach you
 
 [outputs.sonde.aprs]
 callsign = "KE7ABC-11"           # passcode computed unless `passcode` is set
+
+[outputs.sonde.udp]              # Horus UDP payload summaries for Chasemapper / OziMux
+targets = ["255.255.255.255:55673"]
+
+[outputs.sonde.rotator]          # antenna rotator through hamlib's rotctld
+host = "127.0.0.1:4533"
+
+[outputs.sonde.email]            # alerts over SMTP
+server = "smtp.example.com"
+port = 587
+username = "me@example.com"
+password = "app password"
+from = "xng@example.com"
+to = ["me@example.com"]
+events = ["new", "encrypted", "nearby"]   # also launch, burst, landing, lost
+nearby-km = 30
 ```
 
 On the command line: `--sondehub CALLSIGN` and `--aprs CALLSIGN`.
