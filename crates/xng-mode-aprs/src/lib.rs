@@ -41,6 +41,7 @@
 //! modulate->AWGN->demod path used to validate the front end is
 //! self-generated (see PROVENANCE.md and the `*_synth_iq` / BER tests).
 
+pub mod afsk;
 pub mod aprs;
 pub mod ax25;
 pub mod demod;
@@ -205,8 +206,9 @@ pub fn decode_frame(raw: &[u8]) -> Option<AprsFrame> {
 /// list; the SSID is ignored. Returns the satellite's common name.
 fn satellite_digipeater(ax25: &Ax25Frame) -> Option<&'static str> {
     for a in &ax25.via {
-        let d = a.display();
-        let base = d.split('-').next().unwrap_or("").to_ascii_uppercase();
+        // `callsign` has no SSID and no has-been-repeated `*` (a repeated
+        // `RS0ISS*` must still match).
+        let base = a.callsign.trim().to_ascii_uppercase();
         match base.as_str() {
             // ISS ARISS packet digipeater (and its historic aliases).
             "RS0ISS" | "ARISS" | "NA1SS" => return Some("ISS (ARISS)"),
@@ -237,8 +239,8 @@ pub fn to_message(
             m
         }
     };
-    details.insert("source".into(), serde_json::json!(f.ax25.source.display()));
-    details.insert("dest".into(), serde_json::json!(f.ax25.dest.display()));
+    details.insert("source".into(), serde_json::json!(f.ax25.source.call()));
+    details.insert("dest".into(), serde_json::json!(f.ax25.dest.call()));
     let via: Vec<String> = f.ax25.via.iter().map(|a| a.display()).collect();
     details.insert("via".into(), serde_json::json!(via));
 
@@ -359,6 +361,20 @@ mod tests {
             }
             other => panic!("expected Aprs body, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn repeated_iss_digipeater_still_identified() {
+        // The ISS sets the has-been-repeated bit when it digipeats: `RS0ISS*`.
+        let mut raw = ax25::build_ui_frame(("APRS", 0), ("N0CALL", 9), &[("RS0ISS", 0)], b">via ISS");
+        raw[20] |= 0x80; // H bit of the via address
+        let fcs = xng_dsp::checksum::hdlc_fcs(&raw[..raw.len() - 2]).to_le_bytes();
+        let n = raw.len();
+        raw[n - 2] = fcs[0];
+        raw[n - 1] = fcs[1];
+        let f = decode_frame(&raw).unwrap();
+        assert!(f.ax25.via[0].h_or_c);
+        assert_eq!(satellite_digipeater(&f.ax25), Some("ISS (ARISS)"));
     }
 
     #[test]

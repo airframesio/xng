@@ -46,6 +46,17 @@ impl Address {
     /// Display form: `CALL` or `CALL-SSID` (SSID omitted when 0), with a
     /// trailing `*` when the H-bit (has-been-repeated) is set, matching the
     /// conventional APRS TNC-2 monitor text.
+    /// `CALL` or `CALL-SSID` without the has-been-repeated marker. Use this
+    /// for the source and destination, whose bit 7 is the command/response
+    /// bit, not "has been repeated".
+    pub fn call(&self) -> String {
+        if self.ssid == 0 {
+            self.callsign.clone()
+        } else {
+            format!("{}-{}", self.callsign, self.ssid)
+        }
+    }
+
     pub fn display(&self) -> String {
         let base = if self.ssid == 0 {
             self.callsign.clone()
