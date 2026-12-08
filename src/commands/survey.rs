@@ -517,6 +517,7 @@ fn dwell(
         max_ppm: None,
         // Surveys score the plan channels one by one.
         sonde: crate::sonde_scan::SondeScanSettings { scan: false, ..Default::default() },
+        fpv: Default::default(),
         airband: Default::default(),
         outputs: runtime::OutputConfig {
             console: ConsoleFormat::Pretty,

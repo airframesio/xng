@@ -184,6 +184,9 @@ impl IqSource for Tap {
     fn sample_rate(&self) -> f64 {
         self.source.sample_rate()
     }
+    fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+        self.source.retune(center_hz)
+    }
     fn center_freq_hz(&self) -> u64 {
         self.source.center_freq_hz()
     }
@@ -342,6 +345,9 @@ struct Meter {
 impl IqSource for Meter {
     fn sample_rate(&self) -> f64 {
         self.source.sample_rate()
+    }
+    fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+        self.source.retune(center_hz)
     }
     fn center_freq_hz(&self) -> u64 {
         self.source.center_freq_hz()

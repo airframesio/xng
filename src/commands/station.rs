@@ -237,6 +237,9 @@ pub struct SessionToml {
     /// Sonde band scanning (`[session.sonde]`).
     #[serde(default)]
     pub sonde: crate::sonde_scan::SondeScanSettings,
+    /// Analog FPV detection and band scanning (`[session.fpv]`).
+    #[serde(default)]
+    pub fpv: crate::fpv_scan::FpvSettings,
 }
 
 pub fn load(path: &Path) -> anyhow::Result<StationFile> {
@@ -407,6 +410,7 @@ pub fn build(
                 channels_listed: !sess.channels.is_empty(),
                 ..sess.sonde.clone()
             },
+            fpv: sess.fpv.clone(),
         })
     };
 
