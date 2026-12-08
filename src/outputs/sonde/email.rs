@@ -209,8 +209,10 @@ pub fn mail_for(s: &EmailSettings, a: &Alert) -> Option<Mail> {
     })
 }
 
-/// Descending flights whose predicted landing is within range, not yet sent.
-fn nearby_predictions(s: &EmailSettings, sent: &mut HashSet<String>) -> Vec<Mail> {
+/// Descending flights whose predicted landing is within range, not yet sent,
+/// with their flight ids. The caller marks a flight sent once its mail is
+/// queued; the sender unmarks it if delivery fails, so a later check retries.
+fn nearby_predictions(s: &EmailSettings, sent: &HashSet<String>) -> Vec<(String, Mail)> {
     let Some(st) = s.station else {
         return Vec::new();
     };
@@ -227,12 +229,11 @@ fn nearby_predictions(s: &EmailSettings, sent: &mut HashSet<String>) -> Vec<Mail
         if d > s.nearby_m {
             continue;
         }
-        sent.insert(fl.id.clone());
         let when = p
             .landing_time
             .map(|t| t.format("%H:%M UTC").to_string())
             .unwrap_or_else(|| "soon".into());
-        out.push(Mail {
+        out.push((fl.id.clone(), Mail {
             subject: format!("{} Sonde coming down nearby: {} {} on {:.3} MHz", s.prefix, fl.model, fl.serial, fl.freq_mhz),
             body: format!(
                 "A descending sonde is predicted to land {:.1} km from the station (bearing {:.0} degrees), at {when}.\n\nSonde: {} {}\nFrequency: {:.3} MHz\nPredicted landing: {:.5}, {:.5}\nMap: https://www.google.com/maps/search/?api=1&query={:.5},{:.5}\nTrack: {}\n",
@@ -247,7 +248,7 @@ fn nearby_predictions(s: &EmailSettings, sent: &mut HashSet<String>) -> Vec<Mail
                 p.landing_lon,
                 link(&fl.serial),
             ),
-        });
+        }));
     }
     out
 }
@@ -260,14 +261,19 @@ pub async fn run(s: EmailSettings) {
         s.port
     );
     let mut alerts = super::alerts().subscribe();
-    let (tx, mut outbox) = mpsc::channel::<Mail>(64);
+    // Each mail carries the flight id of a nearby-landing alert, if it is one.
+    let (tx, mut outbox) = mpsc::channel::<(Option<String>, Mail)>(64);
+    let sent_nearby = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
     let sender = s.clone();
+    let unmark = sent_nearby.clone();
     tokio::spawn(async move {
-        while let Some(m) = outbox.recv().await {
+        while let Some((nearby, m)) = outbox.recv().await {
+            let mut delivered = false;
             for attempt in 0..3 {
                 match send(&sender, &m).await {
                     Ok(()) => {
                         tracing::info!("sonde email: sent \"{}\"", m.subject);
+                        delivered = true;
                         break;
                     }
                     Err(e) => {
@@ -276,24 +282,36 @@ pub async fn run(s: EmailSettings) {
                     }
                 }
             }
+            if let (false, Some(id)) = (delivered, nearby) {
+                if let Ok(mut set) = unmark.lock() {
+                    set.remove(&id);
+                }
+            }
         }
     });
-    let mut sent_nearby = HashSet::new();
     let mut check = tokio::time::interval(Duration::from_secs(30));
     loop {
         tokio::select! {
             a = alerts.recv() => match a {
                 Ok(a) => {
                     if let Some(m) = mail_for(&s, &a) {
-                        let _ = tx.try_send(m);
+                        let _ = tx.try_send((None, m));
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             _ = check.tick(), if s.events.contains("nearby") => {
-                for m in nearby_predictions(&s, &mut sent_nearby) {
-                    let _ = tx.try_send(m);
+                let due = match sent_nearby.lock() {
+                    Ok(sent) => nearby_predictions(&s, &sent),
+                    Err(_) => Vec::new(),
+                };
+                for (id, m) in due {
+                    if tx.try_send((Some(id.clone()), m)).is_ok() {
+                        if let Ok(mut sent) = sent_nearby.lock() {
+                            sent.insert(id);
+                        }
+                    }
                 }
             }
         }
@@ -329,16 +347,27 @@ async fn cmd<S: AsyncRead + AsyncWrite + Unpin>(
     line: &str,
     ok: u16,
 ) -> std::io::Result<String> {
+    let shown = if line.starts_with("AUTH") {
+        "AUTH"
+    } else {
+        line
+    };
+    send_line(s, line, shown, ok).await
+}
+
+/// Send one command and expect reply code `ok`; an error names the command
+/// as `shown`, so credentials never reach the logs.
+async fn send_line<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut BufReader<S>,
+    line: &str,
+    shown: &str,
+    ok: u16,
+) -> std::io::Result<String> {
     s.get_mut().write_all(line.as_bytes()).await?;
     s.get_mut().write_all(b"\r\n").await?;
     s.get_mut().flush().await?;
     let (code, text) = reply(s).await?;
     if code != ok {
-        let shown = if line.starts_with("AUTH") {
-            "AUTH"
-        } else {
-            line
-        };
         return Err(std::io::Error::other(format!("{shown}: {}", text.trim())));
     }
     Ok(text)
@@ -382,8 +411,8 @@ async fn deliver<S: AsyncRead + AsyncWrite + Unpin>(
         } else {
             let b = &base64::engine::general_purpose::STANDARD;
             cmd(s, "AUTH LOGIN", 334).await?;
-            cmd(s, &b.encode(user), 334).await?;
-            cmd(s, &b.encode(pass), 235).await?;
+            send_line(s, &b.encode(user), "AUTH LOGIN user", 334).await?;
+            send_line(s, &b.encode(pass), "AUTH LOGIN password", 235).await?;
         }
     }
     cmd(s, &format!("MAIL FROM:<{}>", set.from), 250).await?;

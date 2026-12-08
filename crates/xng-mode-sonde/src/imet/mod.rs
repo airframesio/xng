@@ -296,19 +296,18 @@ impl ImetDecoder {
                 None
             }
             0x02 | 0x05 => {
-                let r = self.gps_report(p);
+                // Keep buffered XDATA for the next good fix if this one fails.
+                let r = self.gps_report(p)?;
                 let mut x = std::mem::take(&mut self.xdata);
-                r.map(|r| {
-                    for o in x.iter_mut().filter_map(|p| p.ozone.as_mut()) {
-                        o.mixing_ratio_ppbv = r
-                            .pressure_hpa
-                            .and_then(|hpa| {
-                                crate::xdata::ozone_mixing_ratio_ppbv(o.partial_pressure_mpa, hpa)
-                            })
-                            .map(|v| (v * 100.0).round() / 100.0);
-                    }
-                    SondeReport { xdata: x, ..r }
-                })
+                for o in x.iter_mut().filter_map(|p| p.ozone.as_mut()) {
+                    o.mixing_ratio_ppbv = r
+                        .pressure_hpa
+                        .and_then(|hpa| {
+                            crate::xdata::ozone_mixing_ratio_ppbv(o.partial_pressure_mpa, hpa)
+                        })
+                        .map(|v| (v * 100.0).round() / 100.0);
+                }
+                Some(SondeReport { xdata: x, ..r })
             }
             0x03 => {
                 if let Some(x) = xdata_packet(p) {
