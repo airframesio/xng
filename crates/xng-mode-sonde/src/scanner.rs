@@ -182,8 +182,15 @@ pub enum CloseReason {
 /// Something the detector did, for the caller to log.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanEvent {
-    Opened { freq_hz: u64, snr_db: f32 },
-    Closed { freq_hz: u64, frames: u64, reason: CloseReason },
+    Opened {
+        freq_hz: u64,
+        snr_db: f32,
+    },
+    Closed {
+        freq_hz: u64,
+        frames: u64,
+        reason: CloseReason,
+    },
 }
 
 struct Candidate {
@@ -317,7 +324,11 @@ impl SondeScanner {
         let mut found = Vec::new();
         for ch in &mut self.channels {
             for d in ch.dec.process_frames(iq) {
-                found.push(Found { freq_hz: ch.freq_hz, level_dbfs: ch.dec.level_dbfs(), decoded: d });
+                found.push(Found {
+                    freq_hz: ch.freq_hz,
+                    level_dbfs: ch.dec.level_dbfs(),
+                    decoded: d,
+                });
             }
         }
         self.pos = end;
@@ -361,14 +372,19 @@ impl SondeScanner {
 
     /// Strongest channel level (dBFS), for the session's level meter.
     pub fn level_dbfs(&self) -> f32 {
-        self.channels.iter().map(|c| c.dec.level_dbfs()).fold(f32::NEG_INFINITY, f32::max)
+        self.channels
+            .iter()
+            .map(|c| c.dec.level_dbfs())
+            .fold(f32::NEG_INFINITY, f32::max)
     }
 
     pub fn status(&self) -> ScanStatus {
         let now = self.now_s();
         ScanStatus {
-            watch_lo_hz: (self.bin_freq(self.bin_lo as f64).max(0.0) as u64).max(self.cfg.band_lo_hz),
-            watch_hi_hz: (self.bin_freq(self.bin_hi as f64).max(0.0) as u64).min(self.cfg.band_hi_hz),
+            watch_lo_hz: (self.bin_freq(self.bin_lo as f64).max(0.0) as u64)
+                .max(self.cfg.band_lo_hz),
+            watch_hi_hz: (self.bin_freq(self.bin_hi as f64).max(0.0) as u64)
+                .min(self.cfg.band_hi_hz),
             band_lo_hz: self.cfg.band_lo_hz,
             band_hi_hz: self.cfg.band_hi_hz,
             noise_floor_db: self.floor_db,
@@ -393,7 +409,10 @@ impl SondeScanner {
             temp_lockouts: self
                 .temp_lockouts
                 .iter()
-                .map(|&(f, until)| TempLockout { freq_hz: f, remaining_s: until - now })
+                .map(|&(f, until)| TempLockout {
+                    freq_hz: f,
+                    remaining_s: until - now,
+                })
                 .collect(),
             opened: self.opened,
             closed: self.closed,
@@ -402,7 +421,8 @@ impl SondeScanner {
 
     fn accumulate(&mut self, frame: &[Complex<f32>]) {
         self.fbuf.clear();
-        self.fbuf.extend(frame.iter().zip(&self.window).map(|(&x, &w)| x * w));
+        self.fbuf
+            .extend(frame.iter().zip(&self.window).map(|(&x, &w)| x * w));
         self.fft.process(&mut self.fbuf);
         let half = self.n / 2;
         for (k, a) in self.acc.iter_mut().enumerate() {
@@ -434,13 +454,18 @@ impl SondeScanner {
                 // a strong one, whose window sidelobes spread over many bins
                 // above the floor) stays about two bins wide; a sonde's FSK
                 // spectrum is several kilohertz wide at any strength.
-                let width = db[a..b].iter().filter(|&&v| v >= top - 6.0).count() as f64 * self.bin_hz();
+                let width =
+                    db[a..b].iter().filter(|&&v| v >= top - 6.0).count() as f64 * self.bin_hz();
                 let extent = (b - a) as f64 * self.bin_hz();
                 if width < self.cfg.min_width_hz || extent > self.cfg.max_width_hz {
                     return None;
                 }
                 let f = self.bin_freq((self.bin_lo as f64) + centroid);
-                Some(Peak { freq_hz: f.round() as u64, snr_db: top - floor, width_hz: width })
+                Some(Peak {
+                    freq_hz: f.round() as u64,
+                    snr_db: top - floor,
+                    width_hz: width,
+                })
             })
             .collect();
         self.track();
@@ -452,22 +477,36 @@ impl SondeScanner {
         // Candidates: match each peak, forget ones unseen for a while.
         for p in &self.peaks {
             let f = p.freq_hz as f64;
-            match self.candidates.iter_mut().find(|c| (c.freq_hz - f).abs() < SAME_SIGNAL_HZ) {
+            match self
+                .candidates
+                .iter_mut()
+                .find(|c| (c.freq_hz - f).abs() < SAME_SIGNAL_HZ)
+            {
                 Some(c) => {
                     c.freq_hz = 0.7 * c.freq_hz + 0.3 * f;
                     c.hits += 1;
                     c.last_seen_s = now;
                     c.snr_db = p.snr_db;
                 }
-                None => self.candidates.push(Candidate { freq_hz: f, hits: 1, last_seen_s: now, snr_db: p.snr_db }),
+                None => self.candidates.push(Candidate {
+                    freq_hz: f,
+                    hits: 1,
+                    last_seen_s: now,
+                    snr_db: p.snr_db,
+                }),
             }
         }
-        self.candidates.retain(|c| now - c.last_seen_s <= 4.0 * interval + 1.0);
+        self.candidates
+            .retain(|c| now - c.last_seen_s <= 4.0 * interval + 1.0);
         self.temp_lockouts.retain(|&(_, until)| until > now);
 
         // Open channels hear their signal?
         for ch in &mut self.channels {
-            if self.peaks.iter().any(|p| (p.freq_hz as f64 - ch.freq_hz as f64).abs() < SAME_SIGNAL_HZ) {
+            if self
+                .peaks
+                .iter()
+                .any(|p| (p.freq_hz as f64 - ch.freq_hz as f64).abs() < SAME_SIGNAL_HZ)
+            {
                 ch.last_signal_s = now;
             }
         }
@@ -488,14 +527,20 @@ impl SondeScanner {
             match reason {
                 Some(reason) => {
                     match reason {
-                        CloseReason::NoDecode => self.temp_lockouts.push((ch.freq_hz, now + cfg.temp_lockout_s)),
-                        CloseReason::Encrypted => {
-                            self.temp_lockouts.push((ch.freq_hz, now + cfg.encrypted_lockout_s))
-                        }
+                        CloseReason::NoDecode => self
+                            .temp_lockouts
+                            .push((ch.freq_hz, now + cfg.temp_lockout_s)),
+                        CloseReason::Encrypted => self
+                            .temp_lockouts
+                            .push((ch.freq_hz, now + cfg.encrypted_lockout_s)),
                         _ => {}
                     }
                     self.closed += 1;
-                    self.events.push(ScanEvent::Closed { freq_hz: ch.freq_hz, frames: ch.frames, reason });
+                    self.events.push(ScanEvent::Closed {
+                        freq_hz: ch.freq_hz,
+                        frames: ch.frames,
+                        reason,
+                    });
                 }
                 None => keep.push(ch),
             }
@@ -519,7 +564,11 @@ impl SondeScanner {
             if self.channels.iter().any(|c| near(c.freq_hz))
                 || self.cfg.pinned.iter().any(|&p| near(p))
                 || self.temp_lockouts.iter().any(|&(t, _)| near(t))
-                || self.cfg.lockout.iter().any(|&(lo, hi)| freq + 2_000 >= lo && freq <= hi + 2_000)
+                || self
+                    .cfg
+                    .lockout
+                    .iter()
+                    .any(|&(lo, hi)| freq + 2_000 >= lo && freq <= hi + 2_000)
                 || freq < self.cfg.band_lo_hz
                 || freq > self.cfg.band_hi_hz
             {
@@ -541,7 +590,10 @@ impl SondeScanner {
                 encrypted: false,
             });
             self.opened += 1;
-            self.events.push(ScanEvent::Opened { freq_hz: freq, snr_db: snr });
+            self.events.push(ScanEvent::Opened {
+                freq_hz: freq,
+                snr_db: snr,
+            });
         }
     }
 }
@@ -621,7 +673,15 @@ mod tests {
         assert!(SondeScanner::new(2_400_000.0, 162_000_000, ScanConfig::default()).is_err());
         let s = SondeScanner::new(2_400_000.0, 405_500_000, ScanConfig::default()).unwrap();
         let st = s.status();
-        assert!(st.watch_lo_hz >= 404_500_000 && st.watch_lo_hz < 404_600_000, "{}", st.watch_lo_hz);
-        assert!(st.watch_hi_hz <= 406_000_000 && st.watch_hi_hz > 405_990_000, "{}", st.watch_hi_hz);
+        assert!(
+            st.watch_lo_hz >= 404_500_000 && st.watch_lo_hz < 404_600_000,
+            "{}",
+            st.watch_lo_hz
+        );
+        assert!(
+            st.watch_hi_hz <= 406_000_000 && st.watch_hi_hz > 405_990_000,
+            "{}",
+            st.watch_hi_hz
+        );
     }
 }

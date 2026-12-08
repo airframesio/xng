@@ -56,6 +56,7 @@ pub mod session;
 pub mod soft;
 pub mod softdec;
 pub mod softfec;
+pub mod srs;
 pub mod track;
 pub mod types;
 pub mod whitening;
@@ -243,6 +244,10 @@ struct OtherTypes {
     imet_fir: narrow::Fir,
     imet_fm: narrow::FmDemod,
     imet: imet::ImetDecoder,
+    /// SRS-C50/C34 audio FSK, from the whole channel's discriminator
+    /// (its 4.8 kHz tone plus the deviation does not fit the narrow
+    /// streams).
+    srs: srs::SrsDecoder,
 }
 
 /// Narrow filter cutoffs (one-sided, Hz): about the deviation plus half
@@ -319,6 +324,7 @@ impl OtherTypes {
             imet_fm: narrow::FmDemod::new(imet_fir.rate()),
             imet: imet::ImetDecoder::new(imet_fir.rate()),
             imet_fir,
+            srs: srs::SrsDecoder::new(rate),
         })
     }
 
@@ -356,6 +362,12 @@ impl OtherTypes {
                 self.recent_m10.push_back(f);
             }
         }
+        out.extend(
+            self.srs
+                .process(&self.freq)
+                .into_iter()
+                .map(SondeFrame::Report),
+        );
 
         // Narrow paths: mix the tracked carrier to 0 Hz once for all.
         self.mixed.clear();

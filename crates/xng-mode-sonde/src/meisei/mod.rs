@@ -695,8 +695,14 @@ mod tests {
     fn date_rolls_over_midnight() {
         let d = NaiveDate::from_ymd_opt(2026, 12, 31).unwrap();
         let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
-        assert_eq!(roll_day(d, t(23, 59), t(0, 1)), NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
-        assert_eq!(roll_day(d, t(0, 1), t(23, 59)), NaiveDate::from_ymd_opt(2026, 12, 30).unwrap());
+        assert_eq!(
+            roll_day(d, t(23, 59), t(0, 1)),
+            NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()
+        );
+        assert_eq!(
+            roll_day(d, t(0, 1), t(23, 59)),
+            NaiveDate::from_ymd_opt(2026, 12, 30).unwrap()
+        );
         assert_eq!(roll_day(d, t(10, 0), t(10, 5)), d);
     }
 
