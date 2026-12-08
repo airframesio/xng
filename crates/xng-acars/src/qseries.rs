@@ -113,7 +113,7 @@ static STATION: LazyLock<Regex> =
 static ITEM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?s)^([A-Z]{2,3}|[A-Z][0-9])(.*)$").unwrap());
 static CLOCK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d\d:?\d\d(?::?\d\d)?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^[0-9][0-9]:?[0-9][0-9](?::?[0-9][0-9])?$").unwrap());
 
 /// `0439`, `043912` or `04:39:12` as hhmm[ss].
 fn clock(value: &str) -> Option<String> {
@@ -211,12 +211,15 @@ pub fn parse_tail(tail: &str) -> QReport {
         } else {
             match tag.as_str() {
                 "FUL" if v == "----" => true,
-                "FUL" if all_digits(v) => {
-                    if out.fuel.is_none() {
-                        out.fuel = v.parse::<u32>().ok().map(|f| f * 100);
+                "FUL" if all_digits(v) => match v.parse::<u32>().ok().and_then(|f| f.checked_mul(100)) {
+                    Some(f) => {
+                        if out.fuel.is_none() {
+                            out.fuel = Some(f);
+                        }
+                        true
                     }
-                    true
-                }
+                    None => false,
+                },
                 "APH" if v.len() >= 6 && v.bytes().all(|b| b == b'0') => true,
                 "APH" if v.len() == 7 && all_digits(v) && v[5..].parse::<u32>().unwrap() < 60 => {
                     out.apu_minutes =
@@ -327,6 +330,16 @@ mod tests {
         assert_eq!(classify("QQ").unwrap().description, "OFF Report");
         assert_eq!(classify("QR").unwrap().description, "ON Report");
         assert_eq!(classify("QS").unwrap().description, "IN Report");
+    }
+
+    #[test]
+    fn malformed_values_stay_remaining() {
+        // Unicode digits are not clocks; an overflowing fuel is not read.
+        let r = parse_tail("/DO \u{1D7D8}\u{1D7D9}\u{1D7DA}\u{1D7DB}/FUL42949673");
+        assert_eq!(r.door_open, None);
+        assert_eq!(r.fuel, None);
+        assert_eq!(r.remaining, "/DO \u{1D7D8}\u{1D7D9}\u{1D7DA}\u{1D7DB}/FUL42949673");
+        assert_eq!(parse_tail("/FUL 146").fuel, Some(14600));
     }
 
     #[test]
