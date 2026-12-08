@@ -211,6 +211,13 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
             .or_else(|| arinc702::parse(body).map(|r| AcarsApp::Fms(Box::new(r))))
+            // Airbus ACMS weather (REP281/286 WX02) before the maintenance
+            // parsers, which would take the ACMS header
+            .or_else(|| {
+                wxobs::airbus_wx02(body)
+                    .and_then(|_| wxobs::parse(body))
+                    .map(AcarsApp::WeatherObs)
+            })
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| {
                 // 787 `- #EIEM07R0` uplinks: only the sublabel tells them apart.

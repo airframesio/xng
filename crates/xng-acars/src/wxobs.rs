@@ -1,7 +1,8 @@
 //! Weather observations aircraft send on H1: position, time, pressure
 //! altitude, static air temperature and (where sent) wind, phase and true
 //! airspeed. A port of acars-decoder-typescript `Label_H1_AMDAR`,
-//! `Label_H1_A3M_D3M` and `Label_H1_TRP`; all three are tested against
+//! `Label_H1_A3M_D3M`, `Label_H1_TRP`, `Label_H1_WX02`, `Label_H1_PO6` and
+//! `Label_H1_WxPosReport`; all three are tested against
 //! `tests/fixtures/weather-obs-fixtures.json`, so change them together.
 //!
 //! - Boeing ACMS (AMDAR style) `ABS…AA_/BA_`, `EB0…AA_/AB_` readable lines
@@ -12,8 +13,14 @@
 //! - `A3M` climb / `D3M` descent reports: 30 second observations, ddmmm /
 //!   dddmmm positions, altitude in tens of feet, P/M temperature (tenths with
 //!   IATA airports, whole degrees with ICAO airports), wind.
-//! - `TRP` and `A38`/`A39` `C1TRP` weather track reports: position, flight
-//!   level or feet, true airspeed and temperature.
+//! - `TRP`, `TRP#` (Alaska) and `A38`/`A39` `C1TRP` weather track reports:
+//!   position, flight level or feet, true airspeed, wind (`TRP` layouts:
+//!   the 8th and 9th values after the time, direction signed) and
+//!   temperature.
+//! - Alaska `A3B` climb reports from the runway, read like `A3M`.
+//! - Airbus ACMS `WX02` reports (ACMS reports 281/286, alone or behind the
+//!   ACMS header): thousandths of a degree, HHMM, tens of feet, tenths.
+//! - Qantas `PO6` position reports and Sun Country `WEATHER/POSITION REPORT`.
 
 use regex::Regex;
 use serde::Serialize;
@@ -87,16 +94,38 @@ pub fn parse(text: &str) -> Option<WeatherReport> {
     let text = text.strip_prefix("#DFB").unwrap_or(text);
     let r = if text.starts_with("ABS") || text.starts_with("SB0") || text.starts_with("EB0") {
         parse_amdar(text)
-    } else if text.starts_with("A3M") || text.starts_with("D3M") {
+    } else if text.starts_with("A3M") || text.starts_with("D3M") || text.starts_with("A3B") {
         parse_a3m_d3m(text)
     } else if text.starts_with("TRP ") {
         parse_trp(text)
+    } else if text.trim_start().starts_with("TRP#") {
+        parse_hash_trp(text.trim())
     } else if text.starts_with("A38/") || text.starts_with("A39/") {
         parse_c1trp(text)
+    } else if text.starts_with("/WX02") || text.starts_with("WX02") {
+        parse_wx02(text)
+    } else if let Some(body) = airbus_wx02(text) {
+        parse_wx02(body)
+    } else if text.starts_with("PO6") {
+        parse_po6(text)
+    } else if let Some(rest) = text.strip_prefix(WX_POS_PREFIX) {
+        parse_wx_pos(rest)
     } else {
         None
     }?;
     (!r.observations.is_empty()).then_some(r)
+}
+
+/// The WX02 body behind an Airbus ACMS header
+/// (`A321,044821,1,1,TB000000/REP286,00,00,4//WX02...`), if there is one.
+/// Those reports are weather first: the decoder asks this before the
+/// maintenance parsers.
+pub fn airbus_wx02(text: &str) -> Option<&str> {
+    if !text.starts_with("A3") {
+        return None;
+    }
+    let i = text.find("//WX02")?;
+    (i <= 60 && text[..i].contains("/REP28")).then(|| &text[i + 1..])
 }
 
 fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
@@ -147,7 +176,7 @@ fn parse_amdar(text: &str) -> Option<WeatherReport> {
     static HEADER: OnceLock<Regex> = OnceLock::new();
     static COMPACT_HEADER: OnceLock<Regex> = OnceLock::new();
     let ls = lines(text);
-    let h = re(&HEADER, r"^(ABS|SB0|EB0)(\d{3})([A-Z]{2})_(.*)$").captures(ls[0])?;
+    let h = re(&HEADER, r"^(ABS|SB0|EB0)([0-9]{3})([A-Z]{2})_(.*)$").captures(ls[0])?;
     let rest = h.get(4).unwrap().as_str();
     let mut r = WeatherReport {
         kind: "amdar",
@@ -160,7 +189,7 @@ fn parse_amdar(text: &str) -> Option<WeatherReport> {
             return None;
         }
     } else {
-        let m = re(&COMPACT_HEADER, r"^(.{8})([A-Z]{4})([A-Z]{4})\s*\d*\s*$").captures(rest)?;
+        let m = re(&COMPACT_HEADER, r"^(.{8})([A-Z]{4})([A-Z]{4})\s*[0-9]*\s*$").captures(rest)?;
         let tail = m[1].trim();
         if !tail.is_empty() {
             r.tail = Some(tail.to_string());
@@ -191,14 +220,17 @@ fn csv_header(r: &mut WeatherReport, rest: &str) -> bool {
     // look like flight numbers.
     let type_re = re(
         &TYPE,
-        r"^(?:B7\d[0-9A-Z](?:\d?MAX|-\d{1,3}[A-Z]{0,2})?|B3[89]M|A3[0-8][0-9N](?:-\d{3})?|A2[01]N|E1[79]\d)(.*)$",
+        r"^(?:B7[0-9][0-9A-Z](?:[0-9]?MAX|-[0-9]{1,3}[A-Z]{0,2})?|B3[89]M|A3[0-8][0-9N](?:-[0-9]{3})?|A2[01]N|E1[79][0-9])(.*)$",
     );
-    let date_re = re(&DATE, r"^\d{6}$");
+    let date_re = re(&DATE, r"^[0-9]{6}$");
     let tail_re = re(
         &TAIL,
         r"^(N[1-9][0-9A-Z]{1,4}|[A-Z0-9]{1,2}-[A-Z0-9]{3,5})$",
     );
-    let flight_re = re(&FLIGHT, r"^(?:[A-Z]{2,3}|[A-Z]\d|\d[A-Z])\d[0-9A-Z]{0,4}$");
+    let flight_re = re(
+        &FLIGHT,
+        r"^(?:[A-Z]{2,3}|[A-Z][0-9]|[0-9][A-Z])[0-9][0-9A-Z]{0,4}$",
+    );
     let mut airports = 0;
     let mut found = 0;
     let mut aircraft_type = false;
@@ -240,7 +272,7 @@ fn csv_point(line: &str) -> Option<Observation> {
     static POINT: OnceLock<Regex> = OnceLock::new();
     let m = re(
         &POINT,
-        r"^([NS])(\d{2})(\d{2})\.(\d),([EW])(\d{3})(\d{2})\.(\d),(\d{2})(\d{2})(\d{2}),\s?(-?\d+),\s?([-+]?\d+\.\d),(\d{3}),(\d{3}),([A-Z]{2}),(\d{5})?,([01])?,(?:0,)?$",
+        r"^([NS])([0-9]{2})([0-9]{2})\.([0-9]),([EW])([0-9]{3})([0-9]{2})\.([0-9]),([0-9]{2})([0-9]{2})([0-9]{2}),\s?(-?[0-9]+),\s?([-+]?[0-9]+\.[0-9]),([0-9]{3}),([0-9]{3}),([A-Z]{2}),([0-9]{5})?,([01])?,(?:0,)?$",
     )
     .captures(line)?;
     let n = |i: usize| m[i].parse::<u32>().unwrap();
@@ -288,11 +320,11 @@ fn compact_point(line: &str) -> Option<Observation> {
     let (lat, lon, time) = (&line[0..6], &line[6..13], &line[13..17]);
     let (alt, temp, dir, speed) = (&line[17..23], &line[23..27], &line[27..30], &line[30..33]);
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if !re(&LAT, r"^ *-?\d{1,5}$").is_match(lat)
-        || !re(&LON, r"^ *-?\d{1,6}$").is_match(lon)
+    if !re(&LAT, r"^ *-?[0-9]{1,5}$").is_match(lat)
+        || !re(&LON, r"^ *-?[0-9]{1,6}$").is_match(lon)
         || !digits(time)
-        || !re(&ALT, r"^ *-?\d{1,6}$").is_match(alt)
-        || !re(&TEMP, r"^[ +-]\d\d[\d-]$").is_match(temp)
+        || !re(&ALT, r"^ *-?[0-9]{1,6}$").is_match(alt)
+        || !re(&TEMP, r"^[ +-][0-9][0-9][0-9-]$").is_match(temp)
         || !digits(dir)
         || !digits(speed)
     {
@@ -335,19 +367,21 @@ fn compact_point(line: &str) -> Option<Observation> {
 fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
     static HEADER: OnceLock<Regex> = OnceLock::new();
     static GROUP: OnceLock<Regex> = OnceLock::new();
+    static GROUP_B: OnceLock<Regex> = OnceLock::new();
     let text: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
     let h = re(
         &HEADER,
-        r"^([AD])3M(\d)(\d{2})(\d{4})?(?:([A-Z]{3}) ([A-Z]{3}) ?|([A-Z]{4})([A-Z]{4}))",
+        r"^([AD])3([MB])([0-9])([0-9]{2})([0-9]{4})?(?:([A-Z]{3}) ([A-Z]{3}) ?|([A-Z]{4})([A-Z]{4}))",
     )
     .captures(&text)?;
+    let takeoff = &h[2] == "B";
     // IATA codes (the last space sometimes left out) or ICAO codes
-    let icao = h.get(7).is_some();
+    let icao = h.get(8).is_some();
     // Tenths of a degree with IATA airports, whole degrees with ICAO ones:
     // measured on American (IATA, 18.8 units per 1,000 ft of climb) and
     // Alaska (ICAO, 2.0 per 1,000 ft). Check a new sender's lapse rate first.
     let divisor = if icao { 1.0 } else { 10.0 };
-    let (dep, arr) = if icao { (&h[7], &h[8]) } else { (&h[5], &h[6]) };
+    let (dep, arr) = if icao { (&h[8], &h[9]) } else { (&h[6], &h[7]) };
     let mut r = WeatherReport {
         kind: if &h[1] == "D" { "descent" } else { "climb" },
         departure: Some(dep.to_string()),
@@ -356,14 +390,22 @@ fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
     };
     let group = re(
         &GROUP,
-        r"^(?:([NS])(\d{2})(\d{3})([EW])(\d{3})(\d{3}))?(\d{4})?(\d{4})([PM])(\d{3})(\d{3})(\d{3})[A-Z]\d{4}",
+        r"^(?:([NS])([0-9]{2})([0-9]{3})([EW])([0-9]{3})([0-9]{3}))?()([0-9]{4})?([0-9]{4})([PM])([0-9]{3})([0-9]{3})([0-9]{3})[A-Z][0-9]{4}",
     );
+    // A3B (Alaska, from the runway): the first observation has DDHHMM and no
+    // wind, the altitude may be negative (-042, tens of feet). Same groups as
+    // GROUP, the day in 7.
+    let group_b = re(
+        &GROUP_B,
+        r"^(?:([NS])([0-9]{2})([0-9]{3})([EW])([0-9]{3})([0-9]{3}))?(?:([0-9]{2})([0-9]{4}))?(-[0-9]{3}|[0-9]{4})([PM])([0-9]{3})(?:([0-9]{3})([0-9]{3})[A-Z])?[0-9]{4}\s*",
+    );
+    let group = if takeoff { group_b } else { group };
     let mut pos = h.get(0).unwrap().end();
     while let Some(m) = group.captures(&text[pos..]) {
         pos += m.get(0).unwrap().end();
-        let n = |i: usize| m[i].parse::<u32>().unwrap();
+        let n = |i: usize| m[i].parse::<i32>().unwrap();
         let mut o = Observation {
-            altitude: n(8) as i32 * 10,
+            altitude: n(9) * 10,
             ..Default::default()
         };
         if m.get(1).is_some() && n(3) < 600 && n(6) < 600 {
@@ -374,26 +416,31 @@ fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
                 o.longitude = Some(round5(if &m[4] == "W" { -lon } else { lon }));
             }
         }
-        if let Some(t) = m.get(7) {
+        if let Some(t) = m.get(8) {
             let (hh, mm): (u32, u32) = (
                 t.as_str()[..2].parse().unwrap(),
                 t.as_str()[2..].parse().unwrap(),
             );
             if hh <= 23 && mm <= 59 {
                 o.time = Some(hh * 3600 + mm * 60);
+                if let Some(d) = m.get(7).and_then(|d| d.as_str().parse::<u32>().ok()) {
+                    if (1..=31).contains(&d) {
+                        o.day = Some(d);
+                    }
+                }
             }
         }
         // the other scale when the expected one is not a plausible temperature
-        let signed = if &m[9] == "M" { -1.0 } else { 1.0 } * n(10) as f64;
+        let signed = if &m[10] == "M" { -1.0 } else { 1.0 } * n(11) as f64;
         let other = if divisor == 1.0 { 10.0 } else { 1.0 };
         o.temperature = [divisor, other]
             .iter()
             .map(|d| signed / d)
             .find(|t| plausible_temperature(*t))
             .map(|t| if t == 0.0 { 0.0 } else { t });
-        if n(11) <= 360 {
-            o.wind_direction = Some(n(11) as u16);
-            o.wind_speed = Some(n(12) as u16);
+        if m.get(12).is_some() && n(12) <= 360 {
+            o.wind_direction = Some(n(12) as u16);
+            o.wind_speed = Some(n(13) as u16);
         }
         r.observations.push(o);
     }
@@ -418,7 +465,7 @@ fn hhmmss(s: &str) -> Option<u32> {
 /// plausible (a missing column shifts the others into its place).
 fn temperature(s: &str) -> Option<f64> {
     static TEMP: OnceLock<Regex> = OnceLock::new();
-    if !re(&TEMP, r"^-?\d{1,2}(?:\.\d)?$").is_match(s) {
+    if !re(&TEMP, r"^-?[0-9]{1,2}(?:\.[0-9])?$").is_match(s) {
         return None;
     }
     let t: f64 = s.parse().ok()?;
@@ -429,7 +476,7 @@ fn temperature(s: &str) -> Option<f64> {
 /// padded or not.
 fn e4_position(lat: &str, lon: &str) -> Option<(f64, f64)> {
     static E4: OnceLock<Regex> = OnceLock::new();
-    let e4 = re(&E4, r"^-?\d{6,7}$");
+    let e4 = re(&E4, r"^-?[0-9]{6,7}$");
     if !e4.is_match(lat) || !e4.is_match(lon) {
         return None;
     }
@@ -440,22 +487,53 @@ fn e4_position(lat: &str, lon: &str) -> Option<(f64, f64)> {
     valid_pos(lat, lon).then_some((lat, lon))
 }
 
+/// The wind as TRP reports send it: speed in knots, then the direction it
+/// blows from, signed (-96.33 is 263.67) with hundredths.
+fn trp_wind(speed: &str, dir: &str) -> Option<(u16, u16)> {
+    static SPEED: OnceLock<Regex> = OnceLock::new();
+    static DIR: OnceLock<Regex> = OnceLock::new();
+    if !re(&SPEED, r"^[0-9]{1,4}\.[0-9][0-9]$").is_match(speed)
+        || !re(&DIR, r"^-?[0-9]{1,4}\.[0-9][0-9]$").is_match(dir)
+    {
+        return None;
+    }
+    let (s, d): (f64, f64) = (speed.parse().ok()?, dir.parse().ok()?);
+    if s >= 400.0 || d.abs() > 360.0 {
+        return None;
+    }
+    let deg = ((d + 360.0) % 360.0).round() as u16;
+    // 360 is north
+    Some((if deg == 0 { 360 } else { deg }, s.round() as u16))
+}
+
 /// `HHMMSS lat lon FL weight TAS ...` and the next line, whose value at
-/// `temp_index` is the temperature.
+/// `temp_index` is the temperature. The eighth and ninth values after the
+/// time, on either line, are the wind.
 fn narrow_point(line: &str, next: Option<&str>, temp_index: usize) -> Option<Observation> {
     static NARROW: OnceLock<Regex> = OnceLock::new();
+    let line = line.trim();
     let m = re(
         &NARROW,
-        r"^(\d{6})\s+(-?\d{1,2}\.\d+)\s+(-?\d{1,3}\.\d+)\s+(\d{1,3})\s+(\d+\.\d)\s+(\d{3})",
+        r"^([0-9]{6})\s+(-?[0-9]{1,2}\.[0-9]+)\s+(-?[0-9]{1,3}\.[0-9]+)\s+([0-9]{1,3})\s+([0-9]+\.[0-9])\s+([0-9]{3})",
     )
-    .captures(line.trim())?;
+    .captures(line)?;
     let time = hhmmss(&m[1])?;
     let lat: f64 = m[2].parse().ok()?;
     let lon: f64 = m[3].parse().ok()?;
-    let temp = temperature(next?.split_whitespace().nth(temp_index)?)?;
+    let next = next?;
+    let temp = temperature(next.split_whitespace().nth(temp_index)?)?;
     if !valid_pos(lat, lon) {
         return None;
     }
+    let values: Vec<&str> = (2..7)
+        .map(|i| m.get(i).unwrap().as_str())
+        .chain(line[m.get(0).unwrap().end()..].split_whitespace())
+        .chain(next.split_whitespace())
+        .collect();
+    let wind = match (values.get(7), values.get(8)) {
+        (Some(s), Some(d)) => trp_wind(s, d),
+        _ => None,
+    };
     Some(Observation {
         latitude: Some(lat),
         longitude: Some(lon),
@@ -463,8 +541,59 @@ fn narrow_point(line: &str, next: Option<&str>, temp_index: usize) -> Option<Obs
         altitude: m[4].parse::<i32>().ok()? * 100,
         temperature: Some(temp),
         true_airspeed: Some(m[6].parse().ok()?),
+        wind_direction: wind.map(|w| w.0),
+        wind_speed: wind.map(|w| w.1),
         ..Default::default()
     })
+}
+
+/// Alaska's `TRP#HHMMSS#lat#lon#FL#weight#TAS#...`: the single point layout
+/// with `#` between the values, 21 per point, the temperature zero padded.
+fn parse_hash_trp(text: &str) -> Option<WeatherReport> {
+    static LATLON: OnceLock<Regex> = OnceLock::new();
+    static TEMP: OnceLock<Regex> = OnceLock::new();
+    let latlon = re(&LATLON, r"^-?[0-9]{1,3}\.[0-9]+$");
+    let temp_re = re(&TEMP, r"^-?[0-9]{1,3}$");
+    let v: Vec<&str> = text.split('#').skip(1).map(str::trim).collect();
+    let mut r = WeatherReport {
+        kind: "track",
+        ..Default::default()
+    };
+    let digits = |s: &str, lo: usize, hi: usize| {
+        (lo..=hi).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
+    };
+    let mut i = 0;
+    while i + 15 <= v.len() {
+        let p = &v[i..];
+        let Some(time) = hhmmss(p[0]) else { break };
+        if !latlon.is_match(p[1])
+            || !latlon.is_match(p[2])
+            || !digits(p[3], 1, 3)
+            || !digits(p[5], 3, 3)
+            || !temp_re.is_match(p[14])
+        {
+            break;
+        }
+        let (lat, lon): (f64, f64) = (p[1].parse().ok()?, p[2].parse().ok()?);
+        let t = p[14].parse::<i32>().ok()? as f64;
+        if !valid_pos(lat, lon) || !plausible_temperature(t) {
+            break;
+        }
+        let wind = trp_wind(p[8], p[9]);
+        r.observations.push(Observation {
+            latitude: Some(lat),
+            longitude: Some(lon),
+            time: Some(time),
+            altitude: p[3].parse::<i32>().ok()? * 100,
+            temperature: Some(if t == 0.0 { 0.0 } else { t }),
+            true_airspeed: Some(p[5].parse().ok()?),
+            wind_direction: wind.map(|w| w.0),
+            wind_speed: wind.map(|w| w.1),
+            ..Default::default()
+        });
+        i += 21;
+    }
+    Some(r)
 }
 
 fn parse_trp(text: &str) -> Option<WeatherReport> {
@@ -493,10 +622,10 @@ fn parse_trp(text: &str) -> Option<WeatherReport> {
     }
     r.departure = Some(head[1].to_string());
     r.arrival = Some(head[2].to_string());
-    let slash = re(&SLASH, r"^(/A\d+)?\s*(\d{6}\s.*)$");
+    let slash = re(&SLASH, r"^(/A[0-9]+)?\s*([0-9]{6}\s.*)$");
     let wide = re(
         &WIDE,
-        r"^\s*(-?\d{1,2}\.\d{4})\s*(-?\d{1,3}\.\d{4})(\d{5})(\d{5})(\d{4})(\d\.\d{3}\d\.\d{3}\s*-?\d+\.\d\d\s*-?\d+\.\d\d\s*\d+)(-?\d{1,3})(\s+\d+\w*)$",
+        r"^\s*(-?[0-9]{1,2}\.[0-9]{4})\s*(-?[0-9]{1,3}\.[0-9]{4})([0-9]{5})([0-9]{5})([0-9]{4})[0-9]\.[0-9]{3}[0-9]\.[0-9]{3}\s*(-?[0-9]+\.[0-9][0-9])\s*(-?[0-9]+\.[0-9][0-9])\s*[0-9]+(-?[0-9]{1,3})(\s+[0-9]+\w*)$",
     );
     let mut i = 1;
     while i < ls.len() {
@@ -512,14 +641,17 @@ fn parse_trp(text: &str) -> Option<WeatherReport> {
         if let Some(m) = wide.captures(line) {
             let lat: f64 = m[1].parse().unwrap();
             let lon: f64 = m[2].parse().unwrap();
-            let temp: f64 = m[7].parse().unwrap();
+            let temp: f64 = m[8].parse().unwrap();
             if valid_pos(lat, lon) && plausible_temperature(temp) {
+                let wind = trp_wind(&m[6], &m[7]);
                 r.observations.push(Observation {
                     latitude: Some(lat),
                     longitude: Some(lon),
                     altitude: m[3].parse().unwrap(),
                     temperature: Some(temp),
                     true_airspeed: Some(m[5].parse().unwrap()),
+                    wind_direction: wind.map(|w| w.0),
+                    wind_speed: wind.map(|w| w.1),
                     ..Default::default()
                 });
             }
@@ -531,7 +663,7 @@ fn parse_trp(text: &str) -> Option<WeatherReport> {
 
 fn parse_c1trp(text: &str) -> Option<WeatherReport> {
     static START: OnceLock<Regex> = OnceLock::new();
-    if !re(&START, r"^A3\d/A3\d{4},\d,\d/C1TRP,").is_match(text) {
+    if !re(&START, r"^A3[0-9]/A3[0-9]{4},[0-9],[0-9]/C1TRP,").is_match(text) {
         return None;
     }
     let groups: Vec<&str> = text.split('/').collect();
@@ -604,6 +736,171 @@ fn parse_c1trp(text: &str) -> Option<WeatherReport> {
     Some(r)
 }
 
+// ----------------------------------------------------------------- WX02
+
+fn parse_wx02(text: &str) -> Option<WeatherReport> {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    // Lines end in CRLF, LF or a bare CR.
+    let norm = text.replace("\r\n", "\n");
+    let ls: Vec<&str> = norm.split(['\r', '\n']).collect();
+    let h = re(
+        &HEADER,
+        r"^/?WX02[A-Z]{2}([0-9]{2})([A-Z]{4})([A-Z]{4})(.*)$",
+    )
+    .captures(ls[0])?;
+    // lat/lon in thousandths (blank signs and zeros when not known), HHMM,
+    // altitude in tens of feet, temperature in tenths (blank when not
+    // known), wind direction and speed, then characters not yet known.
+    let line_re = re(
+        &LINE,
+        r"^ ?([NS ])([0-9]{5})([EW ])([0-9]{6})([0-9]{2})([0-9]{2})([0-9]{4})([PM ])([0-9]{3})([0-9]{3})([0-9]{3})",
+    );
+    let day: u32 = h[1].parse().ok()?;
+    let mut r = WeatherReport {
+        kind: "amdar",
+        departure: Some(h[2].to_string()),
+        arrival: Some(h[3].to_string()),
+        ..Default::default()
+    };
+    let first = h.get(4).map(|m| m.as_str()).filter(|s| !s.is_empty());
+    for line in first.into_iter().chain(ls[1..].iter().copied()) {
+        let Some(m) = line_re.captures(line) else {
+            continue;
+        };
+        let n = |i: usize| m[i].parse::<u32>().unwrap();
+        if n(5) > 23 || n(6) > 59 {
+            continue;
+        }
+        let mut o = Observation {
+            altitude: n(7) as i32 * 10,
+            time: Some(n(5) * 3600 + n(6) * 60),
+            day: (1..=31).contains(&day).then_some(day),
+            ..Default::default()
+        };
+        if &m[1] != " " && &m[3] != " " {
+            let (lat, lon) = (n(2) as f64 / 1000.0, n(4) as f64 / 1000.0);
+            if lat > 90.0 || lon > 180.0 {
+                continue;
+            }
+            o.latitude = Some(if &m[1] == "S" { -lat } else { lat });
+            o.longitude = Some(if &m[3] == "W" { -lon } else { lon });
+        }
+        if &m[8] != " " {
+            let t = if &m[8] == "M" { -1.0 } else { 1.0 } * n(9) as f64 / 10.0;
+            if plausible_temperature(t) {
+                o.temperature = Some(if t == 0.0 { 0.0 } else { t });
+            }
+        }
+        if n(10) <= 360 {
+            o.wind_direction = Some(n(10) as u16);
+            o.wind_speed = Some(n(11) as u16);
+        }
+        r.observations.push(o);
+    }
+    Some(r)
+}
+
+// ------------------------------------------------------------------ PO6
+
+/// Qantas: `PO6`, ten digits and a number not yet known, origin,
+/// destination, DDMM and HHMM, four characters, TAT and SAT, altitude run
+/// into the Mach number, gross weight, the flight phase between two digits
+/// (`1CLMB7`) and the position in degrees and minutes.
+fn parse_po6(text: &str) -> Option<WeatherReport> {
+    static REPORT: OnceLock<Regex> = OnceLock::new();
+    let text: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+    let m = re(
+        &REPORT,
+        r"^PO6[0-9]{10}\s*[0-9]{1,4}([A-Z]{4})([A-Z]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})[ 0-9]{4}\s*-?[0-9]{1,2}\.[0-9]\s*(-?[0-9]{1,2}\.[0-9])\s*([0-9]{1,5})[01]\.[0-9]{3}\s*[0-9]{1,6}.*?[0-9]([A-Z]{3,4})[0-9].*?([NS])\s*([0-9]{1,2})([0-9]{2}\.[0-9])([EW])\s*([0-9]{1,3})([0-9]{2}\.[0-9])",
+    )
+    .captures(&text)?;
+    let n = |i: usize| m[i].parse::<u32>().unwrap();
+    let sat: f64 = m[7].parse().ok()?;
+    let (lat_min, lon_min): (f64, f64) = (m[12].parse().ok()?, m[15].parse().ok()?);
+    if !(1..=31).contains(&n(3))
+        || !(1..=12).contains(&n(4))
+        || n(5) > 23
+        || n(6) > 59
+        || !plausible_temperature(sat)
+        || lat_min >= 60.0
+        || lon_min >= 60.0
+    {
+        return None;
+    }
+    let lat = n(11) as f64 + lat_min / 60.0;
+    let lon = n(14) as f64 + lon_min / 60.0;
+    if lat > 90.0 || lon > 180.0 {
+        return None;
+    }
+    let phase = match &m[9] {
+        "CLMB" => "Climb",
+        "CRZ" | "CRUZ" => "Cruise",
+        "DES" | "DESC" => "Descent",
+        other => other,
+    };
+    Some(WeatherReport {
+        kind: "amdar",
+        departure: Some(m[1].to_string()),
+        arrival: Some(m[2].to_string()),
+        observations: vec![Observation {
+            latitude: Some(round5(if &m[10] == "S" { -lat } else { lat })),
+            longitude: Some(round5(if &m[13] == "W" { -lon } else { lon })),
+            day: Some(n(3)),
+            time: Some(n(5) * 3600 + n(6) * 60),
+            altitude: m[8].parse().ok()?,
+            temperature: Some(if sat == 0.0 { 0.0 } else { sat }),
+            phase: Some(phase.to_string()),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
+// ---------------------------------------------------- WEATHER/POSITION
+
+const WX_POS_PREFIX: &str = "WEATHER/POSITION REPORT";
+
+/// Sun Country: fields read by name wherever they are.
+fn parse_wx_pos(rest: &str) -> Option<WeatherReport> {
+    static TAIL: OnceLock<Regex> = OnceLock::new();
+    static GMT: OnceLock<Regex> = OnceLock::new();
+    static SAT: OnceLock<Regex> = OnceLock::new();
+    static ALT: OnceLock<Regex> = OnceLock::new();
+    let sat = re(&SAT, r"\bSAT:\s*([-+]?[0-9]{1,2}(?:\.[0-9])?)(?:[^0-9.]|$)").captures(rest)?;
+    let alt = re(&ALT, r"\bALT:\s*(-?[0-9]{1,5})\b").captures(rest)?;
+    let t: f64 = sat[1].parse().ok()?;
+    if !plausible_temperature(t) {
+        return None;
+    }
+    let mut o = Observation {
+        altitude: alt[1].parse().ok()?,
+        temperature: Some(if t == 0.0 { 0.0 } else { t }),
+        ..Default::default()
+    };
+    // The whole field is matched, so `14:22:600` is refused rather than read as 14:22.
+    if let Some(g) = re(
+        &GMT,
+        r"\bGMT:\s*([0-9]{2}):?([0-9]{2})(?::?([0-9]{2}))?(?:[^0-9:]|$)",
+    )
+    .captures(rest)
+    {
+        let (hh, mm): (u32, u32) = (g[1].parse().ok()?, g[2].parse().ok()?);
+        let ss: u32 = g.get(3).map_or(0, |s| s.as_str().parse().unwrap_or(0));
+        if hh <= 23 && mm <= 59 && ss <= 59 {
+            o.time = Some(hh * 3600 + mm * 60 + ss);
+        }
+    }
+    Some(WeatherReport {
+        kind: "amdar",
+        tail: re(&TAIL, r"\bAID:\s*\.?([A-Z0-9]{1,2}-?[A-Z0-9]{2,5})\b")
+            .captures(rest)
+            .map(|m| m[1].to_string()),
+        observations: vec![o],
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -624,6 +921,35 @@ mod tests {
         assert_eq!(r.observations[0].temperature, Some(-54.0));
         assert_eq!(r.observations[0].time, Some(2880));
         assert_eq!(r.observations[0].altitude, 34000);
+    }
+
+    #[test]
+    fn wx02_bare_cr_lines() {
+        let crlf = "A320,012345,1,1,TB000000/REP286,00,00,4//WX02EN08KATLKBOS\r\nN34012W08401214071503M0602700410XXXX25::J8PSZ\r\nN34101W08392214081702M0922720450XXXX25::B0NXW\r\n";
+        let a = parse(crlf).unwrap();
+        let b = parse(&crlf.replace("\r\n", "\r")).unwrap();
+        assert_eq!(a.observations.len(), 2);
+        assert_eq!(b.observations.len(), 2);
+        assert_eq!(a.observations[1].altitude, b.observations[1].altitude);
+    }
+
+    #[test]
+    fn wx_pos_gmt_whole_field() {
+        let ok =
+            parse("WEATHER/POSITION REPORT AID:N801XX GMT:14:22:59 SAT:-54.2 ALT: 37010").unwrap();
+        assert_eq!(ok.observations[0].time, Some(51779));
+        let bad =
+            parse("WEATHER/POSITION REPORT AID:N801XX GMT:14:22:600 SAT:-54.2 ALT: 37010").unwrap();
+        assert_eq!(bad.observations[0].time, None);
+    }
+
+    #[test]
+    fn non_ascii_digits_do_not_panic() {
+        // Arabic-Indic zero in the hour field.
+        let text = "A320,012345,1,1,TB000000/REP286,00,00,4//WX02EN08KATLKBOS\r\nN34012W08401214\u{0660}71503M0602700410XXXX25::J8PSZ\r\n";
+        let _ = parse(text);
+        let _ = parse("PO60000123456 412YSSYYBBN\u{0660}81221301104 2.1-21.6 214500.712 70212' '''1CLMB7 19 0 0 0 0S 3301.2E15210.4");
+        let _ = parse("A3B710KLAXKPAEN39459W119517\u{0660}8063000483400M054G0009");
     }
 
     #[test]
