@@ -37,6 +37,7 @@ xng-mode-ais = { path = "crates/xng-mode-ais" }
 xng-mode-adsb = { path = "crates/xng-mode-adsb" }
 xng-proto = { path = "crates/xng-proto" }
 xng-acars = { path = "crates/xng-acars" }
+xng-odid = { path = "crates/xng-odid" }
 xng-mode-vdl2 = { path = "crates/xng-mode-vdl2" }
 xng-mode-aero = { path = "crates/xng-mode-aero" }
 xng-mode-stdc = { path = "crates/xng-mode-stdc" }
@@ -136,6 +137,7 @@ xng-mode-ais.workspace = true
 xng-mode-adsb.workspace = true
 xng-proto.workspace = true
 xng-acars.workspace = true
+xng-odid.workspace = true
 xng-mode-vdl2.workspace = true
 xng-mode-aero.workspace = true
 xng-mode-stdc.workspace = true
