@@ -1735,7 +1735,13 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    if dedup.is_duplicate(&msg) {
+    // AIS skips the cross-channel dedup: the same payload on channels A
+    // and B is two transmissions (base stations repeat type 4/20 on both,
+    // and feeds expect both), and the AIS decoder already dedups each
+    // burst within its channel by sample time. The dedup's wall-clock
+    // window also spans ~15 s of a file decoded at 6x real time, which
+    // dropped repeats on the same channel.
+    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {

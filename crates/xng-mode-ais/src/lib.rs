@@ -1,10 +1,13 @@
 //! Native AIS (ITU-R M.1371) decode core.
 //!
 //! Pipeline per channel: wideband IQ → [`xng_dsp::Ddc`] → 48 kHz channel IQ
-//! → [`demod::GmskDemod`] (frequency discriminator with offset tracking,
-//! timing recovery, NRZI decode) → [`frame::HdlcDeframer`] (flag hunt,
-//! destuffing, FCS) → [`frame::AisFrame`] → NMEA AIVDM →
-//! [`xng_types::Message`].
+//! → three demods, deduplicated by content:
+//! [`localphase::LocalPhaseDemod`] (the main path: local carrier phase per
+//! bit, every timing phase × a carrier-offset grid),
+//! [`demod::GmskDemod`] (frequency discriminator, for strong bursts beyond
+//! the grid) and [`coherent::CoherentDemod`] (MLSE for the weakest bursts)
+//! → [`frame::HdlcDeframer`] (flag hunt, destuffing, FCS) →
+//! [`frame::AisFrame`] → NMEA AIVDM → [`xng_types::Message`].
 //!
 //! See PROVENANCE.md for the clean-room sourcing of every protocol fact.
 
@@ -12,6 +15,7 @@ pub mod coherent;
 pub mod demod;
 pub mod fields;
 pub mod frame;
+pub mod localphase;
 pub mod modulate;
 pub mod nmea;
 pub mod reassembly;
@@ -69,6 +73,8 @@ pub struct AisChannelDecoder {
     recent: Vec<(Vec<u8>, u64)>,
     channel_samples: u64,
     demod: demod::GmskDemod,
+    local: localphase::LocalPhaseDemod,
+    found: Vec<(frame::AisFrame, u64, u64)>,
     deframer: frame::HdlcDeframer,
     nmea: nmea::SentenceBuilder,
     channel_buf: Vec<Complex<f32>>,
@@ -95,6 +101,8 @@ impl AisChannelDecoder {
             recent: Vec::new(),
             channel_samples: 0,
             demod: demod::GmskDemod::new(),
+            local: localphase::LocalPhaseDemod::default(),
+            found: Vec::new(),
             deframer: frame::HdlcDeframer::new(),
             nmea: nmea::SentenceBuilder::new(),
             channel_buf: Vec::new(),
@@ -128,8 +136,24 @@ impl AisChannelDecoder {
         self.bit_buf.clear();
         self.demod.process(channel, &mut self.bit_buf);
         let mut out = Vec::new();
+        // Main path: the local-phase demod (every timing phase × a short
+        // carrier-offset grid). The discriminator path still runs: it is
+        // nearly free and its DC tracker follows strong bursts with
+        // offsets beyond the grid (an uncalibrated dongle).
+        self.found.clear();
+        self.local.process(channel, &mut self.found);
         for &bit in &self.bit_buf {
             if let Some(f) = self.deframer.push_bit(bit) {
+                self.found.push((f, now, now));
+            }
+        }
+        for (f, start, end) in self.found.drain(..) {
+            if !self.recent.iter().any(|(m, _)| *m == f.message_bits) {
+                if start < end {
+                    // The local demod counts samples from the same stream.
+                    self.coherent
+                        .mark_decoded(start, end, &f.wire_bytes, f.mmsi);
+                }
                 self.recent.push((f.message_bits.clone(), now));
                 let sentences = self.nmea.encode(&f.message_bits, self.channel);
                 out.push((f, sentences));
