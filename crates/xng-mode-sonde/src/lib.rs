@@ -577,36 +577,7 @@ impl OtherTypes {
             }
         }
         self.m10_pending = keep;
-        let n_clean = emit.len();
-        emit.extend(repaired);
-        // In the order received, so each repaired report is checked against
-        // the report before it at its own time.
-        let mut order: Vec<usize> = (0..emit.len()).collect();
-        order.sort_by(|&a, &b| emit[a].0.total_cmp(&emit[b].0));
-        let mut emit: Vec<Option<(f64, Vec<u8>, u32)>> = emit.into_iter().map(Some).collect();
-        for i in order {
-            let Some((t, f, flips)) = emit[i].take() else {
-                continue;
-            };
-            // Several paths can lock on one frame: report it once.
-            if self.recent_m10.contains(&f) {
-                continue;
-            }
-            if let Some(mut r) = m10::decode(&f) {
-                r.fec_corrected = flips;
-                // A repaired frame must agree with the last report: a
-                // wrong flip pair can satisfy a 16-bit checksum.
-                if i >= n_clean && !m10_plausible(self.m10_last.as_ref(), t, &r) {
-                    continue;
-                }
-                self.m10_last = Some((t, r.clone()));
-                out.push(SondeFrame::Report(r));
-            }
-            if self.recent_m10.len() == 16 {
-                self.recent_m10.pop_front();
-            }
-            self.recent_m10.push_back(f);
-        }
+        self.emit_m10(emit, repaired, out);
 
         self.narrow.clear();
         self.pre.process(&self.mixed, &mut self.narrow);
@@ -682,9 +653,54 @@ impl OtherTypes {
 }
 
 impl OtherTypes {
+    /// Report M10/M20 frames: `clean` ones as they are, `repaired` ones
+    /// only when they agree with the report before them.
+    fn emit_m10(
+        &mut self,
+        mut emit: Vec<(f64, Vec<u8>, u32)>,
+        repaired: Vec<(f64, Vec<u8>, u32)>,
+        out: &mut Vec<SondeFrame>,
+    ) {
+        let n_clean = emit.len();
+        emit.extend(repaired);
+        // In the order received, so each repaired report is checked against
+        // the report before it at its own time.
+        let mut order: Vec<usize> = (0..emit.len()).collect();
+        order.sort_by(|&a, &b| emit[a].0.total_cmp(&emit[b].0));
+        let mut emit: Vec<Option<(f64, Vec<u8>, u32)>> = emit.into_iter().map(Some).collect();
+        for i in order {
+            let Some((t, f, flips)) = emit[i].take() else {
+                continue;
+            };
+            // Several paths can lock on one frame: report it once.
+            if self.recent_m10.contains(&f) {
+                continue;
+            }
+            if let Some(mut r) = m10::decode(&f) {
+                r.fec_corrected = flips;
+                // A repaired frame must agree with the last report: a
+                // wrong flip pair can satisfy a 16-bit checksum.
+                if i >= n_clean && !m10_plausible(self.m10_last.as_ref(), t, &r) {
+                    continue;
+                }
+                self.m10_last = Some((t, r.clone()));
+                out.push(SondeFrame::Report(r));
+            }
+            if self.recent_m10.len() == 16 {
+                self.recent_m10.pop_front();
+            }
+            self.recent_m10.push_back(f);
+        }
+    }
+
     /// End of stream: report frames the decoders were still reading.
     fn finish(&mut self, out: &mut Vec<SondeFrame>) {
         out.extend(self.rs92.finish().into_iter().map(SondeFrame::Report));
+        // Repaired M10/M20 frames still held: no clean copy can come now.
+        let clean_at = &self.m10_clean_at;
+        let mut pending = std::mem::take(&mut self.m10_pending);
+        pending.retain(|(t, _, _)| !clean_at.iter().any(|c| (c - t).abs() < M10_SAME_FRAME_S));
+        self.emit_m10(Vec::new(), pending, out);
     }
 }
 

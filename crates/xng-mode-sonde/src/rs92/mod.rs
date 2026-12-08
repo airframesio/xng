@@ -567,9 +567,17 @@ impl Rs92Decoder {
         }
         // Past what Reed-Solomon can rebuild (a long fade, or a frame cut
         // by the end of the stream), each block still carries its own CRC:
-        // report the blocks that check, as auto_rx does.
-        let (g, n) = fixed.or_else(|| frame_ok(&f).then(|| (f.clone(), 0)))?;
-        self.handle_frame(&g, n as u32)
+        // report the blocks that check, as auto_rx does. The frame as a
+        // whole failed, so its report says so (`crc_ok` false).
+        if let Some((g, n)) = fixed {
+            return self.handle_frame(&g, n as u32);
+        }
+        if !frame_ok(&f) {
+            return None;
+        }
+        let mut r = self.handle_frame(&f, 0)?;
+        r.crc_ok = false;
+        Some(r)
     }
 
     /// End of stream: frames still being read are cut short. Their
@@ -764,6 +772,8 @@ mod tests {
         assert_eq!(r[0].serial.as_deref(), Some("K4953934"));
         assert_eq!(r[0].frame_num, Some(0x18E8));
         assert!(r[0].datetime.is_none());
+        // Reed-Solomon failed: the report says so.
+        assert!(!r[0].crc_ok);
         assert!(d.finish().is_empty());
     }
 

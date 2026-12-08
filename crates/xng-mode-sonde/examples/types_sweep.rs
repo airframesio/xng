@@ -189,7 +189,14 @@ fn decode_set(x: &[Complex<f32>], fs: f64, kind: &str) -> BTreeSet<Vec<u8>> {
                 // DFM keeps no raw bytes: its time and fix tell frames
                 // apart (slow fields such as the battery voltage come
                 // from whichever configuration block arrived last).
-                let mut key = r.raw.clone();
+                // RS92 reports a frame Reed-Solomon could not rebuild by
+                // the blocks that check: the bytes of the others are noise,
+                // so its key is the checked frame number.
+                let mut key = if kind == "rs92" {
+                    format!("{:?} {:?}", r.serial, r.frame_num).into_bytes()
+                } else {
+                    r.raw.clone()
+                };
                 if key.is_empty() {
                     let fix = r.gps_pos.as_ref().map(|g| (g.lat, g.lon, g.alt_m));
                     // Not the serial: a noisy run may miss the
