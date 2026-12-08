@@ -95,6 +95,9 @@ pub fn to_message(
     if emergency {
         d.insert("emergency".into(), json!(true));
     }
+    if !state.anomalies.is_empty() {
+        d.insert("anomalies".into(), json!(state.anomalies));
+    }
     if let Some(a) = state.auth() {
         d.insert("auth".into(), json!(a));
     }

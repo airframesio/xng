@@ -597,6 +597,16 @@ fn distress_alert(m: &Message) -> Option<(String, Value)> {
             let lon = pos.and_then(|p| p.get("longitude")).and_then(Value::as_f64);
             (id, format!("sarsat: {proto}"), lat, lon)
         }
+        // A drone declaring an emergency (Remote ID status or self-ID).
+        MessageBody::Drone { details, .. } => {
+            if details.get("emergency").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let id = details.get("id").map(value_to_id).unwrap_or_else(|| "?".into());
+            let note = details.get("description").and_then(Value::as_str).filter(|t| !t.is_empty());
+            let kind = note.map_or_else(|| "drone emergency".to_string(), |t| format!("drone emergency: {t}"));
+            (id, kind, details.get("lat").and_then(Value::as_f64), details.get("lon").and_then(Value::as_f64))
+        }
         _ => return None,
     };
     let mut e = serde_json::Map::new();
@@ -2783,6 +2793,18 @@ mod tests {
         // Positioned drones are exported.
         let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
         assert!(geo["features"].as_array().unwrap().iter().any(|f| f["properties"]["id"] == "1581F5FKD229N00C0123"));
+    }
+
+    #[test]
+    fn drone_emergency_reaches_the_distress_list() {
+        let mut d = Dash::default();
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({ "id": "A1", "lat": 1.0, "lon": 2.0 })));
+        assert!(d.alerts.is_empty());
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "A1", "lat": 1.0, "lon": 2.0, "emergency": true, "description": "Lost link",
+        })));
+        let a = &d.alerts["extern:A1"];
+        assert_eq!((a["kind"].as_str(), a["lat"].as_f64()), (Some("drone emergency: Lost link"), Some(1.0)));
     }
 
     #[test]
