@@ -7,13 +7,8 @@
 //!
 //! The text is comma-separated: id, (unknown), frame counter,
 //! `YYMMDDhhmmss` (UTC), battery mV, latitude, longitude, altitude (m above
-//! mean sea level), heading (°), speed (m/s), satellites used, two
-//! temperature readings (the sensor's resistance in kΩ; both carry the same
-//! value) and a raw humidity reading, padded with NULs.
-//!
-//! The sonde sends no calibration, so temperature comes from the standard
-//! NTC thermistor equation with the average parameters found from earlier
-//! flights (B = 3000 K, 15 kΩ at 0 °C), as other receivers use.
+//! mean sea level), heading (°), speed (m/s), (unknown), two raw
+//! temperature readings and a raw humidity reading, padded with NULs.
 
 use crate::fsk::{bits_from_str, hamming_to_pattern, SymbolSlicer};
 use crate::report::{GpsFix, SondeReport};
@@ -43,22 +38,6 @@ pub fn crc16(bytes: &[u8]) -> u16 {
         }
     }
     r.reverse_bits()
-}
-
-/// NTC thermistor B value (K).
-const NTC_B: f64 = 3000.0;
-/// NTC resistance at 0 °C (kΩ).
-const NTC_R0: f64 = 15.0;
-
-/// Air temperature (°C) from the thermistor's resistance in kΩ, or `None`
-/// for a reading outside what a sonde can see.
-pub fn temperature_c(r_kohm: f64) -> Option<f64> {
-    if !(r_kohm > 0.0 && r_kohm.is_finite()) {
-        return None;
-    }
-    let t0 = 273.15;
-    let t = 1.0 / (1.0 / t0 + (r_kohm / NTC_R0).ln() / NTC_B) - t0;
-    (-100.0..=60.0).contains(&t).then_some(t)
 }
 
 /// True when the frame (from the byte after the sync) passes the CRC.
@@ -100,9 +79,6 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
             alt_m: alt,
             speed_ms: num(9),
             course_deg: num(8),
-            num_sv: num(10)
-                .filter(|n| (0.0..=64.0).contains(n))
-                .map(|n| n as u32),
             alt_ref: Some("msl"),
             ..Default::default()
         }),
@@ -110,7 +86,6 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
         battery_v: num(4)
             .map(|mv| mv / 1000.0)
             .filter(|v| (0.5..20.0).contains(v)),
-        temp_c: num(11).and_then(temperature_c),
         extra: Some(json!({
             "raw_temp": [num(11), num(12)],
             "raw_humidity": num(13),
@@ -141,11 +116,6 @@ pub struct Mts01Decoder {
     captures: Vec<(Vec<f32>, bool)>,
     seen: u64,
     hold_until: u64,
-    /// The last frame reported, which a repaired frame must agree with.
-    last: Option<SondeReport>,
-    /// A repaired frame nothing confirmed yet: reported once the next
-    /// frame agrees with it.
-    held: Option<SondeReport>,
     /// Every CRC-checked frame, when set (fixture dumps).
     pub tap: Option<Vec<Vec<u8>>>,
 }
@@ -162,8 +132,6 @@ impl Mts01Decoder {
             captures: Vec::new(),
             seen: 0,
             hold_until: 0,
-            last: None,
-            held: None,
             tap: None,
         }
     }
@@ -194,13 +162,13 @@ impl Mts01Decoder {
                     }
                 });
                 for (buf, inv) in done {
-                    let Some((f, repaired)) = self.slice(&buf, inv) else {
+                    let Some(f) = self.slice(&buf, inv) else {
                         continue;
                     };
-                    let Some(r) = decode(&f) else {
-                        continue;
-                    };
-                    self.accept(r, repaired, &mut out);
+                    if let Some(tap) = &mut self.tap {
+                        tap.push(f.clone());
+                    }
+                    out.extend(decode(&f));
                 }
             }
             // Symbols for the header search. A header found here ended
@@ -235,28 +203,9 @@ impl Mts01Decoder {
         out
     }
 
-    /// Report a decoded frame. A repaired one is reported only when it
-    /// agrees with the frame before it, or else once the next one agrees
-    /// with it (two wrong repairs that agree are very unlikely).
-    fn accept(&mut self, r: SondeReport, repaired: bool, out: &mut Vec<SondeReport>) {
-        let follows_last = self.last.as_ref().is_some_and(|l| plausible_after(l, &r));
-        let follows_held = self.held.as_ref().is_some_and(|h| plausible_after(h, &r));
-        if repaired && !follows_last && !follows_held {
-            self.held = Some(r);
-            return;
-        }
-        if let Some(h) = self.held.take() {
-            if follows_held {
-                out.push(h);
-            }
-        }
-        self.last = Some(r.clone());
-        out.push(r);
-    }
-
     /// Slice one captured frame: find the header in the samples, then the
     /// symbol timing from the transitions, then the bytes.
-    fn slice(&self, buf: &[f32], inv: bool) -> Option<(Vec<u8>, bool)> {
+    fn slice(&self, buf: &[f32], inv: bool) -> Option<Vec<u8>> {
         let sps = self.sps;
         // Light smoothing (quarter symbol) for the transition search.
         let w = ((sps / 4.0) as usize).max(1);
@@ -331,135 +280,12 @@ impl Mts01Decoder {
         if bits.len() < 8 * FRAME_LEN {
             return None;
         }
-        let soft = &bits[..8 * FRAME_LEN];
-        let f = bytes_of(soft);
-        if frame_ok(&f) {
-            return Some((f, false));
-        }
-        repair(soft).map(|f| (f, true))
+        let f: Vec<u8> = bits[..8 * FRAME_LEN]
+            .chunks_exact(8)
+            .map(|c| c.iter().fold(0u8, |v, &x| (v << 1) | (x >= 0.0) as u8))
+            .collect();
+        frame_ok(&f).then_some(f)
     }
-}
-
-/// Whether a repaired frame `r` can follow the frame `l` reported before
-/// it (a CRC made to hold by flipping bits is a weak check on its own):
-/// same sonde, a frame number at most a minute on (one frame per 2 s),
-/// a time that agrees with it, a position a balloon can reach, and the
-/// same battery and sensor readings within what changes in that time.
-fn plausible_after(l: &SondeReport, r: &SondeReport) -> bool {
-    let (Some(ln), Some(n)) = (l.frame_num, r.frame_num) else {
-        return false;
-    };
-    let dn = n.wrapping_sub(ln);
-    if l.serial != r.serial || dn == 0 || dn > 30 {
-        return false;
-    }
-    let (Some(lt), Some(t)) = (l.datetime, r.datetime) else {
-        return false;
-    };
-    let dt = (t - lt).num_seconds() as f64;
-    if (dt - 2.0 * dn as f64).abs() > 2.0 {
-        return false;
-    }
-    match (&l.gps_pos, &r.gps_pos) {
-        (Some(a), Some(b)) => {
-            let north = (b.lat - a.lat) * 111_320.0;
-            let east = (b.lon - a.lon) * 111_320.0 * a.lat.to_radians().cos();
-            if north.hypot(east) > 100.0 + 150.0 * dt
-                || (b.alt_m - a.alt_m).abs() > 100.0 + 50.0 * dt
-            {
-                return false;
-            }
-        }
-        (None, None) => {}
-        _ => return false,
-    }
-    let near = |a: Option<f64>, b: Option<f64>, tol: f64| match (a, b) {
-        (Some(a), Some(b)) => (a - b).abs() <= tol,
-        (None, None) => true,
-        _ => false,
-    };
-    let raw = |x: &SondeReport, i: usize| x.extra.as_ref().and_then(|e| e["raw_temp"][i].as_f64());
-    let hum = |x: &SondeReport| x.extra.as_ref().and_then(|e| e["raw_humidity"].as_f64());
-    near(l.battery_v, r.battery_v, 0.3)
-        && near(l.temp_c, r.temp_c, 2.0 + 0.5 * dt)
-        && near(raw(l, 0), raw(l, 1), f64::INFINITY)
-        && raw(r, 0) == raw(r, 1)
-        && near(hum(l), hum(r), 5.0 + 2.0 * dt)
-        && near(
-            l.gps_pos.as_ref().and_then(|g| g.num_sv.map(f64::from)),
-            r.gps_pos.as_ref().and_then(|g| g.num_sv.map(f64::from)),
-            6.0,
-        )
-}
-
-/// Most bits [`repair`] flips after the structural fixes.
-const MAX_FLIPS: usize = 2;
-/// How many of the least certain bits [`repair`] considers.
-const REPAIR_BITS: usize = 14;
-
-/// Bytes from soft bits (MSB first, positive = 1).
-fn bytes_of(soft: &[f32]) -> Vec<u8> {
-    soft.chunks_exact(8)
-        .map(|c| c.iter().fold(0u8, |v, &x| (v << 1) | (x >= 0.0) as u8))
-        .collect()
-}
-
-/// A frame from its soft bits (the byte after the sync onwards), using
-/// what every MTS01 frame shares when the CRC fails as received:
-///
-/// 1. The text is ASCII, so the top bit of each text byte is 0.
-/// 2. The text ends in NUL padding: trailing bytes with at most one bit
-///    set (never a character the sonde sends) are NULs.
-/// 3. Then up to [`MAX_FLIPS`] of the [`REPAIR_BITS`] least certain bits
-///    left (text before the padding, and the CRC) are flipped, and only a
-///    frame whose text is printable and decodes is kept.
-fn repair(soft: &[f32]) -> Option<Vec<u8>> {
-    let mut f = bytes_of(soft);
-    let text = 1..1 + TEXT_LEN;
-    for b in &mut f[text.clone()] {
-        *b &= 0x7F;
-    }
-    let mut pad = 1 + TEXT_LEN;
-    while pad > 1 && f[pad - 1].count_ones() <= 1 {
-        pad -= 1;
-        f[pad] = 0;
-    }
-    let printable = |f: &[u8]| {
-        let t = &f[text.clone()];
-        let end = t.iter().position(|&b| b == 0).unwrap_or(TEXT_LEN);
-        t[..end].iter().all(|b| (0x20..0x7F).contains(b))
-    };
-    let accept = |f: &[u8]| frame_ok(f) && printable(f) && decode(f).is_some();
-    if accept(&f) {
-        return Some(f);
-    }
-    // Bits still open: the low 7 bits of the text before the padding,
-    // and the CRC.
-    let mut weak: Vec<(f32, usize)> = (8..8 * pad)
-        .filter(|i| i % 8 != 0)
-        .chain(8 * (1 + TEXT_LEN)..8 * FRAME_LEN)
-        .map(|i| (soft[i].abs(), i))
-        .collect();
-    weak.sort_by(|a, b| a.0.total_cmp(&b.0));
-    weak.truncate(REPAIR_BITS);
-    let flip = |f: &mut [u8], i: usize| f[i / 8] ^= 0x80 >> (i % 8);
-    for (a, &(_, i)) in weak.iter().enumerate() {
-        flip(&mut f, i);
-        if accept(&f) {
-            return Some(f);
-        }
-        if MAX_FLIPS >= 2 {
-            for &(_, j) in &weak[a + 1..] {
-                flip(&mut f, j);
-                if accept(&f) {
-                    return Some(f);
-                }
-                flip(&mut f, j);
-            }
-        }
-        flip(&mut f, i);
-    }
-    None
 }
 
 #[cfg(test)]
@@ -532,97 +358,5 @@ mod tests {
         assert_eq!(r.battery_v, Some(4.12));
         f[10] ^= 1;
         assert!(decode(&f).is_none());
-    }
-
-    /// A frame from the radiosonde_auto_rx sample (on the ground near
-    /// Istanbul, November 2022 evening): 7.25 kΩ is about 19.4 °C, 1500 kΩ about -80.7 °C.
-    #[test]
-    fn real_frame_temperature_and_satellites() {
-        let text = b"10010365,3,1251,221110201227,4800,40.923183,29.302128,125,0.0,0.0,9,7.25,7.25,242.93,5,3,1,0";
-        let mut f = vec![0x80u8];
-        f.extend_from_slice(text);
-        f.resize(1 + TEXT_LEN, 0);
-        let crc = crc16(&f[1..]);
-        f.extend_from_slice(&crc.to_le_bytes());
-        let r = decode(&f).unwrap();
-        let t = r.temp_c.unwrap();
-        assert!((t - 19.36).abs() < 0.05, "{t}");
-        assert_eq!(r.gps_pos.unwrap().num_sv, Some(9));
-        // 15 kΩ is 0 °C by definition; nonsense readings give none.
-        assert!(temperature_c(15.0).unwrap().abs() < 1e-9);
-        assert_eq!(temperature_c(0.0), None);
-        assert!((temperature_c(1500.0).unwrap() + 80.70).abs() < 0.01);
-        assert_eq!(temperature_c(1.0e7), None);
-    }
-
-    fn frame_of(text: &[u8]) -> Vec<u8> {
-        let mut f = vec![0x80u8];
-        f.extend_from_slice(text);
-        f.resize(1 + TEXT_LEN, 0);
-        let crc = crc16(&f[1..]);
-        f.extend_from_slice(&crc.to_le_bytes());
-        f
-    }
-
-    /// Soft bits for a frame: confident everywhere except `weak`.
-    fn soft_of(f: &[u8], weak: &[usize]) -> Vec<f32> {
-        let mut s: Vec<f32> = f
-            .iter()
-            .flat_map(|b| (0..8).map(move |j| if b & (0x80 >> j) != 0 { 1.0 } else { -1.0 }))
-            .collect();
-        for &i in weak {
-            s[i] *= 0.1;
-        }
-        s
-    }
-
-    const TEXT: &[u8] = b"10010365,3,1251,221110201227,4800,40.923183,29.302128,125,0.0,0.0,9,7.25,7.25,242.93,5,3,1,0";
-
-    #[test]
-    fn repair_uses_ascii_padding_and_weak_bits() {
-        let f = frame_of(TEXT);
-        // Errors where the structure fixes them (a top bit, padding),
-        // plus two weak bits in the text.
-        let mut bad = f.clone();
-        bad[5] ^= 0x80;
-        bad[120] ^= 0x10;
-        bad[20] ^= 0x02;
-        bad[40] ^= 0x01;
-        let mut soft = soft_of(&bad, &[8 * 20 + 6, 8 * 40 + 7]);
-        assert_eq!(repair(&soft), Some(f.clone()));
-        // The same two text errors on confident bits are not repaired.
-        soft = soft_of(&bad, &[]);
-        assert_eq!(repair(&soft), None);
-    }
-
-    #[test]
-    fn repaired_frames_need_a_plausible_neighbour() {
-        let a = decode(&frame_of(TEXT)).unwrap();
-        let next = b"10010365,3,1252,221110201229,4800,40.923187,29.302128,125,0.0,0.0,8,7.25,7.25,242.84,4,2,2,0";
-        let b = decode(&frame_of(next)).unwrap();
-        assert!(plausible_after(&a, &b));
-        // Another serial, a frame number that went back, a time that does
-        // not match, or a jump in position or humidity: rejected.
-        for wrong in [
-            &b"10010366,3,1252,221110201229,4800,40.923187,29.302128,125,0.0,0.0,8,7.25,7.25,242.84,4,2,2,0"[..],
-            b"10010365,3,1250,221110201225,4800,40.923187,29.302128,125,0.0,0.0,8,7.25,7.25,242.84,4,2,2,0",
-            b"10010365,3,1252,221110201259,4800,40.923187,29.302128,125,0.0,0.0,8,7.25,7.25,242.84,4,2,2,0",
-            b"10010365,3,1252,221110201229,4800,41.923187,29.302128,125,0.0,0.0,8,7.25,7.25,242.84,4,2,2,0",
-            b"10010365,3,1252,221110201229,4800,40.923187,29.302128,125,0.0,0.0,8,7.25,7.25,282.84,4,2,2,0",
-        ] {
-            let w = decode(&frame_of(wrong)).unwrap();
-            assert!(!plausible_after(&a, &w), "{}", String::from_utf8_lossy(wrong));
-        }
-        // In the decoder: a repaired frame with nothing before it is held,
-        // and reported (before the next) once the next one agrees.
-        let mut d = Mts01Decoder::new(12_000.0);
-        let mut out = Vec::new();
-        d.accept(a.clone(), true, &mut out);
-        assert!(out.is_empty());
-        d.accept(b.clone(), false, &mut out);
-        assert_eq!(
-            out.iter().map(|r| r.frame_num).collect::<Vec<_>>(),
-            vec![Some(1251), Some(1252)]
-        );
     }
 }

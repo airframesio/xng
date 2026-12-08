@@ -63,12 +63,8 @@ pulled a running DC removal toward the low tone), so the MTS01 decoder
 slices each frame again from its tone samples: the center level from the
 frame's levels, the symbol period and phase from a fit to all of its
 transitions.
-The sonde sends no calibration. Temperature (`temp_c`) comes from the
-thermistor resistance (kΩ) through the standard NTC equation with the
-average parameters other receivers use (B = 3000 K, 15 kΩ at 0 °C): the
-auto_rx sample reads 7.25 kΩ, 19.4 °C. Humidity has no known conversion,
-so it stays raw under `details.mts01` (with the raw temperature readings).
-Field 10 is the number of satellites used (`num_sv`).
+Its temperature and humidity are raw readings with no published
+calibration, so they go under `details.mts01` only.
 
 Meisei sondes send their serial in rotating configuration slots (one slot
 every half second, the serial slot every 8 s), so the first reports of a
@@ -175,7 +171,7 @@ frames decode:
 | iMet-54 (4800) | 31.6 dB | 6.4 dB |
 | MRZ (2400) | 27.3 dB | 7.8 dB |
 | DFM-09 (2500) | 24.9 dB | 8.9 dB (6.2 dB, see below) |
-| MTS01 (1200) | over 34 dB | 11.5 dB (10.0 dB, see below) |
+| MTS01 (1200) | over 34 dB | 11.5 dB |
 | iMet-4 (1200) | 21.2 dB | 16.8 dB (14.3 dB, see below) |
 | M10 (9600) | 6.5 dB | 12.6 dB at auto_rx's -10 dB threshold (7.6 dB, see below) |
 | M20 (9600) | 12.2 dB | 12.1 dB (7.3 dB, see below) |
@@ -185,10 +181,9 @@ cargo run --release -p xng-mode-sonde --example types_sweep -- \
     --input dfm09_96k_float.bin --kind dfm --from 4 --to 14 --step 0.5 --seeds 3 --seconds 60
 ```
 
-iMet-4 and MTS01 (whole sample, 2 seeds), the two 1200 Bd types that
-needed the most signal:
+iMet-4 (whole sample, 2 seeds), the type that needed the most signal:
 
-- iMet-4, 16.8 to 14.3 dB. Bell 202 audio on FM stops decoding near the
+- iMet-4, 16.8 to 14.3 dB (auto_rx 18.9 dB on the same sweep). Bell 202 audio on FM stops decoding near the
   discriminator's FM threshold, so the tones are now detected on the
   complex channel: each bit is matched against both tones' FM waveforms
   `exp(j β sin(2π f t + φ))` (deviation 3.2 kHz, 16 audio phases, at
@@ -199,13 +194,6 @@ needed the most signal:
   repaired by flipping up to 2 of its 12 least certain bits; a repaired
   packet must continue the last PTU number or follow the last GPS time
   (and position, when both have a fix), else it waits for the next.
-- MTS01, 11.4 to 10.0 dB. Headers were found for nearly every frame; the
-  bits were the limit (the sonde sits near the non-coherent FSK bound for
-  a 1048-bit frame without FEC). A frame whose CRC fails is repaired from
-  its structure: ASCII text (top bits 0), NUL padding after it, then up
-  to 2 of the 14 least certain bits left. A repaired frame must agree with
-  the frame before (serial, frame number, time, position, battery and
-  sensor readings), or is held until the next one agrees.
 
 M10/M20 checksum repair: the 16-bit checksum is linear, so when it fails
 the decoder flips up to two of the 16 least reliable Manchester bits whose
