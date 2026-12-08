@@ -14,6 +14,12 @@
 //! 3. New: UUID v5 of the station ident, saved for the slot. Being derived
 //!    from the ident, it is the same on every run even where nothing can be
 //!    saved (a container without a volume).
+//!
+//! Once signed in, xng registers each station with the account
+//! (`outputs::station_link`) and saves what Airframes answers for the slot:
+//! the station's UUID (unless one is set explicitly) and its name there in
+//! `names`. A saved name replaces the configured `station-id`, so a station
+//! renamed on the website keeps that name here.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -40,6 +46,9 @@ pub const ATC_SLOT: &str = "atc";
 struct Saved {
     #[serde(default)]
     stations: BTreeMap<String, String>,
+    /// Slot -> the station's name on Airframes, from the last registration.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    names: BTreeMap<String, String>,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -173,6 +182,50 @@ fn resolve_locked(
         );
     }
     u
+}
+
+/// The station's name on Airframes for `slot`, saved by the last
+/// registration (see [`link_at`]).
+pub fn linked_name(slot: &str) -> Option<String> {
+    linked_name_at(&default_path(), slot)
+}
+
+pub fn linked_name_at(path: &Path, slot: &str) -> Option<String> {
+    load(path).names.get(slot).filter(|n| !n.trim().is_empty()).cloned()
+}
+
+/// The configured ident for `slot`, or the station's name on Airframes once
+/// it is linked: a station renamed on the website keeps that name here.
+pub fn effective_ident(slot: &str, configured: &str) -> String {
+    linked_name(slot).unwrap_or_else(|| configured.to_string())
+}
+
+/// Saves what Airframes answered for `slot`: its name, and its UUID when
+/// `uuid` is given (not for explicitly set UUIDs). Returns whether the map
+/// changed. Nothing is saved without the file lock.
+pub fn link_at(path: &Path, slot: &str, uuid: Option<&str>, name: &str) -> bool {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(_file_lock) = lock_file(path) else { return false };
+    let mut saved = load(path);
+    let mut changed = false;
+    if let Some(u) = uuid.and_then(parse) {
+        if saved.stations.get(slot) != Some(&u) {
+            saved.stations.insert(slot.to_string(), u);
+            changed = true;
+        }
+    }
+    let name = name.trim();
+    if !name.is_empty() && saved.names.get(slot).map(String::as_str) != Some(name) {
+        saved.names.insert(slot.to_string(), name.to_string());
+        changed = true;
+    }
+    if changed {
+        if let Err(e) = save(path, &saved) {
+            tracing::warn!("station link for {slot}: not saved to {}: {e}", path.display());
+            return false;
+        }
+    }
+    changed
 }
 
 /// Held until dropped. `None` when the lock can't be taken (the directory or
@@ -352,5 +405,28 @@ mod tests {
             resolve_at(&path, "base", "XX-KSEA", None),
             derived("XX-KSEA")
         );
+    }
+
+    #[test]
+    fn a_link_saves_the_uuid_and_name_and_keeps_other_slots() {
+        let dir = tempdir();
+        let path = dir.join("station-uuids.json");
+        let local = resolve_at(&path, "base", "XX-KSEA", None);
+        resolve_at(&path, "mode:vdl2", "XX-VDL2", None);
+        let theirs = "3f2b8c1e-7d4a-4c9e-9b1f-2a6e5d4c3b2a";
+        assert!(link_at(&path, "base", Some(theirs), "XX-RENAMED"));
+        assert!(!link_at(&path, "base", Some(theirs), "XX-RENAMED"));
+        assert_ne!(local, theirs);
+        assert_eq!(resolve_at(&path, "base", "XX-KSEA", None), theirs);
+        assert_eq!(linked_name_at(&path, "base").as_deref(), Some("XX-RENAMED"));
+        assert_eq!(linked_name_at(&path, "mode:vdl2"), None);
+        assert_eq!(resolve_at(&path, "mode:vdl2", "XX-VDL2", None), derived("XX-VDL2"));
+        // Name only (an explicit UUID stays in the config).
+        assert!(link_at(&path, "mode:vdl2", None, "XX-VDL2-NEW"));
+        assert_eq!(resolve_at(&path, "mode:vdl2", "XX-VDL2", None), derived("XX-VDL2"));
+        // Maps written before names existed still load.
+        std::fs::write(&path, r#"{"stations":{"base":"3f2b8c1e-7d4a-4c9e-9b1f-2a6e5d4c3b2a"}}"#).unwrap();
+        assert_eq!(resolve_at(&path, "base", "XX-KSEA", None), theirs);
+        assert_eq!(linked_name_at(&path, "base"), None);
     }
 }
