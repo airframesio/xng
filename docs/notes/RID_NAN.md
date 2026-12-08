@@ -14,11 +14,26 @@ Sourcing is in the crate's `PROVENANCE.md`; the comparison harness is in
 | F3411 conformance flags, message-counter loss tracking | implemented, tested |
 | Comparison with tshark (57 frames) | run, identical |
 | Comparison with the opendroneid-core-c receiver | scripted, **not run yet** |
-| Hook into the Wi-Fi Remote ID session (`xng-wifi`, `xng-odid`, Drones view) | not done; waits on those branches |
+| Hook into the Wi-Fi Remote ID session (`xng wifi`, `--mode rid-wifi`) | implemented; checked on the sample capture |
+| Dashboard Drones view | NAN detections appear there (shared view from `xng-odid`) |
 | Reception from an SDR (802.11 OFDM receiver) | not started |
 
-The crate decodes frames; it does not capture them. Until the session
-hook lands, the way to run it is the example:
+`RidWifiDecoder::handle_frame` (`xng-mode-rid-wifi`) passes every frame
+to this crate first; a NAN Service Discovery Frame with the Remote ID
+service becomes a drone message with `transport: "wifi_nan"`, and the
+NAN fields go in `details.link.nan`. Capture is `xng-wifi`'s:
+
+```sh
+xng wifi --pcap capture.pcap --http 127.0.0.1:8080   # replay a capture
+xng wifi --iface wlan1 --http 0.0.0.0:8080           # monitor-mode adapter
+```
+
+A transmitter that sends beacons as well as NAN (the sample one does)
+is one drone in the view. Its card's transport badge follows the latest
+message, so it can read "Wi-Fi beacon" while the `link · nan` group below
+holds what was learned from its NAN frames.
+
+The crate's own example reads a capture without the rest of xng:
 
 ```sh
 cargo run -p xng-mode-rid-nan --example nan_pcap -- capture.pcap
@@ -146,7 +161,9 @@ do not say how NAN is handled.
 
 ## Message output
 
-This crate supplies the `link` object of a drone message's details:
+`link_json` gives the NAN metadata of a frame. In xng's drone messages
+it sits under `details.link.nan`, without the first five keys below
+(the Wi-Fi session reports those itself):
 
 ```json
 {"phy": "wifi-nan", "frame": "sdf", "cluster_id": "50:6f:9a:01:01:79",

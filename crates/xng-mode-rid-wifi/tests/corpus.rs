@@ -154,10 +154,10 @@ fn nan_sample_decodes_beacons_and_nan_action_frames() {
         if d["transport"] == "wifi_nan" {
             nan += 1;
             assert_eq!(d["link"]["frame"], "nan_sdf");
-            assert_eq!(d["link"]["cluster_id"], "50:6f:9a:01:01:79");
-            assert_eq!(d["link"]["instance_id"], 1);
+            assert_eq!(d["link"]["nan"]["cluster_id"], "50:6f:9a:01:01:79");
+            assert_eq!(d["link"]["nan"]["instance_id"], 1);
             assert_eq!(
-                d["link"]["anomalies"],
+                d["link"]["nan"]["anomalies"],
                 serde_json::json!(["cluster_id_not_f3411", "non_ofdm_rate"])
             );
         } else {

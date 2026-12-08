@@ -203,8 +203,8 @@ impl RidWifiDecoder {
     /// Remote ID from a Wi-Fi NAN Service Discovery Frame. The outer
     /// `None` means the frame is not one; the inner one that it was a
     /// repeat or did not decode. The NAN layer is `xng-mode-rid-nan`; its
-    /// link fields (cluster ID, instance, conformance anomalies) are added
-    /// to the message's `link` object.
+    /// link fields (cluster ID, instance, conformance anomalies) go in
+    /// `link.nan`.
     fn handle_nan(
         &mut self,
         frame: &WifiFrame,
@@ -251,13 +251,16 @@ impl RidWifiDecoder {
         if let Some(Message { body: MessageBody::Drone { details: Value::Object(d), .. }, .. }) =
             &mut msg
         {
-            if let (Some(Value::Object(l)), Value::Object(n)) =
+            if let (Some(Value::Object(l)), Value::Object(mut n)) =
                 (d.get_mut("link"), xng_mode_rid_nan::link_json(&hdr, &nan, &rx))
             {
-                // Keys both layers report keep this crate's value.
-                for (k, v) in n {
-                    l.entry(k).or_insert(v);
+                // The NAN fields go in their own object: a transmitter
+                // heard over beacons as well keeps one `link`, and the
+                // NAN facts must not read as facts about its beacons.
+                for k in ["phy", "frame", "frequency_hz", "channel", "rate_kbps"] {
+                    n.remove(k);
                 }
+                l.insert("nan".into(), Value::Object(n));
             }
         }
         Some(msg)
