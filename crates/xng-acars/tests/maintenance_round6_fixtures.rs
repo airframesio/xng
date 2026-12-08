@@ -35,8 +35,8 @@ fn parser_matches_shared_fixtures() {
         let got = maintenance::parse(f["text"].as_str().unwrap());
         let want = &f["expect"];
         if want.is_null() {
-            if got.as_ref().is_some_and(|r| r.family == "engine_report") {
-                failures.push(format!("{name}: expected no engine report, got {got:?}"));
+            if got.is_some() {
+                failures.push(format!("{name}: expected no report, got {got:?}"));
             }
             continue;
         }
@@ -91,4 +91,64 @@ fn decode_emits_maintenance_app_on_h1() {
             d.app
         );
     }
+}
+
+fn fixture_text(name: &str) -> String {
+    let doc: Value =
+        serde_json::from_str(include_str!("fixtures/maintenance-round6-fixtures.json")).unwrap();
+    doc["cases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == name)
+        .unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn doors_page_year_bad_clock_and_title_only() {
+    let r = maintenance::parse(&fixture_text("emirates_doors_page")).unwrap();
+    assert_eq!((r.year, r.month, r.day), (Some(2026), Some(12), Some(8)));
+    let bad = "<REP512B PRECESION PILOT REPORT - DOORS PAGE>\r\nDATE:99-99-26\r\n\
+               L1 DOOR OPEN   :08,25:12:30 ..,..:..:..\r\nL1 DOOR CLOSED :08,05:40:02\r\n";
+    let r = maintenance::parse(bad).unwrap();
+    assert_eq!(r.doors.len(), 1);
+    assert_eq!(r.doors[0].state, "closed");
+    assert_eq!((r.year, r.month, r.day), (None, None, None));
+    let title_only = "<REP100 SOMETHING DOOR PAGE>\r\nTHIS BODY IS NOT DOOR TIMES 12345";
+    assert!(maintenance::parse(title_only).is_none_or(|r| r.family != "door_report"));
+}
+
+#[test]
+fn datafuel_altitude_window() {
+    let r = maintenance::parse("OP DATAFUEL\r\n0558 99999 2.15 0.7").unwrap();
+    assert_eq!(r.time.as_deref(), Some("05:58:00"));
+    assert_eq!(r.altitude_ft, None);
+}
+
+#[test]
+fn qantas_apu_with_bare_cr() {
+    let text = fixture_text("qantas_r86_apu_usage").replace("\r\n", "\r");
+    let r = maintenance::parse(&text).unwrap();
+    assert_eq!(r.tail.as_deref(), Some("VH-XQA"));
+    assert_eq!(r.timestamp, Some(1796709549));
+    assert_eq!(r.apu.unwrap().hours, Some(22042));
+}
+
+#[test]
+fn a220_position_only_on_r715() {
+    let text = fixture_text("a220_r001").replace(",40050,00", ",38.8533,-77.0425");
+    let r = maintenance::parse(&text).unwrap();
+    assert_eq!(r.latitude, None);
+}
+
+#[test]
+fn embraer_mm_rejects_bad_day_and_null_island() {
+    let feb = maintenance::parse("MM1200000231ACB\r\n05065502 361 13\r\n");
+    assert!(feb.is_none_or(|r| r.family != "embraer_mm"));
+    let zero =
+        maintenance::parse("MM05584612080000.000000/0.000000\r\n055641152102 13\r\n").unwrap();
+    assert_eq!(zero.latitude, None);
 }

@@ -126,6 +126,9 @@ pub struct MaintenanceReport {
     /// Report time of day (`HH:MM:SS`) when only that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time: Option<String>,
+    /// Year of a report whose time of day is not sent (doors page).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub year: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub month: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1390,10 +1393,11 @@ re!(
     r"(?m)^C1,\.?([A-Z0-9-]{2,8}) *,([0-9][0-9])([A-Z]{3})([0-9][0-9]),([0-9][0-9])\.([0-9][0-9])\.([0-9][0-9]),([A-Z]{4})?,([A-Z]{4})?,([A-Z0-9]*) *,"
 );
 // A330 reports wrapped in a digit line and an `R39/A33039,1,1` line; Qantas,
-// Lufthansa and China Eastern send them without the digit line.
+// Lufthansa and China Eastern send them without the digit line. Lines may
+// end CR LF, LF CR, LF or a bare CR.
 re!(
     AIRBUS_WRAPPED,
-    r"^(?:([0-9]{12,30})\r?\n(?:\r?\n)?)?R([0-9][0-9])/(A3[0-9])([0-9]{3}),([0-9]),([0-9])[ \t]*\r?\n"
+    r"^(?:([0-9]{12,30})(?:\r\n|\n\r|\n|\r)(?:\r\n|\n\r|\n|\r)?)?R([0-9][0-9])/(A3[0-9])([0-9]{3}),([0-9]),([0-9])[ \t]*(?:\r\n|\n\r|\n|\r)"
 );
 
 fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
@@ -2610,7 +2614,13 @@ fn parse_a220(text: &str) -> Option<MaintenanceReport> {
     let n = |i: usize| num::<u32>(&m[i]);
     r.timestamp = (|| utc_epoch(num(&m[15])?, n(16)?, n(17)?, n(12)?, n(13)?, n(14)?))();
     let rest = &text[m.get(0)?.end()..];
-    if let Some(p) = A220_POSITION.captures(rest) {
+    // Only R715 has been seen ending with a position.
+    let pos = if report == "R715" {
+        A220_POSITION.captures(rest)
+    } else {
+        None
+    };
+    if let Some(p) = pos {
         let (lat, lon): (f64, f64) = (num(&p[1])?, num(&p[2])?);
         if lat.abs() <= 90.0 && lon.abs() <= 180.0 && (lat != 0.0 || lon != 0.0) {
             r.latitude = Some(lat);
@@ -2635,8 +2645,8 @@ re!(
 fn parse_embraer_mm(text: &str) -> Option<MaintenanceReport> {
     let m = EMBRAER_MM.captures(text)?;
     let v: Vec<u32> = (1..=5).map(|i| num(&m[i])).collect::<Option<_>>()?;
-    if v[0] > 23 || v[1] > 59 || v[2] > 59 || !(1..=12).contains(&v[3]) || !(1..=31).contains(&v[4])
-    {
+    // No year is sent: 2000 is a leap year, so February 29 is allowed.
+    if v[0] > 23 || v[1] > 59 || v[2] > 59 || utc_epoch(2000, v[3], v[4], 0, 0, 0).is_none() {
         return None;
     }
     let rest = &text[m.get(0)?.end()..];
@@ -2650,7 +2660,7 @@ fn parse_embraer_mm(text: &str) -> Option<MaintenanceReport> {
     r.time = hhmmss(&format!("{}{}{}", &m[1], &m[2], &m[3]));
     if let Some(p) = EMBRAER_MM_POSITION.captures(rest) {
         let (lat, lon): (f64, f64) = (num(&p[2])?, num(&p[3])?);
-        if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
+        if lat.abs() <= 90.0 && lon.abs() <= 180.0 && (lat != 0.0 || lon != 0.0) {
             r.latitude = Some(lat);
             r.longitude = Some(lon);
         }
@@ -2678,15 +2688,11 @@ fn parse_fuel_report(text: &str) -> Option<MaintenanceReport> {
         let mut words = text[m.get(0)?.end()..].split_whitespace();
         if let (Some(hhmm), Some(alt)) = (words.next(), words.next()) {
             let clock = format!("{hhmm}00");
-            let alt_ok = alt.len() <= 6
-                && alt
-                    .trim_start_matches('-')
-                    .bytes()
-                    .all(|b| b.is_ascii_digit())
-                && !alt.trim_start_matches('-').is_empty();
-            if hhmm.len() == 4 && is_hhmmss(&clock) && alt_ok {
+            if hhmm.len() == 4 && is_hhmmss(&clock) {
                 r.time = hhmmss(&clock);
-                r.altitude_ft = num(alt);
+                // Same window as the Southwest snapshot: anything else is
+                // another column.
+                r.altitude_ft = num::<i64>(alt).filter(|a| (-2000..=60000).contains(a));
             }
         }
     }
@@ -2730,20 +2736,29 @@ fn parse_doors_page(text: &str) -> Option<MaintenanceReport> {
             .map_or(text.len(), |n| n.start());
         for tm in DOOR_TIME.captures_iter(&text[start..end]) {
             let clock = format!("{}{}{}", &tm[2], &tm[3], &tm[4]);
-            if !is_hhmmss(&clock) {
+            let day: u32 = num(&tm[1])?;
+            if !is_hhmmss(&clock) || !(1..=31).contains(&day) {
                 continue;
             }
             r.doors.push(DoorEvent {
                 door: mark[1].to_string(),
                 state: if &mark[2] == "OPEN" { "open" } else { "closed" },
-                day: num(&tm[1])?,
+                day,
                 time: clock,
             });
         }
     }
+    // A title alone does not make a doors page.
+    if r.doors.is_empty() {
+        return None;
+    }
     if let Some(d) = DOORS_DATE.captures(text) {
-        r.day = num(&d[1]);
-        r.month = num(&d[2]);
+        let (day, month, year): (u32, u32, i32) = (num(&d[1])?, num(&d[2])?, num(&d[3])?);
+        if utc_epoch(2000 + i64::from(year), month, day, 0, 0, 0).is_some() {
+            r.year = Some(2000 + year);
+            r.day = Some(day);
+            r.month = Some(month);
+        }
     }
     Some(r)
 }
