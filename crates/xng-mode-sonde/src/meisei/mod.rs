@@ -47,8 +47,19 @@
 //! | | 14..16 / 16..18 / 18..20 | speed, course, climb (x 100) |
 //! | | 21..24 | year (low byte), month, day |
 //!
-//! Every value is big-endian unless noted. Second subframes with odd
-//! counters carry the weather sensors (not decoded yet).
+//! Every value is big-endian unless noted.
+//!
+//! Weather: first subframes carry a reference count (bytes 2..4 when the
+//! counter is a multiple of 4; the iMS-100 also at 12..14 when it is 3 mod
+//! 4) and, with even counters, the temperature count at 10..12 and the
+//! humidity count at 12..14. With `f = 4 x count / reference`:
+//! - temperature: `x = 1 / (f - 1)`, resistance `R = c[a] + c[a+1] x +
+//!   c[a+2] x^2 - c[a+3]` (kOhm; a = 53 iMS-100, 33 RS-11G), then the
+//!   calibration table: resistances `c[33..45]` (RS-11G `c[37..48]`) at
+//!   temperatures `c[17..29]` (`c[17..28]`), interpolated in log R.
+//! - humidity: `c[49] + c[50] f + c[51] f^2 + c[52] f^3` percent.
+//!
+//! (Protocol notes: rs1729/RS `meisei100mod.c`, used as a reference only.)
 
 use crate::report::{GpsFix, SondeReport};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
@@ -304,6 +315,8 @@ pub struct MeiseiDecoder {
     last_a: Option<(u16, u64)>,
     /// Configuration values by slot, as sent.
     cfg: [Option<[u8; 4]>; 64],
+    /// Latest copy of each slot, kept or not.
+    cfg_seen: [Option<[u8; 4]>; 64],
     /// Counter of the position the latest GPS time is for, and the time
     /// (time of day and milliseconds of the minute).
     time_ref: Option<(u16, NaiveTime)>,
@@ -314,6 +327,11 @@ pub struct MeiseiDecoder {
     /// GPS time of the frame that sent `date`, to roll it over midnight.
     date_at: Option<NaiveTime>,
     last_report: Option<u16>,
+    /// Reference count for the weather sensors.
+    f_ref: Option<u16>,
+    /// Temperature and humidity measured in the first subframe with this
+    /// counter.
+    ptu: Option<(u16, Option<f64>, Option<f64>)>,
     /// Day used when the sonde sends none (normally today).
     pub now: Option<DateTime<Utc>>,
     /// Every decoded subframe, when set (fixture dumps): `A <chip> <fixes>
@@ -347,11 +365,14 @@ impl MeiseiDecoder {
             model: None,
             last_a: None,
             cfg: [None; 64],
+            cfg_seen: [None; 64],
             time_ref: None,
             last_fix: None,
             date: None,
             date_at: None,
             last_report: None,
+            f_ref: None,
+            ptu: None,
             now: None,
             tap: None,
         }
@@ -464,10 +485,13 @@ impl MeiseiDecoder {
         if self.model != Some(model) {
             // Another sonde on the channel.
             self.cfg = [None; 64];
+            self.cfg_seen = [None; 64];
             self.time_ref = None;
             self.last_fix = None;
             self.date = None;
             self.date_at = None;
+            self.f_ref = None;
+            self.ptu = None;
         }
         self.model = Some(model);
         // Two copies of one subframe (two header matches): keep the first.
@@ -475,8 +499,27 @@ impl MeiseiDecoder {
             return;
         }
         self.last_a = Some((cnt, start));
-        if sure(fixed[1]) {
-            self.cfg[(cnt % 64) as usize] = Some([d[4], d[5], d[6], d[7]]);
+        // A configuration value is kept when its block needed at most one
+        // correction, or two copies agree.
+        let slot = (cnt % 64) as usize;
+        let value = [d[4], d[5], d[6], d[7]];
+        if fixed[1] <= 1 || self.cfg_seen[slot] == Some(value) {
+            self.cfg[slot] = Some(value);
+        }
+        self.cfg_seen[slot] = Some(value);
+        match cnt % 4 {
+            0 if fixed[0] <= 1 => self.f_ref = Some(be16(&d[2..4])),
+            3 if model == Model::Ims100 && fixed[3] <= 1 => self.f_ref = Some(be16(&d[12..14])),
+            _ => {}
+        }
+        if cnt.is_multiple_of(2) {
+            let t = (fixed[2] <= 2)
+                .then(|| self.temperature(model, be16(&d[10..12])))
+                .flatten();
+            let u = (fixed[3] <= 2)
+                .then(|| self.humidity(be16(&d[12..14])))
+                .flatten();
+            self.ptu = Some((cnt, t, u));
         }
         let (ms, time_cnt) = match model {
             Model::Ims100 if cnt.is_multiple_of(2) => (be16(&d[20..22]), cnt),
@@ -500,6 +543,59 @@ impl MeiseiDecoder {
         if sure(fixed[5]) || agrees {
             self.time_ref = Some((time_cnt, t));
         }
+    }
+
+    fn cfg_at(&self, model: Model, slot: usize) -> Option<f64> {
+        Some(model.cfg_value(self.cfg[slot]?)).filter(|v| v.is_finite())
+    }
+
+    /// Sensor count over the reference count, x 4.
+    fn ratio(&self, count: u16) -> Option<f64> {
+        let r = self.f_ref.filter(|&r| r != 0)?;
+        Some(4.0 * count as f64 / r as f64)
+    }
+
+    /// Temperature (°C) from the main sensor's count.
+    fn temperature(&self, model: Model, count: u16) -> Option<f64> {
+        let (poly, table, points) = match model {
+            Model::Ims100 => (53, 33, 12),
+            Model::Rs11g => (33, 37, 11),
+        };
+        let c = |k: usize| self.cfg_at(model, k);
+        let rs: Vec<f64> = (table..table + points).map(c).collect::<Option<_>>()?;
+        let ts: Vec<f64> = (17..17 + points).map(c).collect::<Option<_>>()?;
+        // Resistance rises and temperature falls along the table.
+        if rs.windows(2).any(|w| w[1] <= w[0])
+            || ts.windows(2).any(|w| w[1] >= w[0])
+            || rs[0] <= 0.0
+        {
+            return None;
+        }
+        let f = self.ratio(count)?;
+        if f <= 1.0 {
+            return None;
+        }
+        let x = 1.0 / (f - 1.0);
+        let r = c(poly)? + c(poly + 1)? * x + c(poly + 2)? * x * x - c(poly + 3)?;
+        let t = if r <= rs[0] {
+            ts[0]
+        } else if r >= rs[points - 1] {
+            ts[points - 1]
+        } else {
+            let j = rs.windows(2).position(|w| r < w[1])?;
+            let k = (r.ln() - rs[j].ln()) / (rs[j + 1].ln() - rs[j].ln());
+            ts[j] + k * (ts[j + 1] - ts[j])
+        };
+        (-100.0..=60.0).contains(&t).then(|| round(t, 2))
+    }
+
+    /// Relative humidity (%) from the humidity sensor's count.
+    fn humidity(&self, count: u16) -> Option<f64> {
+        let model = self.model?;
+        let f = self.ratio(count)?;
+        let c = |k: usize| self.cfg_at(model, k);
+        let h = c(49)? + c(50)? * f + c(51)? * f * f + c(52)? * f * f * f;
+        h.is_finite().then(|| round(h.clamp(0.0, 100.0), 2))
     }
 
     /// The time of the position with counter `cnt`, from the latest GPS
@@ -658,6 +754,7 @@ impl MeiseiDecoder {
             Utc.from_utc_datetime(&day.and_time(t))
         });
 
+        let ptu = self.ptu.filter(|p| p.0 == cnt).map(|(_, t, u)| (t, u));
         Some(SondeReport {
             kind: model.kind(),
             serial: self.serial(),
@@ -665,6 +762,8 @@ impl MeiseiDecoder {
             frame_num: Some(cnt as u32),
             gps_pos: Some(gps),
             datetime,
+            temp_c: ptu.and_then(|p| p.0),
+            humidity_pct: ptu.and_then(|p| p.1),
             extra: Some(json!({ "date_from_sonde": date.is_some() })),
             crc_ok: true,
             fec_corrected: fixed.iter().sum(),
