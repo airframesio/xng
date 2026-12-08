@@ -62,9 +62,17 @@ pub struct Fault {
     pub time: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub date: Option<String>,
-    /// Systems that reported the fault (717 fault lists).
+    /// Systems that reported the fault (717 fault lists, Airbus `/ID`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reported_by: Vec<String>,
+    /// Airbus CFDS flight phase (1 power on, 2 engine start, 3 takeoff roll,
+    /// 4 takeoff, 5 climb, 6 cruise, 7 descent, 8 approach, 9 landing roll,
+    /// 10 engine shutdown).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flight_phase: Option<u32>,
+    /// Fault time, seconds since the epoch, when the record has a full date.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<i64>,
 }
 
 /// A measured value (engine trend, system parameters, APM).
@@ -82,7 +90,7 @@ pub struct MaintenanceReport {
     /// `airbus_acms`, `mdc`, `plf`, `fde`, `apm`, `acmf_snapshot`,
     /// `boeing_acms`, `ge_engine`, `ual_hydraulic`, `ual_pneumatic`,
     /// `delta_239`, `swa_engine`, `lru_config`, `apu_start`, `boeing_ahm`,
-    /// `cruise_report`, `acms_snapshot`, `ei_command`.
+    /// `cruise_report`, `acms_snapshot`, `ei_command`, `airbus_pfr`.
     pub family: &'static str,
     /// Report id as sent (`REP019`, `ENGINE TREND`, `ACM230`, `TOF`); empty
     /// on later parts of an Airbus report, which carry no REP block.
@@ -416,6 +424,7 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
     match b.first()? {
         b'P' if text.starts_with("PAGE ") => parse_mdc(text),
         b'M' if text.starts_with("MDC REPORT:") => parse_mdc(text),
+        b'M' if text.starts_with("MPF") => parse_post_flight(text),
         b'P' if text.starts_with("PLF ") => parse_plf(text),
         b'P' if text.starts_with("PNM") => parse_ual_pneumatic(text),
         b'F' if text.starts_with("FDE") => parse_fde(text),
@@ -455,6 +464,165 @@ pub fn parse(text: &str) -> Option<MaintenanceReport> {
             .or_else(|| parse_mdc(text)),
         _ => None,
     }
+}
+
+// --- Airbus post-flight report (CFDS PFR, H1 MPF) ---------------------------
+//
+//   MPF/               /AN.N562UW/FIAAL792D   /DM261207204900/DAKSEA/DSKPHL
+//   /WN26120722200027000006F/CTL\r,26120722210030310006ANTI ICE STBY PITOT\r
+//   /FR26120720490028460002FUEL LEVEL SENSINGFLSCU2 9QJ\r/IDFUEL\r
+//
+// Sent after landing: every warning (WN; the following ones of the list
+// after a comma) and failure (FR, each with the reporting systems after
+// /ID) of the flight, in the record layout of the live WRN/FLR messages:
+// YYMMDD HHMM SS(or two spaces) ATA(6) phase(2) text. /AN is the
+// registration, /FI the flight, /DM the report start (YYMMDDHHMMSS), /DA and
+// /DS the departure and destination. Texts contain slashes and commas
+// (L/G SHOCK ABSORBER FAULT, MASTER LEVER, HMU ENG1B), so records are found
+// by their 20-digit heads, not by splitting. A record cut at the end of a
+// block (one block of a longer report) is left out. Same rules as
+// microservice-event-digger pkg/maintenance/post_flight.go and
+// acars-decoder-typescript parseAirbusPostFlight.
+
+re!(
+    PFR_HEADER,
+    r"^MPF/\s*/AN\.?([A-Z0-9-]*)\s*/FI([A-Z0-9]*)\s*/DM(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)/DA([A-Z0-9]{0,4})\s*/DS([A-Z0-9]{0,4})\s*/"
+);
+re!(PFR_RECORD, r"(/WN|/FR|,)(\d{10}(?:\d{2}| {2})\d{8})");
+re!(PFR_CUT_HEAD, r"(?:/W|/WN|/F|/FR|,|/)[\d ]*$");
+
+/// The longest text one ACARS block carries.
+const PFR_SINGLE_BLOCK: usize = 220;
+
+fn parse_post_flight(text: &str) -> Option<MaintenanceReport> {
+    let h = PFR_HEADER.captures(text)?;
+    let n = |i: usize| h[i].parse::<u32>().unwrap_or(99);
+    let body = &text[h.get(0)?.end() - 1..];
+    let has_cr = text.contains('\r');
+    let heads: Vec<_> = PFR_RECORD.captures_iter(body).collect();
+    let mut faults = Vec::new();
+    let mut kind = "";
+    for (i, head) in heads.iter().enumerate() {
+        let whole = head.get(0)?;
+        let lead = &head[1];
+        match lead {
+            "/WN" => kind = "WN",
+            "/FR" => kind = "FR",
+            _ => {}
+        }
+        if kind.is_empty() {
+            continue;
+        }
+        let at = whole.start();
+        let mut end = heads
+            .get(i + 1)
+            .map_or(body.len(), |c| c.get(0).unwrap().start());
+        if i + 1 == heads.len() {
+            let mut seg = &body[at..];
+            if has_cr {
+                // Drop the start of a record the block cut off.
+                if let Some(cut) = PFR_CUT_HEAD.find(seg) {
+                    if cut.start() > 0 && seg.as_bytes()[cut.start() - 1] == b'\r' {
+                        end = at + cut.start();
+                        seg = &seg[..cut.start()];
+                    }
+                }
+            }
+            let complete = if has_cr {
+                seg.trim_end_matches([' ', '\n']).ends_with('\r')
+            } else {
+                text.len() > PFR_SINGLE_BLOCK
+            };
+            if !complete {
+                break;
+            }
+        }
+        let record = format!("{}{}", kind, &body[at + lead.len()..end]);
+        if let Some(f) = parse_airbus_record(&record) {
+            faults.push(f);
+        }
+    }
+    if faults.is_empty() {
+        return None;
+    }
+    let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+    Some(MaintenanceReport {
+        family: "airbus_pfr",
+        report: "MPF".into(),
+        name: Some("Post Flight Report".into()),
+        tail: opt(&h[1]),
+        flight: opt(&h[2]),
+        departure: opt(&h[9]),
+        arrival: opt(&h[10]),
+        timestamp: utc_epoch(i64::from(n(3)), n(4), n(5), n(6), n(7), n(8)),
+        faults,
+        ..Default::default()
+    })
+}
+
+re!(
+    AIRBUS_RECORD,
+    r"^(WN|FR)(\d{6})(\d{4})(\d{2}| {2})(\d{6})(\d{2,3})(\D[\s\S]*)$"
+);
+
+/// One Airbus CFDS warning (`WN...`) or failure (`FR...`) record:
+/// YYMMDD HHMM SS ATA(6) phase(2) text, failures with `/ID` reporters.
+fn parse_airbus_record(record: &str) -> Option<Fault> {
+    let c = AIRBUS_RECORD.captures(record)?;
+    let ss = if c[4].trim().is_empty() { "00" } else { &c[4] };
+    let clock = format!("{}{}", &c[3], ss);
+    let num = |s: &str| s.parse::<u32>().ok();
+    let (hh, mm, sec) = (num(&clock[0..2])?, num(&clock[2..4])?, num(&clock[4..6])?);
+    if hh > 23 || mm > 59 || sec > 59 {
+        return None;
+    }
+    let body = &c[7];
+    let (text, ids) = match body.find("/ID") {
+        Some(at) => (&body[..at], Some(&body[at + 3..])),
+        None => (body, None),
+    };
+    let description = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if description.is_empty() {
+        return None;
+    }
+    let reference = &c[5];
+    let chapter = &reference[0..2];
+    let date = &c[2];
+    let phase = &c[6];
+    Some(Fault {
+        kind: if &c[1] == "WN" { "warning" } else { "failure" },
+        code: Some(reference.to_owned()),
+        ata_chapter: Some(chapter.to_owned()),
+        ata: Some(format!(
+            "{}-{}-{}",
+            chapter,
+            &reference[2..4],
+            &reference[4..6]
+        )),
+        system: ata_system(chapter).map(str::to_owned),
+        description: Some(description),
+        date: Some(date.to_owned()),
+        time: Some(clock.clone()),
+        reported_by: ids
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        flight_phase: num(phase).filter(|p| phase.len() == 2 && (1..=10).contains(p)),
+        timestamp: utc_epoch(
+            i64::from(num(&date[0..2])?),
+            num(&date[2..4])?,
+            num(&date[4..6])?,
+            hh,
+            mm,
+            sec,
+        ),
+        ..Default::default()
+    })
 }
 
 // --- Bombardier MDC --------------------------------------------------------
@@ -3319,5 +3487,74 @@ mod tests {
         let r =
             parse("A380000176,1,1,TBS32230;PRM;DS1,1,041514;PR17949.22422.68,4943.0664;:").unwrap();
         assert_eq!(r.name.as_deref(), Some("Airbus ACMS Parameters"));
+    }
+
+    // Airbus post-flight reports (H1 MPF), the same texts as event-digger
+    // pkg/maintenance/post_flight_test.go and the TS decoder tests.
+    const PFR_A321: &str = "MPF/               /AN.N562UW/FIAAL792D   /DM261207204900/DAKSEA/DSKPHL/WN26120722200027000006F/CTL\r,26120722210030310006ANTI ICE STBY PITOT\r,26120723020032000006L/G SHOCK ABSORBER FAULT\r,26120723020022000006AUTO FLT AP OFF\r,26120723020022000006AUTO FLT A/THR OFF\r,26120723390030310006ANTI ICE STBY PITOT\r/FR26120720490028460002FUEL LEVEL SENSINGFLSCU2 9QJ\r/IDFUEL\r/FR26120720500034530002NO ADF 1 DATA\r/IDCFDS\r/FR26120720590034120002ADIRU1(1FP1) IR BUS/WXR1(1SQ1)\r/IDRADAR 1\r/FR26120722200032310006CHECK LGCIU2 DISC INPUTS\r/IDEFCS 1\r,PHC 3\r,EFCS 2\r,AFS 1\r/FR26120722210032310006N LG EXTPROX SNSR(25GA)TGT POS\r/IDLGCIU 2\r,PHC 3\r,EFCS 2\r,AFS 1\r/FR26120723020032310006CHECK LGCIU1 DISC INPUTS\r/IDEFCS 1\r,EFCS 2\r,AFS 1\r/FR26120723020032210006N LG SHOCK ABSORBER(2526GM)\r/IDLGCIU 1\r/FR26120723020032210006N LG SHOCK ABSORBER(2526GM)\r/IDLGCIU 2\r ";
+
+    #[test]
+    fn post_flight_report() {
+        let r = parse(PFR_A321).unwrap();
+        assert_eq!(r.family, "airbus_pfr");
+        assert_eq!(r.tail.as_deref(), Some("N562UW"));
+        assert_eq!(r.flight.as_deref(), Some("AAL792D"));
+        assert_eq!(r.departure.as_deref(), Some("KSEA"));
+        assert_eq!(r.arrival.as_deref(), Some("KPHL"));
+        assert_eq!(r.timestamp, utc_epoch(26, 12, 7, 20, 49, 0));
+        assert_eq!(r.faults.len(), 14);
+        let w = &r.faults[2];
+        assert_eq!(w.kind, "warning");
+        assert_eq!(w.description.as_deref(), Some("L/G SHOCK ABSORBER FAULT"));
+        assert_eq!(w.ata.as_deref(), Some("32-00-00"));
+        assert_eq!(w.flight_phase, Some(6));
+        assert_eq!(w.timestamp, utc_epoch(26, 12, 7, 23, 2, 0));
+        assert_eq!(
+            r.faults[4].description.as_deref(),
+            Some("AUTO FLT A/THR OFF")
+        );
+        let f = &r.faults[10];
+        assert_eq!(f.kind, "failure");
+        assert_eq!(
+            f.description.as_deref(),
+            Some("N LG EXTPROX SNSR(25GA)TGT POS")
+        );
+        assert_eq!(f.ata.as_deref(), Some("32-31-00"));
+        assert_eq!(f.reported_by, ["LGCIU 2", "PHC 3", "EFCS 2", "AFS 1"]);
+        assert_eq!(r.faults[6].flight_phase, Some(2));
+        assert_eq!(
+            r.faults[8].description.as_deref(),
+            Some("ADIRU1(1FP1) IR BUS/WXR1(1SQ1)")
+        );
+    }
+
+    #[test]
+    fn post_flight_report_comma_in_text() {
+        let r = parse("MPF/               /AN.N182UW/FIAAL9794   /DM261207233600/DAKSEA/DSKPHL/WN26120801280077000006ENG 1 SHUT DOWN\r,26120801280028000006FUEL ENG 1 LP VALVE OPEN\r/FR26120801280076120006MASTER LEVER, HMU  ENG1B\r/IDEIU1FADEC\r/FR26120801300073250006CHECK ECB(59KD)/EIU CIRCUIT OR EIU2\r/IDEIU2FADEC\r  ").unwrap();
+        assert_eq!(r.faults.len(), 4);
+        assert_eq!(
+            r.faults[2].description.as_deref(),
+            Some("MASTER LEVER, HMU ENG1B")
+        );
+        assert_eq!(
+            r.faults[3].description.as_deref(),
+            Some("CHECK ECB(59KD)/EIU CIRCUIT OR EIU2")
+        );
+        assert_eq!(r.faults[3].ata.as_deref(), Some("73-25-00"));
+        assert_eq!(r.faults[3].reported_by, ["EIU2FADEC"]);
+    }
+
+    #[test]
+    fn post_flight_report_first_block_only() {
+        let head = "MPF/               /AN.N562UW/FIAAL792D   /DM261207204900/DAKSEA/DSKPHL/WN26120722200027000006F/CTL\r,26120722210030310006ANTI ICE STBY PITOT\r";
+        let r = parse(&format!(
+            "{head},26120723020032000006L/G SHOCK ABSORBER FAULT\r,261207230200220000"
+        ))
+        .unwrap();
+        assert_eq!(r.faults.len(), 3);
+        let r = parse(&head.replace("PITOT\r", "PI")).unwrap();
+        assert_eq!(r.faults.len(), 1);
+        // #CFB sublabel copies are unwrapped first.
+        assert_eq!(parse(&format!("#CFB{head}")).unwrap().faults.len(), 2);
     }
 }
