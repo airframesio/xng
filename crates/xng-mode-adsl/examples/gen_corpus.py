@@ -105,6 +105,46 @@ def crc8_ldr(data):
     return crc
 
 
+# Reed-Solomon RS(255,223), E.3.2: field 1+x^2+x^3+x^4+x^8, primitive element
+# 11, first consecutive root 121, 32 parity symbols. The spec has no worked
+# example; "primitive element 11" is read as generator roots a^(11*(121+i)).
+
+GF_EXP = [1] * 255
+for _i in range(1, 255):
+    _v = GF_EXP[_i - 1] << 1
+    GF_EXP[_i] = _v ^ 0x11D if _v & 0x100 else _v
+GF_LOG = {v: i for i, v in enumerate(GF_EXP)}
+
+
+def gf_mul(a, b):
+    return 0 if a == 0 or b == 0 else GF_EXP[(GF_LOG[a] + GF_LOG[b]) % 255]
+
+
+def rs_generator():
+    g = [1]                                   # highest degree first
+    for i in range(32):
+        root = GF_EXP[(11 * (121 + i)) % 255]
+        nxt = g + [0]
+        for j, c in enumerate(g):
+            nxt[j + 1] ^= gf_mul(c, root)
+        g = nxt
+    return g
+
+
+RS_GEN = rs_generator()
+
+
+def rs_parity(protected):
+    """Remainder of (zero padding + protected) * x^32 divided by the generator."""
+    msg = [0] * (223 - len(protected)) + list(protected) + [0] * 32
+    for i in range(223):
+        c = msg[i]
+        if c:
+            for j, g in enumerate(RS_GEN):
+                msg[i + j] ^= gf_mul(c, g)
+    return bytes(msg[223:])
+
+
 # --- packets -----------------------------------------------------------------
 
 def adsl_header(ptype, amt, address, relay=0):
@@ -145,7 +185,8 @@ def uplink_payload(targets):
 
 
 def packet(net_header, data):
-    """Network header + scrambled ADS-L data + CRC-24 (what Packet Length counts)."""
+    """Network header + scrambled ADS-L data + CRC-24, or Reed-Solomon parity
+    when the header's error control bit is set (what Packet Length counts)."""
     assert len(data) % 4 == 0
     key_index = (net_header >> 5) & 3
     if key_index == 0:
@@ -154,6 +195,8 @@ def packet(net_header, data):
     else:
         scrambled = data
     body = bytes([net_header]) + scrambled
+    if net_header & 0x80:
+        return body + rs_parity(body)
     return body + crc24(body).to_bytes(3, "big")
 
 
@@ -330,6 +373,17 @@ def build_cases():
              absent=absent_traffic(t, 1))
         for amt, a, t in targets]))
 
+    # The same uplink with four targets, long enough (> 64 bytes) that Issue 2
+    # recommends Reed-Solomon instead of the CRC.
+    targets = targets + [(8, 0x11ABCD, PARAGLIDER)]
+    pkt = packet(0x81, adsl_header(4, 7, 0x0A0B0C) + uplink_payload(targets))
+    assert len(pkt) == 1 + 5 + 79 + 32
+    cases.append(dict(name="traffic_uplink_four_targets_fec_v1", packet=pkt.hex(), records=[
+        dict(kind="traffic_uplink", expect=dict(address="%06X" % a, address_table=amt,
+                                                uplink_station="0A0B0C", **expect_traffic(t, 1)),
+             absent=absent_traffic(t, 1))
+        for amt, a, t in targets]))
+
     info = bytes([(1 << 6) | 5]) + b"D-KXNG".ljust(14, b"\x00")
     pkt = packet(0x00, adsl_header(0x42, 7, 0x123456) + info)
     cases.append(dict(name="ogn_info_registration", packet=pkt.hex(), records=[dict(
@@ -361,6 +415,7 @@ def main():
     os.makedirs(os.path.join(OUT, "iq"), exist_ok=True)
     glider, drone = by_name["traffic_glider_icao_v0"], by_name["traffic_drone_open_v1"]
     status, uplink = by_name["status_v1"], by_name["traffic_uplink_three_targets_v1"]
+    uplink_fec = by_name["traffic_uplink_four_targets_fec_v1"]
     para, heli = by_name["traffic_paraglider_fanet_relayed"], by_name["traffic_heavy_rotorcraft_medical_v1"]
 
     captures = [
@@ -384,15 +439,18 @@ def main():
                  (0.013, "m", status, -100_000, 0, False, 0)],
              expect=["traffic_glider_icao_v0", "traffic_drone_open_v1",
                      "traffic_heavy_rotorcraft_medical_v1", "status_v1"]),
-        # O-band: an LDR burst, an HDR Traffic burst and a three-target HDR
-        # Traffic Uplink, all on 869.525 MHz.
+        # O-band: an LDR burst, an HDR Traffic burst, a three-target HDR
+        # Traffic Uplink and a four-target one with Reed-Solomon parity, all
+        # on 869.525 MHz.
         dict(file="o_band_2000k.cs8", rate=2_000_000, center_hz=869_525_000,
-             channels=[869_525_000], length=0.030, snr_db=15.0, bursts=[
+             channels=[869_525_000], length=0.032, snr_db=15.0, bursts=[
                  (0.002, "o-ldr", glider, 0, 1_500, False, 0),
                  (0.014, "o-hdr", drone, 0, -8_000, False, 0),
-                 (0.019, "o-hdr", uplink, 0, 3_000, False, 0)],
+                 (0.019, "o-hdr", uplink, 0, 3_000, False, 0),
+                 (0.024, "o-hdr", uplink_fec, 0, -2_000, False, 0)],
              expect=["traffic_glider_icao_v0", "traffic_drone_open_v1",
-                     "traffic_uplink_three_targets_v1"]),
+                     "traffic_uplink_three_targets_v1",
+                     "traffic_uplink_four_targets_fec_v1"]),
     ]
     manifest = []
     for c in captures:

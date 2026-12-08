@@ -12,7 +12,7 @@ specification. It writes `crates/xng-mode-adsl/tests/data/`:
 
 | file | content |
 |---|---|
-| `corpus.json` | 11 packets with the field values that went in, and the capture manifest |
+| `corpus.json` | 12 packets with the field values that went in, and the capture manifest |
 | `iq/m_band_1000k.cs8` | 868.2 MHz at 1 MS/s: Traffic, Status, a burst 9 kHz off frequency, an inverted-spectrum burst |
 | `iq/m_band_both_2000k.cs8` | 868.2 + 868.4 MHz in one 2 MS/s capture at 1 dB SNR, bursts overlapping in time |
 | `iq/o_band_2000k.cs8` | 869.525 MHz: one LDR burst, one HDR Traffic burst, one HDR Traffic Uplink with three targets |

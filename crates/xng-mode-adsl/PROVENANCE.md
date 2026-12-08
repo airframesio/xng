@@ -78,4 +78,8 @@ SoftRF are open source (SoftRF under GPL-3); this crate is MIT/Apache-2.0.
 No off-air ADS-L recording exists in public, so nothing here has been
 checked against a real transmitter. The FIS-B Uplink header and the OGN
 telemetry record are decoded from their published layouts without an
-external example to compare against. See `docs/notes/ADSL.md`, Known limits.
+external example to compare against. The Reed-Solomon error control
+(`src/fec.rs`, on the `xng-dsp` codec) follows the Issue 2 parameters; the
+specification has no test vector and no reference implementation uses it, so
+the reading of "primitive element 11" and the parity byte order are
+assumptions. See `docs/notes/ADSL.md`, Known limits.

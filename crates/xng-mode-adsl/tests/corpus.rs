@@ -73,7 +73,7 @@ fn check_packet(case: &Value, frame: &Frame) {
 fn every_corpus_packet_decodes_to_the_values_that_went_in() {
     let corpus = corpus();
     let cases = corpus["packets"].as_array().unwrap();
-    assert!(cases.len() >= 11);
+    assert!(cases.len() >= 12);
     for case in cases {
         let bytes = unhex(case["packet"].as_str().unwrap());
         let frame = Frame::parse(&bytes)
@@ -85,6 +85,17 @@ fn every_corpus_packet_decodes_to_the_values_that_went_in() {
         with_len.extend(&bytes);
         assert_eq!(Frame::parse(&with_len).unwrap(), frame);
 
+        if frame.header().fec {
+            // Reed-Solomon packets survive 16 damaged bytes and no more.
+            let mut bad = bytes.clone();
+            for i in 0..16 {
+                bad[i * 7] ^= 0xA5;
+            }
+            assert_eq!(Frame::parse(&bad).unwrap(), frame);
+            bad[115] ^= 0xA5;
+            assert_eq!(Frame::parse(&bad), Err(FrameError::FecUncorrectable));
+            continue;
+        }
         // Any single flipped bit must fail the CRC.
         for bit in [1, 9, bytes.len() * 8 - 1] {
             let mut bad = bytes.clone();
@@ -209,7 +220,7 @@ fn captures_report_band_carrier_error_and_snr() {
         ldr.freq_offset_hz
     );
     let hdr: Vec<_> = frames.iter().filter(|f| f.phy.name() == "o-hdr").collect();
-    assert_eq!(hdr.len(), 2);
+    assert_eq!(hdr.len(), 3);
     assert!(hdr.iter().all(|f| f.crc8_ok.is_none()));
     assert!(
         (hdr[0].freq_offset_hz + 8_000.0).abs() < 2_500.0,

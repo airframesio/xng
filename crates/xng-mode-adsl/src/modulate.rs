@@ -22,7 +22,8 @@ use std::f64::consts::TAU;
 
 /// Build a packet from a network header byte and descrambled ADS-L data
 /// (header + payload, a multiple of 4 bytes): scramble with the zero key
-/// unless the header's key index says otherwise, then append the CRC-24.
+/// unless the header's key index says otherwise, then append the CRC-24, or
+/// the Reed-Solomon parity when the header's error control bit is set.
 pub fn build_packet(net_header: u8, data: &[u8]) -> Vec<u8> {
     assert!(data.len() % 4 == 0, "ADS-L data must be whole 32-bit words");
     let mut body = vec![net_header];
@@ -35,8 +36,13 @@ pub fn build_packet(net_header: u8, data: &[u8]) -> Vec<u8> {
     } else {
         body.extend(data);
     }
-    let c = crc::calc(&body);
-    body.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+    if net_header & 0x80 != 0 {
+        let parity = crate::fec::parity(&body);
+        body.extend(parity);
+    } else {
+        let c = crc::calc(&body);
+        body.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+    }
     body
 }
 

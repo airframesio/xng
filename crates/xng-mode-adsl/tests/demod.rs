@@ -179,3 +179,34 @@ fn back_to_back_bursts_all_decode() {
         );
     }
 }
+
+#[test]
+fn reed_solomon_packets_decode_and_correct_byte_errors() {
+    // A 64-byte payload with Reed-Solomon parity (Issue 2 long packet), at
+    // an Eb/N0 where a 97-byte CRC packet would mostly be lost.
+    let mut data: Vec<u8> = (0..64u8)
+        .map(|i| i.wrapping_mul(29).wrapping_add(3))
+        .collect();
+    data[0] = 4;
+    let pkt = build_packet(0x81, &data);
+    assert_eq!(pkt.len(), 97);
+    for (phy, ebn0, floor) in [(Phy::MBand, 9.0, 36), (Phy::OBandHdr, 10.0, 36)] {
+        let fs = phy.channel_rate() * 2.0;
+        let amp = 0.25;
+        let np = noise_power(phy, fs, amp, ebn0);
+        let mut noise = Noise::new(97);
+        let mut dec = AdslChannelDecoder::with_phys(fs, 0.0, &[phy]).unwrap();
+        let (mut ok, mut fixed) = (0, 0);
+        for i in 0..40 {
+            let mut iq = burst_iq(phy, &pkt, fs, 0.0, amp, 500 + (i * 37) % 200);
+            noise.add_to(&mut iq, np);
+            for f in dec.process(&iq) {
+                assert_eq!(f.wire_bytes, pkt, "{phy:?}: wrong packet emitted");
+                ok += 1;
+                fixed += f.corrected_bits;
+            }
+        }
+        assert!(ok >= floor, "{phy:?}: {ok}/40 Reed-Solomon packets");
+        assert!(fixed > 0, "{phy:?}: no byte errors met at {ebn0} dB");
+    }
+}

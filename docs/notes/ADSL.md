@@ -63,6 +63,11 @@ chip behind its own DDC (500 kS/s, 192 kS/s and 1 MS/s).
    correlation is at least 0.78, up to two of the ten least reliable bits are
    flipped where the CRC syndrome says that makes the packet consistent. The
    number of repaired bits is reported as `decode.fec_corrected`.
+5. **Reed-Solomon.** A packet whose length says it carries 32 parity bytes
+   (Issue 2 long packets, see below) is corrected with RS(255,223), up to 16
+   byte errors. `decode.fec_corrected` then counts corrected bytes. The
+   length byte is outside the code and a codeword followed by zeros is again
+   a codeword, so a length read too long is caught by its zero tail.
 
 Each packet carries its burst power (`signal.rssi_db`), signal-to-noise ratio
 (`snr_db`) and carrier offset (`freq_skew_hz`).
@@ -161,8 +166,9 @@ recording exists yet (see Known limits).
 - **Independent corpus** (`tests/corpus.rs`, `tests/data/`).
   `examples/gen_corpus.py` is a second implementation of the transmit side
   in Python, written from the specification and sharing no code with the
-  decoder. It records the values it encoded next to 11 packets (both issues,
-  five payload types, scrambled and clear, no-fix and emergency cases) and
+  decoder. It records the values it encoded next to 12 packets (both issues,
+  five payload types, scrambled and clear, CRC-24 and Reed-Solomon, no-fix
+  and emergency cases) and
   three IQ captures (one M-band channel, both M-band channels in one 2 MS/s
   capture at 1 dB SNR, and LDR + HDR on the O-band, with carrier error and
   one inverted-spectrum burst). The tests decode the bytes and the IQ and
@@ -172,7 +178,7 @@ recording exists yet (see Known limits).
 - **Demodulator behaviour** (`tests/demod.rs`): sensitivity floors per band,
   ±20 kHz carrier error, inverted spectrum, back-to-back bursts of mixed
   length, bit repair near threshold (every repaired packet must equal the one
-  sent) and two seconds of noise per band with no packet out.
+  sent), Reed-Solomon packets at 9 to 10 dB Eb/N0 and two seconds of noise per band with no packet out.
 - **Sensitivity sweep**: `cargo run --release -p xng-mode-adsl --example
   adsl_sensitivity`. See `bench/adsl/README.md` for the method and numbers.
 
@@ -185,10 +191,16 @@ recording exists yet (see Known limits).
   recording from any ADS-L device (or an OGN tracker on the bench) should go
   into `airframesio/xng-corpus` under `iq/ads-l/`; `bench/adsl/README.md`
   describes how to run it through xng and ogn-rf side by side.
-- **Reed-Solomon packets are not decoded.** Issue 2 allows RS(255,223)
-  instead of the CRC-24 and recommends it above 64 bytes, which in practice
-  means long Traffic Uplink and FIS-B packets. Such packets are recognised
-  and dropped. Uplinks sent with the CRC-24 decode.
+- **Reed-Solomon is implemented from the parameters alone.** Issue 2 allows
+  RS(255,223) instead of the CRC-24 and recommends it above 64 bytes, which
+  in practice means long Traffic Uplink and FIS-B packets. The specification
+  gives the field polynomial, "primitive element 11", first root 121 and the
+  zero prefix, but no worked example and no parity byte order. xng reads
+  them the way the common `init_rs(8, 0x11d, 121, 11, 32)` interface does
+  (roots α^(11·(121+i)), parity highest degree first), and the Python
+  generator does the same independently. None of the reference
+  implementations sends or receives these packets, so this is unconfirmed
+  until a packet from another implementation turns up.
 - **Secure signatures are not verified.** The flag is reported (`signed`);
   the 68-byte Ed25519 trailer is ignored.
 - **FIS-B application data and Remote Identification** are passed through

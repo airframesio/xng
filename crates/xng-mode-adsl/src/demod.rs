@@ -39,7 +39,9 @@
 //!    least reliable bits are flipped where the CRC syndrome says that makes
 //!    the packet consistent.
 
-use crate::{crc, is_valid_packet_length, AdslFrame, Frame, LENGTH_FIELD};
+use crate::{
+    crc, fec, is_valid_fec_length, is_valid_packet_length, AdslFrame, Frame, LENGTH_FIELD,
+};
 use num_complex::Complex;
 use std::collections::VecDeque;
 
@@ -379,7 +381,9 @@ impl BurstDemod {
                 // The previous sample is a peak if it beats both neighbours.
                 if r1.abs() >= SYNC_MIN && r1.abs() >= r2.abs() && r1.abs() > rho.abs() {
                     let end = self.n - 1;
-                    self.candidates.push_back(Candidate {
+                    // A candidate waiting on a long packet must not hold up
+                    // newer ones that are ready sooner: keep the queue sorted.
+                    let c = Candidate {
                         end,
                         polarity: r1.signum(),
                         quality: r1.abs(),
@@ -387,7 +391,8 @@ impl BurstDemod {
                         rot: self.chip_rotations(end, r1.signum()),
                         packet_len: None,
                         ready_at: end + self.first_stage_samples(),
-                    });
+                    };
+                    self.enqueue(c);
                 }
                 self.corr_hist = [(r1, d1), (rho, dc)];
             }
@@ -399,14 +404,7 @@ impl BurstDemod {
                 let mut c = self.candidates.pop_front().unwrap();
                 match self.advance(&mut c) {
                     Step::Wait => {
-                        // Later stages need more samples than any newer
-                        // candidate's first stage, so re-queue in order.
-                        let pos = self
-                            .candidates
-                            .iter()
-                            .position(|o| o.ready_at > c.ready_at)
-                            .unwrap_or(self.candidates.len());
-                        self.candidates.insert(pos, c);
+                        self.enqueue(c);
                     }
                     Step::Done(Some(frame)) => {
                         let dup = self.last_emit.as_ref().is_some_and(|(at, bytes)| {
@@ -509,6 +507,16 @@ impl BurstDemod {
             .collect()
     }
 
+    /// Queue a candidate in `ready_at` order.
+    fn enqueue(&mut self, c: Candidate) {
+        let pos = self
+            .candidates
+            .iter()
+            .position(|o| o.ready_at > c.ready_at)
+            .unwrap_or(self.candidates.len());
+        self.candidates.insert(pos, c);
+    }
+
     fn advance(&self, c: &mut Candidate) -> Step {
         if self.phy == Phy::OBandLdr {
             return Step::Done(self.finish_ldr(c));
@@ -518,14 +526,13 @@ impl BurstDemod {
                 let len = pack(&self.soft_bits(c, 0, 8))[0];
                 // Nearly every packet is the 24-byte Traffic size, so an
                 // impossible length one bit away from it is taken as that.
-                let len = if !is_valid_packet_length(len as usize)
-                    && (len ^ LENGTH_FIELD).count_ones() == 1
-                {
+                let valid = |n: usize| is_valid_packet_length(n) || is_valid_fec_length(n);
+                let len = if !valid(len as usize) && (len ^ LENGTH_FIELD).count_ones() == 1 {
                     LENGTH_FIELD
                 } else {
                     len
                 } as usize;
-                if !is_valid_packet_length(len) {
+                if !valid(len) {
                     return Step::Done(None);
                 }
                 c.packet_len = Some(len);
@@ -566,7 +573,21 @@ impl BurstDemod {
     ) -> Option<AdslFrame> {
         let mut bytes = pack(&soft);
         let mut corrected = 0;
-        let residue = crc::check(&bytes);
+        let residue = if is_valid_fec_length(bytes.len()) {
+            // Reed-Solomon packet: byte errors are corrected here so the
+            // count reaches the message; `corrected_bits` is bytes for these.
+            corrected = fec::correct(&mut bytes)? as u32;
+            // The length byte is outside the code, and a codeword followed
+            // by zeros is again a codeword: a length read one word too long
+            // "corrects" the noise after the burst to zeros. Parity that
+            // really ends in four zero bytes is a 2^-32 event, so drop them.
+            while bytes.ends_with(&[0; 4]) && is_valid_fec_length(bytes.len() - 4) {
+                bytes.truncate(bytes.len() - 4);
+            }
+            0
+        } else {
+            crc::check(&bytes)
+        };
         if residue != 0 {
             if c.quality < REPAIR_MIN {
                 return None;

@@ -30,6 +30,7 @@
 pub mod bits;
 pub mod crc;
 pub mod demod;
+pub mod fec;
 pub mod modulate;
 pub mod payload;
 pub mod vr;
@@ -74,6 +75,16 @@ pub fn is_valid_packet_length(len: usize) -> bool {
     len >= MIN_PACKET_BYTES && len % 4 == 0
 }
 
+/// Whether `len` is a `Packet Length` a Reed-Solomon protected packet can
+/// have (§E.3.2): network header, whole 32-bit words of scrambled data, 32
+/// parity bytes. Never a multiple of four, so the length alone tells the two
+/// error control modes apart.
+pub fn is_valid_fec_length(len: usize) -> bool {
+    len >= 1 + 8 + fec::PARITY_BYTES
+        && len <= fec::MAX_PROTECTED_BYTES + fec::PARITY_BYTES
+        && len % 4 == 1
+}
+
 /// Errors from frame parsing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
@@ -81,9 +92,9 @@ pub enum FrameError {
     TooShort,
     /// CRC-24 residue was non-zero.
     BadCrc,
-    /// The packet uses Reed-Solomon error control (§E.3.2), which is not
-    /// decoded yet.
-    FecUnsupported,
+    /// A Reed-Solomon protected packet (§E.3.2) with more byte errors than
+    /// the code corrects, or without the error control bit in its header.
+    FecUncorrectable,
 }
 
 impl std::fmt::Display for FrameError {
@@ -91,7 +102,7 @@ impl std::fmt::Display for FrameError {
         match self {
             FrameError::TooShort => write!(f, "frame too short"),
             FrameError::BadCrc => write!(f, "CRC-24 mismatch"),
-            FrameError::FecUnsupported => write!(f, "Reed-Solomon error control not supported"),
+            FrameError::FecUncorrectable => write!(f, "Reed-Solomon block not correctable"),
         }
     }
 }
@@ -160,32 +171,46 @@ impl Frame {
     /// Parse a received ADS-L packet.
     ///
     /// `bytes` is the packet as counted by the `Packet Length` field: network
-    /// header, scrambled ADS-L data, CRC-24. A leading `Packet Length` byte is
-    /// accepted and skipped when it matches the number of bytes that follow.
+    /// header, scrambled ADS-L data, then CRC-24 or Reed-Solomon parity. A
+    /// leading `Packet Length` byte is accepted and skipped when it matches
+    /// the number of bytes that follow. Reed-Solomon packets are corrected.
     pub fn parse(bytes: &[u8]) -> Result<Frame, FrameError> {
-        let body = match bytes.split_first() {
-            Some((&len, rest))
-                if len as usize == rest.len() && is_valid_packet_length(rest.len()) =>
-            {
-                rest
-            }
-            _ => bytes,
+        let valid = |n: usize| is_valid_packet_length(n) || is_valid_fec_length(n);
+        let stripped = match bytes.split_first() {
+            Some((&len, rest)) if len as usize == rest.len() && valid(rest.len()) => Some(rest),
+            _ => None,
         };
-        if !is_valid_packet_length(body.len()) {
+        // A length-prefixed packet can be as long as a bare packet of the
+        // other error control mode, so the bare reading is the fallback.
+        match stripped.map(Self::parse_body) {
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(e)) if !valid(bytes.len()) => Err(e),
+            _ => Self::parse_body(bytes),
+        }
+    }
+
+    fn parse_body(body: &[u8]) -> Result<Frame, FrameError> {
+        let corrected;
+        let (body, check_bytes) = if is_valid_fec_length(body.len()) {
+            let mut fixed = body.to_vec();
+            fec::correct(&mut fixed).ok_or(FrameError::FecUncorrectable)?;
+            if !NetHeader::from_byte(fixed[0]).fec {
+                return Err(FrameError::FecUncorrectable);
+            }
+            corrected = fixed;
+            (&corrected[..], fec::PARITY_BYTES)
+        } else if is_valid_packet_length(body.len()) {
+            // CRC-24 covers network header + scrambled data; with the three
+            // CRC bytes run through as well the residue is zero.
+            if crc::check(body) != 0 {
+                return Err(FrameError::BadCrc);
+            }
+            (body, 3)
+        } else {
             return Err(FrameError::TooShort);
-        }
+        };
         let header = NetHeader::from_byte(body[0]);
-        // CRC-24 covers network header + scrambled data; with the three CRC
-        // bytes run through as well the residue is zero.
-        if crc::check(body) != 0 {
-            // A packet flagged for Reed-Solomon ends in RS parity instead.
-            return Err(if header.fec {
-                FrameError::FecUnsupported
-            } else {
-                FrameError::BadCrc
-            });
-        }
-        let scrambled = &body[1..body.len() - 3];
+        let scrambled = &body[1..body.len() - check_bytes];
         let (data, descrambled) = match header.key_index {
             0 => {
                 let mut words: Vec<u32> = scrambled.chunks_exact(4).map(word_from_le).collect();
@@ -390,7 +415,8 @@ pub struct AdslFrame {
     pub snr_db: f32,
     /// Carrier offset from the channel center, Hz.
     pub freq_offset_hz: f32,
-    /// Bits repaired with the CRC before the packet verified.
+    /// Bits repaired with the CRC before the packet verified; for a
+    /// Reed-Solomon packet, the bytes the code corrected.
     pub corrected_bits: u32,
     /// O-band LDR only: whether the outer CRC-8 also matched.
     pub crc8_ok: Option<bool>,
@@ -558,9 +584,53 @@ mod tests {
     }
 
     #[test]
-    fn fec_packets_are_reported_not_misread() {
+    fn length_classes_do_not_overlap() {
+        assert!(is_valid_fec_length(41));
+        assert!(is_valid_fec_length(97));
+        assert!(is_valid_fec_length(253));
+        assert!(!is_valid_fec_length(37));
+        assert!(!is_valid_fec_length(255));
+        for len in 0..=255 {
+            assert!(!(is_valid_fec_length(len) && is_valid_packet_length(len)));
+        }
+    }
+
+    #[test]
+    fn fec_packet_round_trip_and_correction() {
+        // A 64-byte Traffic Uplink (header + three targets, zero filled).
+        let mut data = vec![0u8; 64];
+        data[0] = payload::TYPE_TRAFFIC_UPLINK;
+        data[2] = 0x12;
+        let packet = modulate::build_packet(0x81, &data);
+        assert_eq!(packet.len(), 1 + 64 + fec::PARITY_BYTES);
+        let frame = Frame::parse(&packet).unwrap();
+        assert_eq!(frame.data, data);
+        assert!(frame.header().fec);
+
+        let mut hit = packet.clone();
+        for i in 0..fec::MAX_CORRECTABLE {
+            hit[3 + i * 5] ^= 0xFF;
+        }
+        assert_eq!(Frame::parse(&hit).unwrap(), frame);
+        hit[95] ^= 0x01;
+        assert_eq!(Frame::parse(&hit), Err(FrameError::FecUncorrectable));
+
+        // Behind its Packet Length byte as well.
+        let mut with_len = vec![packet.len() as u8];
+        with_len.extend(&packet);
+        assert_eq!(Frame::parse(&with_len).unwrap(), frame);
+    }
+
+    #[test]
+    fn fec_flag_without_parity_is_not_misread() {
+        // CRC-sized packet with the error control bit set and no valid CRC.
         let mut body = vec![0u8; 24];
         body[0] = 0x81;
-        assert_eq!(Frame::parse(&body), Err(FrameError::FecUnsupported));
+        assert_eq!(Frame::parse(&body), Err(FrameError::BadCrc));
+        // Parity-sized valid codeword whose header says CRC.
+        let mut p = vec![0x01u8; 65];
+        let par = fec::parity(&p);
+        p.extend(par);
+        assert_eq!(Frame::parse(&p), Err(FrameError::FecUncorrectable));
     }
 }
