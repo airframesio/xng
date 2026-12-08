@@ -78,6 +78,13 @@ pub fn sondehub_model(kind: &str, subtype: Option<&str>) -> Option<(&'static str
         "mts01" => ("Meteosis", "MTS01"),
         "ims100" => ("Meisei", "iMS-100"),
         "rs11g" => ("Meisei", "RS-11G"),
+        "wxr301d" if sub.contains("PN9") => ("Weathex", "WxR-301D-5k"),
+        "wxr301d" => ("Weathex", "WxR-301D"),
+        "srsc50" => ("Meteolabor", "SRS-C50"),
+        // SondeHub's CF-06 and GTH6 are the 2400 bit/s sondes; the 600 bit/s
+        // pilot sonde has no SondeHub name.
+        "cf06ah" => ("Changfeng", "CF-06"),
+        "ht03g" => ("Changwang", "GTH6"),
         _ => return None,
     })
 }
@@ -281,6 +288,9 @@ pub(crate) mod tests {
     fn sondehub_names() {
         assert_eq!(sondehub_model("dfm", Some("DFM17")), Some(("Graw", "DFM")));
         assert_eq!(sondehub_model("lms6", Some("LMS6-1680")), Some(("Lockheed Martin", "LMS6-1680")));
+        assert_eq!(sondehub_model("wxr301d", Some("WxR-301D-PN9")), Some(("Weathex", "WxR-301D-5k")));
+        assert_eq!(sondehub_model("cf06ah", Some("CF-06AH")), Some(("Changfeng", "CF-06")));
+        assert_eq!(sondehub_model("cf06", None), None);
         assert_eq!(sondehub_model("unknown", None), None);
     }
 }

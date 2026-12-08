@@ -9,6 +9,7 @@
 //! position = [47.6, -122.3, 120] # lat, lon, alt m (default: the session's receiver-pos)
 //! antenna = "1/4 wave ground plane"
 //! history-days = 365             # 0 keeps flights forever
+//! gps-orbits = "auto"            # RS92 positions: "auto", "off", or a RINEX/SEM file or URL
 //!
 //! [outputs.sonde.sondehub]       # off unless present
 //! contact-email = "me@example.com"
@@ -20,6 +21,7 @@
 pub mod aprs;
 pub mod export;
 pub mod frame;
+pub mod gps_nav;
 pub mod predict;
 pub mod sondehub;
 pub mod tracker;
@@ -55,6 +57,8 @@ pub struct SondeOutputs {
     pub history_days: Option<u32>,
     /// Ground altitude for landing predictions (default the station's).
     pub ground_alt_m: Option<f64>,
+    /// GPS orbits for RS92 positions ([`gps_nav`]; default `"auto"`).
+    pub gps_orbits: Option<String>,
     pub sondehub: Option<SondeHubToml>,
     pub aprs: Option<AprsToml>,
 }
@@ -321,6 +325,13 @@ pub fn spawn(
         run_tracker(rx).await;
         Ok(())
     }));
+    if sonde_session {
+        let setting = cfg.gps_orbits.clone().unwrap_or_else(|| "auto".into());
+        tasks.push(tokio::spawn(async move {
+            gps_nav::run(setting).await;
+            Ok(())
+        }));
+    }
     match cfg.sondehub_settings(receiver) {
         Ok(Some(s)) => {
             let rx = bus.subscribe();
