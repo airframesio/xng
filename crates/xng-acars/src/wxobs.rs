@@ -176,7 +176,7 @@ fn parse_amdar(text: &str) -> Option<WeatherReport> {
     static HEADER: OnceLock<Regex> = OnceLock::new();
     static COMPACT_HEADER: OnceLock<Regex> = OnceLock::new();
     let ls = lines(text);
-    let h = re(&HEADER, r"^(ABS|SB0|EB0)(\d{3})([A-Z]{2})_(.*)$").captures(ls[0])?;
+    let h = re(&HEADER, r"^(ABS|SB0|EB0)([0-9]{3})([A-Z]{2})_(.*)$").captures(ls[0])?;
     let rest = h.get(4).unwrap().as_str();
     let mut r = WeatherReport {
         kind: "amdar",
@@ -189,7 +189,7 @@ fn parse_amdar(text: &str) -> Option<WeatherReport> {
             return None;
         }
     } else {
-        let m = re(&COMPACT_HEADER, r"^(.{8})([A-Z]{4})([A-Z]{4})\s*\d*\s*$").captures(rest)?;
+        let m = re(&COMPACT_HEADER, r"^(.{8})([A-Z]{4})([A-Z]{4})\s*[0-9]*\s*$").captures(rest)?;
         let tail = m[1].trim();
         if !tail.is_empty() {
             r.tail = Some(tail.to_string());
@@ -220,14 +220,17 @@ fn csv_header(r: &mut WeatherReport, rest: &str) -> bool {
     // look like flight numbers.
     let type_re = re(
         &TYPE,
-        r"^(?:B7\d[0-9A-Z](?:\d?MAX|-\d{1,3}[A-Z]{0,2})?|B3[89]M|A3[0-8][0-9N](?:-\d{3})?|A2[01]N|E1[79]\d)(.*)$",
+        r"^(?:B7[0-9][0-9A-Z](?:[0-9]?MAX|-[0-9]{1,3}[A-Z]{0,2})?|B3[89]M|A3[0-8][0-9N](?:-[0-9]{3})?|A2[01]N|E1[79][0-9])(.*)$",
     );
-    let date_re = re(&DATE, r"^\d{6}$");
+    let date_re = re(&DATE, r"^[0-9]{6}$");
     let tail_re = re(
         &TAIL,
         r"^(N[1-9][0-9A-Z]{1,4}|[A-Z0-9]{1,2}-[A-Z0-9]{3,5})$",
     );
-    let flight_re = re(&FLIGHT, r"^(?:[A-Z]{2,3}|[A-Z]\d|\d[A-Z])\d[0-9A-Z]{0,4}$");
+    let flight_re = re(
+        &FLIGHT,
+        r"^(?:[A-Z]{2,3}|[A-Z][0-9]|[0-9][A-Z])[0-9][0-9A-Z]{0,4}$",
+    );
     let mut airports = 0;
     let mut found = 0;
     let mut aircraft_type = false;
@@ -269,7 +272,7 @@ fn csv_point(line: &str) -> Option<Observation> {
     static POINT: OnceLock<Regex> = OnceLock::new();
     let m = re(
         &POINT,
-        r"^([NS])(\d{2})(\d{2})\.(\d),([EW])(\d{3})(\d{2})\.(\d),(\d{2})(\d{2})(\d{2}),\s?(-?\d+),\s?([-+]?\d+\.\d),(\d{3}),(\d{3}),([A-Z]{2}),(\d{5})?,([01])?,(?:0,)?$",
+        r"^([NS])([0-9]{2})([0-9]{2})\.([0-9]),([EW])([0-9]{3})([0-9]{2})\.([0-9]),([0-9]{2})([0-9]{2})([0-9]{2}),\s?(-?[0-9]+),\s?([-+]?[0-9]+\.[0-9]),([0-9]{3}),([0-9]{3}),([A-Z]{2}),([0-9]{5})?,([01])?,(?:0,)?$",
     )
     .captures(line)?;
     let n = |i: usize| m[i].parse::<u32>().unwrap();
@@ -317,11 +320,11 @@ fn compact_point(line: &str) -> Option<Observation> {
     let (lat, lon, time) = (&line[0..6], &line[6..13], &line[13..17]);
     let (alt, temp, dir, speed) = (&line[17..23], &line[23..27], &line[27..30], &line[30..33]);
     let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if !re(&LAT, r"^ *-?\d{1,5}$").is_match(lat)
-        || !re(&LON, r"^ *-?\d{1,6}$").is_match(lon)
+    if !re(&LAT, r"^ *-?[0-9]{1,5}$").is_match(lat)
+        || !re(&LON, r"^ *-?[0-9]{1,6}$").is_match(lon)
         || !digits(time)
-        || !re(&ALT, r"^ *-?\d{1,6}$").is_match(alt)
-        || !re(&TEMP, r"^[ +-]\d\d[\d-]$").is_match(temp)
+        || !re(&ALT, r"^ *-?[0-9]{1,6}$").is_match(alt)
+        || !re(&TEMP, r"^[ +-][0-9][0-9][0-9-]$").is_match(temp)
         || !digits(dir)
         || !digits(speed)
     {
@@ -368,7 +371,7 @@ fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
     let text: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
     let h = re(
         &HEADER,
-        r"^([AD])3([MB])(\d)(\d{2})(\d{4})?(?:([A-Z]{3}) ([A-Z]{3}) ?|([A-Z]{4})([A-Z]{4}))",
+        r"^([AD])3([MB])([0-9])([0-9]{2})([0-9]{4})?(?:([A-Z]{3}) ([A-Z]{3}) ?|([A-Z]{4})([A-Z]{4}))",
     )
     .captures(&text)?;
     let takeoff = &h[2] == "B";
@@ -387,14 +390,14 @@ fn parse_a3m_d3m(text: &str) -> Option<WeatherReport> {
     };
     let group = re(
         &GROUP,
-        r"^(?:([NS])(\d{2})(\d{3})([EW])(\d{3})(\d{3}))?()(\d{4})?(\d{4})([PM])(\d{3})(\d{3})(\d{3})[A-Z]\d{4}",
+        r"^(?:([NS])([0-9]{2})([0-9]{3})([EW])([0-9]{3})([0-9]{3}))?()([0-9]{4})?([0-9]{4})([PM])([0-9]{3})([0-9]{3})([0-9]{3})[A-Z][0-9]{4}",
     );
     // A3B (Alaska, from the runway): the first observation has DDHHMM and no
     // wind, the altitude may be negative (-042, tens of feet). Same groups as
     // GROUP, the day in 7.
     let group_b = re(
         &GROUP_B,
-        r"^(?:([NS])(\d{2})(\d{3})([EW])(\d{3})(\d{3}))?(?:(\d{2})(\d{4}))?(-\d{3}|\d{4})([PM])(\d{3})(?:(\d{3})(\d{3})[A-Z])?\d{4}\s*",
+        r"^(?:([NS])([0-9]{2})([0-9]{3})([EW])([0-9]{3})([0-9]{3}))?(?:([0-9]{2})([0-9]{4}))?(-[0-9]{3}|[0-9]{4})([PM])([0-9]{3})(?:([0-9]{3})([0-9]{3})[A-Z])?[0-9]{4}\s*",
     );
     let group = if takeoff { group_b } else { group };
     let mut pos = h.get(0).unwrap().end();
@@ -462,7 +465,7 @@ fn hhmmss(s: &str) -> Option<u32> {
 /// plausible (a missing column shifts the others into its place).
 fn temperature(s: &str) -> Option<f64> {
     static TEMP: OnceLock<Regex> = OnceLock::new();
-    if !re(&TEMP, r"^-?\d{1,2}(?:\.\d)?$").is_match(s) {
+    if !re(&TEMP, r"^-?[0-9]{1,2}(?:\.[0-9])?$").is_match(s) {
         return None;
     }
     let t: f64 = s.parse().ok()?;
@@ -473,7 +476,7 @@ fn temperature(s: &str) -> Option<f64> {
 /// padded or not.
 fn e4_position(lat: &str, lon: &str) -> Option<(f64, f64)> {
     static E4: OnceLock<Regex> = OnceLock::new();
-    let e4 = re(&E4, r"^-?\d{6,7}$");
+    let e4 = re(&E4, r"^-?[0-9]{6,7}$");
     if !e4.is_match(lat) || !e4.is_match(lon) {
         return None;
     }
@@ -489,8 +492,8 @@ fn e4_position(lat: &str, lon: &str) -> Option<(f64, f64)> {
 fn trp_wind(speed: &str, dir: &str) -> Option<(u16, u16)> {
     static SPEED: OnceLock<Regex> = OnceLock::new();
     static DIR: OnceLock<Regex> = OnceLock::new();
-    if !re(&SPEED, r"^\d{1,4}\.\d\d$").is_match(speed)
-        || !re(&DIR, r"^-?\d{1,4}\.\d\d$").is_match(dir)
+    if !re(&SPEED, r"^[0-9]{1,4}\.[0-9][0-9]$").is_match(speed)
+        || !re(&DIR, r"^-?[0-9]{1,4}\.[0-9][0-9]$").is_match(dir)
     {
         return None;
     }
@@ -511,7 +514,7 @@ fn narrow_point(line: &str, next: Option<&str>, temp_index: usize) -> Option<Obs
     let line = line.trim();
     let m = re(
         &NARROW,
-        r"^(\d{6})\s+(-?\d{1,2}\.\d+)\s+(-?\d{1,3}\.\d+)\s+(\d{1,3})\s+(\d+\.\d)\s+(\d{3})",
+        r"^([0-9]{6})\s+(-?[0-9]{1,2}\.[0-9]+)\s+(-?[0-9]{1,3}\.[0-9]+)\s+([0-9]{1,3})\s+([0-9]+\.[0-9])\s+([0-9]{3})",
     )
     .captures(line)?;
     let time = hhmmss(&m[1])?;
@@ -549,8 +552,8 @@ fn narrow_point(line: &str, next: Option<&str>, temp_index: usize) -> Option<Obs
 fn parse_hash_trp(text: &str) -> Option<WeatherReport> {
     static LATLON: OnceLock<Regex> = OnceLock::new();
     static TEMP: OnceLock<Regex> = OnceLock::new();
-    let latlon = re(&LATLON, r"^-?\d{1,3}\.\d+$");
-    let temp_re = re(&TEMP, r"^-?\d{1,3}$");
+    let latlon = re(&LATLON, r"^-?[0-9]{1,3}\.[0-9]+$");
+    let temp_re = re(&TEMP, r"^-?[0-9]{1,3}$");
     let v: Vec<&str> = text.split('#').skip(1).map(str::trim).collect();
     let mut r = WeatherReport {
         kind: "track",
@@ -619,10 +622,10 @@ fn parse_trp(text: &str) -> Option<WeatherReport> {
     }
     r.departure = Some(head[1].to_string());
     r.arrival = Some(head[2].to_string());
-    let slash = re(&SLASH, r"^(/A\d+)?\s*(\d{6}\s.*)$");
+    let slash = re(&SLASH, r"^(/A[0-9]+)?\s*([0-9]{6}\s.*)$");
     let wide = re(
         &WIDE,
-        r"^\s*(-?\d{1,2}\.\d{4})\s*(-?\d{1,3}\.\d{4})(\d{5})(\d{5})(\d{4})\d\.\d{3}\d\.\d{3}\s*(-?\d+\.\d\d)\s*(-?\d+\.\d\d)\s*\d+(-?\d{1,3})(\s+\d+\w*)$",
+        r"^\s*(-?[0-9]{1,2}\.[0-9]{4})\s*(-?[0-9]{1,3}\.[0-9]{4})([0-9]{5})([0-9]{5})([0-9]{4})[0-9]\.[0-9]{3}[0-9]\.[0-9]{3}\s*(-?[0-9]+\.[0-9][0-9])\s*(-?[0-9]+\.[0-9][0-9])\s*[0-9]+(-?[0-9]{1,3})(\s+[0-9]+\w*)$",
     );
     let mut i = 1;
     while i < ls.len() {
@@ -660,7 +663,7 @@ fn parse_trp(text: &str) -> Option<WeatherReport> {
 
 fn parse_c1trp(text: &str) -> Option<WeatherReport> {
     static START: OnceLock<Regex> = OnceLock::new();
-    if !re(&START, r"^A3\d/A3\d{4},\d,\d/C1TRP,").is_match(text) {
+    if !re(&START, r"^A3[0-9]/A3[0-9]{4},[0-9],[0-9]/C1TRP,").is_match(text) {
         return None;
     }
     let groups: Vec<&str> = text.split('/').collect();
@@ -741,13 +744,17 @@ fn parse_wx02(text: &str) -> Option<WeatherReport> {
     // Lines end in CRLF, LF or a bare CR.
     let norm = text.replace("\r\n", "\n");
     let ls: Vec<&str> = norm.split(['\r', '\n']).collect();
-    let h = re(&HEADER, r"^/?WX02[A-Z]{2}(\d{2})([A-Z]{4})([A-Z]{4})(.*)$").captures(ls[0])?;
+    let h = re(
+        &HEADER,
+        r"^/?WX02[A-Z]{2}([0-9]{2})([A-Z]{4})([A-Z]{4})(.*)$",
+    )
+    .captures(ls[0])?;
     // lat/lon in thousandths (blank signs and zeros when not known), HHMM,
     // altitude in tens of feet, temperature in tenths (blank when not
     // known), wind direction and speed, then characters not yet known.
     let line_re = re(
         &LINE,
-        r"^ ?([NS ])(\d{5})([EW ])(\d{6})(\d{2})(\d{2})(\d{4})([PM ])(\d{3})(\d{3})(\d{3})",
+        r"^ ?([NS ])([0-9]{5})([EW ])([0-9]{6})([0-9]{2})([0-9]{2})([0-9]{4})([PM ])([0-9]{3})([0-9]{3})([0-9]{3})",
     );
     let day: u32 = h[1].parse().ok()?;
     let mut r = WeatherReport {
@@ -805,7 +812,7 @@ fn parse_po6(text: &str) -> Option<WeatherReport> {
     let text: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
     let m = re(
         &REPORT,
-        r"^PO6\d{10}\s*\d{1,4}([A-Z]{4})([A-Z]{4})(\d{2})(\d{2})(\d{2})(\d{2})[ \d]{4}\s*-?\d{1,2}\.\d\s*(-?\d{1,2}\.\d)\s*(\d{1,5})[01]\.\d{3}\s*\d{1,6}.*?\d([A-Z]{3,4})\d.*?([NS])\s*(\d{1,2})(\d{2}\.\d)([EW])\s*(\d{1,3})(\d{2}\.\d)",
+        r"^PO6[0-9]{10}\s*[0-9]{1,4}([A-Z]{4})([A-Z]{4})([0-9]{2})([0-9]{2})([0-9]{2})([0-9]{2})[ 0-9]{4}\s*-?[0-9]{1,2}\.[0-9]\s*(-?[0-9]{1,2}\.[0-9])\s*([0-9]{1,5})[01]\.[0-9]{3}\s*[0-9]{1,6}.*?[0-9]([A-Z]{3,4})[0-9].*?([NS])\s*([0-9]{1,2})([0-9]{2}\.[0-9])([EW])\s*([0-9]{1,3})([0-9]{2}\.[0-9])",
     )
     .captures(&text)?;
     let n = |i: usize| m[i].parse::<u32>().unwrap();
@@ -860,8 +867,8 @@ fn parse_wx_pos(rest: &str) -> Option<WeatherReport> {
     static GMT: OnceLock<Regex> = OnceLock::new();
     static SAT: OnceLock<Regex> = OnceLock::new();
     static ALT: OnceLock<Regex> = OnceLock::new();
-    let sat = re(&SAT, r"\bSAT:\s*([-+]?\d{1,2}(?:\.\d)?)(?:[^\d.]|$)").captures(rest)?;
-    let alt = re(&ALT, r"\bALT:\s*(-?\d{1,5})\b").captures(rest)?;
+    let sat = re(&SAT, r"\bSAT:\s*([-+]?[0-9]{1,2}(?:\.[0-9])?)(?:[^0-9.]|$)").captures(rest)?;
+    let alt = re(&ALT, r"\bALT:\s*(-?[0-9]{1,5})\b").captures(rest)?;
     let t: f64 = sat[1].parse().ok()?;
     if !plausible_temperature(t) {
         return None;
@@ -871,7 +878,13 @@ fn parse_wx_pos(rest: &str) -> Option<WeatherReport> {
         temperature: Some(if t == 0.0 { 0.0 } else { t }),
         ..Default::default()
     };
-    if let Some(g) = re(&GMT, r"\bGMT:\s*(\d{2}):?(\d{2})(?::?(\d{2}))?\b").captures(rest) {
+    // The whole field is matched, so `14:22:600` is refused rather than read as 14:22.
+    if let Some(g) = re(
+        &GMT,
+        r"\bGMT:\s*([0-9]{2}):?([0-9]{2})(?::?([0-9]{2}))?(?:[^0-9:]|$)",
+    )
+    .captures(rest)
+    {
         let (hh, mm): (u32, u32) = (g[1].parse().ok()?, g[2].parse().ok()?);
         let ss: u32 = g.get(3).map_or(0, |s| s.as_str().parse().unwrap_or(0));
         if hh <= 23 && mm <= 59 && ss <= 59 {
@@ -918,6 +931,25 @@ mod tests {
         assert_eq!(a.observations.len(), 2);
         assert_eq!(b.observations.len(), 2);
         assert_eq!(a.observations[1].altitude, b.observations[1].altitude);
+    }
+
+    #[test]
+    fn wx_pos_gmt_whole_field() {
+        let ok =
+            parse("WEATHER/POSITION REPORT AID:N801XX GMT:14:22:59 SAT:-54.2 ALT: 37010").unwrap();
+        assert_eq!(ok.observations[0].time, Some(51779));
+        let bad =
+            parse("WEATHER/POSITION REPORT AID:N801XX GMT:14:22:600 SAT:-54.2 ALT: 37010").unwrap();
+        assert_eq!(bad.observations[0].time, None);
+    }
+
+    #[test]
+    fn non_ascii_digits_do_not_panic() {
+        // Arabic-Indic zero in the hour field.
+        let text = "A320,012345,1,1,TB000000/REP286,00,00,4//WX02EN08KATLKBOS\r\nN34012W08401214\u{0660}71503M0602700410XXXX25::J8PSZ\r\n";
+        let _ = parse(text);
+        let _ = parse("PO60000123456 412YSSYYBBN\u{0660}81221301104 2.1-21.6 214500.712 70212' '''1CLMB7 19 0 0 0 0S 3301.2E15210.4");
+        let _ = parse("A3B710KLAXKPAEN39459W119517\u{0660}8063000483400M054G0009");
     }
 
     #[test]
