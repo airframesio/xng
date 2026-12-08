@@ -64,6 +64,10 @@ struct Dash {
     beacons: HashMap<String, Value>,
     /// Rail EOT/HOT telemetry units, keyed by unit address (no position).
     trains: HashMap<String, Value>,
+    /// Drones from every source (Remote ID, vendor telemetry, RF and video
+    /// detections), keyed by "protocol:id". Positioned ones are mapped; the
+    /// rest are listed only.
+    drones: HashMap<String, Value>,
     /// The receiver location fitted from Iridium ring-alert Doppler
     /// (`doppler_locate`), when one has been made.
     receiver_estimate: Option<Value>,
@@ -443,6 +447,69 @@ fn mesh_update(d: &mut Dash, proto: &str, kind: &str, details: &Value) {
     o.insert("seen".into(), json!(now_s()));
     let n = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
     o.insert("msgs".into(), json!(n + 1));
+}
+
+/// Fold a [`MessageBody::Drone`] into its entity (`xng_types::drone` schema).
+///
+/// The entity is the running merge of every message's details: scalars and
+/// arrays replace, objects merge one level deep, so identity, operator and
+/// protocol-specific blocks accumulate across messages that each carry only
+/// part of the picture. A source that first knows a drone only by its
+/// transmitter address and later learns its real ID keeps one entity: the
+/// address-keyed entry is folded into the ID-keyed one.
+fn drone_update(d: &mut Dash, m: &Message, protocol: &str, kind: &str, details: &Value) {
+    let Some(det) = details.as_object() else { return };
+    let id = match det.get("id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(v @ Value::Number(_)) => v.to_string(),
+        _ => return,
+    };
+    let key = format!("{protocol}:{id}");
+    let earlier = det
+        .get("sender")
+        .and_then(Value::as_str)
+        .filter(|s| *s != id)
+        .and_then(|s| d.drones.remove(&format!("{protocol}:{s}")));
+    let now = now_s();
+    let e = d.drones.entry(key).or_insert_with(|| earlier.unwrap_or_else(|| json!({})));
+    let o = e.as_object_mut().unwrap();
+    for (k, v) in det {
+        match (o.get_mut(k), v) {
+            (_, Value::Null) => {}
+            (Some(Value::Object(have)), Value::Object(new)) => {
+                for (nk, nv) in new {
+                    if !nv.is_null() {
+                        have.insert(nk.clone(), nv.clone());
+                    }
+                }
+            }
+            _ => {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    o.insert("id".into(), json!(id));
+    o.insert("mode".into(), json!(m.mode.as_str()));
+    o.insert("protocol".into(), json!(protocol));
+    o.insert("kind".into(), json!(kind));
+    if m.frequency_hz > 0 {
+        o.insert("freq_hz".into(), json!(m.frequency_hz));
+    }
+    if let Some(r) = m.signal.rssi_db {
+        o.insert("rssi".into(), json!(r));
+    }
+    if let Some(r) = m.signal.snr_db {
+        o.insert("snr".into(), json!(r));
+    }
+    o.entry("first_seen").or_insert_with(|| json!(now));
+    o.insert("seen".into(), json!(now));
+    let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(msgs + 1));
+    let pos = (det.get("lat").and_then(Value::as_f64), det.get("lon").and_then(Value::as_f64));
+    if let (Some(lat), Some(lon)) = pos {
+        o.insert("pos_seen".into(), json!(now));
+        push_trail(o, lat, lon);
+    }
 }
 
 fn push_trail(o: &mut serde_json::Map<String, Value>, lat: f64, lon: f64) {
@@ -1365,6 +1432,10 @@ fn update(d: &mut Dash, m: &Message) {
         }
         // FANET → a beacon per device once it has reported a position.
         MessageBody::Fanet { kind, details } => fanet_update(d, m, kind, details),
+        // Any drone source → one drone entity per "protocol:id".
+        MessageBody::Drone { protocol, kind, details } => {
+            drone_update(d, m, protocol, kind, details);
+        }
         // Rail EOT/HOT telemetry → a "train" entity keyed by unit address (no
         // GPS position — table-only). kind = eot (telemetry) | hot (command).
         MessageBody::Eot { kind, details } => {
@@ -1482,6 +1553,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     // Names repeat every few minutes; keep one for a day.
     d.fanet_names.retain(|_, (_, seen)| *seen + 86_400 >= now_s());
     d.trains.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.drones.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.pagers.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.mesh_nodes.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.navaids.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
@@ -1508,6 +1580,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "vessels": d.vessels.values().collect::<Vec<_>>(),
         "beacons": d.beacons.values().collect::<Vec<_>>(),
         "trains": d.trains.values().collect::<Vec<_>>(),
+        "drones": d.drones.values().collect::<Vec<_>>(),
         "pagers": d.pagers.values().collect::<Vec<_>>(),
         "mesh_nodes": d.mesh_nodes.values().collect::<Vec<_>>(),
         "navaids": d.navaids.values().collect::<Vec<_>>(),
@@ -1673,6 +1746,9 @@ fn geo_entities(d: &Dash) -> Vec<(&'static str, &Value)> {
     }
     for e in d.mesh_nodes.values().filter(|e| e.get("lat").is_some()) {
         out.push(("mesh", e));
+    }
+    for e in d.drones.values().filter(|e| e.get("lat").is_some()) {
+        out.push(("drone", e));
     }
     // Iridium mobile-terminal positions (mt-position fixes) — IRID-6 export.
     for e in d.iridium_devices.values() {
@@ -2716,6 +2792,68 @@ mod tests {
         assert_eq!(t["utc"], "2026-12-02T08:45:00+00:00");
         assert_eq!(t["clock_offset_ms"], -1.06);
         assert_eq!(t["frames"], 1);
+    }
+
+    fn drone(mode: Mode, protocol: &str, kind: &str, details: Value) -> Message {
+        msg(mode, MessageBody::Drone { protocol: protocol.into(), kind: kind.into(), details })
+    }
+
+    #[test]
+    fn drone_messages_merge_into_one_entity() {
+        let mut d = Dash::default();
+        // Bluetooth 4 style: position first, known only by transmitter address.
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "aa:bb:cc:dd:ee:ff", "sender": "aa:bb:cc:dd:ee:ff", "transport": "bt_legacy",
+            "lat": 45.5, "lon": -122.9, "alt_geo_m": 120.0,
+            "odid": { "location": { "status": "airborne" } },
+        })));
+        assert_eq!(d.drones.len(), 1);
+        // Then its Basic ID arrives: same transmitter, now with a serial.
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "basic_id", json!({
+            "id": "1581F5FKD229N00C0123", "sender": "aa:bb:cc:dd:ee:ff", "serial": "1581F5FKD229N00C0123",
+            "operator": { "id": "USA-OP-1" },
+            "odid": { "basic_id": [{ "id_type": "serial_number" }] },
+        })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "system", json!({
+            "id": "1581F5FKD229N00C0123", "sender": "aa:bb:cc:dd:ee:ff",
+            "operator": { "lat": 45.49, "lon": -122.91 },
+        })));
+        assert_eq!(d.drones.len(), 1, "the address-keyed entity folds into the ID-keyed one");
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let e = &snap["drones"][0];
+        assert_eq!(e["id"], "1581F5FKD229N00C0123");
+        assert_eq!((e["protocol"].as_str(), e["mode"].as_str(), e["kind"].as_str()), (Some("open_drone_id"), Some("extern"), Some("system")));
+        // The position of the first message survives the later, position-less ones.
+        assert_eq!((e["lat"].as_f64(), e["lon"].as_f64(), e["alt_geo_m"].as_f64()), (Some(45.5), Some(-122.9), Some(120.0)));
+        assert_eq!(e["msgs"], 3);
+        assert_eq!(e["trail"].as_array().map(Vec::len), Some(1));
+        // Objects merge one level deep; scalars replace.
+        assert_eq!(e["operator"], json!({ "id": "USA-OP-1", "lat": 45.49, "lon": -122.91 }));
+        assert!(e["odid"]["location"].is_object() && e["odid"]["basic_id"].is_array());
+        assert!(e["first_seen"].as_u64().is_some() && e["pos_seen"].as_u64().is_some());
+        // Positioned drones are exported.
+        let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
+        assert!(geo["features"].as_array().unwrap().iter().any(|f| f["properties"]["id"] == "1581F5FKD229N00C0123"));
+    }
+
+    #[test]
+    fn positionless_drone_detections_are_listed_and_keyed_by_protocol() {
+        let mut d = Dash::default();
+        let mut m = drone(Mode::Extern, "elrs", "rf_link", json!({ "id": "2.4GHz", "confidence": 0.8, "rf": { "hops": 80 } }));
+        m.signal.snr_db = Some(14.0);
+        update(&mut d, &m);
+        update(&mut d, &drone(Mode::Extern, "dji-ocusync", "rf_link", json!({ "id": "2.4GHz", "confidence": 0.6 })));
+        // No id, and a frame that failed its integrity check: no entity.
+        update(&mut d, &drone(Mode::Extern, "elrs", "rf_link", json!({ "confidence": 0.9 })));
+        let mut bad = drone(Mode::Extern, "elrs", "rf_link", json!({ "id": "junk" }));
+        bad.decode.crc_ok = false;
+        update(&mut d, &bad);
+        assert_eq!(d.drones.len(), 2);
+        let e = &d.drones["elrs:2.4GHz"];
+        assert_eq!((e["confidence"].as_f64(), e["snr"].as_f64(), e["rf"]["hops"].as_u64()), (Some(0.8), Some(14.0), Some(80)));
+        assert!(e.get("lat").is_none() && e.get("trail").is_none());
+        let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
+        assert_eq!(geo["features"].as_array().map(Vec::len), Some(0), "nothing to export without a position");
     }
 
     #[test]
