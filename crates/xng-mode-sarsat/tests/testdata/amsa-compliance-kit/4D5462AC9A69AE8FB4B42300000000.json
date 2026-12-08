@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4D5462AC9A69AE8FB4B42300000000",
+"hexId":"9AA8C55934D35D1",
+"countryCode":213,
+"userProtocolType":"Maritime",
+"shipMmsiLast6Digits":"862000",
+"specificBeaconNumber":"1",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"111101101001011010000",
+"emergencyCodePresent":true,
+"activationType":"Manual Activation Only",
+"natureOfDistress":"Maritime Emergency Codes(Collision) 0011"}

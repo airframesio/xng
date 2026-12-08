@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"96E3AAAAAA7FDFF8211F3583E0FAA8",
+"hexId":"2DC7555554FFBFF",
+"countryCode":366,
+"protocolType":"Aircraft Address",
+"aircraft24BitAddressHex":"AAAAAA",
+"aircraft24BitAddressOctal":"52525252",
+"errorCorrectingCode1":"000001000010001111100",
+"encodedPositionSource":"EXTERNAL",
+"homing121_5MHz":true,
+"errorCorrectingCode2":"101010101000"}
