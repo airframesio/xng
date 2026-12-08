@@ -4785,6 +4785,7 @@ dependencies = [
  "xng-mode-navaid",
  "xng-mode-navtex",
  "xng-mode-pocsag",
+ "xng-mode-rid-wifi",
  "xng-mode-sarsat",
  "xng-mode-sonde",
  "xng-mode-stdc",
@@ -4796,6 +4797,7 @@ dependencies = [
  "xng-proto",
  "xng-sdr",
  "xng-types",
+ "xng-wifi",
  "zeromq",
 ]
 
@@ -5063,6 +5065,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-rid-wifi"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-odid",
+ "xng-types",
+ "xng-wifi",
+]
+
+[[package]]
 name = "xng-mode-sarsat"
 version = "0.35.8"
 dependencies = [
@@ -5189,6 +5204,15 @@ dependencies = [
  "serde",
  "serde_json",
  "uuid",
+]
+
+[[package]]
+name = "xng-wifi"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "libc",
+ "num-complex",
 ]
 
 [[package]]

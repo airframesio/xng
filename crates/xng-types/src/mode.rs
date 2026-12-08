@@ -72,6 +72,10 @@ pub enum Mode {
     /// DJI DroneID: the vendor identification broadcast of DJI drones
     /// (OcuSync OFDM bursts on 2.4 / 5.8 GHz; legacy Wi-Fi beacon element).
     DjiDroneid,
+    /// Drone Remote ID over Wi-Fi: ASTM F3411 / EN 4709-002 beacon and NAN
+    /// frames and the French beacon format, from a Wi-Fi adapter, a pcap or
+    /// SDR IQ (802.11b DSSS).
+    RidWifi,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -108,6 +112,7 @@ impl Mode {
             Mode::Vor => "vor",
             Mode::Ils => "ils",
             Mode::DjiDroneid => "dji-droneid",
+            Mode::RidWifi => "rid-wifi",
             Mode::Extern => "extern",
         }
     }
@@ -144,6 +149,7 @@ impl Mode {
             Mode::Vor,
             Mode::Ils,
             Mode::DjiDroneid,
+            Mode::RidWifi,
         ]
     }
 }
@@ -188,6 +194,9 @@ impl std::str::FromStr for Mode {
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
             "dji-droneid" | "dji_droneid" | "djidroneid" | "droneid" | "dji" | "ocusync" => Ok(Mode::DjiDroneid),
+            "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {
+                Ok(Mode::RidWifi)
+            }
             other => Err(format!("unknown mode: {other}")),
         }
     }
