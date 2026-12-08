@@ -55,8 +55,12 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // COSPAS-SARSAT 406 MHz first-generation channels, plus 406.050
         // where second-generation (DSSS) beacons transmit.
         Mode::Sarsat => (2_400_000.0, k(&[406_025, 406_028, 406_037, 406_050])),
-        // DSC MF/HF distress + calling (the implemented 100 Bd FSK path).
-        Mode::Dsc => (768_000.0, vec![2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500]),
+        // DSC MF/HF distress + calling (100 Bd FSK) and VHF channel 70
+        // (156.525 MHz, 1200 Bd AFSK on FM).
+        Mode::Dsc => (
+            768_000.0,
+            vec![2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500, 156_525_000],
+        ),
         // NAVTEX international (518), national (490), HF (4209.5 kHz).
         Mode::Navtex => (768_000.0, vec![518_000, 490_000, 4_209_500]),
         // Radiosonde common RS41 frequencies (400–406 MHz; sondes also hop).
