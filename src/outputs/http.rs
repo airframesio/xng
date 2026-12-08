@@ -2603,6 +2603,68 @@ mod tests {
         assert_eq!(t["frames"], 1);
     }
 
+    fn drone(mode: Mode, protocol: &str, kind: &str, details: Value) -> Message {
+        msg(mode, MessageBody::Drone { protocol: protocol.into(), kind: kind.into(), details })
+    }
+
+    #[test]
+    fn drone_messages_merge_into_one_entity() {
+        let mut d = Dash::default();
+        // Bluetooth 4 style: position first, known only by transmitter address.
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "aa:bb:cc:dd:ee:ff", "sender": "aa:bb:cc:dd:ee:ff", "transport": "bt_legacy",
+            "lat": 45.5, "lon": -122.9, "alt_geo_m": 120.0,
+            "odid": { "location": { "status": "airborne" } },
+        })));
+        assert_eq!(d.drones.len(), 1);
+        // Then its Basic ID arrives: same transmitter, now with a serial.
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "basic_id", json!({
+            "id": "1581F5FKD229N00C0123", "sender": "aa:bb:cc:dd:ee:ff", "serial": "1581F5FKD229N00C0123",
+            "operator": { "id": "USA-OP-1" },
+            "odid": { "basic_id": [{ "id_type": "serial_number" }] },
+        })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "system", json!({
+            "id": "1581F5FKD229N00C0123", "sender": "aa:bb:cc:dd:ee:ff",
+            "operator": { "lat": 45.49, "lon": -122.91 },
+        })));
+        assert_eq!(d.drones.len(), 1, "the address-keyed entity folds into the ID-keyed one");
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let e = &snap["drones"][0];
+        assert_eq!(e["id"], "1581F5FKD229N00C0123");
+        assert_eq!((e["protocol"].as_str(), e["mode"].as_str(), e["kind"].as_str()), (Some("open_drone_id"), Some("extern"), Some("system")));
+        // The position of the first message survives the later, position-less ones.
+        assert_eq!((e["lat"].as_f64(), e["lon"].as_f64(), e["alt_geo_m"].as_f64()), (Some(45.5), Some(-122.9), Some(120.0)));
+        assert_eq!(e["msgs"], 3);
+        assert_eq!(e["trail"].as_array().map(Vec::len), Some(1));
+        // Objects merge one level deep; scalars replace.
+        assert_eq!(e["operator"], json!({ "id": "USA-OP-1", "lat": 45.49, "lon": -122.91 }));
+        assert!(e["odid"]["location"].is_object() && e["odid"]["basic_id"].is_array());
+        assert!(e["first_seen"].as_u64().is_some() && e["pos_seen"].as_u64().is_some());
+        // Positioned drones are exported.
+        let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
+        assert!(geo["features"].as_array().unwrap().iter().any(|f| f["properties"]["id"] == "1581F5FKD229N00C0123"));
+    }
+
+    #[test]
+    fn positionless_drone_detections_are_listed_and_keyed_by_protocol() {
+        let mut d = Dash::default();
+        let mut m = drone(Mode::Extern, "elrs", "rf_link", json!({ "id": "2.4GHz", "confidence": 0.8, "rf": { "hops": 80 } }));
+        m.signal.snr_db = Some(14.0);
+        update(&mut d, &m);
+        update(&mut d, &drone(Mode::Extern, "dji-ocusync", "rf_link", json!({ "id": "2.4GHz", "confidence": 0.6 })));
+        // No id, and a frame that failed its integrity check: no entity.
+        update(&mut d, &drone(Mode::Extern, "elrs", "rf_link", json!({ "confidence": 0.9 })));
+        let mut bad = drone(Mode::Extern, "elrs", "rf_link", json!({ "id": "junk" }));
+        bad.decode.crc_ok = false;
+        update(&mut d, &bad);
+        assert_eq!(d.drones.len(), 2);
+        let e = &d.drones["elrs:2.4GHz"];
+        assert_eq!((e["confidence"].as_f64(), e["snr"].as_f64(), e["rf"]["hops"].as_u64()), (Some(0.8), Some(14.0), Some(80)));
+        assert!(e.get("lat").is_none() && e.get("trail").is_none());
+        let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
+        assert_eq!(geo["features"].as_array().map(Vec::len), Some(0), "nothing to export without a position");
+    }
+
     #[test]
     fn eot_creates_a_train_entity() {
         let mut d = Dash::default();

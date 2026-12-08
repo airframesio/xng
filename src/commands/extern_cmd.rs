@@ -24,6 +24,8 @@ pub enum ExternFormat {
     Dumphfdl,
     Dumpvdl2,
     Acarsdec,
+    /// Open Drone ID frames as hex lines (see `extern_odid`).
+    Odid,
 }
 
 impl std::str::FromStr for ExternFormat {
@@ -33,6 +35,7 @@ impl std::str::FromStr for ExternFormat {
             "dumphfdl" | "hfdl" => Ok(Self::Dumphfdl),
             "dumpvdl2" | "vdl2" => Ok(Self::Dumpvdl2),
             "acarsdec" | "acars" => Ok(Self::Acarsdec),
+            "odid" | "rid" | "remote-id" | "open-drone-id" => Ok(Self::Odid),
             other => Err(format!("unknown extern format: {other}")),
         }
     }
@@ -63,11 +66,15 @@ fn char_of(v: &Value, keys: &[&str]) -> Option<char> {
 /// Parse one JSON line from an external decoder into a normalized
 /// message. Tolerant: unknown layouts still produce a raw event.
 pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -> Option<Message> {
+    if format == ExternFormat::Odid {
+        return super::extern_odid::parse_line(line, station);
+    }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let (mode, envelope) = match format {
         ExternFormat::Dumphfdl => (Mode::Hfdl, v.get("hfdl").unwrap_or(&v)),
         ExternFormat::Dumpvdl2 => (Mode::Vdl2, v.get("vdl2").unwrap_or(&v)),
         ExternFormat::Acarsdec => (Mode::AcarsPoa, &v),
+        ExternFormat::Odid => unreachable!("handled above"),
     };
 
     // Timestamp: {"t":{"sec","usec"}} or float "timestamp".
