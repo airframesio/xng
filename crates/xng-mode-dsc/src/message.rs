@@ -261,6 +261,16 @@ pub struct DscMessage {
     /// Decoded frequency pair or working-channel description.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frequency: Option<String>,
+    /// VHF working channel from a `90…` frequency field (e.g. 16).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<u16>,
+    /// Distress alert relays and acknowledgements: the MMSI in distress.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distress_mmsi: Option<String>,
+    /// Distress alerts, relays and acknowledgements: the type of subsequent
+    /// communication (telephony, FEC, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsequent_comm: Option<FirstCommand>,
     pub eos: EndOfSequence,
     /// Received error-check character value (-1 when unrecoverable).
     pub ecc: i32,
@@ -287,22 +297,72 @@ pub fn decode(symbols: &[i32]) -> DscMessage {
         _ => symbols.get(1).copied().unwrap_or(ERASURE),
     };
     let format = Format::from_symbol(fmt_sym);
-    match format {
-        Format::DistressAlert => decode_distress(symbols),
-        Format::AllShipsCall => decode_all_ships(symbols),
-        Format::IndividualStationCall => decode_individual(symbols),
-        Format::GeographicAreaGroupCall => decode_area(symbols),
-        Format::GroupCall | Format::AutomaticServiceCall | Format::Unknown => {
+    let (mut msg, tc1_idx) = match format {
+        Format::DistressAlert => return decode_distress(symbols),
+        Format::AllShipsCall => (decode_all_ships(symbols), 8),
+        Format::IndividualStationCall => (decode_individual(symbols), 13),
+        Format::GeographicAreaGroupCall => (decode_area(symbols), 13),
+        // A group call is laid out like an individual call, with the group
+        // MMSI as the address.
+        Format::GroupCall => {
+            let mut m = decode_individual(symbols);
+            m.format = Format::GroupCall;
+            (m, 13)
+        }
+        Format::AutomaticServiceCall | Format::Unknown => {
             // Not-yet-implemented or unrecognised: surface the format and any
             // recoverable address rather than fabricating fields.
             let mut msg = blank(symbols, format);
-            if matches!(format, Format::GroupCall | Format::AutomaticServiceCall) {
+            if format == Format::AutomaticServiceCall {
                 msg.from = extract_mmsi(symbols, 2);
             }
             msg.status = "Unsupported".into();
-            msg
+            return msg;
+        }
+    };
+    // Frequency field: a VHF channel (`90 0d cc`) gives the working channel.
+    if let Some(f) = at(symbols, tc1_idx + 2) {
+        if f == 90 {
+            if let (Some(a), Some(b)) = (at(symbols, tc1_idx + 3), at(symbols, tc1_idx + 4)) {
+                if (0..=99).contains(&a) && (0..=99).contains(&b) {
+                    msg.channel = Some(((a % 10) * 100 + b) as u16);
+                }
+            }
         }
     }
+    if matches!(
+        msg.tc1,
+        Some(FirstCommand::DistressAcknowledgement | FirstCommand::DistressAlertRelay)
+    ) {
+        distress_block(symbols, tc1_idx, &mut msg);
+    }
+    msg
+}
+
+/// Distress acknowledgements and relays carry the distress alert's fields
+/// after the first telecommand instead of a second telecommand and a
+/// frequency: MMSI in distress (5), nature (1), position (5), time (2),
+/// subsequent communication (1), then EOS and ECC (M.493 tables 4.x).
+fn distress_block(symbols: &[i32], t: usize, msg: &mut DscMessage) {
+    msg.tc2 = None;
+    msg.frequency = None;
+    msg.channel = None;
+    // 126 in every character: the MMSI in distress is not known.
+    msg.distress_mmsi = match symbols.get(t + 1..t + 6) {
+        Some(m) if m.iter().all(|&c| c > 99) => None,
+        _ => extract_mmsi(symbols, t + 1),
+    };
+    msg.nature = at(symbols, t + 6).map(NatureOfDistress::from_symbol);
+    // All 9s: position not available.
+    msg.position = match symbols.get(t + 7..t + 12) {
+        Some(p) if p.iter().all(|&c| c == 99) => None,
+        _ => extract_position(symbols, t + 7),
+    };
+    msg.time = extract_time(symbols, t + 12);
+    msg.subsequent_comm = at(symbols, t + 14).map(FirstCommand::from_symbol);
+    msg.eos = extract_eos(symbols, t + 15);
+    msg.ecc = at(symbols, t + 16).unwrap_or(ERASURE);
+    msg.status = ecc_status(symbols, t + 16);
 }
 
 fn blank(symbols: &[i32], format: Format) -> DscMessage {
@@ -319,6 +379,9 @@ fn blank(symbols: &[i32], format: Format) -> DscMessage {
         position: None,
         time: None,
         frequency: None,
+        channel: None,
+        distress_mmsi: None,
+        subsequent_comm: None,
         eos: EndOfSequence::Unknown,
         ecc: ERASURE,
         status: String::new(),
@@ -348,6 +411,9 @@ fn decode_distress(symbols: &[i32]) -> DscMessage {
         position,
         time,
         frequency: None,
+        channel: None,
+        distress_mmsi: None,
+        subsequent_comm: at(symbols, 15).map(FirstCommand::from_symbol),
         eos,
         ecc,
         status,
@@ -359,11 +425,7 @@ fn decode_all_ships(symbols: &[i32]) -> DscMessage {
     let from = extract_mmsi(symbols, 3);
     let tc1 = at(symbols, 8).map(FirstCommand::from_symbol);
     let tc2 = at(symbols, 9).map(SecondCommand::from_symbol);
-    let frequency = if tc1 == Some(FirstCommand::J3eTp) {
-        extract_frequencies(symbols, 10)
-    } else {
-        None
-    };
+    let frequency = extract_frequencies(symbols, 10);
     let eos = extract_eos(symbols, 16);
     let ecc = at(symbols, 17).unwrap_or(ERASURE);
     let status = ecc_status(symbols, 17);
@@ -380,6 +442,9 @@ fn decode_all_ships(symbols: &[i32]) -> DscMessage {
         position: None,
         time: None,
         frequency,
+        channel: None,
+        distress_mmsi: None,
+        subsequent_comm: None,
         eos,
         ecc,
         status,
@@ -418,6 +483,9 @@ fn decode_individual(symbols: &[i32]) -> DscMessage {
         position,
         time: None,
         frequency,
+        channel: None,
+        distress_mmsi: None,
+        subsequent_comm: None,
         eos,
         ecc,
         status,
@@ -451,6 +519,9 @@ fn decode_area(symbols: &[i32]) -> DscMessage {
         position: None,
         time: None,
         frequency,
+        channel: None,
+        distress_mmsi: None,
+        subsequent_comm: None,
         eos,
         ecc,
         status,
@@ -580,6 +651,10 @@ fn extract_frequencies(symbols: &[i32], start: usize) -> Option<String> {
         return None;
     }
     let slice = &symbols[start..start + 6];
+    // 126 (or any non-digit) in the first character: no frequency sent.
+    if slice[0] > 99 {
+        return None;
+    }
     let digits: String = slice
         .iter()
         .map(|&n| if n == ERASURE { "__".to_string() } else { format!("{n:02}") })
@@ -630,6 +705,10 @@ fn vhf_channels(digits: &str) -> Option<String> {
         _ => "Unknown channel type",
     };
     let m1 = format!("{} {}", chan_type(b[1]), &digits[3..6]);
+    // 126 126 126 in the second half: one channel only.
+    if digits.len() > 12 || !digits[6..12].bytes().all(|c| c.is_ascii_digit()) {
+        return Some(m1);
+    }
     let m2 = format!("{} {}", chan_type(b[7]), &digits[9..12]);
     Some(format!("{m1} - {m2}"))
 }
