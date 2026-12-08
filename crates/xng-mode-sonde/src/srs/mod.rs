@@ -420,7 +420,7 @@ pub(crate) mod tests {
                 bits.push(0);
                 bits.extend((0..8).map(|i| (b >> i) & 1));
                 bits.push(1);
-                bits.extend(std::iter::repeat(1).take(idle));
+                bits.extend(std::iter::repeat_n(1, idle));
             }
             bits.extend([1u8; 12]);
         }
