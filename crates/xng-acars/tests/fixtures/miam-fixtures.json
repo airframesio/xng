@@ -58,7 +58,7 @@
     {
       "name": "v1_deflate_truncated",
       "note": "Frame received cut short (base85 cut mid-group): PDU length larger than received, no CRC check, inner text is the inflated part.",
-      "text": "T02!<<,=/jq9W>$>*(!'s.16q0k]Aiftm|SPQj-_CuDrQ0qoA,u.&6;eW-[*YJMYe.&3kYTWpP\\4&_X%/;A(IU15j4@+!',)kNgjClM@[3mO1GDhakT+#''RRT$!ep6Pl%K`a8(^jQ\"*^5,N#V908frUZ;[]8X6l>>k./AmS_]Z*iZ19%:4+[r:4",
+      "text": "T12!<<,=/jq9W>$>*(!'s.16q0k]Aiftm|SPQj-_CuDrQ0qoA,u.&6;eW-[*YJMYe.&3kYTWpP\\4&_X%/;A(IU15j4@+!',)kNgjClM@[3mO1GDhakT+#''RRT$!ep6Pl%K`a8(^jQ\"*^5,N#V908frUZ;[]8X6l>>k./AmS_]Z*iZ19%:4+[r:4a6",
       "expected": {
         "decoded": true,
         "version": 1,
@@ -69,14 +69,14 @@
         "tail": "D-AZZZ",
         "label": "H1",
         "sublabel": "DF",
-        "inner_text": "A350,000789,1,1,TB000000/REP002,02,04;H01,002,02,04,5000,00931,.D-AZZZ,3,0,08,12,26,05,58,06,080/H02,KJFK EDDM,DLH400  ,S0385,S0685,A1ACC11003/H03,",
+        "inner_text": "A350,000789,1,1,TB000000/REP002,02,04;H01,002,02,04,5000,00931,.D-AZZZ,3,0,08,12,26,05,58,06,080/H02,KJFK EDDM,DLH400  ,S0385,S0685,A1ACC11003/H03,S",
         "crc": 1287284283
       }
     },
     {
       "name": "v1_deflate_truncated_no_slash",
       "note": "Cut frame whose inflated text has no `/` yet: nothing to decode.",
-      "text": "T02!<<+F/l\"8X0NqWj!'s.16q1a_\\6/e3|*K7fH`#oHj>>Zml:]b^VArImsrYmk\\f4t!2dk'N7f;^3EUC9K[WZ+fk&JEW9",
+      "text": "T12!<<+F/l\"8X0NqWj!'s.16q1a_\\6/e3|*K7fH`#oHj>>Zml:]b^VArImsrYmk\\f4t!2dk'N7f;^3EUC9K[WZ+fk&JEW9",
       "expected": {
         "decoded": true,
         "version": 1,
@@ -94,7 +94,7 @@
     {
       "name": "v1_deflate_truncated_undecoded",
       "note": "Cut frame on a label nothing decodes (free text with slashes).",
-      "text": "T00!<<+H/l\"8X0NqWl!'jCAjb=WT|*R)nC_]T?jd8mCPC/Du30YnA;_MnA1,Y\\2]TCY[P`%#<@7B46>ia-P;.8/$gILt'b3t?=\"",
+      "text": "T10!<<+H/l\"8X0NqWl!'jCAjb=WT|*R)nC_]T?jd8mCPC/Du30YnA;_MnA1,Y\\2]TCY[P`%#<@7B46>ia-P;.8/$gILt'b3t?=\"",
       "expected": {
         "decoded": true,
         "version": 1,

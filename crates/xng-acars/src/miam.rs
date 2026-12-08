@@ -299,12 +299,21 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
     }
     hdr.truncate(hdr.len() - hpad);
 
-    let body: Vec<u8> = match bpad {
+    // Padding sits at the end of a whole body: a frame cut inside its last
+    // base85 group never got there, and one cut on a group boundary is
+    // told by the v1 PDU length below.
+    let mut body_pad = 0usize;
+    let mut body: Vec<u8> = match bpad {
         b'0'..=b'3' => {
-            let mut v = base85_decode(body_txt)?;
-            let p = (bpad - b'0') as usize;
-            if v.len() >= p {
-                v.truncate(v.len() - p);
+            let v = base85_decode(body_txt)?;
+            let groups_full = body_txt
+                .bytes()
+                .filter(|c| *c != b'z' && !c.is_ascii_whitespace())
+                .count()
+                % 5
+                == 0;
+            if groups_full {
+                body_pad = ((bpad - b'0') as usize).min(v.len());
             }
             v
         }
@@ -350,7 +359,7 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         }
         // 24-bit pdu_len over header and body as received
         let pdu_len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
-        pdu.complete = pdu_len <= hdr.len() + body.len();
+        pdu.complete = pdu_len <= hdr.len() + body.len() - body_pad;
         h = &h[3..];
         let id = String::from_utf8_lossy(&h[..7]).trim().to_owned();
         let tail = id.trim_start_matches('.').trim().to_owned();
@@ -359,6 +368,9 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         h = &h[7..];
     } else if h.len() < 6 {
         return Some(pdu);
+    }
+    if pdu.complete {
+        body.truncate(body.len() - body_pad);
     }
     pdu.msg_num = Some((h[0] >> 1) & 0x7F);
     h = &h[1..];
