@@ -112,7 +112,7 @@
       "text": "PRG/DTKLAX,25L,71,062920,042/FNTST710/CA/TS055911,081226795D",
       "expected": {
         "imi": "PRG",
-        "full": true,
+        "full": false,
         "response": null,
         "requested": null,
         "destination": {
