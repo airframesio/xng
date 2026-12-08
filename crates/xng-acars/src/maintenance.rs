@@ -89,6 +89,16 @@ pub struct Parameter {
     pub value: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// Field code and line of a standard Airbus A318-A321 report value
+    /// (`EGT`, `S1`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<String>,
+    /// Named from the matching field of the other engine type, or from a
+    /// later line laid out like an earlier one, not from a published layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tentative: Option<bool>,
 }
 
 /// A decoded maintenance or engine monitoring report.
@@ -166,6 +176,10 @@ pub struct MaintenanceReport {
     /// Door open and close times (Emirates doors page).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub doors: Vec<DoorEvent>,
+    /// Shared lines of a standard Airbus A318-A321 report (AIDS <01>-<19>):
+    /// phase, trigger, air data, engine type.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dmu: Option<crate::airbus_dmu::DmuReport>,
 }
 
 /// One unit and its part numbers, from a Boeing 787 CFG report.
@@ -236,6 +250,9 @@ impl MaintenanceReport {
                 name: name.to_string(),
                 value,
                 unit: unit.map(str::to_string),
+                code: None,
+                line: None,
+                tentative: None,
             });
         }
     }
@@ -1596,17 +1613,49 @@ fn parse_airbus(text: &str) -> Option<MaintenanceReport> {
         .captures(body)
         .map(|c| c[1].to_string())
         .or_else(|| AIRBUS_TITLE2.captures(body).map(|c| c[1].to_string()));
+    let standard = standard_title(&h[1], rep.as_deref(), title.is_some());
     r.name = Some(match (title, &rep) {
         (Some(t), _) => title_case(&if t.contains("REPORT") {
             t
         } else {
             format!("{t} REPORT")
         }),
-        (None, Some(n)) => format!("Airbus ACMS Report {n}"),
+        (None, Some(n)) => {
+            standard.map_or_else(|| format!("Airbus ACMS Report {n}"), str::to_string)
+        }
         (None, None) => format!("Airbus ACMS Report (part {} of {})", &h[3], &h[4]),
     });
     airbus_block(&mut r, body);
+    if is_narrow_body(&h[1]) {
+        crate::airbus_dmu::read(
+            &mut r,
+            body,
+            rep.as_deref(),
+            h.get(9).map(|m| m.as_str()),
+            is_cut(text),
+            standard.is_some(),
+        );
+    }
     Some(r)
+}
+
+fn is_narrow_body(aircraft_type: &str) -> bool {
+    matches!(aircraft_type, "A318" | "A319" | "A320" | "A321")
+}
+
+/// A complete Airbus report ends with `/` or `:`; otherwise its last line
+/// was cut.
+fn is_cut(text: &str) -> bool {
+    !text.trim_end().ends_with(['/', ':'])
+}
+
+/// The title of a standard A318-A321 report (`004`: Engine Take-Off
+/// Report) when the body prints none.
+fn standard_title(aircraft_type: &str, rep: Option<&str>, titled: bool) -> Option<&'static str> {
+    let rep = rep.filter(|n| n.len() == 3 && n.starts_with('0'))?;
+    (!titled && is_narrow_body(aircraft_type))
+        .then(|| crate::airbus_dmu::report_title(&rep[1..]))
+        .flatten()
 }
 
 /// A330 reports wrapped in a digit line and `R<nn>/A33<nnn>,<part>,<parts>`;
@@ -2211,12 +2260,24 @@ fn parse_airbus_slashed(text: &str) -> Option<MaintenanceReport> {
     if b[0] != b'C' || !(b[1] == b'C' || b[1] == b'1') {
         return None;
     }
-    let mut r = MaintenanceReport::new("airbus_acms", format!("REP0{}", &s[1]));
-    r.name = Some(format!("Airbus ACMS Report 0{}", &s[1]));
+    let rep = format!("0{}", &s[1]);
+    let mut r = MaintenanceReport::new("airbus_acms", format!("REP{rep}"));
+    let standard = standard_title(&s[2], Some(&rep), false);
+    r.name = Some(standard.map_or_else(|| format!("Airbus ACMS Report {rep}"), str::to_string));
     r.aircraft_type = Some(s[2].to_string());
     r.part = num(&s[4]);
     r.parts = num(&s[5]);
     airbus_block(&mut r, body);
+    if is_narrow_body(&s[2]) {
+        crate::airbus_dmu::read(
+            &mut r,
+            body,
+            Some(&rep),
+            None,
+            is_cut(text),
+            standard.is_some(),
+        );
+    }
     Some(r)
 }
 
@@ -2993,7 +3054,10 @@ mod tests {
             Parameter {
                 name: "L N1".into(),
                 value: 82.1,
-                unit: Some("%".into())
+                unit: Some("%".into()),
+                code: None,
+                line: None,
+                tentative: None,
             }
         );
         assert_eq!(r.parameters[1].value, 720.0);
@@ -3141,7 +3205,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r.report, "REP019");
-        assert_eq!(r.name.as_deref(), Some("Airbus ACMS Report 019"));
+        assert_eq!(r.name.as_deref(), Some("ECS Report"));
         assert_eq!(r.tail.as_deref(), Some("G-EUYN"));
         assert_eq!((r.month, r.day), (Some(11), Some(30)));
         assert_eq!(r.time.as_deref(), Some("20:49:04"));
