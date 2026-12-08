@@ -26,9 +26,10 @@ impl Rng {
 
 fn main() {
     let n: u64 = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(100);
-    let ch = 38u8;
+    let ch = 20u8;
     println!("Es/N0 dB   S=8     S=2     1M      2M     ({n} packets each, 37-byte payload)");
-    for esn0 in [-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16] {
+    let list: Vec<i32> = match std::env::var("ESN0") { Ok(v) => v.split(',').map(|x| x.parse().unwrap()).collect(), _ => vec![-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16] };
+    for esn0 in list {
         let mut row = format!("{esn0:>6}  ");
         for phy in [Phy::CodedS8, Phy::CodedS2, Phy::Le1M, Phy::Le2M] {
             let sps = if phy == Phy::Le2M { 2.0 } else { 4.0 };
@@ -59,6 +60,9 @@ fn main() {
                 }
             }
             row += &format!("{:>5.0}%  ", 100.0 * ok as f64 / n as f64);
+            if phy == Phy::CodedS8 && std::env::var("STATS").is_ok() {
+                row += &format!("{:?} ", dec.coded_stats());
+            }
         }
         println!("{row}");
     }

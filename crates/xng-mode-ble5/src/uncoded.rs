@@ -16,12 +16,21 @@ type C = Complex<f32>;
 /// per symbol (0.3 ≈ 75 kHz at 1 Msym/s).
 const HYPOTHESES: [f32; 5] = [-0.6, -0.3, 0.0, 0.3, 0.6];
 const MAX_PDU: usize = 257;
+/// Power of a one-symbol integration, over its noise level, that opens the
+/// pattern search.
+const SQUELCH: f32 = 3.0;
 
 pub struct GfskDemod {
     phy: Phy,
     rate: f64,
     /// Samples per symbol on this PHY.
     sps: usize,
+    /// Samples in one edge integration.
+    win: usize,
+    /// Noiseless phase step of each preamble and access address symbol.
+    expected: Vec<f32>,
+    /// Noiseless phase step of a symbol by (previous, this, next) bit.
+    table: [f32; 8],
     channel: u8,
     buf: Vec<C>,
     base: u64,
@@ -34,6 +43,8 @@ pub struct GfskDemod {
     regs: Vec<u64>,
     rot: Vec<C>,
     noise: f64,
+    /// Running level of one-symbol integrations of noise.
+    floor: f32,
     pub crc_failures: u64,
 }
 
@@ -52,6 +63,37 @@ impl GfskDemod {
         bits.extend(&aa);
         let nbits = bits.len();
         let pattern = bits.iter().fold(0u64, |a, &b| (a << 1) | b as u64);
+        let measure = |x: &[C], e: usize| -> f32 {
+            let w = (sps / 2).max(1);
+            let h = w / 2;
+            let a: C = x[e - h..e - h + w].iter().sum();
+            let b: C = x[e + sps - h..e + sps - h + w].iter().sum();
+            (b * a.conj()).arg()
+        };
+        let mut table = [0f32; 8];
+        for (t, slot) in table.iter_mut().enumerate() {
+            let b = |i: usize| ((t >> (2 - i)) & 1) as u8;
+            // Average over the bits one further out.
+            for outer in 0..4u8 {
+                let seq = [outer & 1, outer & 1, b(0), b(1), b(2), outer >> 1, outer >> 1];
+                *slot += measure(&crate::modulate::gfsk(&seq, sps, 0.5), 3 * sps) / 4.0;
+            }
+        }
+        // What the detector measures for these bits on a clean signal.
+        let win = (sps / 2).max(1);
+        let clean = crate::modulate::gfsk(&bits, sps, 0.5);
+        let mut padded = vec![Complex::new(1.0, 0.0); sps];
+        padded.extend(&clean);
+        padded.extend(vec![*clean.last().unwrap(); 2 * sps]);
+        let expected = (0..nbits)
+            .map(|k| {
+                let e = sps + k * sps;
+                let h = win / 2;
+                let a: C = padded[e - h..e - h + win].iter().sum();
+                let b: C = padded[e + sps - h..e + sps - h + win].iter().sum();
+                (b * a.conj()).arg()
+            })
+            .collect();
         let rot = HYPOTHESES
             .iter()
             .map(|h| {
@@ -63,6 +105,9 @@ impl GfskDemod {
             phy,
             rate,
             sps,
+            win,
+            expected,
+            table,
             channel,
             buf: Vec::new(),
             base: 0,
@@ -73,6 +118,7 @@ impl GfskDemod {
             regs: vec![0; HYPOTHESES.len() * sps],
             rot,
             noise: 0.0,
+            floor: 0.0,
             crc_failures: 0,
         })
     }
@@ -90,13 +136,14 @@ impl GfskDemod {
         self.scan(true)
     }
 
-    /// Phase step of the symbol starting at buffer index `e`.
+    /// Phase step of the symbol starting at buffer index `e`: between
+    /// short integrations centred on its two edges. Half a symbol each
+    /// keeps the neighbouring symbols out of the measurement.
     #[inline]
     fn step(&self, e: usize) -> C {
-        let sps = self.sps;
-        let h = sps / 2;
-        let a: C = self.buf[e - h..e - h + sps].iter().sum();
-        let b: C = self.buf[e + sps - h..e + 2 * sps - h].iter().sum();
+        let (w, h) = (self.win, self.win / 2);
+        let a: C = self.buf[e - h..e - h + w].iter().sum();
+        let b: C = self.buf[e + self.sps - h..e + self.sps - h + w].iter().sum();
         b * a.conj()
     }
 
@@ -110,11 +157,25 @@ impl GfskDemod {
         if self.pos < start {
             self.pos = start;
         }
-        // Sliding one-symbol integrations either side of the symbol.
-        let h = sps / 2;
+        let (w, h) = (self.win, self.win / 2);
         while self.pos + ahead < self.buf.len() {
             let e = self.pos;
-            let d = self.step(e);
+            // Squelch: a symbol's worth of signal integrates well above
+            // what the noise does. Below that, skip the pattern search.
+            let b: C = self.buf[e + sps - h..e + sps - h + w].iter().sum();
+            let p = b.norm_sqr();
+            if p < self.floor * SQUELCH {
+                self.floor += (p - self.floor) * 0.001;
+                self.pos += 1;
+                continue;
+            }
+            if self.floor == 0.0 {
+                self.floor = p;
+            }
+            // Let the floor creep up so a rising noise level reopens it.
+            self.floor *= 1.0002;
+            let a: C = self.buf[e - h..e - h + w].iter().sum();
+            let d = b * a.conj();
             let phase = e % sps;
             let mut hit = false;
             for (hi, r) in self.rot.iter().enumerate() {
@@ -139,7 +200,7 @@ impl GfskDemod {
             let best = (e..e + sps)
                 .filter_map(|c| self.fit(c).map(|f| (c, f)))
                 .max_by(|a, b| a.1 .2.total_cmp(&b.1 .2));
-            let decoded = best.and_then(|(c, (dc, _gain, _q))| self.decode(c, dc));
+            let decoded = best.and_then(|(c, (dc, gain, _q))| self.decode(c, dc, gain));
             match decoded {
                 Some((pkt, end)) if pkt.crc_ok => {
                     out.push(pkt);
@@ -167,8 +228,10 @@ impl GfskDemod {
         out
     }
 
-    /// Least-squares fit of the known bits ending at symbol `last`: the
-    /// phase step is `dc + gain·(±1)`. Returns (dc, gain, quality).
+    /// Least-squares fit of the known bits ending at symbol `last` to the
+    /// phase steps the modulator gives for them (which carry the Gaussian
+    /// filter's intersymbol interference): `dc + gain·expected`.
+    /// Returns (dc, gain, quality).
     fn fit(&self, last: usize) -> Option<(f32, f32, f32)> {
         let sps = self.sps;
         let n = self.nbits;
@@ -176,45 +239,93 @@ impl GfskDemod {
             return None;
         }
         let first = last - (n - 1) * sps;
-        let (mut sv, mut sp, mut svp) = (0f32, 0f32, 0f32);
+        let (mut sv, mut sp, mut svp, mut spp) = (0f32, 0f32, 0f32, 0f32);
         let mut vals = Vec::with_capacity(n);
-        for k in 0..n {
+        for (k, &p) in self.expected.iter().enumerate() {
             let v = self.step(first + k * sps).arg();
-            let p = if (self.pattern >> (n - 1 - k)) & 1 == 1 { 1.0 } else { -1.0 };
             sv += v;
             sp += p;
             svp += v * p;
+            spp += p * p;
             vals.push((v, p));
         }
         let nf = n as f32;
-        let var_p = nf - sp * sp / nf;
+        let var_p = spp - sp * sp / nf;
         let gain = (svp - sv * sp / nf) / var_p;
-        if gain <= 0.2 {
+        if !(0.4..=2.5).contains(&gain) {
             return None;
         }
         let dc = (sv - gain * sp) / nf;
         let resid: f32 = vals.iter().map(|(v, p)| (v - dc - gain * p).powi(2)).sum::<f32>() / nf;
-        Some((dc, gain, gain * gain / resid.max(1e-6)))
+        Some((dc, gain, gain * gain * var_p / nf / resid.max(1e-6)))
     }
 
-    fn decode(&self, last: usize, dc: f32) -> Option<(RawPacket, usize)> {
+    /// Slice `n` symbols after the access address by maximum-likelihood
+    /// sequence detection: each measured step is compared with what the
+    /// modulator gives for a bit and its two neighbours.
+    fn slice(&self, last: usize, dc: f32, gain: f32, n: usize) -> Option<Vec<u8>> {
+        let sps = self.sps;
+        if last + (n + 3) * sps > self.buf.len() {
+            return None;
+        }
+        // Start from the last access address symbol, whose neighbours are
+        // known but for the first data bit.
+        let nb = self.nbits;
+        let known = |k: usize| ((self.pattern >> (nb - 1 - k)) & 1) as usize;
+        let init = (known(nb - 2) << 1) | known(nb - 1);
+        const BIG: f32 = 1.0e30;
+        let mut metric = [BIG; 4];
+        metric[init] = 0.0;
+        let mut surv: Vec<u8> = Vec::with_capacity(n + 1);
+        for k in 0..=n {
+            let v = self.step(last + k * sps).arg();
+            let mut next = [BIG; 4];
+            let mut dec = 0u8;
+            for ns in 0..4usize {
+                // New state (b_k, b_k+1); the survivor bit is b_k-1.
+                for old in 0..2usize {
+                    let ps = (old << 1) | (ns >> 1);
+                    if metric[ps] >= BIG {
+                        continue;
+                    }
+                    let e = v - dc - gain * self.table[(ps << 1) | (ns & 1)];
+                    let m = metric[ps] + e * e;
+                    if m < next[ns] {
+                        next[ns] = m;
+                        dec = (dec & !(1 << ns)) | ((old as u8) << ns);
+                    }
+                }
+            }
+            metric = next;
+            surv.push(dec);
+        }
+        let mut state = (0..4).min_by(|&a, &b| metric[a].total_cmp(&metric[b])).unwrap();
+        // Step k decided b_k+1: walk back collecting b_n .. b_0.
+        let mut bits = vec![0u8; n + 1];
+        for k in (0..=n).rev() {
+            bits[k] = (state & 1) as u8;
+            let old = ((surv[k] >> state) & 1) as usize;
+            state = (old << 1) | (state >> 1);
+        }
+        bits.truncate(n);
+        Some(bits)
+    }
+
+    fn decode(&self, last: usize, dc: f32, gain: f32) -> Option<(RawPacket, usize)> {
         let sps = self.sps;
         let first_data = last + sps;
-        let bit_at = |k: usize| -> Option<u8> {
-            let e = first_data + k * sps;
-            (e + 2 * sps <= self.buf.len()).then(|| (self.step(e).arg() > dc) as u8)
-        };
+        // The header first (with a few symbols more to settle it), for the
+        // length; then the whole packet.
+        let head = self.slice(last, dc, gain, 16 + 6)?;
         let mut w = ll::Whitener::new(self.channel);
         let mut hdr = [0u8; 2];
         for k in 0..16 {
-            hdr[k / 8] |= (bit_at(k)? ^ w.next_bit()) << (k % 8);
+            hdr[k / 8] |= (head[k] ^ w.next_bit()) << (k % 8);
         }
         let total = 2 + hdr[1] as usize + 3;
-        let mut bytes = vec![0u8; total];
-        bytes[..2].copy_from_slice(&hdr);
-        for k in 16..total * 8 {
-            bytes[k / 8] |= (bit_at(k)? ^ w.next_bit()) << (k % 8);
-        }
+        let bits = self.slice(last, dc, gain, total * 8)?;
+        let mut bytes = ll::bits_to_bytes(&bits);
+        ll::whiten(self.channel, &mut bytes);
         let (pdu, crc) = bytes.split_at(total - 3);
         let crc_ok = ll::crc_ok(ll::ADV_CRC_INIT, pdu, crc);
         let n = self.nbits;

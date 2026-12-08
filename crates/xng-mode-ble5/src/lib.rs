@@ -254,11 +254,13 @@ impl Ble5ChannelDecoder {
                 "Bluetooth LE needs at least 2 MS/s (4 MS/s for LE 2M), capture is {input_rate}"
             ));
         };
-        let ddc = if (input_rate - rate).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
-            None
-        } else {
-            Some(Ddc::new(input_rate, rate, freq_offset_hz, rate * 0.25)?)
-        };
+        // Always filter, even at the channel rate: the detectors count on
+        // the noise outside the channel being gone. LE 2M (secondary
+        // channels only) needs the full ±1 MHz; elsewhere 1 Msym/s GFSK
+        // with its carrier offset fits ±700 kHz.
+        let wide = cfg.uncoded && !ll::is_primary(channel) && rate >= CHANNEL_RATE;
+        let passband = if wide { CHANNEL_PASSBAND_HZ } else { 700_000.0_f64.min(rate * 0.35) };
+        let ddc = Some(Ddc::new(input_rate, rate, freq_offset_hz, passband)?);
         let mut uncoded = Vec::new();
         if cfg.uncoded {
             uncoded.extend(uncoded::GfskDemod::new(Phy::Le1M, rate, channel));
@@ -278,6 +280,12 @@ impl Ble5ChannelDecoder {
             crc_failures: 0,
             legacy_skipped: 0,
         })
+    }
+
+    /// LE Coded detector counters: (preamble triggers, access address
+    /// syncs, CRC failures).
+    pub fn coded_stats(&self) -> (u64, u64, u64) {
+        (self.coded.triggers, self.coded.synced, self.coded.crc_failures)
     }
 
     /// Link-layer channel index this decoder listens on.
