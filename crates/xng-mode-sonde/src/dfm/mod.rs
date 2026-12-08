@@ -31,7 +31,7 @@ const HEADER_TOL: u32 = 3;
 /// A packet older than this many frames is stale for the current report.
 const MAX_AGE_FRAMES: f64 = 6.0;
 /// Codewords corrected in a data block above which it is not trusted.
-const MAX_CORRECTED: u32 = 4;
+const MAX_CORRECTED: u32 = 8;
 
 /// One DAT packet as received.
 #[derive(Debug, Clone)]
@@ -60,7 +60,8 @@ struct SerialState {
 pub struct DfmDecoder {
     header: Vec<u8>,
     window: Vec<f32>,
-    captures: Vec<(bool, Vec<f32>)>,
+    /// Open captures: polarity, symbols, symbol index of the header end.
+    captures: Vec<(bool, Vec<f32>, u64)>,
     /// When set, every demodulated frame's bits are kept here.
     pub tap: Option<Vec<Vec<u8>>>,
     hold_until: u64,
@@ -71,7 +72,50 @@ pub struct DfmDecoder {
     serial: SerialState,
     battery_v: Option<f64>,
     prev_cnt_diff: Option<u8>,
+    /// Frames follow each other without a gap: after a good frame the next
+    /// header ends exactly one frame later (polarity, symbol index), and
+    /// that frame is read even when noise hides its header.
+    next_header: Option<(bool, u64)>,
+    /// Frames read on that prediction since the last good one.
+    coasted: u32,
+    /// Set by `handle_frame` when a data block passed.
+    frame_good: bool,
+    /// Last reported fix (time s, lat, lon, alt m), and a fix that did not
+    /// fit it, waiting for a second one to confirm a real jump.
+    last_fix: Option<Fix>,
+    jump: Option<Fix>,
 }
+
+/// A reported position: time (s), lat, lon, alt (m), velocity east and
+/// north (m/s), climb (m/s).
+#[derive(Debug, Clone, Copy)]
+struct Fix {
+    t: f64,
+    lat: f64,
+    lon: f64,
+    alt: f64,
+    ve: f64,
+    vn: f64,
+    vu: f64,
+}
+
+impl Fix {
+    /// Whether `f` is where this fix's velocity says it would be.
+    fn fits(&self, f: &Fix) -> bool {
+        let dt = f.t - self.t;
+        if !(0.0..=60.0).contains(&dt) {
+            return false;
+        }
+        let m_per_deg = 111_195.0;
+        let e = (f.lon - self.lon) * m_per_deg * self.lat.to_radians().cos() - self.ve * dt;
+        let n = (f.lat - self.lat) * m_per_deg - self.vn * dt;
+        let u = f.alt - self.alt - self.vu * dt;
+        (e * e + n * n).sqrt() <= 100.0 + 25.0 * dt && u.abs() <= 100.0 + 15.0 * dt
+    }
+}
+
+/// Frames read on the frame clock alone after the last good one.
+const COAST_FRAMES: u32 = 8;
 
 impl Default for DfmDecoder {
     fn default() -> Self {
@@ -94,6 +138,11 @@ impl DfmDecoder {
             serial: SerialState::default(),
             battery_v: None,
             prev_cnt_diff: None,
+            next_header: None,
+            coasted: 0,
+            frame_good: false,
+            last_fix: None,
+            jump: None,
         }
     }
 
@@ -107,18 +156,36 @@ impl DfmDecoder {
             // Captures in flight (a header can be found again inside a
             // frame body when timing slips, so several may be open).
             let mut done = Vec::new();
-            self.captures.retain_mut(|(inv, buf)| {
+            self.captures.retain_mut(|(inv, buf, at)| {
                 buf.push(s);
                 if buf.len() == body {
-                    done.push((*inv, std::mem::take(buf)));
+                    done.push((*inv, std::mem::take(buf), *at));
                     false
                 } else {
                     true
                 }
             });
-            for (inv, buf) in done {
+            for (inv, buf, at) in done {
+                self.frame_good = false;
                 if let Some(r) = self.frame_from_symbols(&buf, inv) {
                     out.push(r);
+                }
+                let frame_syms = 2 * FRAME_BITS as u64;
+                if self.frame_good {
+                    self.coasted = 0;
+                    self.next_header = Some((inv, at + frame_syms));
+                } else if self.next_header.is_some_and(|(_, n)| n == at) {
+                    // A predicted frame that failed: keep the clock for a
+                    // few more frames.
+                    self.coasted += 1;
+                    self.next_header =
+                        (self.coasted < COAST_FRAMES).then_some((inv, at + frame_syms));
+                }
+            }
+            // Read the predicted frame unless a header was found near it.
+            if let Some((inv, n)) = self.next_header {
+                if self.symbols_seen == n && !self.captures.iter().any(|c| c.2.abs_diff(n) <= 4) {
+                    self.captures.push((inv, Vec::with_capacity(body), n));
                 }
             }
             if self.window.len() == hl {
@@ -130,8 +197,14 @@ impl DfmDecoder {
             }
             let d = hamming_to_pattern(&self.window, &self.header, false);
             let di = hamming_to_pattern(&self.window, &self.header, true);
-            if d <= HEADER_TOL || di <= HEADER_TOL {
-                self.captures.push((di < d, Vec::with_capacity(body)));
+            if (d <= HEADER_TOL || di <= HEADER_TOL)
+                && !self
+                    .captures
+                    .iter()
+                    .any(|c| c.2.abs_diff(self.symbols_seen) <= 4)
+            {
+                self.captures
+                    .push((di < d, Vec::with_capacity(body), self.symbols_seen));
                 // Do not re-trigger on the same header.
                 self.hold_until = self.symbols_seen + 8;
             }
@@ -177,6 +250,7 @@ impl DfmDecoder {
         if !(dat_ok(&raw.dat1) || dat_ok(&raw.dat2)) {
             return None;
         }
+        self.frame_good = true;
         if raw.conf.ok() {
             self.handle_conf(&raw.conf);
         }
@@ -336,12 +410,24 @@ impl DfmDecoder {
         let when = base + Duration::milliseconds(ms as i64);
 
         // The 8-bit frame counter runs with GPS seconds: their difference
-        // stays fixed. A change means a bad decode or a new sonde, so the
-        // first report after one is held back.
+        // stays fixed. A change means a bad decode, a new sonde or a step in
+        // the sonde's GPS time, so the first report after one is held back
+        // unless every packet it is built from decoded without a single
+        // corrected codeword (a Hamming block that clean is not noise).
         let cnt_diff = ((when.timestamp() as u64 & 0xFF) as u8).wrapping_sub(counter as u8);
         let consistent = self.prev_cnt_diff == Some(cnt_diff);
         self.prev_cnt_diff = Some(cnt_diff);
-        if !consistent {
+        let used: &[usize] = if mode <= 2 {
+            &[0, 1, 2, 3, 4, 8]
+        } else {
+            &[0, 1, 2, 3, 8]
+        };
+        let clean = used.iter().all(|&i| {
+            self.packets[i]
+                .as_ref()
+                .is_some_and(|p| p.block.corrected == 0)
+        });
+        if !consistent && !clean {
             return None;
         }
 
@@ -350,10 +436,44 @@ impl DfmDecoder {
         if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
             return None;
         }
+        // DFM has no checksum: a packet the Hamming code mis-corrected must
+        // not pass as a position (a sonde flies below 50 km and 400 m/s).
+        let alt_m = alt as f64 / 100.0;
+        if !(-500.0..=50_000.0).contains(&alt_m)
+            || speed.abs() / 100.0 > 400.0
+            || climb.abs() / 100.0 > 200.0
+        {
+            return None;
+        }
+        // A nibble the Hamming code mis-corrected moves the position by
+        // kilometers but stays plausible: a fix must fit the last one (or
+        // a second fix must fit the jump) before it is reported.
+        let (cs, cc) = (course / 100.0).to_radians().sin_cos();
+        let fix = Fix {
+            t: when.timestamp_millis() as f64 / 1000.0,
+            lat,
+            lon,
+            alt: alt_m,
+            ve: speed / 100.0 * cs,
+            vn: speed / 100.0 * cc,
+            vu: climb / 100.0,
+        };
+        let accept = match (&self.last_fix, &self.jump) {
+            (None, _) => true,
+            (Some(l), _) if l.fits(&fix) || fix.t - l.t > 60.0 || fix.t < l.t => true,
+            (_, Some(j)) if j.fits(&fix) => true,
+            _ => false,
+        };
+        if !accept {
+            self.jump = Some(fix);
+            return None;
+        }
+        self.last_fix = Some(fix);
+        self.jump = None;
         let gps = GpsFix {
             lat,
             lon,
-            alt_m: alt as f64 / 100.0,
+            alt_m,
             speed_ms: Some(speed / 100.0),
             course_deg: Some(course / 100.0),
             climb_ms: Some(climb / 100.0),

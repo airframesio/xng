@@ -58,6 +58,9 @@ pub struct SondeReport {
     pub pressure_hpa: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub encrypted: Option<bool>,
+    /// Auxiliary instrument packets (ozone sondes and the like).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub xdata: Vec<crate::xdata::XdataPacket>,
     /// Type-specific fields, emitted under `details.<kind>`.
     #[serde(skip)]
     pub extra: Option<Value>,

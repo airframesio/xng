@@ -71,3 +71,34 @@ fn m20_frames_decode() {
     assert_eq!(d["gps_pos"]["alt_m"], 92.9);
     assert_eq!(d["m20"]["gps_time"]["week"], 2219);
 }
+
+#[test]
+fn m10_weather() {
+    // Ground before launch: about 23.6 C. The humidity sensor reads 50 %
+    // at its own 22.7 C, which is about 48 % at the air temperature.
+    for f in frames(include_str!("data/m10_frames.txt")) {
+        let r = m10::decode(&f).unwrap();
+        let t = r.temp_c.unwrap();
+        let rh = r.humidity_pct.unwrap();
+        assert!((t - 23.6).abs() < 0.3, "{t}");
+        assert!((rh - 48.0).abs() < 4.0, "{rh}");
+        assert!(r.pressure_hpa.is_none());
+        let b = r.battery_v.unwrap();
+        assert!((5.0..7.0).contains(&b), "{b}");
+    }
+}
+
+#[test]
+fn m20_weather() {
+    // Adelaide launch site, 2022-07-23: about 20 C, 63 %, 1010.5 hPa (a
+    // plausible surface pressure there; no station report was checked).
+    for f in frames(include_str!("data/m20_frames.txt")) {
+        let r = m10::decode(&f).unwrap();
+        let t = r.temp_c.unwrap();
+        let rh = r.humidity_pct.unwrap();
+        let p = r.pressure_hpa.unwrap();
+        assert!((t - 19.8).abs() < 0.5, "{t}");
+        assert!((rh - 63.0).abs() < 1.0, "{rh}");
+        assert!((p - 1010.5).abs() < 0.5, "{p}");
+    }
+}

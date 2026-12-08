@@ -54,6 +54,17 @@ const USABLE: f64 = 0.8;
 pub const SIGNAL_GONE_S: f64 = 10.0;
 /// Two signals closer than this are the same sonde (Hz).
 const SAME_SIGNAL_HZ: f64 = 8_000.0;
+/// Smoothing width (Hz) and threshold (dB over the smoothed floor) of the
+/// weak wide-signal detector.
+const WIDE_SMOOTH_HZ: f64 = 8_000.0;
+const WIDE_THRESHOLD_DB: f32 = 2.0;
+/// A smoothed run must span this much (Hz): smoothing alone makes any
+/// bump about WIDE_SMOOTH_HZ wide, a sonde is wider still.
+const WIDE_MIN_EXTENT_HZ: f64 = 9_000.0;
+/// A signal whose top bins hold less than this share of its power is
+/// spread (a sonde with spectral lines), not a carrier.
+const CARRIER_BINS: usize = 3;
+const SPREAD_MAX: f64 = 0.8;
 /// Snap a center this close to a 10 kHz step onto it (Hz).
 const SNAP_HZ: f64 = 2_500.0;
 
@@ -182,8 +193,15 @@ pub enum CloseReason {
 /// Something the detector did, for the caller to log.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScanEvent {
-    Opened { freq_hz: u64, snr_db: f32 },
-    Closed { freq_hz: u64, frames: u64, reason: CloseReason },
+    Opened {
+        freq_hz: u64,
+        snr_db: f32,
+    },
+    Closed {
+        freq_hz: u64,
+        frames: u64,
+        reason: CloseReason,
+    },
 }
 
 struct Candidate {
@@ -317,7 +335,11 @@ impl SondeScanner {
         let mut found = Vec::new();
         for ch in &mut self.channels {
             for d in ch.dec.process_frames(iq) {
-                found.push(Found { freq_hz: ch.freq_hz, level_dbfs: ch.dec.level_dbfs(), decoded: d });
+                found.push(Found {
+                    freq_hz: ch.freq_hz,
+                    level_dbfs: ch.dec.level_dbfs(),
+                    decoded: d,
+                });
             }
         }
         self.pos = end;
@@ -361,14 +383,19 @@ impl SondeScanner {
 
     /// Strongest channel level (dBFS), for the session's level meter.
     pub fn level_dbfs(&self) -> f32 {
-        self.channels.iter().map(|c| c.dec.level_dbfs()).fold(f32::NEG_INFINITY, f32::max)
+        self.channels
+            .iter()
+            .map(|c| c.dec.level_dbfs())
+            .fold(f32::NEG_INFINITY, f32::max)
     }
 
     pub fn status(&self) -> ScanStatus {
         let now = self.now_s();
         ScanStatus {
-            watch_lo_hz: (self.bin_freq(self.bin_lo as f64).max(0.0) as u64).max(self.cfg.band_lo_hz),
-            watch_hi_hz: (self.bin_freq(self.bin_hi as f64).max(0.0) as u64).min(self.cfg.band_hi_hz),
+            watch_lo_hz: (self.bin_freq(self.bin_lo as f64).max(0.0) as u64)
+                .max(self.cfg.band_lo_hz),
+            watch_hi_hz: (self.bin_freq(self.bin_hi as f64).max(0.0) as u64)
+                .min(self.cfg.band_hi_hz),
             band_lo_hz: self.cfg.band_lo_hz,
             band_hi_hz: self.cfg.band_hi_hz,
             noise_floor_db: self.floor_db,
@@ -393,7 +420,10 @@ impl SondeScanner {
             temp_lockouts: self
                 .temp_lockouts
                 .iter()
-                .map(|&(f, until)| TempLockout { freq_hz: f, remaining_s: until - now })
+                .map(|&(f, until)| TempLockout {
+                    freq_hz: f,
+                    remaining_s: until - now,
+                })
                 .collect(),
             opened: self.opened,
             closed: self.closed,
@@ -402,7 +432,8 @@ impl SondeScanner {
 
     fn accumulate(&mut self, frame: &[Complex<f32>]) {
         self.fbuf.clear();
-        self.fbuf.extend(frame.iter().zip(&self.window).map(|(&x, &w)| x * w));
+        self.fbuf
+            .extend(frame.iter().zip(&self.window).map(|(&x, &w)| x * w));
         self.fft.process(&mut self.fbuf);
         let half = self.n / 2;
         for (k, a) in self.acc.iter_mut().enumerate() {
@@ -427,20 +458,76 @@ impl SondeScanner {
         sorted.sort_by(f32::total_cmp);
         let floor = sorted[sorted.len() / 2];
         self.floor_db = floor;
-        self.peaks = find_peaks(&db, floor, self.cfg.threshold_db)
+        let bin_hz = self.bin_hz();
+        // A sonde's FSK spectrum is several kilohertz wide at any strength.
+        // Shape width: bins within 6 dB of the top. A carrier (even a
+        // strong one, whose window sidelobes spread over many bins above
+        // the floor) stays about two bins wide.
+        // Some sondes (M10/M20) also carry strong spectral lines that make
+        // the 6 dB width look narrow; their power is still spread, where a
+        // carrier's sits in its top few bins.
+        let shaped = |a: usize, b: usize| -> Option<(f32, f64)> {
+            let top = db[a..b].iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let width = db[a..b].iter().filter(|&&v| v >= top - 6.0).count() as f64 * bin_hz;
+            let extent = (b - a) as f64 * bin_hz;
+            if extent > self.cfg.max_width_hz {
+                return None;
+            }
+            if width >= self.cfg.min_width_hz {
+                return Some((top, width));
+            }
+            // Signal power only: noise bins would make a carrier look spread.
+            let noise = 10f64.powf(floor as f64 / 10.0);
+            let mut lin: Vec<f64> = db[a..b]
+                .iter()
+                .map(|&v| (10f64.powf(v as f64 / 10.0) - noise).max(0.0))
+                .collect();
+            let total: f64 = lin.iter().sum();
+            lin.sort_by(|x, y| y.total_cmp(x));
+            let peak: f64 = lin.iter().take(CARRIER_BINS).sum();
+            (extent >= self.cfg.min_width_hz && peak < SPREAD_MAX * total).then_some((top, extent))
+        };
+        let mut found: Vec<(f64, f32, f64)> = find_peaks(&db, floor, self.cfg.threshold_db)
             .into_iter()
-            .filter_map(|(a, b, centroid, top)| {
-                // Shape width: bins within 6 dB of the top. A carrier (even
-                // a strong one, whose window sidelobes spread over many bins
-                // above the floor) stays about two bins wide; a sonde's FSK
-                // spectrum is several kilohertz wide at any strength.
-                let width = db[a..b].iter().filter(|&&v| v >= top - 6.0).count() as f64 * self.bin_hz();
-                let extent = (b - a) as f64 * self.bin_hz();
-                if width < self.cfg.min_width_hz || extent > self.cfg.max_width_hz {
-                    return None;
-                }
-                let f = self.bin_freq((self.bin_lo as f64) + centroid);
-                Some(Peak { freq_hz: f.round() as u64, snr_db: top - floor, width_hz: width })
+            .filter_map(|(a, b, centroid, _)| {
+                let (top, width) = shaped(a, b)?;
+                Some((centroid, top - floor, width))
+            })
+            .collect();
+        // Weak wide signals (M10/M20 spread over 20 kHz, DFM, LMS6) sit
+        // only a few dB over the floor in any one bin. Averaged over about
+        // 8 kHz the noise varies far less, so a lower threshold there finds
+        // them without opening decoders on noise.
+        let smooth = smooth_db(&db, ((WIDE_SMOOTH_HZ / bin_hz).round() as usize).max(1));
+        let mut ss = smooth.clone();
+        ss.sort_by(f32::total_cmp);
+        // Lower quartile: in a narrow capture a wide sonde can fill half
+        // the bins, which lifts the median. Smoothed, noise bins hardly
+        // spread, so the quartile is the floor.
+        let sfloor = ss[ss.len() / 4];
+        // A less sensitive scan (higher threshold_db) raises this one too.
+        let wide_threshold = WIDE_THRESHOLD_DB + (self.cfg.threshold_db - 8.0).max(0.0);
+        for (a, b, centroid, _) in find_peaks(&smooth, sfloor, wide_threshold) {
+            if found
+                .iter()
+                .any(|f| (f.0 - centroid).abs() * bin_hz < SAME_SIGNAL_HZ)
+            {
+                continue;
+            }
+            if (b - a) as f64 * bin_hz < WIDE_MIN_EXTENT_HZ {
+                continue;
+            }
+            // Same SNR as the raw path: peak bin over the floor.
+            if let Some((top, width)) = shaped(a, b) {
+                found.push((centroid, top - floor, width));
+            }
+        }
+        self.peaks = found
+            .into_iter()
+            .map(|(centroid, snr_db, width_hz)| Peak {
+                freq_hz: self.bin_freq((self.bin_lo as f64) + centroid).round() as u64,
+                snr_db,
+                width_hz,
             })
             .collect();
         self.track();
@@ -452,22 +539,36 @@ impl SondeScanner {
         // Candidates: match each peak, forget ones unseen for a while.
         for p in &self.peaks {
             let f = p.freq_hz as f64;
-            match self.candidates.iter_mut().find(|c| (c.freq_hz - f).abs() < SAME_SIGNAL_HZ) {
+            match self
+                .candidates
+                .iter_mut()
+                .find(|c| (c.freq_hz - f).abs() < SAME_SIGNAL_HZ)
+            {
                 Some(c) => {
                     c.freq_hz = 0.7 * c.freq_hz + 0.3 * f;
                     c.hits += 1;
                     c.last_seen_s = now;
                     c.snr_db = p.snr_db;
                 }
-                None => self.candidates.push(Candidate { freq_hz: f, hits: 1, last_seen_s: now, snr_db: p.snr_db }),
+                None => self.candidates.push(Candidate {
+                    freq_hz: f,
+                    hits: 1,
+                    last_seen_s: now,
+                    snr_db: p.snr_db,
+                }),
             }
         }
-        self.candidates.retain(|c| now - c.last_seen_s <= 4.0 * interval + 1.0);
+        self.candidates
+            .retain(|c| now - c.last_seen_s <= 4.0 * interval + 1.0);
         self.temp_lockouts.retain(|&(_, until)| until > now);
 
         // Open channels hear their signal?
         for ch in &mut self.channels {
-            if self.peaks.iter().any(|p| (p.freq_hz as f64 - ch.freq_hz as f64).abs() < SAME_SIGNAL_HZ) {
+            if self
+                .peaks
+                .iter()
+                .any(|p| (p.freq_hz as f64 - ch.freq_hz as f64).abs() < SAME_SIGNAL_HZ)
+            {
                 ch.last_signal_s = now;
             }
         }
@@ -488,14 +589,20 @@ impl SondeScanner {
             match reason {
                 Some(reason) => {
                     match reason {
-                        CloseReason::NoDecode => self.temp_lockouts.push((ch.freq_hz, now + cfg.temp_lockout_s)),
-                        CloseReason::Encrypted => {
-                            self.temp_lockouts.push((ch.freq_hz, now + cfg.encrypted_lockout_s))
-                        }
+                        CloseReason::NoDecode => self
+                            .temp_lockouts
+                            .push((ch.freq_hz, now + cfg.temp_lockout_s)),
+                        CloseReason::Encrypted => self
+                            .temp_lockouts
+                            .push((ch.freq_hz, now + cfg.encrypted_lockout_s)),
                         _ => {}
                     }
                     self.closed += 1;
-                    self.events.push(ScanEvent::Closed { freq_hz: ch.freq_hz, frames: ch.frames, reason });
+                    self.events.push(ScanEvent::Closed {
+                        freq_hz: ch.freq_hz,
+                        frames: ch.frames,
+                        reason,
+                    });
                 }
                 None => keep.push(ch),
             }
@@ -519,7 +626,11 @@ impl SondeScanner {
             if self.channels.iter().any(|c| near(c.freq_hz))
                 || self.cfg.pinned.iter().any(|&p| near(p))
                 || self.temp_lockouts.iter().any(|&(t, _)| near(t))
-                || self.cfg.lockout.iter().any(|&(lo, hi)| freq + 2_000 >= lo && freq <= hi + 2_000)
+                || self
+                    .cfg
+                    .lockout
+                    .iter()
+                    .any(|&(lo, hi)| freq + 2_000 >= lo && freq <= hi + 2_000)
                 || freq < self.cfg.band_lo_hz
                 || freq > self.cfg.band_hi_hz
             {
@@ -541,7 +652,10 @@ impl SondeScanner {
                 encrypted: false,
             });
             self.opened += 1;
-            self.events.push(ScanEvent::Opened { freq_hz: freq, snr_db: snr });
+            self.events.push(ScanEvent::Opened {
+                freq_hz: freq,
+                snr_db: snr,
+            });
         }
     }
 }
@@ -560,6 +674,19 @@ fn snap(f: f64) -> u64 {
 /// Runs of bins above `floor + threshold` (one quiet bin may split a run
 /// without ending it): `(first, end, power centroid, top dB)` in bin units
 /// relative to `db`.
+/// Moving average of a dB spectrum over `n` bins, in linear power.
+fn smooth_db(db: &[f32], n: usize) -> Vec<f32> {
+    let lin: Vec<f64> = db.iter().map(|&v| 10f64.powf(v as f64 / 10.0)).collect();
+    let h = n / 2;
+    (0..lin.len())
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(h), (i + h + 1).min(lin.len()));
+            let m = lin[a..b].iter().sum::<f64>() / (b - a) as f64;
+            (10.0 * m.max(1e-30).log10()) as f32
+        })
+        .collect()
+}
+
 fn find_peaks(db: &[f32], floor: f32, threshold: f32) -> Vec<(usize, usize, f64, f32)> {
     let level = floor + threshold;
     let mut out = Vec::new();
@@ -621,7 +748,15 @@ mod tests {
         assert!(SondeScanner::new(2_400_000.0, 162_000_000, ScanConfig::default()).is_err());
         let s = SondeScanner::new(2_400_000.0, 405_500_000, ScanConfig::default()).unwrap();
         let st = s.status();
-        assert!(st.watch_lo_hz >= 404_500_000 && st.watch_lo_hz < 404_600_000, "{}", st.watch_lo_hz);
-        assert!(st.watch_hi_hz <= 406_000_000 && st.watch_hi_hz > 405_990_000, "{}", st.watch_hi_hz);
+        assert!(
+            st.watch_lo_hz >= 404_500_000 && st.watch_lo_hz < 404_600_000,
+            "{}",
+            st.watch_lo_hz
+        );
+        assert!(
+            st.watch_hi_hz <= 406_000_000 && st.watch_hi_hz > 405_990_000,
+            "{}",
+            st.watch_hi_hz
+        );
     }
 }

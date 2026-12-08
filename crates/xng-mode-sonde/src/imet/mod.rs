@@ -243,6 +243,8 @@ pub struct ImetDecoder {
     uart: Uart,
     packets: Packetizer,
     ptu: Option<(Ptu, u64)>,
+    /// XDATA packets since the last GPS report.
+    xdata: Vec<crate::xdata::XdataPacket>,
     samples: u64,
     rate: f64,
     /// Date used to complete the GPS time of day (normally today).
@@ -258,6 +260,7 @@ impl ImetDecoder {
             uart: Uart::new(rate),
             packets: Packetizer::default(),
             ptu: None,
+            xdata: Vec::new(),
             samples: 0,
             rate,
             date: None,
@@ -292,7 +295,28 @@ impl ImetDecoder {
                 self.ptu = Some((parse_ptu(p), self.samples));
                 None
             }
-            0x02 | 0x05 => self.gps_report(p),
+            0x02 | 0x05 => {
+                // Keep buffered XDATA for the next good fix if this one fails.
+                let r = self.gps_report(p)?;
+                let mut x = std::mem::take(&mut self.xdata);
+                for o in x.iter_mut().filter_map(|p| p.ozone.as_mut()) {
+                    o.mixing_ratio_ppbv = r
+                        .pressure_hpa
+                        .and_then(|hpa| {
+                            crate::xdata::ozone_mixing_ratio_ppbv(o.partial_pressure_mpa, hpa)
+                        })
+                        .map(|v| (v * 100.0).round() / 100.0);
+                }
+                Some(SondeReport { xdata: x, ..r })
+            }
+            0x03 => {
+                if let Some(x) = xdata_packet(p) {
+                    if self.xdata.len() < 8 {
+                        self.xdata.push(x);
+                    }
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -358,9 +382,49 @@ impl ImetDecoder {
     }
 }
 
+/// An extra-data packet (`01 03 N <instrument type> <number> <fields> CRC`)
+/// as the shared XDATA packet, with the fields as hex (auto_rx's form).
+pub fn xdata_packet(p: &[u8]) -> Option<crate::xdata::XdataPacket> {
+    let n = *p.get(2)? as usize;
+    let body = p.get(3..3 + n)?;
+    let (&id, rest) = body.split_first()?;
+    let (&number, fields) = rest.split_first()?;
+    let raw: String = fields.iter().map(|b| format!("{b:02X}")).collect();
+    let ozone = (id == 0x01)
+        .then(|| crate::xdata::ecc_from_bytes(fields))
+        .flatten();
+    Some(crate::xdata::XdataPacket {
+        instrument_id: id,
+        instrument: crate::xdata::instrument_name(id).map(str::to_string),
+        chain: number,
+        raw,
+        ozone,
+        oif411_id: None,
+        cfh: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdata_ecc_packet() {
+        // 01 03 08 | ECC #1: 2.500 uA, 21.30 C, 85 mA, 14.0 V | CRC
+        let mut p = vec![
+            0x01, 0x03, 0x08, 0x01, 0x01, 0x09, 0xC4, 0x08, 0x52, 0x55, 0x8C,
+        ];
+        let c = crc16(&p);
+        p.extend(c.to_be_bytes());
+        let x = xdata_packet(&p).unwrap();
+        assert_eq!(x.instrument.as_deref(), Some("ECC"));
+        assert_eq!(x.raw, "09C40852558C");
+        let o = x.ozone.unwrap();
+        assert!((o.cell_current_ua - 2.5).abs() < 1e-9 && (o.pump_temp_c - 21.3).abs() < 1e-9);
+        let mut d = ImetDecoder::new(48_000.0);
+        assert!(d.handle_packet(&p).is_none());
+        assert_eq!(d.xdata.len(), 1);
+    }
 
     #[test]
     fn crc_matches_aug_ccitt_check_value() {

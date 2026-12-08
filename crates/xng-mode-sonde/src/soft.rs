@@ -79,6 +79,19 @@ const TIMING_KP: f64 = 0.05;
 const TIMING_KI: f64 = 0.0005;
 /// Mixed IQ kept for the detector.
 const ZRING: usize = 256;
+/// Frames are sent once a second, so the frame before the first sync
+/// heard started one second earlier.
+const FRAME_PERIOD: f64 = crate::CHANNEL_RATE;
+/// Raw IQ kept from the start of the stream (1.6 s) until the first sync,
+/// so the frame whose start was cut off can still be read
+/// ([`Rs41SoftDemod::look_back`]).
+const HEAD: usize = (1.6 * crate::CHANNEL_RATE) as usize;
+/// How far (samples) the cut frame's start is searched around one second
+/// before the first sync: 15 ms.
+const LOOK_BACK_SLACK: usize = 720;
+/// STATUS block id 0x79, its length and position.
+const POS_STATUS: usize = 0x39;
+const STATUS_LEN: usize = 0x28;
 /// Sync correlation (cosine similarity) needed to start a capture. Noise
 /// alone scores about 0.125 RMS over 64 bits (a capture or two a minute
 /// at this level); frames that still decode at the weakest signal score
@@ -180,6 +193,10 @@ pub struct Rs41SoftDemod {
     /// Sample index and score of the last capture.
     last_capture: Option<(u64, f32)>,
     pending: Vec<Capture>,
+    /// Stream start IQ (unmixed), dropped after the first capture.
+    head: Option<Vec<Complex<f32>>>,
+    /// Frames read from `head`, handed out with the next output.
+    back: Vec<SoftFrame>,
 }
 
 impl Rs41SoftDemod {
@@ -225,6 +242,8 @@ impl Rs41SoftDemod {
             peak: None,
             last_capture: None,
             pending: Vec::new(),
+            head: Some(Vec::with_capacity(HEAD)),
+            back: Vec::new(),
         }
     }
 
@@ -241,6 +260,14 @@ impl Rs41SoftDemod {
     /// Feed channel-rate IQ; append each completed frame to `out`.
     pub fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<SoftFrame>) {
         for &x in input {
+            if let Some(h) = &mut self.head {
+                if h.len() < HEAD {
+                    h.push(x);
+                } else if self.last_capture.is_none() {
+                    // No sync in the first 1.6 s: nothing to look back for.
+                    self.head = None;
+                }
+            }
             self.level += 0.005 * (x.norm_sqr() - self.level);
             self.block.push(x);
             if self.block.len() == FFT_N {
@@ -272,6 +299,7 @@ impl Rs41SoftDemod {
             self.hist[(self.n as usize) % HIST] = soft;
 
             self.find_sync();
+            out.append(&mut self.back);
             self.feed_captures(out);
             self.n += 1;
         }
@@ -460,10 +488,122 @@ impl Rs41SoftDemod {
                     adj: 0.0,
                     drift: 0.0,
                 });
-                self.last_capture = Some((p.n, p.score));
+                let (pn, psign, pscore) = (p.n, p.sign, p.score);
+                if self.last_capture.is_none() {
+                    self.look_back(pn as f64 + frac as f64, psign, pscore);
+                }
+                self.last_capture = Some((pn, pscore));
                 self.peak = None;
             }
         }
+    }
+
+    /// At the first sync of the stream, read the frame sent one second
+    /// earlier from the stream start: when the recording or channel began
+    /// inside it, its sync header and the first bytes (the Reed-Solomon
+    /// parity) are missing but the data blocks usually aren't. Missing bits
+    /// are 0 (no confidence), so the decoder erases them; the block CRCs
+    /// decide whether anything is reported.
+    fn look_back(&mut self, t0: f64, sign: f32, score: f32) {
+        let Some(head) = self.head.take() else {
+            return;
+        };
+        let tb = t0 - FRAME_PERIOD;
+        // Sync end before the stream start (so its own sync wasn't heard),
+        // and some data after it.
+        if tb >= 0.0 || tb + ((STD_FRAME_LEN - 8) * 8 * SPS) as f64 <= 0.0 {
+            return;
+        }
+        let w = -std::f64::consts::TAU * self.carrier_hz / crate::CHANNEL_RATE;
+        let z: Vec<Complex<f32>> = head
+            .iter()
+            .enumerate()
+            .map(|(k, &x)| {
+                let p = w * k as f64;
+                x * Complex::new(p.cos() as f32, p.sin() as f32)
+            })
+            .collect();
+        let detect = |start: f64| -> f32 {
+            if start < 0.0 || start as usize + WINDOW > z.len() {
+                return 0.0;
+            }
+            let start = start as usize;
+            let mut best = [0f32; 2];
+            let mid = PATTERN_BITS / 2;
+            for (p, r) in self.refs.iter().enumerate() {
+                let mut acc = Complex::new(0f32, 0f32);
+                for (k, rv) in r.iter().enumerate() {
+                    acc += z[start + k] * rv;
+                }
+                let m = acc.norm();
+                let bit = (p >> mid) & 1;
+                if m > best[bit] {
+                    best[bit] = m;
+                }
+            }
+            best[1] * best[1] - best[0] * best[0]
+        };
+        let bit_at_from = |tb: f64, b: usize| -> f32 {
+            let t = tb + ((b + 1) * SPS) as f64;
+            let start = (t - (SPS as f64 - 1.0) / 2.0 - (WINDOW as f64) / 2.0).round();
+            detect(start) * sign
+        };
+        // Frames start a second apart only to a few ms (+/- 15 bits), so
+        // find the start where the STATUS block (always sent, right after
+        // the parity) passes its CRC, nearest to one second first.
+        let status_ok = |tb: f64| -> bool {
+            let (from, to) = (POS_STATUS, POS_STATUS + 2 + STATUS_LEN + 2);
+            let mut bytes: Vec<u8> = (from..to)
+                .map(|i| {
+                    (0..8).fold(0u8, |b, k| {
+                        b | (((bit_at_from(tb, (i - 8) * 8 + k) > 0.0) as u8) << k)
+                    })
+                })
+                .collect();
+            whitening::xor_mask(&mut bytes, from);
+            let body = &bytes[2..2 + STATUS_LEN];
+            bytes[0] == 0x79
+                && bytes[1] as usize == STATUS_LEN
+                && crate::crc::crc16(body)
+                    == u16::from_le_bytes([bytes[2 + STATUS_LEN], bytes[3 + STATUS_LEN]])
+        };
+        let Some(tb) = (0..=LOOK_BACK_SLACK)
+            .step_by(2)
+            .flat_map(|d| [tb + d as f64, tb - d as f64])
+            .find(|&t| status_ok(t))
+        else {
+            return;
+        };
+        let bit_at = |b: usize| bit_at_from(tb, b);
+        let mut want = (STD_FRAME_LEN - 8) * 8;
+        let off = (POS_FRAME_TYPE - 8) * 8;
+        let ty: Vec<f32> = (off..off + 8).map(bit_at).collect();
+        if ty.iter().all(|v| *v != 0.0) {
+            let mut b = 0u8;
+            for (k, v) in ty.iter().enumerate() {
+                b |= ((*v > 0.0) as u8) << k;
+            }
+            b ^= whitening::MASK[POS_FRAME_TYPE % whitening::MASK.len()];
+            if (b ^ 0xF0).count_ones() < (b ^ 0x0F).count_ones() {
+                want = (MAX_FRAME_LEN - 8) * 8;
+            }
+        }
+        let bits: Vec<f32> = (0..want).map(bit_at).collect();
+        let mut mags: Vec<f32> = bits.iter().map(|v| v.abs()).filter(|v| *v > 0.0).collect();
+        if mags.is_empty() {
+            return;
+        }
+        let mid = mags.len() / 2;
+        let median = *mags.select_nth_unstable_by(mid, f32::total_cmp).1;
+        let scale = if median > 0.0 { 1.0 / median } else { 1.0 };
+        let mut soft = Vec::with_capacity(SYNC_BITS + bits.len());
+        soft.extend(self.sync.iter().map(|s| s * 4.0));
+        soft.extend(bits.iter().map(|v| v * scale));
+        self.back.push(SoftFrame {
+            soft,
+            sample_index: 0,
+            sync_score: score,
+        });
     }
 
     fn feed_captures(&mut self, out: &mut Vec<SoftFrame>) {
