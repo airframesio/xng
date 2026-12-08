@@ -34,5 +34,6 @@ pub mod nmea_udp;
 pub mod sbs;
 pub mod sonde;
 pub mod sonde_summary;
+pub mod station_link;
 pub mod station_uuid;
 pub mod zmq;
