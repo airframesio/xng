@@ -211,8 +211,10 @@ fn location(version: u8, b: &[u8; MESSAGE_LEN]) -> Location {
         status: Status::from_code(flags >> 4),
         height_ref: HeightRef::from_code((flags >> 2) & 1),
         track_deg: (track <= 360).then_some(track as f32),
-        speed_mps: (speed < 255.0).then_some(speed),
-        vspeed_mps: (vspeed.abs() < 63.0).then_some(vspeed),
+        // Beyond the encodable ranges lie only the "unknown" sentinels
+        // (255 m/s, 63 m/s) and values the standard does not define.
+        speed_mps: (speed <= 254.25).then_some(speed),
+        vspeed_mps: (vspeed.abs() <= 62.0).then_some(vspeed),
         lat,
         lon,
         alt_baro_m: altitude(le_u16(&b[13..15])),
