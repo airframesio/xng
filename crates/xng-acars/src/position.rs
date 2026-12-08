@@ -27,6 +27,16 @@
 //! JetBlue label 36 `28,E,`, label 16 `POS02` and label 12 `ETR01`
 //! (`Label_3L_POS`, `Label_32_APR`, `Label_36_JBU_POS`, `Label_16_POS02`,
 //! `Label_12_ETR`).
+//!
+//! Round 4 (December 2026, module `round4`): label 16 TOD, the label 17
+//! comma report, China Southern 18 `POX,`, Frontier 21, Finnair 38,
+//! Aeroflot 27 `POS01`, Korean Air 41, China Eastern 11 `POS CAS`, Air
+//! France 2F, KLM H1 `(POS-...)`, label 80 `POSRPT` `/POS` tags and the
+//! SkyWest label 12 `P,E,` short form. Ports of acars-decoder-typescript
+//! `Label_16_TOD`, `Label_17_POS`, `Label_18_POX`, `Label_21_POS`,
+//! `Label_38_POS`, `Label_27_POS01`, `Label_41_POS`, `Label_11_POS`,
+//! `Label_2F_POS`, `Label_H1_Paren`, `Label_80` and `Label_32_CSV_POS`; all
+//! test `tests/fixtures/position-round4-fixtures.json`.
 
 use serde::Serialize;
 
@@ -205,6 +215,7 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
         {
             decode_swa_snapshot(text)
         }
+        "H1" if text.starts_with("(POS-") => round4::icao_paren(text),
         "H1" => {
             let body = text.strip_prefix("POS")?;
             let first = body.split(',').next()?;
@@ -227,8 +238,17 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
         "3L" => decode_3l(text),
         "32" => decode_apr(text),
         "36" => decode_jbu(text),
-        "16" => decode_pos02(text),
-        "12" => decode_etr(text),
+        "16" => decode_pos02(text).or_else(|| round4::label_16_tod(text)),
+        "12" => decode_etr(text).or_else(|| round4::skywest_csv(text)),
+        "17" => round4::label_17(text),
+        "18" => round4::pox(text),
+        "21" => round4::frontier_21(text),
+        "38" => round4::finnair_38(text),
+        "27" => round4::aeroflot_pos01(text),
+        "41" => round4::korean_41(text),
+        "11" => round4::china_eastern_11(text),
+        "2F" => round4::air_france_2f(text),
+        "80" => round4::posrpt_80(text),
         _ => None,
     }
 }
@@ -540,6 +560,278 @@ fn decode_4j(text: &str) -> Option<Position> {
         }
     }
     None
+}
+
+mod round4 {
+    use super::{valid, Position};
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    fn re(p: &str) -> Regex {
+        Regex::new(p).expect("valid regex")
+    }
+
+    fn signed(hemi: &str, v: &str) -> Option<f64> {
+        let n: f64 = v.trim().parse().ok()?;
+        Some(if hemi == "S" || hemi == "W" { -n } else { n })
+    }
+
+    fn pos(lat: f64, lon: f64) -> Option<Position> {
+        valid(Position {
+            latitude: lat,
+            longitude: lon,
+        })
+    }
+
+    fn clock(s: &str) -> bool {
+        let b = s.as_bytes();
+        (b.len() == 4 || b.len() == 6)
+            && b.iter().all(u8::is_ascii_digit)
+            && (s[0..2].parse::<u32>().unwrap_or(99) < 24)
+            && (s[2..4].parse::<u32>().unwrap_or(99) < 60)
+            && (b.len() == 4 || s[4..6].parse::<u32>().unwrap_or(99) < 60)
+    }
+
+    static DEC: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^\s*([NS])\s*(\d{1,2}\.\d+)\s+([EW])\s*(\d{1,3}\.\d+)\s*$"));
+    static TOD_LEAD: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^[A-Z0-9]{2,8}/\d{2}[A-Z]{3}\d{2} (\d{2}):(\d{2}):(\d{2})$"));
+    static LAT: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*([NS])\s*(\d{1,2}\.\d+)\s*$"));
+    static LON: LazyLock<Regex> = LazyLock::new(|| re(r"^\s*([EW])\s*(\d{1,3}\.\d+)\s*$"));
+
+    /// `055918,21170,0655, 158,N 28.896 E 76.382` (also `N 28.363,W 82.087`,
+    /// `N3835.95 W07858.88`, a leading `PC0747/08DEC26 05:59:24`, a `/flight`
+    /// after the position and Volotea's value after the position).
+    pub fn label_16_tod(text: &str) -> Option<Position> {
+        let mut f: Vec<String> = text.split(',').map(str::to_string).collect();
+        if f.len() == 6 {
+            if let (Some(a), Some(b)) = (LAT.captures(&f[4]), LON.captures(&f[5])) {
+                let joined = format!("{} {} {} {}", &a[1], &a[2], &b[1], &b[2]);
+                f.truncate(4);
+                f.push(joined);
+            } else if DEC.is_match(&f[4]) {
+                f.pop();
+            }
+        }
+        if f.len() != 5 {
+            return None;
+        }
+        let time = match TOD_LEAD.captures(&f[0]) {
+            Some(c) => format!("{}{}{}", &c[1], &c[2], &c[3]),
+            None => f[0].clone(),
+        };
+        if !clock(&time) {
+            return None;
+        }
+        let body = f[4].split('/').next()?.trim();
+        if let Some(c) = DEC.captures(body) {
+            return pos(signed(&c[1], &c[2])?, signed(&c[3], &c[4])?);
+        }
+        // Degrees and decimal minutes: `N3835.95 W07858.88`.
+        let parts: Vec<&str> = body.split_whitespace().collect();
+        if parts.len() != 2 {
+            return None;
+        }
+        let dm = |p: &str, hemis: &[u8]| -> Option<f64> {
+            let (h, v) = p.split_at(1);
+            if !hemis.contains(&h.as_bytes()[0]) {
+                return None;
+            }
+            let n: f64 = v.parse().ok()?;
+            let deg = (n / 100.0).trunc();
+            let min = n - deg * 100.0;
+            (min < 60.0).then(|| signed(h, &(deg + min / 60.0).to_string()))?
+        };
+        pos(dm(parts[0], b"NS")?, dm(parts[1], b"EW")?)
+    }
+
+    static L17: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^(\d{6}),(-?\d{1,5}),(\d{4}),\s*\d{0,6},([NS])\s*(\d{1,2}\.\d+),([EW])\s*(\d{1,3}\.\d+),\d{2}[A-Z]{3}\d{2},\s*\d{1,5},\s*\d{1,3},\s*[-+]?\s*\d{1,2}\s*$",
+        )
+    });
+
+    /// `055900,39007,0729, 12320,N 49.037,E 9.659,08DEC26,34310, 54,- 66`.
+    pub fn label_17(text: &str) -> Option<Position> {
+        let c = L17.captures(text.trim())?;
+        if !clock(&c[1]) {
+            return None;
+        }
+        pos(signed(&c[4], &c[5])?, signed(&c[6], &c[7])?)
+    }
+
+    static POX_COORD: LazyLock<Regex> = LazyLock::new(|| re(r"^([NSEW])(\d{1,4}\.\d+)$"));
+
+    /// `POX,CSN3097 ,08DEC26,055609,ZGGG,RCTP,N023.63,E0119.88,290,...`.
+    pub fn pox(text: &str) -> Option<Position> {
+        let mut f: Vec<&str> = text.trim().split(',').collect();
+        if f.len() == 18 && f[17].trim().is_empty() {
+            f.pop();
+        }
+        if f.len() != 17 || f[0] != "POX" || !clock(f[3]) || f[3].len() != 6 {
+            return None;
+        }
+        let a = POX_COORD.captures(f[6])?;
+        let b = POX_COORD.captures(f[7])?;
+        if !matches!(&a[1], "N" | "S") || !matches!(&b[1], "E" | "W") {
+            return None;
+        }
+        pos(signed(&a[1], &a[2])?, signed(&b[1], &b[2])?)
+    }
+
+    static F21: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^POS([NS])\s*(\d{1,2}\.\d+)([EW])\s*(\d{1,3}\.\d+),"));
+
+    /// Frontier `POSN 33.498W115.566, 124,055924,36998,26032, 57,-51,063742,KPHX`.
+    pub fn frontier_21(text: &str) -> Option<Position> {
+        if text.split(',').count() != 9 {
+            return None;
+        }
+        let c = F21.captures(text)?;
+        pos(signed(&c[1], &c[2])?, signed(&c[3], &c[4])?)
+    }
+
+    static AY38: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^/[A-Z0-9]{2}\d{1,4}[A-Z]?/\d{6}/([EW])\s*(\d{1,3}\.\d+)/([NS])\s*(\d{1,2}\.\d+)/-?\d{1,5}/(?:[^/]*/){6}\s*$",
+        )
+    });
+
+    /// Finnair `/AY1671/081226/E 15.310/N 54.118/36025/-------/ /- 61/33077/ 96 /100/`.
+    pub fn finnair_38(text: &str) -> Option<Position> {
+        let c = AY38.captures(text.trim())?;
+        pos(signed(&c[3], &c[4])?, signed(&c[1], &c[2])?)
+    }
+
+    static AFL27: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^POS01[A-Z0-9]{3,8}\s*/\d{4}(\d{4})[A-Z]{8} FUEL\s*\d{1,6} TEMP\s*[-+]?\s*\d{1,2} WDIR\s*\d{1,5} WSPD\s*\d{1,3} LAT([NS])\s*(\d{1,2}\.\d+) LON([EW])\s*(\d{1,3}\.\d+) ETA\d{4}(?: [A-Z]{1,5})? ALT\s*-?\d{1,5}\s*$",
+        )
+    });
+
+    /// Aeroflot `POS01AFL1000 /07080544UUEEUMKK FUEL 81 ... LATN 57.473 LONE 20.414 ETA0619 TUR ALT 33994`.
+    pub fn aeroflot_pos01(text: &str) -> Option<Position> {
+        let c = AFL27.captures(text.trim())?;
+        if !clock(&c[1]) {
+            return None;
+        }
+        pos(signed(&c[2], &c[3])?, signed(&c[4], &c[5])?)
+    }
+
+    static KAL41: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^[A-Z]{4}/[A-Z]{4}/\d{2}[A-Z]{3}\d{2}/(?:[^/]*/){4}(\d{4})/\d{4}/([NS])\s*(\d{1,2}\.\d+)/([EW])\s*(\d{1,3}\.\d+)/-?\d{1,5}/[^/]*/\s*$",
+        )
+    });
+
+    /// Korean Air `RKSI/VVDN/08DEC26/----/27053/ 44/- 49/0558/0753/N 21.580/E119.282/38002/45400/`.
+    pub fn korean_41(text: &str) -> Option<Position> {
+        let c = KAL41.captures(text.trim())?;
+        if !clock(&c[1]) {
+            return None;
+        }
+        pos(signed(&c[2], &c[3])?, signed(&c[4], &c[5])?)
+    }
+
+    static CES11: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^POS CAS \d{1,3},LAT ([NS])\s*(\d{1,2}\.\d+),LON ([EW])\s*(\d{1,3}\.\d+),.*\bUTC (\d{6})\b",
+        )
+    });
+
+    /// China Eastern `POS CAS 274,LAT N 26.893,LON E121.157,ALT 32148,...,UTC 055809,...`.
+    pub fn china_eastern_11(text: &str) -> Option<Position> {
+        let c = CES11.captures(text.trim())?;
+        if !clock(&c[5]) {
+            return None;
+        }
+        pos(signed(&c[1], &c[2])?, signed(&c[3], &c[4])?)
+    }
+
+    static AFR2F: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^(\d{4})([+-]\d{3,4})([+-]\d{1,5})/-?\d{1,5}(?:\s|$)"));
+
+    /// Air France `0557+3976-7211/41348` (hundredths of a degree).
+    pub fn air_france_2f(text: &str) -> Option<Position> {
+        let c = AFR2F.captures(text.trim())?;
+        if !clock(&c[1]) {
+            return None;
+        }
+        let lat: f64 = c[2].parse().ok()?;
+        let lon: f64 = c[3].parse().ok()?;
+        pos(lat / 100.0, lon / 100.0)
+    }
+
+    static PAREN: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^\(POS-\w+\s+-?(\d{2})(\d{2})([NS])(\d{3})(\d{2})([EW])/(\d{6})\s+F\d{3}\s+RMK/FUEL\s+\d{1,3}\.\d\s+M\d\.\d{2}\)\s*$",
+        )
+    });
+
+    /// KLM `(POS-KLM569 -5020N00303E/055331 F370 RMK/FUEL 6.4 M0.81)`.
+    pub fn icao_paren(text: &str) -> Option<Position> {
+        let c = PAREN.captures(text)?;
+        let n = |i: usize| c[i].parse::<f64>().ok();
+        if n(2)? >= 60.0 || n(5)? >= 60.0 || !clock(&c[7]) {
+            return None;
+        }
+        let lat = n(1)? + n(2)? / 60.0;
+        let lon = n(4)? + n(5)? / 60.0;
+        pos(
+            signed(&c[3], &lat.to_string())?,
+            signed(&c[6], &lon.to_string())?,
+        )
+    }
+
+    static POSRPT: LazyLock<Regex> = LazyLock::new(|| re(r"^\d[0-9A-Z]\d{2} POSRPT "));
+    static POS_DM: LazyLock<Regex> =
+        LazyLock::new(|| re(r"^([NS])(\d{2})(\d{2}\.\d)([EW])(\d{3})(\d{2}\.\d)$"));
+    static POS_THOU: LazyLock<Regex> = LazyLock::new(|| re(r"^([NS])(\d{4,5})([EW])(\d{5,6})$"));
+
+    /// Label 80 `3N01 POSRPT ...` with a `/POS N3239.4W11539.7` (degrees and
+    /// decimal minutes) or `/POS N33148W117264` (thousandths) tag.
+    pub fn posrpt_80(text: &str) -> Option<Position> {
+        if !POSRPT.is_match(text.trim_start()) {
+            return None;
+        }
+        let tag = text
+            .split('/')
+            .map(str::trim)
+            .find_map(|p| p.strip_prefix("POS "))?
+            .trim();
+        if let Some(c) = POS_DM.captures(tag) {
+            let m1: f64 = c[3].parse().ok()?;
+            let m2: f64 = c[6].parse().ok()?;
+            if m1 >= 60.0 || m2 >= 60.0 {
+                return None;
+            }
+            let lat = c[2].parse::<f64>().ok()? + m1 / 60.0;
+            let lon = c[5].parse::<f64>().ok()? + m2 / 60.0;
+            return pos(
+                signed(&c[1], &lat.to_string())?,
+                signed(&c[4], &lon.to_string())?,
+            );
+        }
+        let c = POS_THOU.captures(tag)?;
+        let lat = c[2].parse::<f64>().ok()? / 1000.0;
+        let lon = c[4].parse::<f64>().ok()? / 1000.0;
+        pos(
+            signed(&c[1], &lat.to_string())?,
+            signed(&c[3], &lon.to_string())?,
+        )
+    }
+
+    static SKW: LazyLock<Regex> = LazyLock::new(|| {
+        re(
+            r"^P,[A-Z],\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2},\d*,[A-Z],([NS])\s*(\d{1,2}\.\d+)\s+([EW])\s*(\d{1,3}\.\d+),\s*$",
+        )
+    });
+
+    /// SkyWest label 12 `P,E,2026-12-08 05:59:05,4650,R,N 38.798 W 104.699,`.
+    pub fn skywest_csv(text: &str) -> Option<Position> {
+        let c = SKW.captures(text.trim())?;
+        pos(signed(&c[1], &c[2])?, signed(&c[3], &c[4])?)
+    }
 }
 
 #[cfg(test)]
