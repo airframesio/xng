@@ -11,6 +11,7 @@ mod bits;
 pub mod adsc;
 pub mod airline5z;
 pub mod arinc622;
+pub mod arinc702;
 pub mod cpdlc;
 pub mod block;
 pub mod cfb;
@@ -74,6 +75,10 @@ pub enum AcarsApp {
     Cfb(cfb::Cfb),
     /// ARINC 702 flight plan (H1 `FPN/` preamble).
     FlightPlan(fpn::FlightPlan),
+    /// ARINC 702 FMS report on H1: RES responses, REQ element lists,
+    /// progress reports (PRG) and position reports with a `/DT`
+    /// destination, PWI winds and LDI takeoff data.
+    Fms(Box<arinc702::FmsReport>),
     /// Label 5Z "Airline Designated Downlink" (United telex / structured
     /// free-text).
     Airline5z(airline5z::Airline5z),
@@ -205,6 +210,7 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
+            .or_else(|| arinc702::parse(body).map(|r| AcarsApp::Fms(Box::new(r))))
             .or_else(|| maintenance::parse(body).map(|m| AcarsApp::Maintenance(Box::new(m))))
             .or_else(|| {
                 // 787 `- #EIEM07R0` uplinks: only the sublabel tells them apart.
@@ -286,6 +292,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
             fp.origin.as_deref().unwrap_or("?"),
             fp.destination.as_deref().unwrap_or("?"),
         )),
+        AcarsApp::Fms(r) => Some(r.summary()),
         AcarsApp::Airline5z(a) => Some(match a {
             airline5z::Airline5z::Text { text } => format!("5Z TXT {text}"),
             airline5z::Airline5z::Typed { message_type, description, .. } => {
