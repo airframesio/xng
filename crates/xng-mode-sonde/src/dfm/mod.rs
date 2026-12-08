@@ -336,12 +336,24 @@ impl DfmDecoder {
         let when = base + Duration::milliseconds(ms as i64);
 
         // The 8-bit frame counter runs with GPS seconds: their difference
-        // stays fixed. A change means a bad decode or a new sonde, so the
-        // first report after one is held back.
+        // stays fixed. A change means a bad decode, a new sonde or a step in
+        // the sonde's GPS time, so the first report after one is held back
+        // unless every packet it is built from decoded without a single
+        // corrected codeword (a Hamming block that clean is not noise).
         let cnt_diff = ((when.timestamp() as u64 & 0xFF) as u8).wrapping_sub(counter as u8);
         let consistent = self.prev_cnt_diff == Some(cnt_diff);
         self.prev_cnt_diff = Some(cnt_diff);
-        if !consistent {
+        let used: &[usize] = if mode <= 2 {
+            &[0, 1, 2, 3, 4, 8]
+        } else {
+            &[0, 1, 2, 3, 8]
+        };
+        let clean = used.iter().all(|&i| {
+            self.packets[i]
+                .as_ref()
+                .is_some_and(|p| p.block.corrected == 0)
+        });
+        if !consistent && !clean {
             return None;
         }
 
