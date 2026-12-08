@@ -826,7 +826,7 @@ pub fn classify_narrow(g: &[&BurstFeatures], capture_hz: f64, rate: f64, hop_s: 
                 }
                 let (f1, _) = fold(&starts, p, tol.min(p / 8.0));
                 if f1 >= 0.8 {
-                    let chirp = s.sweep >= 0.3;
+                    let chirp = s.sweep >= 0.5;
                     let fam = if chirp { family::LORA_CONTROL } else { family::FHSS_CONTROL };
                     let mut r = report(
                         &s,
@@ -836,7 +836,7 @@ pub fn classify_narrow(g: &[&BurstFeatures], capture_hz: f64, rate: f64, hop_s: 
                         0.45 + if s.hops >= 6 { 0.1 } else { 0.0 },
                         if chirp { "lora" } else { "fhss" },
                         None,
-                        format!("{fam}:{:.0}hz", 1.0 / p),
+                        format!("hopper:{:.0}hz", 1.0 / p),
                         format!(
                             "{} equal bursts hopping over {} channels on a {:.3} ms clock; no known family fits",
                             s.n,
