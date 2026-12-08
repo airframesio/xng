@@ -177,7 +177,7 @@ pub fn ecc_from_bytes(b: &[u8]) -> Option<Ozone> {
 }
 
 fn parse_ecc(fields: &str) -> Option<Ozone> {
-    let f = fields.get(..12)?;
+    let f = fields.get(..12).filter(|f| f.is_ascii())?;
     let mut b = [0u8; 6];
     for (i, x) in b.iter_mut().enumerate() {
         *x = hex(&f[2 * i..2 * i + 2])? as u8;

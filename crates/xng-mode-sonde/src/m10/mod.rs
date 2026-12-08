@@ -107,6 +107,12 @@ impl M10Decoder {
     /// Feed soft symbols; returns checksum-verified frames (bytes up to and
     /// including the checksum).
     pub fn process(&mut self, soft: &[f32]) -> Vec<Vec<u8>> {
+        self.process_counted(soft).into_iter().map(|(f, _)| f).collect()
+    }
+
+    /// Like [`process`](Self::process), with the number of Manchester bits
+    /// the checksum repair flipped in each frame (0 for a clean frame).
+    pub fn process_counted(&mut self, soft: &[f32]) -> Vec<(Vec<u8>, u32)> {
         let mut out = Vec::new();
         let hl = self.header.len();
         for &s in soft {
@@ -145,7 +151,7 @@ impl M10Decoder {
                 self.hold_until = self.seen + 8;
             }
         }
-        out.retain(|f| {
+        out.retain(|(f, _)| {
             let dup = *f == self.last;
             self.last = f.clone();
             !dup
@@ -188,7 +194,7 @@ fn bit_syndromes(l: usize) -> &'static [u16] {
 /// both. Only frames whose length and type bytes already read right (an M10
 /// or M20 frame) are repaired, and those two bytes are never changed, which
 /// keeps repairs of noise rare.
-fn repair(man: &[f32], skip: usize) -> Option<Vec<u8>> {
+fn repair(man: &[f32], skip: usize) -> Option<(Vec<u8>, u32)> {
     let hard: Vec<bool> = man.iter().map(|&m| m >= 0.0).collect();
     let bits: Vec<u8> = hard.windows(2).map(|w| (w[0] == w[1]) as u8).collect();
     let head = pack(bits.get(skip..skip + 16)?);
@@ -204,7 +210,7 @@ fn repair(man: &[f32], skip: usize) -> Option<Vec<u8>> {
     let want = u16::from_be_bytes([bytes[l], bytes[l + 1]]);
     let target = checksum(&bytes[..l]) ^ want;
     if target == 0 {
-        return Some(bytes);
+        return Some((bytes, 0));
     }
     let table = bit_syndromes(l);
     // Change from flipping frame bit k (data bit, or a checksum bit).
@@ -218,7 +224,8 @@ fn repair(man: &[f32], skip: usize) -> Option<Vec<u8>> {
     // Manchester bit j feeds data bits j-1 and j (frame bits j-1-skip and
     // j-skip); keep the first two bytes as read.
     let lo = skip + 17;
-    let hi = skip + nbits;
+    // Manchester bit skip + nbits feeds only the last checksum bit.
+    let hi = skip + nbits + 1;
     let mut cand: Vec<(usize, f32, u16)> = (lo..hi.min(man.len()))
         .map(|j| {
             let mut s = syn(j - 1 - skip);
@@ -263,18 +270,19 @@ fn repair(man: &[f32], skip: usize) -> Option<Vec<u8>> {
         }
     }
     let (_, js) = best?;
+    let flips = js.len() as u32;
     let mut fixed = hard;
     for j in js {
         fixed[j] = !fixed[j];
     }
     let bits: Vec<u8> = fixed.windows(2).map(|w| (w[0] == w[1]) as u8).collect();
     let bytes = pack(&bits[skip..skip + nbits]);
-    check_frame(&bytes).map(|n| bytes[..n + 2].to_vec())
+    check_frame(&bytes).map(|n| (bytes[..n + 2].to_vec(), flips))
 }
 
 /// Try the pairing offsets around the header end; return the first frame
 /// whose checksum holds, repairing a few weak bits if needed.
-fn frame_from_symbols(sym: &[f32]) -> Option<Vec<u8>> {
+fn frame_from_symbols(sym: &[f32]) -> Option<(Vec<u8>, u32)> {
     let mut soft_tries = Vec::new();
     for start in 0..4 {
         // Manchester bit = sign of (second half - first half); its polarity
@@ -288,7 +296,7 @@ fn frame_from_symbols(sym: &[f32]) -> Option<Vec<u8>> {
             }
             let bytes = pack(&bits[skip..skip + 8 * MAX_FRAME]);
             if let Some(n) = check_frame(&bytes) {
-                return Some(bytes[..n + 2].to_vec());
+                return Some((bytes[..n + 2].to_vec(), 0));
             }
             soft_tries.push((start, skip));
         }
@@ -574,10 +582,15 @@ mod tests {
         for j in [40, 401] {
             man[j] *= -0.1;
         }
-        assert_eq!(repair(&man, 0), Some(f.clone()));
+        assert_eq!(repair(&man, 0), Some((f.clone(), 2)));
         // Three are too many.
         man[300] *= -0.1;
-        assert_ne!(repair(&man, 0), Some(f));
+        assert_ne!(repair(&man, 0).map(|r| r.0), Some(f.clone()));
+        // The last Manchester bit feeds only the checksum's last bit.
+        let mut man = manchester(&f);
+        let j = 8 * f.len();
+        man[j] *= -0.1;
+        assert_eq!(repair(&man, 0), Some((f, 1)));
     }
 
     #[test]

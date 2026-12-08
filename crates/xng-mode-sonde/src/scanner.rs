@@ -476,9 +476,11 @@ impl SondeScanner {
             if width >= self.cfg.min_width_hz {
                 return Some((top, width));
             }
+            // Signal power only: noise bins would make a carrier look spread.
+            let noise = 10f64.powf(floor as f64 / 10.0);
             let mut lin: Vec<f64> = db[a..b]
                 .iter()
-                .map(|&v| 10f64.powf(v as f64 / 10.0))
+                .map(|&v| (10f64.powf(v as f64 / 10.0) - noise).max(0.0))
                 .collect();
             let total: f64 = lin.iter().sum();
             lin.sort_by(|x, y| y.total_cmp(x));
@@ -503,7 +505,9 @@ impl SondeScanner {
         // the bins, which lifts the median. Smoothed, noise bins hardly
         // spread, so the quartile is the floor.
         let sfloor = ss[ss.len() / 4];
-        for (a, b, centroid, top) in find_peaks(&smooth, sfloor, WIDE_THRESHOLD_DB) {
+        // A less sensitive scan (higher threshold_db) raises this one too.
+        let wide_threshold = WIDE_THRESHOLD_DB + (self.cfg.threshold_db - 8.0).max(0.0);
+        for (a, b, centroid, _) in find_peaks(&smooth, sfloor, wide_threshold) {
             if found
                 .iter()
                 .any(|f| (f.0 - centroid).abs() * bin_hz < SAME_SIGNAL_HZ)
@@ -513,8 +517,9 @@ impl SondeScanner {
             if (b - a) as f64 * bin_hz < WIDE_MIN_EXTENT_HZ {
                 continue;
             }
-            if let Some((_, width)) = shaped(a, b) {
-                found.push((centroid, top - sfloor, width));
+            // Same SNR as the raw path: peak bin over the floor.
+            if let Some((top, width)) = shaped(a, b) {
+                found.push((centroid, top - floor, width));
             }
         }
         self.peaks = found

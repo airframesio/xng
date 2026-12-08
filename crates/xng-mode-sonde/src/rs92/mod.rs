@@ -509,10 +509,9 @@ impl Rs92Decoder {
     fn look_back(&mut self, inv: bool) -> Option<SondeReport> {
         let head = self.head.take()?;
         let p = head.len() as isize;
+        // from >= 0: the whole frame is here, but its header was cut or
+        // missed; Reed-Solomon and the CRCs still check it.
         let from = p - FRAME_SYMS as isize;
-        if from >= 0 {
-            return None;
-        }
         let need = 2 * 10 * (FRAME_LEN - HEADER.len());
         let chips: Vec<f32> = (0..need as isize)
             .map(|k| {

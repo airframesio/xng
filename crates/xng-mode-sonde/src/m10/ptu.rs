@@ -95,8 +95,8 @@ pub fn m10(f: &[u8]) -> Ptu {
     let crh = le24(&f[0x35..]) as f64;
     let raw = (c55 > 0.0 && crh > 0.0).then(|| (crh / c55 - 0.8955) / 0.002);
     let humidity = match (raw, temp, sensor_t) {
+        // Without both temperatures only raw_humidity_pct is known.
         (Some(rh), Some(t), Some(ts)) => Some(rh * es(ts) / es(t)),
-        (Some(rh), _, _) => Some(rh),
         _ => None,
     }
     .filter(|rh| (-20.0..=120.0).contains(rh))

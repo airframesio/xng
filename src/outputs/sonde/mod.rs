@@ -19,7 +19,7 @@
 //!
 //! [outputs.sonde.udp]            # Horus UDP for Chasemapper ([`udp`])
 //! [outputs.sonde.rotator]        # rotctld ([`rotator`])
-//! [outputs.sonde.email]          # alerts ([`email`])
+//! # [outputs.sonde.email]        # alerts; needs server, from and to ([`email`])
 //! ```
 
 pub mod aprs;
@@ -440,8 +440,10 @@ pub fn spawn(
     if let Some(e) = &cfg.email {
         match e.settings(station) {
             Ok(Some(s)) => {
+                let alerts = alerts().subscribe();
+                let rx = bus.subscribe();
                 tasks.push(tokio::spawn(async move {
-                    email::run(s).await;
+                    email::run(s, alerts, rx).await;
                     Ok(())
                 }));
             }

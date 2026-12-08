@@ -253,20 +253,26 @@ fn nearby_predictions(s: &EmailSettings, sent: &HashSet<String>) -> Vec<(String,
     out
 }
 
-pub async fn run(s: EmailSettings) {
+/// Mail alerts from `alerts` (subscribed before the tracker starts, so the
+/// first sonde's alert is not missed) until `bus`'s session ends; queued mail
+/// then gets up to a minute to go out.
+pub async fn run<T: Clone>(
+    s: EmailSettings,
+    mut alerts: broadcast::Receiver<Alert>,
+    mut bus: broadcast::Receiver<T>,
+) {
     tracing::info!(
         "sonde email: alerts to {} via {}:{}",
         s.to.join(", "),
         s.server,
         s.port
     );
-    let mut alerts = super::alerts().subscribe();
     // Each mail carries the flight id of a nearby-landing alert, if it is one.
     let (tx, mut outbox) = mpsc::channel::<(Option<String>, Mail)>(64);
     let sent_nearby = Arc::new(std::sync::Mutex::new(HashSet::<String>::new()));
     let sender = s.clone();
     let unmark = sent_nearby.clone();
-    tokio::spawn(async move {
+    let worker = tokio::spawn(async move {
         while let Some((nearby, m)) = outbox.recv().await {
             let mut delivered = false;
             for attempt in 0..3 {
@@ -299,8 +305,9 @@ pub async fn run(s: EmailSettings) {
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
+                Err(broadcast::error::RecvError::Closed) => break,
             },
+            _ = super::gps_nav::bus_closed(&mut bus) => break,
             _ = check.tick(), if s.events.contains("nearby") => {
                 let due = match sent_nearby.lock() {
                     Ok(sent) => nearby_predictions(&s, &sent),
@@ -315,6 +322,13 @@ pub async fn run(s: EmailSettings) {
                 }
             }
         }
+    }
+    drop(tx);
+    if tokio::time::timeout(Duration::from_secs(60), worker)
+        .await
+        .is_err()
+    {
+        tracing::warn!("sonde email: gave up on queued mail at shutdown");
     }
 }
 
@@ -446,9 +460,12 @@ async fn tls(
 ) -> std::io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let name =
         rustls::pki_types::ServerName::try_from(host.to_string()).map_err(std::io::Error::other)?;
-    tokio_rustls::TlsConnector::from(tls_config())
-        .connect(name, tcp)
-        .await
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio_rustls::TlsConnector::from(tls_config()).connect(name, tcp),
+    )
+    .await
+    .map_err(std::io::Error::other)?
 }
 
 /// Send one email.

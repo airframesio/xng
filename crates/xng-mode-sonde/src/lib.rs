@@ -408,12 +408,13 @@ impl OtherTypes {
         for i in 0..2 {
             self.soft.clear();
             self.m10_slicers[i].process(&self.freq, &mut self.soft);
-            for f in self.m10[i].process(&self.soft) {
+            for (f, flips) in self.m10[i].process_counted(&self.soft) {
                 // Both rates can lock on one frame: report it once.
                 if self.recent_m10.contains(&f) {
                     continue;
                 }
-                if let Some(r) = m10::decode(&f) {
+                if let Some(mut r) = m10::decode(&f) {
+                    r.fec_corrected = flips;
                     out.push(SondeFrame::Report(r));
                 }
                 if self.recent_m10.len() == 8 {

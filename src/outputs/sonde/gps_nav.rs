@@ -93,7 +93,7 @@ fn max_age(almanac: bool) -> Duration {
 }
 
 /// Wait until the message bus closes (the decoding sessions ended).
-async fn bus_closed<T: Clone>(rx: &mut tokio::sync::broadcast::Receiver<T>) {
+pub(crate) async fn bus_closed<T: Clone>(rx: &mut tokio::sync::broadcast::Receiver<T>) {
     use tokio::sync::broadcast::error::RecvError;
     loop {
         if let Err(RecvError::Closed) = rx.recv().await {
