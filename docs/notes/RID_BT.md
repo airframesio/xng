@@ -153,6 +153,26 @@ and the CRC, using the messages found in the real capture. The Rust code
 never writes them. There is no public off-air Bluetooth 4 Remote ID capture
 that we could find; one would replace the synthetic legacy files.
 
+### Side by side with a second decoder
+
+`bench/rid-bt/compare-remoteid.sh` builds Mattbusel/remoteid (MIT, pinned
+commit) and runs its `remoteid-replay frames` and xng on the Bluetooth
+captures that project ships, comparing transmitter address, message counter
+and payload bytes frame by frame. Run on 2026-12-08:
+
+| Capture | remoteid | xng | Agreement |
+|---|---|---|---|
+| `odid_bt5_lr_sample.pcapng` (real, long range) | 244 frames, 225 decodable, 19 undecodable | 244 frames, 225 messages, 19 not decodable | all 225 identical and in order; the 19 the reference lists beyond that are the all-zero packs |
+| `spoof/cdc_ble_legacy_random2.pcap` (Bluetooth 4 legacy, link type 256, written by that project from the cyber-defence-campus spoofer's frames; two transmitters) | 188 frames | 188 messages | all 188 identical and in order |
+
+Both give the same final state for the real unit (serial `SSEVTFG93700070`,
+operator `FIN87astrdge12kxyz8`, airborne, height -0.5 m, no position). They
+differ in one estimate: for the long range sample remoteid reports 28
+broadcasts missed and xng 34. xng counts every gap in the counter between
+good-CRC frames; the reason for the reference's lower figure was not looked
+into. The script fetches and runs third-party code, so it is not part of
+`cargo test` or CI.
+
 To add a capture: drop it in `tests/data`, produce its expected frames with
 the reference of your choice (the C library harness in Mattbusel/remoteid
 `tools/c-reference` prints one line per pack), and add a test in

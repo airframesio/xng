@@ -72,3 +72,8 @@ noted, to read its captures.
   2 and 4 samples per symbol, come back as seven drone messages. This checks
   the join between the two crates. It is not an off-air recording and says
   nothing about sensitivity.
+- `bench/rid-bt/compare-remoteid.sh` (run by hand, 2026-12-08, with Kevin's
+  approval to build and run the third-party decoder): Mattbusel/remoteid at
+  2179b2f and xng produce identical frames on the long range sample (225 of
+  225 decodable) and on that project's Bluetooth 4 legacy capture (188 of
+  188). Only its printed output was compared; no code was taken from it.
