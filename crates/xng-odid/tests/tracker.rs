@@ -177,3 +177,22 @@ fn flags_an_operator_implausibly_far_away() {
     let s = t.update(&frame(2, &[system_at(46.0, 7.0)]), now);
     assert_eq!(s.anomalies, [Anomaly::OperatorFar]);
 }
+
+#[test]
+fn flags_frames_the_reference_decoder_would_reject() {
+    let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
+    let operator = msg(0x52, |b| b[2..5].copy_from_slice(b"OP1"));
+    // One of each: fine. Two Basic IDs are allowed too.
+    let mut t = Tracker::default();
+    let s = t.update(&frame(1, &[basic(1, b"AAAA1A"), basic(2, b"REG"), operator, auth_page(0, 2, 50, 1, 0)]), now);
+    assert!(s.anomalies.is_empty());
+    // Two Operator IDs in one frame.
+    let s = t.update(&frame(2, &[operator, operator]), now);
+    assert_eq!(s.anomalies, [Anomaly::MalformedFrame]);
+    // Page 0 claiming 66 pages, and one claiming more bytes than its pages hold.
+    let s = t.update(&frame(3, &[auth_page(0, 0x41, 10, 1, 0)]), now);
+    assert_eq!(s.anomalies, [Anomaly::MalformedFrame]);
+    let s = t.update(&frame(4, &[auth_page(0, 1, 41, 1, 0)]), now);
+    assert_eq!(s.anomalies, [Anomaly::MalformedFrame]);
+    assert!(s.auth().is_some(), "still decoded and exposed");
+}

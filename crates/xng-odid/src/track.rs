@@ -74,6 +74,23 @@ pub enum Anomaly {
     /// The operator is reported further from the aircraft than a Remote ID
     /// broadcast link could plausibly span.
     OperatorFar,
+    /// A frame broke the standard's content rules: more than one Location,
+    /// Self-ID, System or Operator ID in a pack, or an Authentication page 0
+    /// whose last-page index or length cannot be right. The reference
+    /// decoder rejects such packs; xng-odid decodes them and says so.
+    MalformedFrame,
+}
+
+/// Whether a frame breaks the content rules the reference decoder enforces.
+fn malformed(frame: &Frame) -> bool {
+    let count = |name: &str| frame.messages.iter().filter(|m| m.type_name() == name).count();
+    ["location", "self_id", "system", "operator_id"].iter().any(|t| count(t) > 1)
+        || frame.messages.iter().any(|m| match m {
+            OdidMessage::Auth(AuthPage { last_page: Some(last), length: Some(len), .. }) => {
+                *last > 15 || *len as usize > 17 + 23 * *last as usize
+            }
+            _ => false,
+        })
 }
 
 /// The fastest ground speed a Location message can encode, m/s.
@@ -270,6 +287,9 @@ impl Tracker {
         state.frames += 1;
         if frame.counter.is_some() {
             state.last_counter = frame.counter;
+        }
+        if malformed(frame) {
+            state.flag(Anomaly::MalformedFrame);
         }
         for m in &frame.messages {
             state.fold(m, now);

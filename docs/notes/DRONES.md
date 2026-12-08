@@ -90,7 +90,9 @@ timestamps in seconds since 2019-01-01 UTC.
 - Anomalies: the tracker flags a track whose consecutive positions are
   further apart than the fastest encodable aircraft could fly
   (`position_jump`) or whose operator is reported more than 50 km from the
-  aircraft (`operator_far`). They appear as `details.anomalies` and on the
+  aircraft (`operator_far`), and a frame that breaks the content rules the
+  reference decoder enforces (`malformed_frame`: duplicate single-instance
+  messages in a pack, impossible authentication headers). They appear as `details.anomalies` and on the
   detail card. A flag is a reason to look twice, not proof of a spoof.
 - `Location::fix_time`: resolves the hour of the fix from reception time,
   including the rollover just after the hour.
