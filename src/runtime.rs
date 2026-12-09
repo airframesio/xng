@@ -906,16 +906,16 @@ impl ModeChannel {
             }
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
-                // Real on-air bursts synchronize but stay coded until the
-                // S-5800 radio coding is known: count them as seen only.
-                let radio = dec.take_radio_frames().len() as u64;
-                let seen = decoded.len() as u64 + radio;
+                let seen = decoded.len() as u64;
+                let crc_ok = decoded.iter().filter(|d| d.frame.packet_crc_ok).count() as u64;
                 let level = dec.level_dbfs();
+                // Idle frames from the base count as seen, not as messages.
                 let msgs = decoded
                     .iter()
+                    .filter(|d| d.is_message())
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, decoded.len() as u64)
+                (msgs, seen, crc_ok)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);

@@ -2,8 +2,8 @@
 //! WAV, first channel), e.g. the Signal Identification Wiki recordings in
 //! xng-corpus `iq/atcs/` converted with
 //! `ffmpeg -i ATCSspec200.mp3 -ac 1 -ar 48000 ATCSspec200.wav`.
-//! Prints one line per frame: sync errors, polarity, and the 768 frame bits
-//! as hex (MSB first). `--count` prints only the number of frames.
+//! Prints one JSON line per radio frame (header, RS corrections, datagram
+//! fields). `--count` prints only the number of CRC-good non-idle frames.
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let path = args
@@ -34,7 +34,7 @@ fn main() {
         .map(|s| i16::from_le_bytes([s[0], s[1]]) as f32 / 32768.0)
         .collect();
     let mut demod = xng_mode_atcs::demod::AudioDemod::new(rate as f32);
-    let mut sync = xng_mode_atcs::FrameSync::new();
+    let mut frames_dec = xng_mode_atcs::FrameDecoder::new();
     let mut levels = Vec::new();
     demod.process(&audio, &mut levels);
     if args.iter().any(|a| a == "--levels") {
@@ -47,17 +47,18 @@ fn main() {
         );
         return;
     }
-    let frames: Vec<_> = levels.iter().filter_map(|&l| sync.push(l)).collect();
+    let frames: Vec<_> = levels
+        .iter()
+        .filter_map(|&l| frames_dec.push(l))
+        .map(xng_mode_atcs::AtcsDecoded::from_frame)
+        .collect();
+    let good = frames.iter().filter(|d| d.is_message()).count();
     if args.iter().any(|a| a == "--count") {
-        println!("{}", frames.len());
+        println!("{good}");
         return;
     }
-    for f in &frames {
-        let hex: String = f.bytes().iter().map(|b| format!("{b:02x}")).collect();
-        println!(
-            "sync_errors={} inverted={} {hex}",
-            f.sync_errors, f.inverted
-        );
+    for d in &frames {
+        println!("{}", xng_mode_atcs::details(d));
     }
-    eprintln!("{} frames", frames.len());
+    eprintln!("{} frames, {good} CRC-good messages", frames.len());
 }

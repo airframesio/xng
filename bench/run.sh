@@ -160,18 +160,20 @@ dsc_vhf=$(count bench/data/dsc_vhf_24000.cs8 cs8 dsc 24000 156525000 156525000)
 check dsc_vhf "$dsc_vhf"
 check_max dsc_vhf_max "$dsc_vhf"
 
-# ATCS real bursts: the Signal Identification Wiki recording (FM audio, three
-# bursts, four synchronized frames; redistribution unconfirmed, so it lives
-# only in the private corpus). Runs when XNG_CORPUS points at a clone with
-# its LFS files and ffmpeg + numpy are present. Counts frames that pass the
-# S-5800 bit + frame sync; the radio coding inside is not decoded yet.
-ATCS_REC="${XNG_CORPUS:-}/iq/atcs/ATCSspec200.mp3"
-if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_REC" ] && command -v ffmpeg >/dev/null; then
+# ATCS real recordings (Signal Identification Wiki FM audio; redistribution
+# unconfirmed, so they live only in the private corpus). Runs when XNG_CORPUS
+# points at a clone with its LFS files and ffmpeg + numpy are present. Counts
+# S-5800 frames whose packet CRC passes after RS(16,12) correction:
+# ATCSspec200 = four inbound locomotive frames, Atcssample1 = two inbound
+# wayside indications.
+ATCS_DIR="${XNG_CORPUS:-}/iq/atcs"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null; then
   tmp=$(mktemp -d)
-  python3 bench/tools/fm_audio_to_cs8.py "$ATCS_REC" "$tmp/atcs.cs8"
-  atcs=$(count "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)
+  for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
+    python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
+    check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
+  done
   rm -rf "$tmp"
-  check atcs_real_spec200 "$atcs"
 fi
 
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,

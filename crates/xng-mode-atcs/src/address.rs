@@ -45,7 +45,8 @@ pub enum AddressType {
     OtherMobile,
     /// 5 — wayside equipment, RF connected (field MCP).
     WaysideRf,
-    /// Any other leading digit (6–9), reserved / railroad-specific.
+    /// Any other leading digit: 6 trucks and portable terminals, 7
+    /// hierarchical wayside, 8-9 unassigned.
     Other(u8),
 }
 
@@ -81,6 +82,8 @@ impl AddressType {
             AddressType::WaysideWireline => "wayside-wireline",
             AddressType::OtherMobile => "other-mobile",
             AddressType::WaysideRf => "wayside-rf/mcp",
+            AddressType::Other(6) => "truck/portable",
+            AddressType::Other(7) => "hierarchical-wayside",
             AddressType::Other(_) => "other",
         }
     }

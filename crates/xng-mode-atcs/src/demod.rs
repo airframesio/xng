@@ -1,24 +1,15 @@
 //! ATCS binary-FSK demodulator (AAR Spec-200 data radio).
 //!
 //! Input: complex channel IQ at [`crate::CHANNEL_RATE`] (5 samples/bit at
-//! 4800 bd). The ATCS RF link is direct 2-FSK (mark/space tones either side
-//! of the channel center), carrying a synchronous NRZI-encoded HDLC bit
-//! stream: a transmitter sends bit synchronization (40 alternating 1/0 →
-//! a steady tone alternation), a frame-synchronization sequence, then the
-//! flag-bounded HDLC frames.
+//! 4800 bd). The ATCS RF link is plain NRZ 2-FSK: the higher tone is a 0
+//! bit, the lower tone a 1 (S-5800). This module outputs tone levels
+//! (`1` = higher tone); [`crate::radio`] handles the polarity, since a
+//! scanner's discriminator audio may be inverted.
 //!
-//! Chain (the AIS [`xng_mode_ais`]-style GFSK pattern; the only difference
-//! is the baud/deviation): per-sample frequency discriminator → slow DC
-//! tracker (absorbs carrier frequency offset from the radio + receiver ppm
-//! error, and also recenters off the alternating-bit preamble) → per-bit
-//! integrate-and-dump with zero-crossing timing recovery → NRZI decode
-//! (HDLC/NRZI: a `0` is encoded as a level transition, a `1` as no change).
-//!
-//! There is no shared FSK/discriminator primitive in `xng-dsp`; this is the
-//! discriminator + timing-recovery pattern copied from
-//! `xng-mode-ais::demod::GmskDemod` (binary FSK is the BT→∞ limit of GMSK),
-//! retuned for ATCS's 4800 bd. The downstream HDLC deframer + Spec-200
-//! decode are the crate's existing, externally-anchored decode core.
+//! Chain: per-sample frequency discriminator, slow DC tracker (absorbs the
+//! carrier offset), per-bit integrate-and-dump with zero-crossing timing
+//! recovery. Same pattern as `xng-mode-ais::demod::GmskDemod`, retuned for
+//! 4800 bd.
 
 use crate::CHANNEL_RATE;
 use num_complex::Complex;
@@ -99,13 +90,11 @@ impl Default for BitSlicer {
     }
 }
 
-/// 2-FSK discriminator demod producing tone levels (NRZ, what real ATCS
-/// sends on air) and the NRZI-decoded HDLC link bits of the synthetic path.
+/// 2-FSK discriminator demod producing tone levels (NRZ, as ATCS sends
+/// them on air).
 pub struct FskDemod {
     prev_sample: Complex<f32>,
     slicer: BitSlicer,
-    /// Last detected tone level.
-    prev_level: u8,
     /// Smoothed channel power.
     level: f32,
 }
@@ -116,36 +105,21 @@ impl FskDemod {
         Self {
             prev_sample: Complex::new(0.0, 0.0),
             slicer: BitSlicer::new(),
-            prev_level: 1,
             level: 0.0,
         }
     }
 
-    /// Feed channel IQ; append NRZI-decoded link bits to `bits`.
-    pub fn process(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>) {
-        let mut levels = Vec::with_capacity(input.len() / SAMPLES_PER_BIT + 1);
-        self.process_levels(input, &mut levels, bits);
-    }
-
-    /// Feed channel IQ; append tone levels (NRZ bits) to `levels` and the
-    /// NRZI decode of the same bits to `nrzi`.
-    pub fn process_levels(
-        &mut self,
-        input: &[Complex<f32>],
-        levels: &mut Vec<u8>,
-        nrzi: &mut Vec<u8>,
-    ) {
+    /// Feed channel IQ; append tone levels to `levels` (`1` = positive
+    /// discriminator = higher tone).
+    pub fn process_levels(&mut self, input: &[Complex<f32>], levels: &mut Vec<u8>) {
         for &x in input {
             self.level += LEVEL_ALPHA * (x.norm_sqr() - self.level);
             // Frequency discriminator: phase advance between consecutive
-            // samples. Mark tone -> one sign, space tone -> the other.
+            // samples.
             let raw = (x * self.prev_sample.conj()).arg();
             self.prev_sample = x;
             if let Some(level) = self.slicer.push(raw) {
                 levels.push(level);
-                // NRZI: no level change = 1, level change = 0.
-                nrzi.push((level == self.prev_level) as u8);
-                self.prev_level = level;
             }
         }
     }
