@@ -24,7 +24,23 @@ capture is scored on the families reported by the end of it.
 
 ## Recorded corpus
 
-`--corpus` takes a CSV, one capture per line:
+Recordings belong in the private corpus repository, **airframesio/xng-corpus**,
+under `iq/drone-link/` (see [bench/README.md](../README.md)), not in this
+repository. With `XNG_CORPUS` pointing at a clone, `run.py` reads
+`$XNG_CORPUS/iq/drone-link/manifest.jsonl` on its own and skips the recorded
+part when it is absent. One capture per line; `expect` is the family slug, or
+`null` for a capture with no drone link:
+
+```json
+{"file": "mini3_2437.cs16", "format": "cs16", "rate": 20000000, "center": 2437000000, "expect": "dji-ocusync"}
+```
+
+Nothing is there yet: this mode has no off-air recording, and everything the
+tests and the benchmark use is generated at run time, so there is no file to
+move.
+
+`--corpus` takes a manifest anywhere else, either that JSON lines form or a
+CSV, one capture per line:
 
 ```csv
 # path, sample rate, centre frequency (Hz), family expected (or none)

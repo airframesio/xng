@@ -107,20 +107,29 @@ def main():
                  **score(sc["family"], x, b)}
             rows.append(r)
             show(r)
+    manifest = None
     if "--corpus" in sys.argv:
         manifest = sys.argv[sys.argv.index("--corpus") + 1]
+    elif os.environ.get("XNG_CORPUS"):
+        m = os.path.join(os.environ["XNG_CORPUS"], "iq", "drone-link", "manifest.jsonl")
+        manifest = m if os.path.exists(m) else None
+    if manifest:
         base_dir = os.path.dirname(os.path.abspath(manifest))
         with open(manifest) as f:
-            for line in csv.reader(l for l in f if l.strip() and not l.startswith("#")):
-                path, rate, center, fam = [c.strip() for c in line[:4]]
-                path = path if os.path.isabs(path) else os.path.join(base_dir, path)
-                expect = None if fam.lower() in ("none", "") else fam
-                x = run_xng(path, float(rate), float(center))
-                b = run_baseline(path, float(rate), float(center))
-                r = {"capture": os.path.basename(path), "what": "recorded", "snr_db": None, "rate": float(rate),
-                     "seconds": x["seconds"], **score(expect, x, b)}
-                rows.append(r)
-                show(r)
+            lines = [l for l in f if l.strip() and not l.startswith("#")]
+        if manifest.endswith(".jsonl"):
+            caps = [(c["file"], c["rate"], c["center"], str(c.get("expect") or "none")) for c in map(json.loads, lines)]
+        else:
+            caps = [[c.strip() for c in line[:4]] for line in csv.reader(lines)]
+        for path, rate, center, fam in caps:
+            path = path if os.path.isabs(path) else os.path.join(base_dir, path)
+            expect = None if fam.lower() in ("none", "") else fam
+            x = run_xng(path, float(rate), float(center))
+            b = run_baseline(path, float(rate), float(center))
+            r = {"capture": os.path.basename(path), "what": "recorded", "snr_db": None, "rate": float(rate),
+                 "seconds": x["seconds"], **score(expect, x, b)}
+            rows.append(r)
+            show(r)
     links = [r for r in rows if r["expect"]]
     others = [r for r in rows if not r["expect"]]
     summary = {
