@@ -5,8 +5,9 @@
 //!
 //! References, both read as layout documentation and not copied:
 //! * NEXRAD — dump978's `legacy/extract_nexrad.c` (block numbering, the
-//!   run-length and empty-block forms). The tests compare every block with
-//!   that program's output on the same frames.
+//!   run-length and empty-block forms). The tests require every block that
+//!   program prints for the same frames; xng prints more, because the
+//!   program's empty-block bitmap count is off by one (see `decode_nexrad`).
 //! * Text/graphic overlays and Service Status — rand-projects/fisb-decode
 //!   `fisb/level0/apdu_twgo.py`, `service_status_frame.py` (record headers,
 //!   overlay geometry options, the 6- and 14-byte vertex forms).
@@ -116,31 +117,30 @@ pub fn decode_nexrad(product_id: u32, data: &[u8]) -> Option<Nexrad> {
     } else {
         // Empty-block form: the header block is empty, and a bitmap marks
         // further empty blocks to its east, on the same ring of latitude.
+        // The low nibble of the fourth octet counts the bitmap octets that
+        // FOLLOW it (its own high nibble is the first four bits), so the
+        // payload is 4 + len octets: true of all 200 such APDUs in
+        // dump978's sample. dump978's legacy extract_nexrad reads the
+        // count as including the fourth octet, which drops the last bitmap
+        // octet and, when the count is 0, the header block itself.
         let len = (data[3] & 0x0f) as usize;
-        if 3 + len > data.len() {
+        if 4 + len > data.len() {
             return None;
         }
-        let (row_start, row_size) = if block_number >= BLOCK_THRESHOLD {
-            (block_number - (block_number - BLOCK_THRESHOLD) % 225, 225)
-        } else {
-            (
-                block_number - block_number % BLOCKS_PER_RING,
-                BLOCKS_PER_RING,
-            )
-        };
-        let row_offset = block_number - row_start;
-        for i in 0..len {
-            // The first octet shares its low nibble with the length; bit 3
-            // stands for the header block itself.
-            let bits = if i == 0 {
-                (data[3] & 0xf0) | 0x08
-            } else {
-                data[3 + i]
-            };
+        // From 60° a block is two numbers wide and only even numbers are
+        // used, so a ring of 450 numbers holds 225 blocks.
+        let wide = block_number >= BLOCK_THRESHOLD;
+        let step = if wide { 2 } else { 1 };
+        let row_start = block_number - block_number % BLOCKS_PER_RING;
+        let row_size = BLOCKS_PER_RING / step;
+        let row_offset = (block_number - row_start) / step;
+        for i in 0..=len {
+            // Bit 3 of the shared octet stands for the header block itself.
+            let bits = if i == 0 { (data[3] & 0xf0) | 0x08 } else { data[3 + i] };
             for j in 0..8u32 {
                 if bits & (1 << j) != 0 {
                     let x = (row_offset + 8 * i as u32 + j - 3) % row_size;
-                    blocks.push(block_geometry(row_start + x, south, scale));
+                    blocks.push(block_geometry(row_start + x * step, south, scale));
                 }
             }
         }
@@ -366,6 +366,10 @@ fn graphic_records(ba: &[u8], count: usize, product_id: u32) -> Vec<OverlayGraph
 fn graphic_record(ba: &[u8], os: usize, product_id: u32) -> Option<(OverlayGraphic, usize)> {
     let h = ba.get(os..os + 5)?;
     let record_len = ((h[0] as usize) << 2) | (h[1] >> 6) as usize;
+    // Everything of this record lies inside its declared length; a record
+    // that claims a vertex it has no room for is dropped, not filled from
+    // the record after it.
+    let ba = ba.get(..os + record_len)?;
     let report_number = (((h[1] & 0x3f) as u32) << 8) | h[2] as u32;
     let report_year = (h[3] >> 1) as u32;
     let overlay_record_id = ((h[4] & 0x1e) >> 1) + 1;

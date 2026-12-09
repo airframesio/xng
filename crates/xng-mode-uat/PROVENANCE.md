@@ -90,8 +90,8 @@ erasure band) was read only to understand what the bench compares against.
 There is no public antenna recording of UAT. `examples/uat_synth.rs`
 re-modulates real frames (dump978's `sample-data.txt.gz`; 51 of them are in
 `tests/data/uat_frames.txt`, see the README there) with fresh parity, a
-random modulation index, carrier offset and timing per burst, no lead-in,
-noise and 8-bit samples. `bench/uat-compare.sh` runs xng and dump978-fa
+random modulation index, carrier offset and timing per burst, nothing but
+a two-bit power ramp ahead of the sync word, noise and 8-bit samples. `bench/uat-compare.sh` runs xng and dump978-fa
 (built at a pinned commit, executed only) on the same file; the numbers are
 in `docs/notes/UAT.md`. The frames are real and both decoders see identical
 bytes, but the channel is a model, and it is labelled as such everywhere it
@@ -102,7 +102,9 @@ is quoted.
 `fisb.rs`. NEXRAD global blocks follow dump978's legacy
 `extract_nexrad.c` (GPL-2, removed upstream in 2026 and taken from git
 history); that program was built and run here and its output on the
-fixture frames is `tests/data/nexrad_extract_nexrad.txt`. Text/graphic
+fixture frames is `tests/data/nexrad_extract_nexrad.txt`. It reads the
+empty-block bitmap one octet short; xng follows fisb-decode there and so
+prints every block the extractor does, and more. Text/graphic
 overlay records, the segmentation header and the Service Status frame
 follow rand-projects/fisb-decode (BSD-2-Clause-Patent), which was read and
 not run; those decodes are checked only for agreement within real frames

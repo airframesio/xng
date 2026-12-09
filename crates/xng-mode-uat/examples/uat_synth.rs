@@ -9,7 +9,8 @@
 //! a smoothed frequency pulse and a short power ramp, then low-pass filtered
 //! and decimated to 2.083334 MS/s. White noise is added at a fixed level and
 //! the result is quantized to 8-bit unsigned IQ, as an RTL-SDR would deliver.
-//! There is no preamble or lead-in before the sync word, as on the air.
+//! There is no preamble before the sync word: the carrier rises over two bit
+//! periods and the first sync bit starts at full power.
 //!
 //! SNR is burst power over noise power in the full 2.083334 MHz sample
 //! bandwidth (Eb/N0 is 3 dB higher).
@@ -123,7 +124,9 @@ fn burst(
     let cfo = rng.range(-25_000.0, 25_000.0);
     let spb = 2 * OS;
     let fs = 2_083_334.0 * OS as f64;
-    let lead = 4 * spb; // carrier before the first bit (power ramp)
+    // The carrier is on only for the power ramp (two bit periods) before
+    // the first sync bit, and for the same after the last bit.
+    let lead = 2 * spb;
     let n = lead * 2 + bits.len() * spb;
     // Frequency per sample (rad/sample), NRZ then a moving average.
     let dev = PI * h / spb as f64;

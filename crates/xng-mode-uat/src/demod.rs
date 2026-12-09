@@ -116,6 +116,11 @@ pub struct FskDemod {
     diff: Vec<Complex<f32>>,
     /// Number of leading `diff` samples already scanned for sync.
     scanned: usize,
+    /// Positions (ascending) where an uplink sync matched before a whole
+    /// uplink had arrived; retried when it has. The scan goes on past them,
+    /// so a false uplink sync in noise does not hold up the downlinks
+    /// behind it.
+    deferred: Vec<usize>,
 }
 
 impl FskDemod {
@@ -147,6 +152,7 @@ impl FskDemod {
             level: 0.0,
             diff: Vec::new(),
             scanned: 0,
+            deferred: Vec::new(),
         }
     }
 
@@ -171,9 +177,11 @@ impl FskDemod {
 
         // Retire scanned history; everything from `scanned` on is still
         // needed (a sync starting there has not had its lookahead yet).
-        if self.scanned > 4096 {
-            self.diff.drain(..self.scanned);
-            self.scanned = 0;
+        let keep = self.deferred.first().copied().unwrap_or(self.scanned).min(self.scanned);
+        if keep > 4096 {
+            self.diff.drain(..keep);
+            self.scanned -= keep;
+            self.deferred.iter_mut().for_each(|p| *p -= keep);
         }
     }
 
@@ -198,6 +206,35 @@ impl FskDemod {
         // Cheap pre-gate: hard bits (sign of the cell, no carrier
         // correction) in four shift registers, one per sample parity and
         // grid phase. Only a near match pays for the full soft test.
+        // Uplink syncs that were waiting for their lookahead.
+        let mut waiting = Vec::new();
+        let mut decoded_to = 0usize;
+        for p in std::mem::take(&mut self.deferred) {
+            if p < decoded_to {
+                continue; // inside an uplink that has just decoded
+            }
+            if p + 8 * SPB + need_up >= self.diff.len() {
+                waiting.push(p);
+                continue;
+            }
+            let mut hits: Vec<(f32, usize, bool, SyncHit)> = Vec::new();
+            for k in p..p + 8 * SPB {
+                for half in [false, true] {
+                    if let Some(hit) = self.match_sync(k, half).filter(|h| !h.downlink) {
+                        hits.push((hit.metric, k, half, hit));
+                    }
+                }
+            }
+            hits.sort_by(|a, b| b.0.total_cmp(&a.0));
+            for (_, k, half, hit) in &hits {
+                if accept(&self.slice(*k, *half, hit)) {
+                    decoded_to = k + (SYNC_LEN + UPLINK_BITS) * SPB;
+                    break;
+                }
+            }
+        }
+        self.deferred = waiting;
+
         let mut regs = [[0u64; 2]; 2];
         let mut run = 0usize;
         let mut s = self.scanned;
@@ -223,8 +260,14 @@ impl FskDemod {
                 .match_sync(s, false)
                 .or_else(|| self.match_sync(s, true))
             {
-                if !h.downlink && s + need_up >= self.diff.len() {
-                    break; // wait for the rest of the uplink
+                if !h.downlink && s + 8 * SPB + need_up >= self.diff.len() {
+                    // Not all of the uplink is here yet: come back to it.
+                    // (One entry per burst: its neighbouring timings match too.)
+                    if self.deferred.last().is_none_or(|&p| p + 8 * SPB <= s) {
+                        self.deferred.push(s);
+                    }
+                    s += 1;
+                    continue;
                 }
                 for k in s..s + SPB {
                     for half in [false, true] {

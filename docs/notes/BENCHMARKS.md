@@ -93,7 +93,7 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
-| UAT 978 | 1143/1143 at 6 dB, 1099 at 5 dB | dump978-fa 52 at 6 dB, 5 at 5 dB | **generated**: 1143 real frames re-modulated, 8-bit, 2.083 MS/s | floor 350 of 408 at 5 dB, noise ceiling 0 |
+| UAT 978 | 1142/1143 at 6 dB, 1105 at 5 dB | dump978-fa 52 at 6 dB, 7 at 5 dB | **generated**: 1143 real frames re-modulated, 8-bit, 2.083 MS/s | floor 350 of 408 at 5 dB, noise ceiling 0 |
 | ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
 | POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
 | FLEX 1600/2 | 34 pages, 7 of 7 FLEX_NEXT lines (split pages joined, group calls with members) | multimon-ng FLEX_NEXT 7 lines | multimon-ng P2000 sample (audio) | floor 34 |
@@ -507,7 +507,8 @@ No antenna recording of UAT is public (the canonical dump978 dataset is
 decoded frames, not IQ), so the head-to-head is on a **generated signal**:
 the 1143 real frames of dump978's `sample-data.txt.gz` re-modulated by
 `crates/xng-mode-uat/examples/uat_synth.rs` (random modulation index,
-carrier offset and timing per burst, no lead-in, white noise, 8-bit
+carrier offset and timing per burst, only a two-bit power ramp ahead of
+the sync word, white noise, 8-bit
 samples at 2.083334 MS/s). `bench/uat-compare.sh` builds dump978-fa at a
 pinned commit and runs both on the same file. Correct frames of 1143, two
 seeds; SNR is burst power over noise power in the sample band:
@@ -515,13 +516,13 @@ seeds; SNR is burst power over noise power in the sample band:
 | SNR | xng | dump978-fa |
 |---|---|---|
 | 12 dB and up | 1143, 1143 | 1141, 1141 |
-| 9 dB | 1143, 1143 | 1115, 1112 |
-| 8 dB | 1143, 1143 | 752, 750 |
-| 7 dB | 1143, 1143 | 248, 239 |
-| 6 dB | 1143, 1143 | 52, 58 |
-| 5 dB | 1099, 1108 | 5, 2 |
-| 4 dB | 929, 922 | 0, 0 |
-| 3 dB | 263, 250 | 0, 0 |
+| 9 dB | 1143, 1143 | 1118, 1117 |
+| 8 dB | 1143, 1143 | 743, 733 |
+| 7 dB | 1143, 1143 | 219, 223 |
+| 6 dB | 1142, 1142 | 52, 48 |
+| 5 dB | 1105, 1101 | 7, 5 |
+| 4 dB | 919, 916 | 0, 0 |
+| 3 dB | 242, 252 | 0, 0 |
 
 No false frame from either decoder, including on noise alone, and none
 from xng in a further 27,000 bursts at 2 to 5 dB. That is about 4 dB of
@@ -534,13 +535,14 @@ but a modelled channel. It has not been repeated on an antenna recording
 (`bench/uat-compare.sh FILE.cu8` does that when one exists). An earlier
 build decoded 879 CRC-OK frames from a live 50 s capture that was not kept.
 
-FIS-B: NEXRAD blocks equal dump978's legacy `extract_nexrad` on all 720
-blocks of the sample; dump978-fa itself no longer decodes FIS-B contents
+FIS-B: every one of the 720 NEXRAD blocks dump978's legacy
+`extract_nexrad` prints for the sample is in xng's output, which has 1342
+(the extractor reads the empty-block bitmap one octet short); dump978-fa itself no longer decodes FIS-B contents
 (the legacy tools were removed upstream). Details in
 [UAT.md](UAT.md).
 
 CI gate: 408 generated bursts at 5 dB, floor 350 (`uat_synth_5db`, xng
-376); the same run 40 dB under the noise must decode nothing
+379); the same run 40 dB under the noise must decode nothing
 (`uat_noise_max`).
 
 ## ACARS (POA)

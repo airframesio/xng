@@ -12,9 +12,11 @@
   (413) and a Service Status frame.
 - `nexrad_extract_nexrad.txt`: the output of dump978's legacy
   `extract_nexrad` (built from the last commit that carried `legacy/`) on
-  `uat_frames.txt`. `tests/fisb.rs` requires xng's NEXRAD decode to equal it
-  line for line. Every block in the sample is in the empty-block form (clear
-  weather); the run-length form has no reference line here.
+  `uat_frames.txt`. `tests/fisb.rs` requires every line of it in xng's
+  NEXRAD decode, in order. xng prints 217 blocks for these frames against
+  the extractor's 65, because the extractor reads the empty-block bitmap
+  one octet short. Every block in the sample is in the empty-block form
+  (clear weather); the run-length form has no reference line here.
 
 These are frames, not IQ. `examples/uat_synth.rs` re-modulates them into a
 CU8 capture for the sensitivity bench; that signal is generated, not

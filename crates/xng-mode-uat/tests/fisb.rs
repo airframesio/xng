@@ -60,9 +60,51 @@ fn nexrad_equals_dump978_extract_nexrad() {
             ));
         }
     }
+    // extract_nexrad reads the bitmap length as including the octet that
+    // carries it, so it drops the last bitmap octet of every APDU and, when
+    // the length is 0, the header block too. Every block it does print must
+    // be in xng's output, in order; xng has the ones it drops as well.
     let oracle: Vec<&str> = NEXRAD_ORACLE.lines().collect();
     assert_eq!(oracle.len(), 65);
-    assert_eq!(lines, oracle);
+    let mut it = lines.iter();
+    for want in &oracle {
+        assert!(it.any(|l| l == want), "missing or out of order: {want}");
+    }
+    assert_eq!(lines.len(), 217);
+}
+
+#[test]
+fn nexrad_empty_bitmap_counts_octets_after_the_shared_one() {
+    // Block 0x37fe4 with length 0 and no high-nibble bits: one empty block,
+    // the header block itself (dump978's extractor prints none).
+    let n = decode_nexrad(63, &[0x03, 0x7f, 0xe4, 0x00]).unwrap();
+    assert_eq!(n.blocks.iter().map(|b| b.block_number).collect::<Vec<_>>(), [0x37fe4]);
+    // Length 1: header block, +1 and +3 from the high nibble (0x50), and
+    // +5 and +12 from the following octet (0x81).
+    let n = decode_nexrad(63, &[0x03, 0x7f, 0xe4, 0x51, 0x81]).unwrap();
+    let got: Vec<u32> = n.blocks.iter().map(|b| b.block_number - 0x37fe4).collect();
+    assert_eq!(got, [0, 1, 3, 5, 12]);
+    // A payload shorter than its bitmap is refused.
+    assert!(decode_nexrad(63, &[0x03, 0x7f, 0xe4, 0x51]).is_none());
+    // From 60 degrees a block is two numbers wide: the block east of
+    // 405000 is 405002, 1.6 degrees further east.
+    let n = decode_nexrad(63, &[0x06, 0x2e, 0x08, 0x10]).unwrap();
+    let got: Vec<u32> = n.blocks.iter().map(|b| b.block_number).collect();
+    assert_eq!(got, [405_000, 405_002]);
+    assert!((n.blocks[1].west - n.blocks[0].west - 1.6).abs() < 1e-9);
+}
+
+#[test]
+fn graphic_record_cannot_read_past_its_length() {
+    use xng_mode_uat::fisb::decode_overlay;
+    // Payload header (format 8, one record), then a record that declares 11
+    // octets and one polygon vertex, which needs 6 more than it has; the
+    // octets after it must not be taken for the vertex.
+    let mut data = vec![0x82, 0x10, 0, 0, 0, 0];
+    data.extend([0x02, 0xc0, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00]);
+    data.extend([0xaa; 12]);
+    let o = decode_overlay(8, &data).unwrap();
+    assert!(o.graphic_records.is_empty());
 }
 
 #[test]

@@ -74,7 +74,9 @@ is the first thing on the air. `FskDemod` works on soft values throughout:
   timing grid. (dump978 takes one phase difference per bit and discards the
   amplitude; the previous xng demod took `arg(d)` and tracked the carrier
   with a slow filter that needed a lead-in real bursts do not have.)
-- **Sync hunt** — at every sample and both grid phases. A hard-bit shift
+- **Sync hunt** — at every sample and both grid phases. (An uplink sync
+  that matches before the whole uplink has arrived is set aside and retried
+  when it has; the scan carries on past it.) A hard-bit shift
   register pre-gate (≤ 12 of 36 wrong, no carrier correction) keeps it
   cheap; a near match gets the real test. The two sync words (downlink
   `0xEACDDA4E2`, uplink `0x153225B1D`) are bit complements, so one pass over
@@ -277,7 +279,9 @@ own, and the pieces are **not reassembled**.
   form (a bitmap of blocks with no echoes along one ring of latitude)
   expands to one block each without `bins`; `fill` says what every bin of
   those is (0 regional, 1 CONUS). Layout from dump978's legacy
-  `extract_nexrad.c`.
+  `extract_nexrad.c`, except the bitmap length, which counts the octets
+  after the one that carries it (fisb-decode; the extractor is one short),
+  and the two-number step of the wide blocks north of 60°.
 - **Text with graphic overlay** (8 NOTAM/TFR, 11 AIRMET, 12 SIGMET, 13 SUA,
   14 G-AIRMET, 15 CWA, 16/17 TRA/TMOA) → `overlay`: record format 2 gives
   `text_records` (report number and year, active flag, the DLAC text);
@@ -330,7 +334,7 @@ an external decoder, never a self-loopback.
 | Uplink MDB layout, info-frame header, APDU header, time options, DLAC, product ids | dump978 `legacy/uat_decode.c` (`uat2text`) | one real 432-byte MDB: site pos, slot/site id, NOTAM (prod 8) framing + time, three product-413 Winds-Aloft reports (RKS/BAM/PRC, 250000Z) |
 | DLAC alphabet + TAB run-length + step machine | dump978 `decode_dlac` | a `METAR` word and a TAB-run sequence decode identically |
 | Product names | FAA AC 00-63B / DO-358 via dump978 `get_fisb_product_name` | table values asserted |
-| NEXRAD block numbering, empty-block bitmap | dump978 legacy `extract_nexrad` (built from git history, run here) | all 720 blocks of the 200 NEXRAD APDUs in `sample-data.txt` equal its output line for line; 65 of them are pinned in `tests/data/` |
+| NEXRAD block numbering, empty-block bitmap | dump978 legacy `extract_nexrad` (built from git history, run here); bitmap length per fisb-decode `apdu_global_block.py` | every one of the 720 blocks it prints for the 200 NEXRAD APDUs in `sample-data.txt` is in xng's output (65 pinned in `tests/data/`). xng prints 1342: the extractor counts the bitmap one octet short, dropping the last octet and, for a length of 0, the header block. All 200 payloads are `4 + length` octets long, which settles it |
 | NEXRAD run-length form | `extract_nexrad.c` (read) | **no reference line**: the sample has no block with echoes; one hand-built block is tested |
 | Text/graphic overlay records, segmentation header, Service Status | fisb-decode `apdu_twgo.py`, `apdu_frame.py`, `service_status_frame.py` (read, **not run**) | internal agreement on real frames: SIGMET polygon vs the fixes its own text names, NOTAM point vs its airport, segments numbered 1–3 of 3, Service Status address = the receiving aircraft |
 
@@ -350,30 +354,31 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
   `examples/uat_synth.rs` re-modulates the 1143 real frames of dump978's
   `sample-data.txt.gz` (439 downlinks, 704 uplinks) with a random
   modulation index (0.60–0.68), carrier offset (±25 kHz) and timing per
-  burst, a smoothed frequency pulse, no lead-in, white noise and 8-bit
-  samples. Correct frames (payload equals one that was sent) / false
+  burst, a smoothed frequency pulse, a two-bit power ramp and nothing else
+  ahead of the sync word, white noise and 8-bit samples. Correct frames (payload equals one that was sent) / false
   frames, two seeds, SNR = burst power over noise power in the 2.083 MHz
   sample band (Eb/N0 is 3 dB higher):
 
-  | SNR | xng before | xng | dump978-fa |
-  |---|---|---|---|
-  | 30 dB | 447 | 1143, 1143 | 1141, 1141 |
-  | 12 dB | 411 | 1143, 1143 | 1141, 1141 |
-  | 9 dB | 385 | 1143, 1143 | 1115, 1112 |
-  | 8 dB | | 1143, 1143 | 752, 750 |
-  | 7 dB | | 1143, 1143 | 248, 239 |
-  | 6 dB | | 1143, 1143 | 52, 58 |
-  | 5 dB | | 1099, 1108 | 5, 2 |
-  | 4 dB | | 929, 922 | 0, 0 |
-  | 3 dB | | 263, 250 | 0, 0 |
-  | noise only | | 0 false | 0 false |
+  | SNR | xng | dump978-fa |
+  |---|---|---|
+  | 30 dB | 1143, 1143 | 1141, 1141 |
+  | 12 dB | 1143, 1143 | 1141, 1141 |
+  | 9 dB | 1143, 1143 | 1118, 1117 |
+  | 8 dB | 1143, 1143 | 743, 733 |
+  | 7 dB | 1143, 1143 | 219, 223 |
+  | 6 dB | 1142, 1142 | 52, 48 |
+  | 5 dB | 1105, 1101 | 7, 5 |
+  | 4 dB | 919, 916 | 0, 0 |
+  | 3 dB | 242, 252 | 0, 0 |
+  | noise only | 0 false | 0 false |
 
   Neither decoder printed a false frame in this sweep, and xng printed none
   in a further 27,000 bursts at 2 to 5 dB (six seeds). xng holds half the
   frames to about 3.5 dB, dump978-fa to about 7.7 dB: roughly 4 dB. The
-  "before" column is the previous demod on the same kind of file (seed 1):
-  it lost nearly every uplink, because its carrier tracker needed a
-  lead-in the generator, like a real transmitter, does not send. With the
+  demod this replaces decoded 447 of the 1143 at 30 dB and 385 at 9 dB (on
+  an earlier cut of the file, with two more bit periods of carrier ahead
+  of the sync word): it lost nearly every uplink, because its carrier
+  tracker needed a lead-in a transmitter does not send. With the
   receiver's sample clock off by ±60 ppm the 6 dB result is unchanged to
   within 5 frames (`uat_synth --ppm`); at 100 ppm xng drops about 5%.
 
@@ -390,7 +395,7 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
   `rtl_sdr -f 978000000 -s 2083334`).
 - **CI gate** — `bench/run.sh` generates 408 bursts from the 51 frames in
   `tests/data/uat_frames.txt` at 5 dB and requires ≥ 350 frames
-  (`uat_synth_5db`; xng decodes 376, dump978-fa 3), and requires zero
+  (`uat_synth_5db`; xng decodes 379, dump978-fa 3), and requires zero
   frames from the same run 40 dB under the noise (`uat_noise_max`).
 - **Front-end tests** — `tests/soft.rs`: all 51 fixture frames back to back
   without a lead-in, each at its own carrier offset and level, in noise,

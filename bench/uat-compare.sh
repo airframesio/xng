@@ -34,24 +34,35 @@ SYNTH="$PWD/target/release/examples/uat_synth"
 XNG="$PWD/target/release/examples/uat_decode"
 
 mkdir -p "$WORK"
-if [ ! -x "$WORK/dump978/dump978-fa" ]; then
-  [ -d "$WORK/dump978" ] || git clone -q https://github.com/flightaware/dump978 "$WORK/dump978"
+[ -d "$WORK/dump978" ] || git clone -q https://github.com/flightaware/dump978 "$WORK/dump978"
+# Rebuild unless the binary there was built from the pinned commit.
+if [ ! -x "$WORK/dump978/dump978-fa" ] ||
+   [ "$(cat "$WORK/dump978/.built-from" 2>/dev/null)" != "$REF_COMMIT" ]; then
   git -C "$WORK/dump978" checkout -q "$REF_COMMIT"
+  make -C "$WORK/dump978" clean >/dev/null 2>&1 || true
   make -C "$WORK/dump978" -j"$(nproc)" dump978-fa >/dev/null
+  echo "$REF_COMMIT" > "$WORK/dump978/.built-from"
 fi
 REF="$WORK/dump978/dump978-fa"
 
+# Run a decoder to a file; a decoder that fails stops the script instead of
+# being scored on whatever it printed first.
+run_xng() { "$XNG" "$1" > "$WORK/xng.out"; }
+run_ref() { "$REF" --file "$1" --format CU8 --raw-stdout > "$WORK/ref.out" 2>/dev/null; }
+
 if [ $# -ge 1 ]; then
-  echo "xng:        $("$XNG" "$1" | wc -l) frames"
-  echo "dump978-fa: $("$REF" --file "$1" --format CU8 --raw-stdout 2>/dev/null | wc -l) frames"
+  run_xng "$1"
+  run_ref "$1"
+  echo "xng:        $(wc -l < "$WORK/xng.out") frames"
+  echo "dump978-fa: $(wc -l < "$WORK/ref.out") frames"
   exit 0
 fi
 
 zcat "$WORK/dump978/sample-data.txt.gz" > "$WORK/frames.txt"
 
-score() { # stdin: decoder lines; $1: truth file -> "correct false"
-  cut -d';' -f1 | sort > "$WORK/dec.txt"
-  cut -d';' -f1 "$1" | sort > "$WORK/truth.txt"
+score() { # $1: decoder output; $2: truth file -> "correct false"
+  cut -d';' -f1 "$1" | sort > "$WORK/dec.txt"
+  cut -d';' -f1 "$2" | sort > "$WORK/truth.txt"
   local good all
   good=$(comm -12 "$WORK/dec.txt" "$WORK/truth.txt" | wc -l)
   all=$(wc -l < "$WORK/dec.txt")
@@ -64,13 +75,16 @@ for snr in $SNRS; do
     "$SYNTH" "$WORK/frames.txt" "$WORK/uat.cu8" --snr "$snr" --seed "$seed" \
       --truth "$WORK/sent.txt" 2>/dev/null
     sent=$(wc -l < "$WORK/sent.txt")
-    read -r xg xf < <("$XNG" "$WORK/uat.cu8" | score "$WORK/sent.txt")
-    read -r rg rf < <("$REF" --file "$WORK/uat.cu8" --format CU8 --raw-stdout 2>/dev/null | score "$WORK/sent.txt")
+    run_xng "$WORK/uat.cu8"
+    run_ref "$WORK/uat.cu8"
+    read -r xg xf <<< "$(score "$WORK/xng.out" "$WORK/sent.txt")"
+    read -r rg rf <<< "$(score "$WORK/ref.out" "$WORK/sent.txt")"
     printf '%-6s %-5s %-6s %-14s %-14s\n' "$snr" "$seed" "$sent" "$xg/$xf" "$rg/$rf"
   done
 done
 # Nothing but noise: every decode is false.
 "$SYNTH" "$WORK/frames.txt" "$WORK/uat.cu8" --snr -40 --seed 9 2>/dev/null
+run_xng "$WORK/uat.cu8"
+run_ref "$WORK/uat.cu8"
 printf '%-6s %-5s %-6s %-14s %-14s\n' "noise" "9" "0" \
-  "0/$("$XNG" "$WORK/uat.cu8" | wc -l)" \
-  "0/$("$REF" --file "$WORK/uat.cu8" --format CU8 --raw-stdout 2>/dev/null | wc -l)"
+  "0/$(wc -l < "$WORK/xng.out")" "0/$(wc -l < "$WORK/ref.out")"
