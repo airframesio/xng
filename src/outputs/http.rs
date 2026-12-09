@@ -2184,6 +2184,14 @@ pub async fn run(
                     crate::outputs::airband_web::stream(sock, path).await;
                     return;
                 }
+                if path.starts_with("/video/stream") {
+                    crate::outputs::video_web::stream(sock, path).await;
+                    return;
+                }
+                if path.starts_with("/video/frame.jpg") {
+                    crate::outputs::video_web::frame(sock, path).await;
+                    return;
+                }
                 let mut status = 200u16;
                 let mut extra_headers = String::new();
                 let (ctype, body) = if path.starts_with("/api/sondes") {
@@ -2208,6 +2216,10 @@ pub async fn run(
                     ("text/html; charset=utf-8", crate::outputs::sonde::web::PAGE.to_string())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
+                } else if path.starts_with("/api/video") {
+                    ("application/json", crate::outputs::video_web::state_json())
+                } else if path == "/video" || path.starts_with("/video?") || path.starts_with("/video/") {
+                    ("text/html; charset=utf-8", crate::outputs::video_web::PAGE.to_string())
                 } else if path.starts_with("/api/sonde/scan") {
                     ("application/json", crate::sonde_scan::status_json())
                 } else if path.starts_with("/api/fpv/scan") {

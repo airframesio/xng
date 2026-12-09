@@ -1829,6 +1829,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "jpeg-encoder"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6"
+
+[[package]]
 name = "js-sys"
 version = "0.3.100"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4736,6 +4742,7 @@ dependencies = [
  "chrono",
  "clap",
  "flate2",
+ "jpeg-encoder",
  "num-complex",
  "opus",
  "prost",
@@ -4774,6 +4781,7 @@ dependencies = [
  "xng-mode-ais",
  "xng-mode-aprs",
  "xng-mode-atcs",
+ "xng-mode-atv",
  "xng-mode-ble5",
  "xng-mode-bluetooth",
  "xng-mode-dme",
@@ -4920,6 +4928,17 @@ dependencies = [
  "serde",
  "serde_json",
  "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-atv"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
  "xng-types",
 ]
 

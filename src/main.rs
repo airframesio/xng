@@ -36,8 +36,9 @@ struct TuneOpts {
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
     /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel),
     /// fpv (analog FPV video transmitter detection),
-    /// ble (advertising on 2402/2426/2480 MHz), bt-classic
-    /// or ble5 (Bluetooth 5 extended advertising and long range)
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
+    /// ble5 (Bluetooth 5 extended advertising and long range),
+    /// or analog-video (PAL/NTSC drone video, tuned to the carrier)
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the

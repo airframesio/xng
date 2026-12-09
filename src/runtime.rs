@@ -441,6 +441,9 @@ pub(crate) enum ModeChannel {
     Dme(Box<DmeChannelDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
     Navaid(Box<NavaidChannelDecoder>),
+    /// Analog video on the whole capture: reports as messages, pictures to
+    /// the video hub.
+    AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
     /// Drone Remote ID from 802.11b DSSS beacons (wideband: the capture is
     /// the Wi-Fi channel).
     RidWifi(Box<RidWifiSdrDecoder>),
@@ -603,6 +606,14 @@ impl ModeChannel {
                 }
                 Ok(Self::Navaid(Box::new(d)))
             }
+            // Analog video is as wide as the capture: tuned to the carrier.
+            Mode::AnalogVideo => {
+                if offset.abs() > 1e-6 {
+                    return Err("analog video uses the whole capture: tune -c to the video carrier and pass it as the one channel".into());
+                }
+                crate::video::hub().register(freq);
+                Ok(Self::AnalogVideo(Box::new(xng_mode_atv::AtvDecoder::new(sample_rate)?)))
+            }
             // The detector watches the whole capture, wherever it is tuned
             // (`add_fpv_detector` applies the session's settings).
             Mode::Fpv => {
@@ -641,7 +652,7 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -696,6 +707,7 @@ impl ModeChannel {
             Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
+            Self::AnalogVideo(d) => d.work_rate(),
             Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
@@ -743,6 +755,7 @@ impl ModeChannel {
             Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
+            Self::AnalogVideo(d) => d.level_dbfs(),
             Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
@@ -881,6 +894,18 @@ impl ModeChannel {
                     .map(|e| xng_mode_hfdl::to_message(e, freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
+            }
+            Self::AnalogVideo(dec) => {
+                // Pictures go to the live view; reports become messages.
+                let mut msgs = Vec::new();
+                for ev in dec.process(iq) {
+                    crate::video::hub().publish(freq, &ev);
+                    if let Some(m) = xng_mode_atv::to_message(&ev, freq, prov.clone()) {
+                        msgs.push(m);
+                    }
+                }
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
             }
             Self::Adsb(dec) => {
                 let frames = dec.process(iq);

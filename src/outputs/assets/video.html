@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xng analog video</title>
+<style>
+  :root { color-scheme: dark; --bg: #0b0e14; --panel: #11151f; --line: #1c2230; --line2: #2a2f41; --text: #c8ccd4;
+          --muted: #565f89; --dim: #8a91b4; --accent: #7aa2f7; --live: #9ece6a; --warn: #e0af68; --bad: #f7768e; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 13px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; background: var(--bg); color: var(--text); }
+  header { display: flex; align-items: center; gap: 14px; padding: 10px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; position: sticky; top: 0; background: var(--bg); z-index: 2; }
+  header b { color: var(--accent); font-size: 15px; }
+  header a { color: var(--dim); text-decoration: none; }
+  header a:hover { color: var(--accent); }
+  .grow { flex: 1; }
+  .sub { color: var(--muted); }
+  button, a.btn { font: inherit; color: var(--text); background: #161b29; border: 1px solid var(--line2); border-radius: 6px; padding: 3px 10px; cursor: pointer; text-decoration: none; }
+  button:hover, a.btn:hover { border-color: var(--accent); }
+  button.on { background: var(--accent); border-color: var(--accent); color: #0b0e14; }
+  main { padding: 14px 16px 30px; max-width: 1500px; margin: 0 auto; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 14px; }
+  .cards.single { grid-template-columns: minmax(0, 1100px); justify-content: center; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .card.live { border-color: var(--live); box-shadow: 0 0 0 1px var(--live) inset, 0 0 18px -6px var(--live); }
+  .top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
+  .name { font-size: 14px; font-weight: 600; color: #e1e4ef; }
+  .name a { color: inherit; text-decoration: none; }
+  .name a:hover { color: var(--accent); }
+  .freq { color: var(--accent); }
+  .badge { font-size: 10.5px; border-radius: 4px; padding: 0 6px; border: 1px solid; white-space: nowrap; }
+  .badge.live { color: var(--live); border-color: var(--live); }
+  .badge.search { color: var(--muted); border-color: var(--line2); }
+  .badge.lost { color: var(--bad); border-color: var(--bad); }
+  .screen { position: relative; margin: 10px 0; background: #000; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; aspect-ratio: 4 / 3; }
+  .screen img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; display: block; }
+  .screen.stale img { filter: grayscale(1) brightness(.45); }
+  .screen .note { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; color: var(--dim); letter-spacing: .08em; text-transform: uppercase; font-size: 12px; text-align: center; padding: 0 12px; }
+  .screen.stale .note, .screen.empty .note { display: flex; }
+  .screen:fullscreen { border: 0; border-radius: 0; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 4px 14px; font-size: 11.5px; }
+  .facts div { display: flex; justify-content: space-between; gap: 8px; border-bottom: 1px solid var(--line); padding: 2px 0; }
+  .facts span:first-child { color: var(--muted); }
+  .facts span:last-child { color: #e1e4ef; text-align: right; }
+  .meter { position: relative; height: 8px; margin: 8px 0 10px; background: #0d1018; border: 1px solid var(--line); border-radius: 3px; overflow: hidden; }
+  .meter .fill { position: absolute; left: 0; top: 0; bottom: 0; background: #3d59a1; transition: width .3s linear; }
+  .card.live .meter .fill { background: var(--live); }
+  .btns { display: flex; gap: 6px; margin-top: 10px; flex-wrap: wrap; align-items: center; }
+  .empty { color: var(--muted); padding: 30px; text-align: center; border: 1px dashed var(--line2); border-radius: 10px; }
+  .empty code { color: var(--dim); }
+  @media (max-width: 600px) { header { gap: 8px; } .cards { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <b>xng analog video</b>
+  <span class="sub" id="summary"></span>
+  <span class="grow"></span>
+  <a id="all" href="/video" hidden>all carriers</a>
+  <a href="/">map dashboard &rarr;</a>
+</header>
+<main>
+  <div id="cards" class="cards"></div>
+  <div id="none" class="empty" hidden>
+    No analog video session is running. Start one tuned to a video transmitter, for example<br>
+    <code>xng listen --mode analog-video -c 5800M --channels 5800M --rate 20000000 --http 0.0.0.0:8080</code>
+  </div>
+</main>
+<script>
+const only = new URLSearchParams(location.search).get('f');
+const cards = new Map();   // freq_hz -> { el, img, paused, ... }
+const $ = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const mhz = hz => (hz / 1e6).toFixed(hz % 1e6 ? 3 : 1) + ' MHz';
+const fmt = (v, digits, unit) => (v === null || v === undefined) ? '-' : Number(v).toFixed(digits) + (unit || '');
+
+function build(c) {
+  const el = $('div', 'card');
+  const top = $('div', 'top');
+  const name = $('div', 'name');
+  const link = $('a');
+  link.href = '/video?f=' + c.freq_hz;
+  name.appendChild(link);
+  const badge = $('span', 'badge search', 'searching');
+  top.append(name, badge);
+  const screen = $('div', 'screen empty');
+  const img = $('img');
+  img.alt = 'live analog video';
+  const note = $('div', 'note', 'no video signal');
+  screen.append(img, note);
+  const meter = $('div', 'meter');
+  const fill = $('div', 'fill');
+  meter.appendChild(fill);
+  meter.title = 'Line lock: the share of recent lines whose sync pulse was found where expected';
+  const facts = $('div', 'facts');
+  const btns = $('div', 'btns');
+  const pause = $('button', '', 'pause');
+  const full = $('button', '', 'full screen');
+  const snap = $('a', 'btn', 'save picture');
+  snap.href = '/video/frame.jpg?f=' + c.freq_hz;
+  snap.download = 'xng-video-' + c.freq_hz + '.jpg';
+  const info = $('span', 'sub');
+  btns.append(pause, full, snap, info);
+  el.append(top, screen, meter, facts, btns);
+  const card = { el, link, badge, screen, img, note, fill, facts, pause, info, paused: false, streaming: false, freq: c.freq_hz };
+  pause.onclick = () => {
+    card.paused = !card.paused;
+    pause.classList.toggle('on', card.paused);
+    pause.textContent = card.paused ? 'resume' : 'pause';
+    if (card.paused) stop(card);
+  };
+  full.onclick = () => {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else if (screen.requestFullscreen) screen.requestFullscreen();
+  };
+  document.getElementById('cards').appendChild(el);
+  return card;
+}
+
+// The live picture is an MJPEG stream; the browser shows each new JPEG in
+// the same <img>. Pausing keeps the last picture by drawing it to a data URL.
+function start(card) {
+  if (card.streaming || card.paused) return;
+  card.img.src = '/video/stream?f=' + card.freq + '&t=' + Date.now();
+  card.streaming = true;
+}
+function stop(card) {
+  if (!card.streaming) return;
+  try {
+    const cv = document.createElement('canvas');
+    cv.width = card.img.naturalWidth; cv.height = card.img.naturalHeight;
+    if (cv.width) { cv.getContext('2d').drawImage(card.img, 0, 0); card.img.src = cv.toDataURL('image/jpeg', 0.9); }
+    else card.img.removeAttribute('src');
+  } catch (e) { card.img.removeAttribute('src'); }
+  card.streaming = false;
+}
+
+function fact(parent, k, v) {
+  const row = $('div');
+  row.append($('span', '', k), $('span', '', v));
+  parent.appendChild(row);
+}
+
+function update(card, c) {
+  const r = c.report || {};
+  const label = c.channel_label ? c.channel_label + '  ' : '';
+  card.link.textContent = label;
+  card.link.appendChild($('span', 'freq', mhz(c.freq_hz)));
+  const hasPicture = c.frame_seq !== null && c.frame_seq !== undefined;
+  const live = c.locked;
+  card.el.classList.toggle('live', live);
+  card.badge.className = 'badge ' + (live ? 'live' : (c.locks ? 'lost' : 'search'));
+  card.badge.textContent = live ? 'live' : (c.locks ? 'signal lost' : 'searching');
+  card.screen.classList.toggle('empty', !hasPicture);
+  card.screen.classList.toggle('stale', hasPicture && !live);
+  card.note.textContent = hasPicture ? 'signal lost' : 'no video signal';
+  if (hasPicture) start(card);
+  card.fill.style.width = (live ? Math.round((r.lock || 0) * 100) : 0) + '%';
+  card.facts.replaceChildren();
+  if (c.report) {
+    fact(card.facts, 'system', (r.standard || '').toUpperCase() + (r.color ? ' color' : ' b/w'));
+    fact(card.facts, 'carrier', (r.demod || '').toUpperCase() + (r.inverted ? ', inverted' : ''));
+    fact(card.facts, 'line rate', fmt(r.line_hz, 2, ' Hz'));
+    fact(card.facts, 'field rate', fmt(r.field_hz, 3, ' Hz'));
+    fact(card.facts, 'scan', r.interlaced === undefined ? '-' : (r.interlaced ? 'interlaced' : 'progressive') + ', ' + fmt(r.field_lines, 1) + ' lines');
+    fact(card.facts, 'picture S/N', fmt(r.snr_db, 1, ' dB'));
+    fact(card.facts, 'line lock', fmt((r.lock || 0) * 100, 0, ' %') + (r.v_lock ? ', field locked' : ''));
+    if (r.deviation_hz !== undefined) fact(card.facts, 'deviation', fmt(r.deviation_hz / 1e6, 2, ' MHz'));
+    if (r.carrier_offset_hz !== undefined) fact(card.facts, 'offset', fmt(r.carrier_offset_hz / 1e3, 0, ' kHz'));
+    fact(card.facts, 'level', fmt(r.level_dbfs, 1, ' dBFS'));
+    fact(card.facts, 'picture', r.width + ' x ' + r.height);
+    fact(card.facts, 'pictures', String(c.frames));
+  }
+  card.info.textContent = live ? '' : (c.locks ? 'last seen ' + Math.round(c.since_change_s) + ' s ago' : 'waiting for line sync');
+}
+
+async function poll() {
+  try {
+    const s = await (await fetch('/api/video', { cache: 'no-store' })).json();
+    let list = s.channels || [];
+    document.getElementById('none').hidden = list.length > 0;
+    if (only) list = list.filter(c => String(c.freq_hz) === only);
+    document.getElementById('all').hidden = !only;
+    document.getElementById('cards').classList.toggle('single', list.length === 1);
+    const live = list.filter(c => c.locked).length;
+    document.getElementById('summary').textContent = list.length
+      ? live + ' of ' + list.length + (list.length === 1 ? ' carrier' : ' carriers') + ' showing video' : '';
+    const seen = new Set();
+    for (const c of list) {
+      seen.add(c.freq_hz);
+      if (!cards.has(c.freq_hz)) cards.set(c.freq_hz, build(c));
+      update(cards.get(c.freq_hz), c);
+    }
+    for (const [f, card] of cards) if (!seen.has(f)) { card.el.remove(); cards.delete(f); }
+  } catch (e) { /* the station is restarting; keep trying */ }
+}
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>
