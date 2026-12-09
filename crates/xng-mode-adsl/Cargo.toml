@@ -1,6 +1,6 @@
 [package]
 name = "xng-mode-adsl"
-description = "Native ADS-L (EASA SRD860 i-Conspicuity, 868 MHz direct-broadcast) message decoder for xng: frame deframing, XXTEA descramble, iConspicuity field decode to structured JSON"
+description = "Native ADS-L (EASA ADS-L 4 SRD860, Issue 1 and 2) decoder for xng: M-band and O-band LDR/HDR burst demodulation, CRC-24, XXTEA descramble, Traffic / Status / Traffic Uplink decode to structured JSON"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

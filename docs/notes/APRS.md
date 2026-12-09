@@ -33,9 +33,10 @@ self-generated modulate→AWGN→demod path and documented as synthetic.
 ```
 wideband capture IQ
   → Ddc                     mix by freq_offset_hz, decimate to CHANNEL_RATE (38400 S/s)
-  → demod::AfskDemod        FM discriminator + Bell 202 dual-tone correlator
-                            + transition-resync bit clock → 1 NRZI line symbol/bit
-  → hdlc::HdlcDeframer      NRZI differential decode + bit de-stuffing + 0x7E flag framing
+  → demod::AfskDemod        FM discriminator
+  → afsk::AfskAudioDemod    band-pass, mark/space amplitudes, per-tone AGC,
+                            11 slicers (balance + bit clock) each with a soft
+                            HDLC deframer, repair of failed frames, dedupe
 deframed AX.25 octet sequence (address…control PID info FCS)
   → ax25::parse_frame       address subfields (callsign<<1 + SSID), control 0x03,
                             PID 0xF0, X.25 FCS check
@@ -89,33 +90,88 @@ the FM swing. `CHANNEL_PASSBAND_HZ = 7_000.0` (one-sided): a 2.2 kHz top AFSK
 tone under narrowband FM (≈±3 kHz deviation, ≈±5 kHz Carson bandwidth) fits
 well inside this, and it rejects the adjacent 25 kHz VHF channels.
 
-## IQ front end (`demod.rs`)
+## IQ front end (`demod.rs`, `afsk.rs`)
 
-The AFSK1200 demodulator, structured after the other modes' streaming demods
-but for a Bell 202 AFSK signal carried in narrowband FM:
+`demod::AfskDemod` FM-discriminates the channel IQ (`arg(x · conj(x_prev))`,
+plus the smoothed channel power for `level_dbfs()`) and hands the audio to
+`afsk::AfskAudioDemod`, the multi-slicer AFSK1200 demodulator. The audio
+demodulator takes real audio at any rate (38.4 kS/s from the IQ path, 44.1
+or 48 kHz from a sound card or a WAV), so the same code is scored on the
+WA8LMF TNC test CD.
 
-- **FM discriminator** — `arg(x · conj(x_prev))` per sample recovers the
-  instantaneous audio (the AFSK tone) as a real signal; it also smooths channel
-  power for `level_dbfs()` (`LEVEL_ALPHA = 0.002`).
-- **Non-coherent dual-tone correlator** — two quadrature (sin/cos) reference
-  tables, one tuned to the 1200 Hz mark and one to the 2200 Hz space, are summed
-  over a sliding one-bit window (`win = round(samples_per_bit)`, min 4). The
-  per-bit decision is `|mark| − |space|` (positive ⇒ mark/1200 Hz). This is
-  polarity-unambiguous (no DC-bias tracking needed) and degrades gracefully
-  under noise — more robust at low SNR than two raw Goertzel bins and needs no
-  per-tone gain matching.
-- **Transition-resync bit clock** — a phase accumulator (`timing`, 0..1 of a
-  bit) advances `1/samples_per_bit` per sample; the symbol is sampled at its
-  wrap. On each detected sign change of the tone decision the clock is
-  hard-reset to `TRANSITION_RESET_PHASE = 0.6` (just past 0.5, because the
-  trailing matched window has a ≈half-bit group delay, placing the next sampling
-  wrap at the symbol center). HDLC's NRZI + bit-stuffing guarantee a transition
-  at least every six bits, so this drains accumulated clock error at every
-  transition and never slips, even over the longest AX.25 frame. Tolerates ±1%
-  baud error and any start phase.
-- The hard `|mark| > |space|` decisions are the **NRZI line symbols**, fed
-  straight into `hdlc::HdlcDeframer::push_symbol` (NRZI decode + de-stuffing
-  live there). A mark (1200 Hz) is NRZI line symbol 1.
+Real APRS audio rarely has equal tones: pre-emphasis, de-emphasis or neither
+leave the 2200 Hz space tone anywhere from about 10 dB under to 6 dB over the
+1200 Hz mark. One detector with one balance and one bit clock loses the packets
+at the ends of that range, so one front end feeds several cheap slicers:
+
+1. **Band-pass** 800-2600 Hz (Hamming-windowed FIR, 4 bits long).
+2. **Tone amplitudes**: mix with 1200 and 2200 Hz, moving average over 1.4
+   bits (a flat window beat a Hann window on the test CD, mostly on the
+   de-emphasized track).
+3. **Per-tone AGC**: peak/valley trackers (attack about half a bit, decay
+   about a quarter second) normalize each amplitude, which takes out most of
+   the tilt by itself.
+4. **11 slicers**: `mark - g·space` on the normalized amplitudes
+   (g = 0.5, 0.7, 1, 1.4, 2) and on the raw ones (g = 0.5, 1, 2), with bit
+   clocks of different pull (0.35, 0.175, 0.1). Each bit clock is a phase
+   accumulator pulled toward phase 0.5 at every decision sign change (the
+   decision crosses zero half a bit after the tone change because of the
+   filter delay). Each slicer has its own soft HDLC deframer that keeps the
+   line symbols and their reliabilities (|decision|) of the frame in
+   progress.
+5. **Repair**: a frame whose FCS fails, and that no slicer decoded within
+   50 ms, is repaired from the failed copies the slicers made of it: each copy
+   alone, then the soft vote of the copies of equal length (aligned on the
+   closing flag; per symbol the reliability-weighted vote). Repair flips line
+   symbols, least reliable first: every single symbol, every pair among the
+   weakest 20, every triple among the weakest 10, every set of four among the
+   weakest 12. A repaired frame must pass the FCS and look like a real AX.25
+   frame: callsign characters (A-Z, 0-9, trailing spaces), SSID reserved
+   bits, UI control, a known PID, and APRS-like information bytes (printable,
+   CR/LF, or the 0x1c-0x1f/0x7f Mic-E uses). On the test CD every repaired
+   frame Dire Wolf did not decode was checked by hand (NMEA checksums, Mic-E
+   and position syntax, repeats from other digipeaters).
+6. Frames found by more than one slicer are reported once (same bytes within
+   50 ms).
+
+`AfskAudioDemod::process_marked` also says which frames needed repair, and
+`stats()` counts clean and repaired frames. Speed: about 225x real time per
+channel on one x86 core for 44.1 kHz audio, 370x with repair off (Dire Wolf
+`atest`: about 100x). The FIR runs in eight SIMD-friendly lanes, the post-mix
+low-pass is a running sum and the oscillators are rotating phasors.
+
+`examples/aprs_wav.rs` decodes a 16-bit WAV through the audio demodulator
+(`--hex`, `--no-repair`); `examples/aprs_iq_file.rs` decodes 38.4 kS/s cf32
+IQ through `AprsChannelDecoder`.
+
+### Real audio: WA8LMF TNC test CD (2026-12-08)
+
+The CD is the usual way packet decoders are scored. Tracks are in
+xng-corpus `iq/aprs/` (44.1 kHz FLAC; converted to 16-bit mono WAV for both
+decoders). Dire Wolf 1.7 `atest`, multimon-ng 1.3.0, same files:
+
+| Track | xng before | xng now | Dire Wolf default (`A`, no fixing) | Dire Wolf `A+ -F 1` | Dire Wolf best (`A+ -F 3`) | multimon-ng |
+|---|---|---|---|---|---|---|
+| 1, 40 min of 144.39 traffic (25.8 min) | 951 | **1038** | 1005 | 1031 | 1035 | 958 |
+| 2, the same, de-emphasized | 561 | **1026** | 982 | 1016 | 1020 | 533 |
+| 3, 100 Mic-E bursts, flat | 100 | 100 | 100 | 100 | 100 | 100 |
+
+"Before" ran through the old IQ demod (audio FM-modulated to 38.4 kS/s IQ);
+the new code gives the same counts through IQ (1035 / 1027) as through audio.
+Track 1: 1017 frames in both xng and Dire Wolf `-F 1`, 21 only in xng, 1 only
+in Dire Wolf.
+
+Dire Wolf's generated test (`gen_packets -n 100`, 100 packets with rising
+noise; de-emphasis and pre-emphasis made with a 75 us filter):
+
+| Set | xng before | xng now | Dire Wolf `A` | Dire Wolf `A+ -F 3` | multimon-ng |
+|---|---|---|---|---|---|
+| flat 44.1 kHz | 54 | **87** | 72 | 80 | 62 |
+| de-emphasized | 55 | **84** | 71 | 79 | 56 |
+| pre-emphasized | 35 | **86** | 71 | 80 | 43 |
+| flat 48 kHz | n/a | **89** | 70 | 83 | 67 |
+
+10 minutes of white noise: 0 frames.
 
 ## HDLC framing (`hdlc.rs`)
 
@@ -382,17 +438,16 @@ external reference; these are explicitly **not** real-RF results.
 
 ## Known limitations / deferred
 
-- **No real off-air validation.** The demod's only validation is the
-  self-generated modulate→AWGN→demod path; **no recorded off-air APRS IQ
-  capture with ground-truth packets exists** in this crate. Reported
-  recovery-vs-SNR figures are synthetic AWGN results, not real-RF sensitivity.
-  (Contrast with NAVTEX/UAT, which have a real off-air fixture.)
+- **Real audio, not real IQ.** The demod is scored on real off-air audio
+  (the WA8LMF test CD, above), but there is still no off-air APRS IQ capture;
+  the IQ path adds only the FM discriminator in front of the same audio
+  demodulator.
 - **No APRS-specific carrier search.** The front end relies on the DDC
   `freq_offset_hz` plus the FM discriminator; there is no automatic
   channel/carrier acquisition. The caller must point the DDC at the channel.
-- **Single FCS error detection only.** The X.25 FCS *detects* corruption but
-  the crate does no FEC / error correction; a frame that fails the FCS is
-  dropped (unless `set_require_fcs(false)` is used to surface candidates).
+- **No FEC.** AX.25 has none; frames with up to four weak symbols are
+  repaired (see the demod section), anything worse is dropped. FX.25 and IL2P
+  are not decoded.
 - **APRS payload coverage (now broad, still not exhaustive).** The payload
   parser now covers position (uncompressed + Base-91 compressed, with Chapter 7
   course/speed, PHG, DFS and RNG data extensions and the Chapter 9 compressed

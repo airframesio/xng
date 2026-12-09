@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4CB3247831E6518AB344D000000000",
+"hexId":"996648F063CCA31",
+"countryCode":203,
+"userProtocolType":"Aviation",
+"aircraftRegistrationMarking":" OE-UDO",
+"specificEltNumber":0,
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"010101100110100010011",
+"emergencyCodePresent":false,
+"activationType":"Automatic and Manual",
+"natureOfDistress":"Default(0000)"}

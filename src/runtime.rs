@@ -512,15 +512,28 @@ impl ModeChannel {
                 }
                 Ok(Self::RidWifi(Box::new(RidWifiSdrDecoder::new(sample_rate)?)))
             }
-            Mode::Sarsat => Ok(Self::Sarsat(SarsatChannelDecoder::new(sample_rate, offset)?)),
-            Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::new(sample_rate, offset)?)),
+            Mode::Sarsat => {
+                let mut d = SarsatChannelDecoder::new(sample_rate, offset)?;
+                // Second-generation (DSSS) beacons sit around 406.050 MHz; a
+                // channel near there also runs the SGB receiver when the
+                // capture is wide enough.
+                if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000
+                    && sample_rate >= xng_mode_sarsat::sgb::SGB_RATE
+                {
+                    d.enable_second_generation()?;
+                }
+                Ok(Self::Sarsat(d))
+            }
+            Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
             Mode::Navtex => Ok(Self::Navtex(NavtexChannelDecoder::new(sample_rate, offset)?)),
             // 1680 MHz sondes (LMS6-1680) need their own wide channel.
             Mode::Sonde if freq >= 1_000_000_000 => {
                 Ok(Self::Sonde(SondeChannelDecoder::new_l_band(sample_rate, offset)?))
             }
             Mode::Sonde => Ok(Self::Sonde(SondeChannelDecoder::new(sample_rate, offset)?)),
-            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::new(sample_rate, offset)?)),
+            // 868.2 / 868.4 MHz carry the M-band, 869.525 MHz the two O-band
+            // modulations; the decoder picks by channel frequency.
+            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG transmits at 512/1200/2400 Bd; 1200 is the most common.
@@ -573,6 +586,10 @@ impl ModeChannel {
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
             Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Dsc => xng_mode_dsc::passband_hz(freq),
+            Mode::Sarsat if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000 => {
+                xng_mode_sarsat::sgb::SGB_PASSBAND_HZ
+            }
             // 1680 MHz sondes (LMS6-1680) swing about ±50 kHz.
             Mode::Sonde if freq >= 1_000_000_000 => xng_mode_sonde::LBAND_PASSBAND_HZ,
             _ => Self::passband_hz(mode),
@@ -623,7 +640,7 @@ impl ModeChannel {
             Self::Uat(_) => xng_mode_uat::CHANNEL_RATE,
             Self::RidWifi(_) => xng_mode_rid_wifi::SDR_SAMPLE_RATE,
             Self::Sarsat(_) => xng_mode_sarsat::CHANNEL_RATE,
-            Self::Dsc(_) => xng_mode_dsc::CHANNEL_RATE,
+            Self::Dsc(d) => d.channel_rate(),
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
             Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
             Self::Adsl(_) => xng_mode_adsl::CHANNEL_RATE,
@@ -881,10 +898,11 @@ impl ModeChannel {
             Self::Adsl(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
-                let level = dec.level_dbfs();
+                // A Traffic Uplink packet carries several aircraft: one
+                // message each.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_adsl::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| xng_mode_adsl::to_messages(f, freq, prov.clone()))
                     .collect();
                 (msgs, seen, seen)
             }
@@ -1750,7 +1768,13 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    if dedup.is_duplicate(&msg) {
+    // AIS skips the cross-channel dedup: the same payload on channels A
+    // and B is two transmissions (base stations repeat type 4/20 on both,
+    // and feeds expect both), and the AIS decoder already dedups each
+    // burst within its channel by sample time. The dedup's wall-clock
+    // window also spans ~15 s of a file decoded at 6x real time, which
+    // dropped repeats on the same channel.
+    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {

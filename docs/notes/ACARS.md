@@ -10,8 +10,9 @@ and f00b4r0/acarsdec `label.c`/`syndrom.h` (`xng-acars/PROVENANCE.md`).
 This is the live production mode: the test station feeds it to Airframes
 end-to-end, CRC-verified. Benchmarked against acarsdec on a real off-air
 capture (the Opflasher 3.0 MS/s capture, slice vendored as
-`bench/data/acars_100k.cs16`): **xng 16 CRC-OK vs acarsdec 3.7 17 clean** on the
-same capture (comparable), CI floor 13 — see [BENCHMARKS.md](BENCHMARKS.md). Also
+`bench/data/acars_100k.cs16`): **xng 18 CRC-OK (all clean) vs acarsdec 3.7 18
+(17 clean + 1 corrected)** on the same capture, and ahead of acarsdec at every
+added-noise level (13 vs 7 frames at +2 dB, 9 vs 3 at 0 dB), CI floor 17 — see [BENCHMARKS.md](BENCHMARKS.md). Also
 validated by RF loopback, field-exact off-air ADS-C/CPDLC vectors, and the live feed.
 
 ## Pipeline
@@ -67,17 +68,21 @@ ACARS is MSK at **2400 bd** carried as **AM** sidebands; tones 1200 Hz and
 the all-ones pre-key radiates continuous 2400 Hz). Channel rate is 24 kHz
 = **10 samples/bit** (asserted at construction).
 
-Chain: AM envelope (`|IQ|`, immune to carrier frequency offset) → DC block
-(EMA highpass, fc ≈ 19 Hz, settles within the pre-key, removes the carrier
-level) → complex mix down by −1800 Hz (the tone midpoint) → 1300 Hz
-lowpass (121-tap, passes the MSK main lobe at ±600 Hz, rejects the
-−3000/−4200 Hz mix images) → per-sample frequency discriminator (phase
-advance; mean < 0 over a bit → 1200 Hz → bit change) → per-bit
-integrate-and-dump with **zero-crossing timing recovery** (gain 0.15,
-nudges the bit phase so tone transitions land on bit boundaries) →
-differential decode (`prev_bit ^= change`). Smoothed envelope power is
-exposed as a rough RSSI in dBFS. There is no equalizer — the AM-envelope
-front end and 10 sps integrate-and-dump are sufficient at VHF SNRs.
+Chain (coherent since 2026-12): **coherent AM detection** (carrier frequency
+from smoothed lag-10 and lag-2 products, reaching ±6 kHz; carrier phase from a
+centred 60-sample average, a whole number of periods of both tones; output =
+the in-phase component, so no envelope-detector threshold) → DC block (EMA
+highpass, fc ≈ 19 Hz) → complex mix down by −1800 Hz (the tone midpoint) →
+1300 Hz lowpass (121-tap) → **zero-crossing timing recovery** on a per-sample
+frequency discriminator (gain 0.15) → **coherent MSK decisions**: MSK with
+h = 1/2 is offset QPSK, so a half-cosine matched filter centred on each bit
+boundary, the quarter turn per bit undone, and a decision-directed phase loop
+(0.15 / 0.01 per bit, frequency clamped to ±11 Hz) give each bit as the sign
+of the projection (one polarity per burst, hunted by the deframer). A wrong
+decision costs one bit, which parity and the syndrome FEC handle, instead of
+the inverted stretch the old tone-integrating demod left. About 4.5-5 dB more
+sensitive than the old envelope + discriminator chain (tables in `demod.rs`).
+Smoothed envelope power is exposed as a rough RSSI in dBFS.
 
 **Per-burst noise floor + SNR (ACARS-4.1)**: the demod keeps a second,
 slower envelope-power EMA (`NOISE_ALPHA` 0.002) that tracks only the
