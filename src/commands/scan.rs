@@ -111,6 +111,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Meshtastic => (2_000_000.0, k(&[906_875])),
         // MeshCore's suggested USA setting, 910.525 MHz / 62.5 kHz.
         Mode::MeshCore => (2_000_000.0, k(&[910_525])),
+        // DJI DroneID: one 15.36 MS/s capture per channel (they sit 15 MHz
+        // apart, so no common SDR spans two).
+        Mode::DjiDroneid => (xng_mode_droneid::CHANNEL_RATE, xng_mode_droneid::CHANNELS_HZ.to_vec()),
         // Bluetooth 5: primary advertising channel 37 (2402 MHz) alone fits
         // any 2.4 GHz SDR. A wider capture adds the secondary channels around
         // it, where the advertising data follows (see docs/notes/BLE5.md).
@@ -197,6 +200,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
         Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
+        Mode::DjiDroneid => xng_mode_droneid::CHANNEL_PASSBAND_HZ,
         Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
         _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
     }
@@ -212,7 +216,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::DjiDroneid | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,

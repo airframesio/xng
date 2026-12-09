@@ -19,6 +19,7 @@ use xng_mode_stdc::StdcChannelDecoder;
 use xng_mode_vdl2::{Vdl2ChannelDecoder, Vdl2MultiChannelDecoder};
 // New-mode decode cores (IQ demod + ChannelDecoder + to_message per crate).
 use xng_mode_adsl::AdslChannelDecoder;
+use xng_mode_droneid::DroneIdDecoder;
 use xng_mode_bluetooth::{BleChannelDecoder, ClassicChannelDecoder};
 use xng_mode_atcs::AtcsChannelDecoder;
 use xng_mode_aprs::AprsChannelDecoder;
@@ -446,6 +447,8 @@ pub(crate) enum ModeChannel {
     DroneRf(Box<DroneRfDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
     Navaid(Box<NavaidChannelDecoder>),
+    /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
+    DjiDroneid(Box<DroneIdDecoder>),
     /// Encrypted drone link detection over the whole capture.
     DroneLink(Box<DroneLinkDecoder>),
     /// Analog video on the whole capture: reports as messages, pictures to
@@ -651,6 +654,7 @@ impl ModeChannel {
                 }
                 Ok(Self::Navaid(Box::new(d)))
             }
+            Mode::DjiDroneid => Ok(Self::DjiDroneid(Box::new(DroneIdDecoder::new(sample_rate, offset)?))),
             // Drone links are found across the whole capture, like ADS-B.
             Mode::DroneLink => {
                 if offset.abs() > 1e-6 {
@@ -724,6 +728,7 @@ impl ModeChannel {
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
             Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
+            Mode::DjiDroneid => xng_mode_droneid::CHANNEL_PASSBAND_HZ,
             _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
         }
     }
@@ -762,6 +767,7 @@ impl ModeChannel {
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::DroneRf(_) => xng_mode_dronerf::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
+            Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
             Self::DroneLink(d) => d.sample_rate(),
             Self::AnalogVideo(d) => d.work_rate(),
             Self::Fpv(d) => d.sample_rate(),
@@ -813,6 +819,7 @@ impl ModeChannel {
             Self::Dme(d) => d.level_dbfs(),
             Self::DroneRf(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
+            Self::DjiDroneid(d) => d.level_dbfs(),
             Self::DroneLink(d) => d.level_dbfs(),
             Self::AnalogVideo(d) => d.level_dbfs(),
             Self::Fpv(d) => d.level_dbfs(),
@@ -1041,6 +1048,16 @@ impl ModeChannel {
                     .map(|d| d.to_message(freq, level, prov.clone()))
                     .collect();
                 let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
+            }
+            Self::DjiDroneid(dec) => {
+                let bursts = dec.process(iq);
+                let seen = bursts.len() as u64;
+                let ok = bursts.iter().filter(|b| b.decoded()).count() as u64;
+                let msgs = bursts
+                    .iter()
+                    .map(|b| xng_mode_droneid::to_message(b, freq, prov.clone()))
+                    .collect();
                 (msgs, seen, ok)
             }
             Self::RidBt(dec) => {

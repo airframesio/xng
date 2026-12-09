@@ -19,6 +19,7 @@ bench/data/airband_1m_118750.cu8
 # direnv
 .direnv/
 __pycache__/
+bench/data/droneid/
 bench/data/dme_cnr_1207M_2500k_12s.cs16
 bench/data/ils_loc_110700k_48k.cf32
 bench/data/vor_arl_116000k_48k.cf32
