@@ -52,7 +52,12 @@ pub struct BitSlicer {
 
 impl BitSlicer {
     pub fn new() -> Self {
-        Self { prev_disc: 0.0, freq_offset: 0.0, timing: 0.0, acc: 0.0 }
+        Self {
+            prev_disc: 0.0,
+            freq_offset: 0.0,
+            timing: 0.0,
+            acc: 0.0,
+        }
     }
 
     /// Feed one discriminator sample; returns the tone level (`1` for a
@@ -124,7 +129,12 @@ impl FskDemod {
 
     /// Feed channel IQ; append tone levels (NRZ bits) to `levels` and the
     /// NRZI decode of the same bits to `nrzi`.
-    pub fn process_levels(&mut self, input: &[Complex<f32>], levels: &mut Vec<u8>, nrzi: &mut Vec<u8>) {
+    pub fn process_levels(
+        &mut self,
+        input: &[Complex<f32>],
+        levels: &mut Vec<u8>,
+        nrzi: &mut Vec<u8>,
+    ) {
         for &x in input {
             self.level += LEVEL_ALPHA * (x.norm_sqr() - self.level);
             // Frequency discriminator: phase advance between consecutive

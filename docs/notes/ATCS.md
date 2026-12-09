@@ -192,6 +192,55 @@ message, while a burst carries about 880 bits after the sync), or more
 recordings with known content. `Atcs_AF.mp3` does not show the same sync and
 may be a different system or rate.
 
+### Radio layer research (2026-12-09) and what xng does now
+
+`radio::FrameSync` finds real bursts: at least 16 alternating bit-sync
+bits (one error allowed) ending `...1010`, then the 24-bit frame sync
+`111111000111101101101010` (tone levels, up to two errors, either
+polarity), then it captures 768 bits. Both front ends feed it the tone
+levels (NRZ, no NRZI): `FskDemod::process_levels` for IQ and
+`demod::AudioDemod` for discriminator audio (`examples/atcs_audio.rs`).
+On `ATCSspec200` it syncs all four frames (three bursts; the last carries
+two) from audio and from the same audio FM-modulated onto IQ (bench gate
+`atcs_real_spec200`, corpus only). The runtime counts these frames as
+seen; they are not emitted as messages because the coded bits are not
+decoded. `Atcssample1` (base station, continuous) has a poor data eye in
+this mp3 (about 13% of bits near the threshold vs 3% in `ATCSspec200`).
+
+Inbound frame: sync, 768 coded bits, then the tail `...0011010101`
+followed by a steady tone; the first 25 bits after the sync
+(`1101110111001000000001010`) are the same in every frame of both
+recordings.
+
+Published facts about the coding:
+
+- FEC is Reed-Solomon (16,12): IEEE, "Design of Reed-Solomon (16,12)
+  codec for North American Advanced Train Control System" (Le-Ngoc et al.).
+- NTIA Report 94-312 (1994), section 5.2.1: 25% overhead, "20 of 80
+  bits", corrects two or fewer five-bit symbols per block, used with ARQ
+  ("modified ARQ"). So 5-bit symbols, 16-symbol (80-bit) blocks.
+- Busy bits are inserted into the FEC-coded frames of the base stream
+  (JRC2019 "Cyber Security Analysis for ATCS in CTC Systems"); TRB Record
+  1314 (1991) describes the DSMA rule: a mobile checks the last three busy
+  bits before sending.
+- Each frame carries two CRCs, one over the data link header and one over
+  the payload (same JRC paper).
+- The field polynomial, code roots, symbol bit order, interleaving and the
+  busy-bit spacing are defined in AAR MSRP Section K Part II (5800 series,
+  S-5800), which is not public. Section K Part I (5700 series) only names
+  ATCS Spec 200.
+
+Layouts already ruled out on the `ATCSspec200` frame (no block with zero
+syndromes beyond chance): RS(16,12) over GF(32) with every primitive
+polynomial and every 4 consecutive roots, symbols MSB/LSB first,
+contiguous, bit-transposed within the block, symbol-interleaved across
+1-12 blocks, whole-frame row/column transposes of 720/760/768/770 bits,
+NRZ and NRZI, both polarities, any start offset, and with one bit removed
+every 6-40 bits (busy bits); the same over GF(16) (16-symbol, extended)
+and GF(256). Something else (scrambling, a different symbol mapping, or
+an interleave not tried) is in the way; S-5800 or decoded bytes for a
+recorded frame would settle it.
+
 Above the radio layer, the codeline messages are known from the Siemens
 R/LINK ATCS manual (COM-00-94-03, Appendix A, public): after the 22-byte ATCS
 header, a 16-bit label (control 9.0.1 = `$1201`, indication 9.2.11 =

@@ -38,7 +38,13 @@ fn main() {
     let mut levels = Vec::new();
     demod.process(&audio, &mut levels);
     if args.iter().any(|a| a == "--levels") {
-        println!("{}", levels.iter().map(|b| (b'0' + b) as char).collect::<String>());
+        println!(
+            "{}",
+            levels
+                .iter()
+                .map(|b| (b'0' + b) as char)
+                .collect::<String>()
+        );
         return;
     }
     let frames: Vec<_> = levels.iter().filter_map(|&l| sync.push(l)).collect();
@@ -48,7 +54,10 @@ fn main() {
     }
     for f in &frames {
         let hex: String = f.bytes().iter().map(|b| format!("{b:02x}")).collect();
-        println!("sync_errors={} inverted={} {hex}", f.sync_errors, f.inverted);
+        println!(
+            "sync_errors={} inverted={} {hex}",
+            f.sync_errors, f.inverted
+        );
     }
     eprintln!("{} frames", frames.len());
 }

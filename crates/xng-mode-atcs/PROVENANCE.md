@@ -134,3 +134,12 @@ self-consistency, **not** an external oracle; the DECODE core (HDLC deframe
 CRC-catalogue tests above. A future IQ stage can be re-anchored against a
 captured reference vector once one is published, without changing the
 decode core.
+
+## Radio frame sync (`radio.rs`, 2026-12-09)
+
+The bit sync, 24-bit frame sync and 768-bit inbound frame length were
+measured from the public Signal Identification Wiki ATCS recordings (no
+decoder involved). The Reed-Solomon (16,12) / 5-bit symbol / busy-bit /
+two-CRC facts quoted in the module docs come from the IEEE codec paper
+title, NTIA Report 94-312 and the JRC2019 ATCS security paper; none of
+their code or the S-5800 text was used.

@@ -135,7 +135,8 @@ impl AtcsChannelDecoder {
 
         self.bit_buf.clear();
         self.level_buf.clear();
-        self.demod.process_levels(channel, &mut self.level_buf, &mut self.bit_buf);
+        self.demod
+            .process_levels(channel, &mut self.level_buf, &mut self.bit_buf);
         for &l in &self.level_buf {
             if let Some(f) = self.sync.push(l) {
                 self.radio_frames.push(f);

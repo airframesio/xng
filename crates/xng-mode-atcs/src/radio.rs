@@ -45,7 +45,11 @@ impl RadioFrame {
     pub fn bytes(&self) -> Vec<u8> {
         self.bits
             .chunks(8)
-            .map(|c| c.iter().enumerate().fold(0u8, |a, (i, &b)| a | ((b & 1) << (7 - i))))
+            .map(|c| {
+                c.iter()
+                    .enumerate()
+                    .fold(0u8, |a, (i, &b)| a | ((b & 1) << (7 - i)))
+            })
             .collect()
     }
 }
@@ -59,21 +63,28 @@ pub struct FrameSync {
 
 impl FrameSync {
     pub fn new() -> Self {
-        Self { shift: 0, seen: 0, capture: None }
+        Self {
+            shift: 0,
+            seen: 0,
+            capture: None,
+        }
     }
 
     /// Feed one tone level; returns a frame when one completes.
     pub fn push(&mut self, level: u8) -> Option<RadioFrame> {
         let level = level & 1;
-        if let Some((bits, errs, inv)) = &mut self.capture {
+        if let Some((bits, _, inv)) = &mut self.capture {
             bits.push(level ^ (*inv as u8));
             if bits.len() == FRAME_BITS {
                 let (bits, sync_errors, inverted) = self.capture.take().unwrap();
                 self.shift = 0;
                 self.seen = 0;
-                return Some(RadioFrame { bits, sync_errors, inverted });
+                return Some(RadioFrame {
+                    bits,
+                    sync_errors,
+                    inverted,
+                });
             }
-            let _ = errs;
             return None;
         }
         self.shift = (self.shift << 1) | level as u64;
@@ -94,7 +105,11 @@ impl FrameSync {
             // alternate (one bit error allowed) and end opposite to the sync's
             // first bit (...1010 then 1111 1100...).
             let pre = ((self.shift >> FRAME_SYNC_BITS) as u32) & ((1u32 << BIT_SYNC_MIN) - 1);
-            let pre = if inverted { !pre & ((1u32 << BIT_SYNC_MIN) - 1) } else { pre };
+            let pre = if inverted {
+                !pre & ((1u32 << BIT_SYNC_MIN) - 1)
+            } else {
+                pre
+            };
             let alt = 0b1010_1010_1010_1010u32 & ((1u32 << BIT_SYNC_MIN) - 1);
             if (pre ^ alt).count_ones() <= 1 {
                 self.capture = Some((Vec::with_capacity(FRAME_BITS), errs, inverted));
@@ -135,7 +150,10 @@ mod tests {
     fn finds_frame_in_both_polarities_with_sync_errors() {
         for inverted in [false, true] {
             let mut fs = FrameSync::new();
-            let frames: Vec<_> = burst(inverted, &[3, 17]).into_iter().filter_map(|b| fs.push(b)).collect();
+            let frames: Vec<_> = burst(inverted, &[3, 17])
+                .into_iter()
+                .filter_map(|b| fs.push(b))
+                .collect();
             assert_eq!(frames.len(), 1);
             assert_eq!(frames[0].sync_errors, 2);
             assert_eq!(frames[0].inverted, inverted);
@@ -147,7 +165,9 @@ mod tests {
     #[test]
     fn rejects_three_sync_errors_and_missing_bit_sync() {
         let mut fs = FrameSync::new();
-        assert!(burst(false, &[1, 2, 3]).into_iter().all(|b| fs.push(b).is_none()));
+        assert!(burst(false, &[1, 2, 3])
+            .into_iter()
+            .all(|b| fs.push(b).is_none()));
         let mut fs = FrameSync::new();
         let mut v = burst(false, &[]);
         v[30] ^= 1;
