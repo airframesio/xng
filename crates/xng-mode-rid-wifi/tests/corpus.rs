@@ -116,10 +116,11 @@ fn unchanged_repeats_are_suppressed_by_default() {
 }
 
 #[test]
-fn nan_sample_beacons_decode_and_action_frames_are_left_alone() {
-    // The NAN sample's transmitter also sends Remote ID beacons. Those are
-    // decoded here; its NAN action frames and NAN sync beacons (which
-    // carry no Remote ID element) belong to the NAN transport.
+fn nan_sample_decodes_beacons_and_nan_action_frames() {
+    // The NAN sample's transmitter sends Remote ID three ways: ordinary
+    // beacons with the vendor element, NAN Service Discovery (action)
+    // frames, and NAN sync beacons that carry no Remote ID payload. The
+    // first two decode, each under its own transport, as one transmitter.
     let path = format!("{}/../xng-wifi/tests/data/odid_wifi_sample.pcap", env!("CARGO_MANIFEST_DIR"));
     let p = prov();
     let mut dec = RidWifiDecoder::new();
@@ -134,22 +135,37 @@ fn nan_sample_beacons_decode_and_action_frames_are_left_alone() {
         }
         msgs.extend(got);
     }
-    assert_eq!(from_action, 0);
+    assert_eq!(from_action, 21);
     let s = dec.stats();
     assert_eq!(s.frames, 63);
-    assert_eq!(s.rid_elements as usize, msgs.len());
+    assert_eq!(s.nan_frames, 21);
+    assert_eq!((s.rid_elements + s.nan_frames) as usize, msgs.len());
     assert!(s.beacons > s.rid_elements, "sync beacons carry no Remote ID");
     // These beacons carry packs of a single message, a different type
     // each time; the tracker still names the same transmitter throughout.
     let mut kinds = std::collections::BTreeSet::new();
+    let mut nan = 0;
     for m in &msgs {
         let MessageBody::Drone { kind, details: d, .. } = &m.body else {
             panic!("not a drone message");
         };
         kinds.insert(kind.clone());
-        assert_eq!(d["transport"], "wifi_beacon");
         assert_eq!(d["sender"], "84:cc:a8:60:43:24");
+        if d["transport"] == "wifi_nan" {
+            nan += 1;
+            assert_eq!(d["link"]["frame"], "nan_sdf");
+            assert_eq!(d["link"]["nan"]["cluster_id"], "50:6f:9a:01:01:79");
+            assert_eq!(d["link"]["nan"]["instance_id"], 1);
+            assert_eq!(
+                d["link"]["nan"]["anomalies"],
+                serde_json::json!(["cluster_id_not_f3411", "non_ofdm_rate"])
+            );
+        } else {
+            assert_eq!(d["transport"], "wifi_beacon");
+        }
     }
+    assert_eq!(nan, 21);
+    assert_eq!(dec.drones(), 1);
     assert!(kinds.len() >= 2, "{kinds:?}");
 }
 

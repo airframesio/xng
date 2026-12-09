@@ -39,6 +39,7 @@ struct TuneOpts {
     /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
     /// ble5 (Bluetooth 5 extended advertising and long range),
     /// analog-video (PAL/NTSC drone video, tuned to the carrier),
+    /// drone-link (encrypted drone control and video links, found by signal),
     /// or drone-rf (drone and controller RF fingerprinting);
     /// rid-bt (drone Remote ID over Bluetooth) listens on a Bluetooth
     /// advertising channel (2402, 2426 or 2480 MHz at 2 MS/s or more), and

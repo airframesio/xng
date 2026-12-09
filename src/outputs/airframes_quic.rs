@@ -130,8 +130,8 @@ pub const XNG_FORMAT: &str = "xng";
 
 /// Whether a mode may go to the gateway at all. ADS-B and UAT never go to
 /// Airframes (they belong on ADS-B networks) and airband audio goes to the
-/// ATC ingest. Navaid monitoring (VOR, ILS) and time signals stay local
-/// until Airframes has an ingest for them.
+/// ATC ingest. Navaid monitoring (VOR, ILS), time signals and drone link
+/// detections stay local until Airframes has an ingest for them.
 pub fn gateway_eligible(mode: Mode) -> bool {
     !matches!(
         mode,
@@ -144,6 +144,8 @@ pub fn gateway_eligible(mode: Mode) -> bool {
             | Mode::Ils
             // Drone Remote ID stays local until the gateway has an ingest.
             | Mode::RidWifi
+            // Drone link detections stay local.
+            | Mode::DroneLink
     )
 }
 

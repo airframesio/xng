@@ -4785,6 +4785,7 @@ dependencies = [
  "xng-mode-ble5",
  "xng-mode-bluetooth",
  "xng-mode-dme",
+ "xng-mode-dronelink",
  "xng-mode-dronerf",
  "xng-mode-dsc",
  "xng-mode-eot",
@@ -4983,6 +4984,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-dronelink"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "xng-types",
+]
+
+[[package]]
 name = "xng-mode-dronerf"
 version = "0.35.8"
 dependencies = [
@@ -5141,6 +5154,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-rid-nan"
+version = "0.35.8"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "xng-mode-rid-wifi"
 version = "0.35.8"
 dependencies = [
@@ -5148,9 +5169,11 @@ dependencies = [
  "num-complex",
  "serde",
  "serde_json",
+ "xng-mode-rid-nan",
  "xng-odid",
  "xng-types",
  "xng-wifi",
+ "xng-wifi-ofdm",
 ]
 
 [[package]]
@@ -5290,6 +5313,14 @@ dependencies = [
  "chrono",
  "libc",
  "num-complex",
+]
+
+[[package]]
+name = "xng-wifi-ofdm"
+version = "0.35.8"
+dependencies = [
+ "num-complex",
+ "rustfft",
 ]
 
 [[package]]

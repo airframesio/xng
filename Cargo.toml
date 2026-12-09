@@ -63,8 +63,11 @@ xng-mode-ble5 = { path = "crates/xng-mode-ble5" }
 xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
 xng-mode-dronerf = { path = "crates/xng-mode-dronerf" }
+xng-mode-dronelink = { path = "crates/xng-mode-dronelink" }
 xng-wifi = { path = "crates/xng-wifi" }
 xng-mode-rid-wifi = { path = "crates/xng-mode-rid-wifi" }
+xng-mode-rid-nan = { path = "crates/xng-mode-rid-nan" }
+xng-wifi-ofdm = { path = "crates/xng-wifi-ofdm" }
 xng-mode-fpv = { path = "crates/xng-mode-fpv" }
 xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
 xng-mode-atv = { path = "crates/xng-mode-atv" }
@@ -168,6 +171,7 @@ xng-mode-ble5.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
 xng-mode-dronerf.workspace = true
+xng-mode-dronelink.workspace = true
 xng-mode-fpv.workspace = true
 xng-mode-bluetooth.workspace = true
 xng-mode-atv.workspace = true

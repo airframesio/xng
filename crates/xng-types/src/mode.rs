@@ -78,6 +78,10 @@ pub enum Mode {
     /// RF drone fingerprinting: make/model and link type of drones and
     /// their controllers from the signal alone (wideband, no payload read).
     DroneRf,
+    /// Encrypted drone link detection: control and video links (DJI
+    /// OcuSync, ExpressLRS, Crossfire, ...) found by their signal shape,
+    /// timing and hopping, without decoding. Receive only.
+    DroneLink,
     /// Drone Remote ID over Wi-Fi: ASTM F3411 / EN 4709-002 beacon and NAN
     /// frames and the French beacon format, from a Wi-Fi adapter, a pcap or
     /// SDR IQ (802.11b DSSS).
@@ -137,6 +141,7 @@ impl Mode {
             Mode::Vor => "vor",
             Mode::Ils => "ils",
             Mode::DroneRf => "drone-rf",
+            Mode::DroneLink => "drone-link",
             Mode::RidWifi => "rid-wifi",
             Mode::Fpv => "fpv",
             Mode::RidBt => "rid-bt",
@@ -181,6 +186,7 @@ impl Mode {
             Mode::Vor,
             Mode::Ils,
             Mode::DroneRf,
+            Mode::DroneLink,
             Mode::RidWifi,
             Mode::Fpv,
             Mode::Ble,
@@ -232,6 +238,7 @@ impl std::str::FromStr for Mode {
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
             "drone-rf" | "dronerf" | "rf-fingerprint" | "drone-fingerprint" => Ok(Mode::DroneRf),
+            "drone-link" | "dronelink" | "drone-links" | "ocusync" | "elrs" => Ok(Mode::DroneLink),
             "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {
                 Ok(Mode::RidWifi)
             }

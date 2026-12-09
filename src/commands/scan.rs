@@ -31,6 +31,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // picks A/B, the core pair); 8 MS/s and up holds all four.
         Mode::Ais => (2_400_000.0, k(&[156_775, 156_825, 161_975, 162_025])),
         Mode::Adsb => (2_000_000.0, k(&[1_090_000])),
+        // Drone links: the middle of the 2.4 GHz band, as wide as the radio
+        // goes (20 MS/s shows a whole 10 MHz video link and its hopping).
+        Mode::DroneLink => (20_000_000.0, k(&[2_440_000])),
         // Analog FPV: the detector takes the whole capture; 20 MS/s shows a
         // 5.8 GHz transmitter whole. Fat Shark 4 is the nominal centre; the
         // session scans the band from there when asked (`--fpv-scan`).
@@ -142,6 +145,7 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Vdl2 => k(&[136_975, 136_650]),
         Mode::Ais => k(&[161_975, 162_025]),
         Mode::Adsb => k(&[1_090_000]),
+        Mode::DroneLink => k(&[2_440_000]),
         // Primary ring-alert channel.
         Mode::Iridium => k(&[1_626_271]),
         Mode::Uat => k(&[978_000]),
@@ -176,7 +180,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -208,7 +212,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,
