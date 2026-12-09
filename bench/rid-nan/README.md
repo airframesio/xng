@@ -67,6 +67,11 @@ capture differs from tshark or the reference accepts a frame xng drops.
 ## Adding captures
 
 Put pcap files (radiotap, link type 127, or bare 802.11, link type 105)
-in `bench/rid-nan/corpus/` or pass them on the command line. Captures of
+in `airframesio/xng-corpus` under `iq/rid-nan/` (with a line in its
+`manifest.jsonl` and `SOURCES.md`) and run with `XNG_CORPUS=/path/to/xng-corpus`,
+or pass them on the command line. That repository is the home of the
+corpus; the three small captures in the crate's `tests/data` (20 KB) are
+the slice CI checks, and copies of them belong there too. For a quick
+local try, `bench/rid-nan/corpus/` (git-ignored use only) is read as well. Captures of
 real aircraft on channel 6, 44 or 149 are what this corpus lacks most:
 the one public NAN sample is an ESP32 test transmitter.

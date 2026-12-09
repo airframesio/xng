@@ -2,7 +2,8 @@
 # Corpus comparison for the Wi-Fi NAN Remote ID decoder.
 #
 # For every capture (the vendored public sample, the synthetic corpus, and
-# any pcap passed on the command line or placed in bench/rid-nan/corpus/)
+# any pcap passed on the command line, placed in bench/rid-nan/corpus/ or
+# found in $XNG_CORPUS/iq/rid-nan/)
 # this compares xng with two references:
 #
 #   tshark              every NAN frame, field by field
@@ -39,7 +40,15 @@ fi
 python3 "$here/gen_corpus.py" "$work"
 caps=("$root/crates/xng-mode-rid-nan/tests/data/odid_wifi_sample.pcap" "$work/synthetic.pcap" "$work/synthetic-malformed.pcap")
 shopt -s nullglob
-caps+=("$here"/corpus/*.pcap "$@")
+caps+=("$here"/corpus/*.pcap)
+if [ -n "${XNG_CORPUS:-}" ]; then
+  # A clone of airframesio/xng-corpus: every capture there except the
+  # three already listed above.
+  for cap in "$XNG_CORPUS"/iq/rid-nan/*.pcap; do
+    case "$(basename "$cap")" in odid_wifi_sample.pcap|synthetic.pcap|synthetic-malformed.pcap) ;; *) caps+=("$cap") ;; esac
+  done
+fi
+caps+=("$@")
 
 fail=0
 printf '%-28s %5s %12s %8s %8s %9s %9s\n' capture nan tshark-diff xng-rid ref-rid xng-only ref-only
