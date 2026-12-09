@@ -16,10 +16,10 @@ cores that share one capture, one message model, one application layer,
 and one set of outputs (including first-class
 [airframes.io](https://airframes.io) feeding).
 
-On off-air benchmark captures xng **beats dumpvdl2 on VDL2 and
-gr-iridium on Iridium**, and decodes **97–99 % of the strongest
-oracles for Mode S, HFDL, and AIS** (readsb, dump1090-fa, dumphfdl,
-AIS-catcher) while finding Mode S frames they miss — see the
+On off-air benchmark captures xng **decodes more than dumpvdl2 on VDL2,
+gr-iridium on Iridium, dumphfdl on HFDL and readsb and dump1090-fa on
+Mode S**, and **matches AIS-catcher's model 2 on AIS in about 60 % of
+its CPU** — see the
 [benchmarks](#benchmarks) below; every count-gated number is enforced
 by a [CI regression gate](bench/) on each pull request.
 
@@ -148,7 +148,7 @@ hypothesis](docs/notes/BENCHMARKS.md); fenced in CI by
 | Inmarsat Aero 10.5 kbps | JAERO | 366 | **372** | **102 %** (220 vs 0 at σ 2500 noise) |
 | Mode S @2.4 MS/s | readsb | 171 | **185** | **108 %** |
 | Mode S @2 MS/s | dump1090-fa | 162 | **173** | **107 %** |
-| AIS | AIS-catcher v0.71 (default / model 2) | 80 / 87 | **87** | **109 %** / 100 % |
+| AIS | AIS-catcher v0.71 (default / model 2) | 80 / 87 | **87** | **109 %** / 100 %, in 1.18 s of CPU vs 2.04 s / 1.96 s |
 | Radiosonde (RS41) | rs1729 `rs41mod` | 119 | **119** | 100 % |
 | APRS, WA8LMF test CD track 1 / 2 | Dire Wolf 1.7 (`-P A+ -F 3`) | 1035 / 1020 | **1038** / **1026** | **100.3 %** / **100.6 %** |
 | Airband voice (calls found) | RTLSDR-Airband 7.0.1 | 11 of 23 | **23 of 23** | |
