@@ -63,6 +63,9 @@ pub enum Mode {
     /// Bluetooth 5 extended advertising and LE Coded PHY ("long range"),
     /// including broadcast Remote ID over Bluetooth 5 (2.4 GHz).
     Ble5,
+    /// FANET (Flying Ad-hoc Network): LoRa tracking, names, messages and
+    /// weather from paragliders, UAVs and ground stations (sync word 0xF1).
+    Fanet,
     /// DME / TACAN ground transponders (962–1213 MHz pulse pairs, receive
     /// only): pair rate, Morse ident, channel and VOR/ILS pairing.
     Dme,
@@ -111,6 +114,7 @@ impl Mode {
             Mode::Meshtastic => "meshtastic",
             Mode::MeshCore => "meshcore",
             Mode::Ble5 => "ble5",
+            Mode::Fanet => "fanet",
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
@@ -149,6 +153,7 @@ impl Mode {
             Mode::Meshtastic,
             Mode::MeshCore,
             Mode::Ble5,
+            Mode::Fanet,
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
@@ -195,6 +200,7 @@ impl std::str::FromStr for Mode {
             "meshtastic" | "mesh" => Ok(Mode::Meshtastic),
             "meshcore" => Ok(Mode::MeshCore),
             "ble5" | "bt5" | "ble-lr" | "ble-coded" | "ble-ext" => Ok(Mode::Ble5),
+            "fanet" | "fanet+" | "fanet-plus" => Ok(Mode::Fanet),
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),

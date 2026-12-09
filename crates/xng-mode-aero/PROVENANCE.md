@@ -169,6 +169,10 @@ modulator/demodulator pair cancels them):
   data bit — libcorrect's 109/79 polynomial order in JAERO. With this
   order the off-air frames decode with zero Viterbi residual and all SU
   CRCs pass; with 171-first they are pseudorandom.
+- C-band R/T bursts (JAERO's real 1200 bps burst samples, 2026-12-09):
+  the same 0o133-first pair order (the burst path had used 0o171-first
+  and decoded nothing off air), and the UW arrives inverted because the
+  C-band LNB inverts the spectrum; the packetizer accepts both polarities.
 - Frame layout, 64×6 per-384-bit-block deinterleaving, the shared LFSR15
   scrambler reset per frame, LSB-first packing, and the X-25 SU CRC are
   all confirmed exactly as implemented.
