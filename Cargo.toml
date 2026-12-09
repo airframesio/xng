@@ -61,6 +61,7 @@ xng-mode-lora = { path = "crates/xng-mode-lora" }
 xng-mode-ble5 = { path = "crates/xng-mode-ble5" }
 xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
+xng-mode-fpv = { path = "crates/xng-mode-fpv" }
 xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
 xng-mode-atv = { path = "crates/xng-mode-atv" }
 prost = "0.13"
@@ -161,6 +162,7 @@ xng-mode-lora.workspace = true
 xng-mode-ble5.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
+xng-mode-fpv.workspace = true
 xng-mode-bluetooth.workspace = true
 xng-mode-atv.workspace = true
 # JPEG for the analog video live view (pure Rust, no dependencies).

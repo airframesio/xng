@@ -376,6 +376,7 @@ mod tests {
             demod_effort: runtime::DemodEffort::Live,
             max_ppm: None,
             sonde: Default::default(),
+            fpv: Default::default(),
             airband: Default::default(),
         }
     }

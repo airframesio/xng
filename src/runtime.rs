@@ -117,6 +117,8 @@ pub struct SessionConfig {
     pub max_ppm: Option<f64>,
     /// Radiosonde band scanning (sonde sessions only).
     pub sonde: crate::sonde_scan::SondeScanSettings,
+    /// Analog FPV detection and band scanning (fpv sessions only).
+    pub fpv: crate::fpv_scan::FpvSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -441,6 +443,10 @@ pub(crate) enum ModeChannel {
     /// Analog video on the whole capture: reports as messages, pictures to
     /// the video hub.
     AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
+    /// Analog FPV video transmitter detector: takes the whole capture and
+    /// may ask the radio to retune (band scanning). Serves one stats row;
+    /// the messages carry the channel each transmitter is on.
+    Fpv(Box<xng_mode_fpv::FpvDetector>),
     /// Placeholder for one airband channel; `collapse_airband` folds every
     /// placeholder of a session into one [`ModeChannel::AirbandSet`].
     AirbandPending,
@@ -598,6 +604,12 @@ impl ModeChannel {
                 crate::video::hub().register(freq);
                 Ok(Self::AnalogVideo(Box::new(xng_mode_atv::AtvDecoder::new(sample_rate)?)))
             }
+            // The detector watches the whole capture, wherever it is tuned
+            // (`add_fpv_detector` applies the session's settings).
+            Mode::Fpv => {
+                let center = (freq as f64 - offset).round().max(0.0) as u64;
+                Ok(Self::Fpv(Box::new(xng_mode_fpv::FpvDetector::new(sample_rate, center, Default::default())?)))
+            }
             other => Err(format!("mode {other} has no native core yet")),
         }
     }
@@ -630,7 +642,7 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat | Mode::AnalogVideo => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -685,6 +697,7 @@ impl ModeChannel {
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::AnalogVideo(d) => d.work_rate(),
+            Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
     }
@@ -731,6 +744,7 @@ impl ModeChannel {
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::AnalogVideo(d) => d.level_dbfs(),
+            Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
         }
@@ -745,6 +759,12 @@ impl ModeChannel {
             // freq/provenance; `run` drives it directly and never gets here.
             Self::AcarsShared(_) | Self::Vdl2Shared(_) | Self::AirbandSet(_) | Self::AirbandPending | Self::SondeScan(_) => {
                 (Vec::new(), 0, 0)
+            }
+            Self::Fpv(det) => {
+                let events = det.process(iq);
+                let msgs = fpv_messages(det, &events, freq, prov);
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
             }
             Self::Acars(dec) => {
                 let frames = dec.process(iq);
@@ -1251,6 +1271,15 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::Fpv(det) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, det.sample_rate());
+            let events = det.finish();
+            let msgs = fpv_messages(det, &events, freq, &prov);
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level: det.level_dbfs(), msgs, seen, ok: seen });
             return;
         }
         if let Self::Navaid(dec) = self {
@@ -1872,6 +1901,23 @@ pub(crate) fn decode_loop(
                     state.record_channel(co.freq, seen, ok, co.level);
                 }
             }
+            // A scanning detector is done with this frequency: move the
+            // radio. A source that cannot retune ends the scan, not the
+            // session.
+            if let ModeChannel::Fpv(det) = &mut group.dec {
+                if let Some(hz) = det.take_retune() {
+                    match source.retune(hz) {
+                        Ok(()) => det.retuned(hz),
+                        Err(e) => {
+                            tracing::warn!(
+                                "fpv scan off, watching {:.1} MHz only: {e}",
+                                det.center_hz() as f64 / 1e6
+                            );
+                            det.scan_failed();
+                        }
+                    }
+                }
+            }
         }
     }
     // End of stream or stop: flush decoders that hold results back.
@@ -2305,6 +2351,58 @@ pub(crate) fn build_decoders(
     add_sonde_scanner(decoders, sample_rate, capture_center, cfg)
 }
 
+/// Turn detector events into messages and publish the detector's status for
+/// the dashboard. `key` is the session's stats row (its first centre).
+fn fpv_messages(
+    det: &xng_mode_fpv::FpvDetector,
+    events: &[xng_mode_fpv::FpvEvent],
+    key: u64,
+    prov: &Provenance,
+) -> Vec<Message> {
+    for e in events {
+        let r = &e.report;
+        match e.kind {
+            xng_mode_fpv::EventKind::Detect => tracing::info!("fpv: {} (confidence {:.2}, {:.0} dB)", r.description, r.confidence, r.snr_db),
+            xng_mode_fpv::EventKind::Lost => tracing::info!("fpv: lost {}", r.description),
+            xng_mode_fpv::EventKind::Status => {}
+        }
+    }
+    crate::fpv_scan::publish_status(key, det.status());
+    events.iter().map(|e| xng_mode_fpv::to_message(e, prov.clone())).collect()
+}
+
+/// FPV sessions: one detector over the whole capture, with the session's
+/// settings and, when asked, a hop list to scan.
+fn add_fpv_detector(
+    sample_rate: f64,
+    capture_center: u64,
+    settings: &crate::fpv_scan::FpvSettings,
+) -> anyhow::Result<Vec<ChannelGroup>> {
+    let dcfg = settings.detector_config().map_err(|e| anyhow::anyhow!(e))?;
+    let hops = settings.hops(sample_rate).map_err(|e| anyhow::anyhow!(e))?;
+    let mut det = xng_mode_fpv::FpvDetector::new(sample_rate, capture_center, dcfg).map_err(|e| anyhow::anyhow!(e))?;
+    if sample_rate < xng_mode_fpv::WIDE_RATE {
+        tracing::info!(
+            "fpv: {:.1} MS/s shows a slice of each transmitter; detection rests on line sync alone (8 MS/s or more sees the whole carrier)",
+            sample_rate / 1e6
+        );
+    }
+    if hops.is_empty() {
+        tracing::info!("fpv: watching {:.1} MHz ± {:.1} MHz", capture_center as f64 / 1e6, sample_rate * 0.44 / 1e6);
+    } else {
+        tracing::info!(
+            "fpv scan: {} hop(s) from {:.0} to {:.0} MHz ({})",
+            hops.len(),
+            hops[0] as f64 / 1e6,
+            hops[hops.len() - 1] as f64 / 1e6,
+            settings.scan.join(", ")
+        );
+        det.set_scan(hops);
+    }
+    crate::fpv_scan::publish_status(capture_center, det.status());
+    Ok(vec![ChannelGroup { freqs: vec![capture_center], base_index: 0, dec: ModeChannel::Fpv(Box::new(det)) }])
+}
+
 /// Sonde sessions: add the band scanner (on unless turned off). Channels the
 /// user listed keep their own decoders and the scanner leaves them alone;
 /// channels that only came from the built-in plan are dropped, since the
@@ -2315,6 +2413,10 @@ fn add_sonde_scanner(
     capture_center: u64,
     cfg: &SessionConfig,
 ) -> anyhow::Result<Vec<ChannelGroup>> {
+    // The other whole-capture scanner: an FPV session is one detector.
+    if cfg.mode == Mode::Fpv {
+        return add_fpv_detector(sample_rate, capture_center, &cfg.fpv);
+    }
     if cfg.mode != Mode::Sonde {
         return Ok(groups);
     }
@@ -2631,6 +2733,125 @@ mod tests {
             self.pos += n;
             Ok(n)
         }
+    }
+
+    /// A simulated 20 MS/s radio over a 5.8 GHz scene: every read renders
+    /// what the current centre shows, and `retune` moves it.
+    struct HopSource {
+        scene: xng_mode_fpv::modulate::Scene,
+        center: u64,
+        reads_left: usize,
+        retunes: Vec<u64>,
+        can_retune: bool,
+    }
+
+    impl IqSource for HopSource {
+        fn sample_rate(&self) -> f64 {
+            self.scene.sample_rate
+        }
+        fn center_freq_hz(&self) -> u64 {
+            self.center
+        }
+        fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            if self.reads_left == 0 {
+                return Err(SdrError::EndOfStream);
+            }
+            self.reads_left -= 1;
+            self.scene.duration_s = buf.len() as f64 / self.scene.sample_rate;
+            self.scene.seed += 1;
+            // Scene offsets are from 5800 MHz.
+            let iq = xng_mode_fpv::modulate::generate_at(&self.scene, self.center as f64 - 5.8e9);
+            let n = iq.len().min(buf.len());
+            buf[..n].copy_from_slice(&iq[..n]);
+            Ok(n)
+        }
+        fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+            if !self.can_retune {
+                return Err(SdrError::Config("this source cannot retune".into()));
+            }
+            self.retunes.push(center_hz);
+            self.center = center_hz;
+            Ok(())
+        }
+    }
+
+    fn fpv_run(mut source: HopSource, scan: &[&str]) -> (Vec<Message>, HopSource) {
+        let settings = crate::fpv_scan::FpvSettings {
+            scan: scan.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let groups = add_fpv_detector(source.scene.sample_rate, source.center, &settings).unwrap();
+        let bus = MessageBus::new();
+        let mut rx = bus.subscribe();
+        decode_loop(
+            &mut source,
+            groups,
+            StationIdentity::new("XX-TEST"),
+            None,
+            bus,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+            LabelFilter::default(),
+            AisFilter::default(),
+        )
+        .unwrap();
+        let mut msgs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            msgs.push((*m).clone());
+        }
+        (msgs, source)
+    }
+
+    fn fpv_scene() -> xng_mode_fpv::modulate::Scene {
+        use xng_mode_fpv::modulate::{Scene, Vtx};
+        // One PAL transmitter on Raceband 1 (5658 MHz).
+        Scene { vtx: vec![Vtx { offset_hz: -142.0e6, ..Default::default() }], ..Default::default() }
+    }
+
+    /// An FPV session scanning 5.8 GHz retunes the radio hop by hop and
+    /// reports the transmitter it finds as a drone message on its channel.
+    #[test]
+    fn fpv_session_scans_the_band_by_retuning_the_radio() {
+        let reads = (3.0 * 20e6 / READ_CHUNK as f64) as usize;
+        let source = HopSource { scene: fpv_scene(), center: 5_800_000_000, reads_left: reads, retunes: Vec::new(), can_retune: true };
+        let (msgs, source) = fpv_run(source, &["5g8"]);
+        assert!(source.retunes.len() > 30, "{} retunes", source.retunes.len());
+        assert!(source.retunes.iter().all(|f| (5_640_000_000..=5_950_000_000).contains(f)));
+        let detect: Vec<&Message> = msgs
+            .iter()
+            .filter(|m| matches!(&m.body, MessageBody::Drone { kind, .. } if kind == "detect"))
+            .collect();
+        assert_eq!(detect.len(), 1, "{msgs:?}");
+        let m = detect[0];
+        assert_eq!((m.mode, m.frequency_hz), (Mode::Fpv, 5_658_000_000));
+        assert!(m.decode.crc_ok, "position-less drone entities need it");
+        let MessageBody::Drone { protocol, details, .. } = &m.body else { unreachable!() };
+        assert_eq!(protocol, "analog_fpv");
+        assert_eq!(details["id"], "5658");
+        assert_eq!(details["channel_label"], "R1");
+        assert_eq!(details["standard"], "pal");
+        assert_eq!(details["video"], true);
+        assert_eq!(m.source.channel.as_ref().unwrap().frequency_hz, 5_800_000_000, "the session's one row");
+        assert!(msgs.iter().all(|m| !matches!(&m.body, MessageBody::Drone { kind, .. } if kind == "lost")));
+    }
+
+    /// A source that cannot retune (a file) ends the scan, not the session:
+    /// the detector keeps watching where it is.
+    #[test]
+    fn fpv_scan_falls_back_to_the_tuned_centre() {
+        let reads = (0.5 * 20e6 / READ_CHUNK as f64) as usize;
+        let source = HopSource { scene: fpv_scene(), center: 5_660_000_000, reads_left: reads, retunes: Vec::new(), can_retune: false };
+        let (msgs, source) = fpv_run(source, &["5g8"]);
+        assert!(source.retunes.is_empty());
+        let labels: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| match &m.body {
+                MessageBody::Drone { kind, details, .. } if kind == "detect" => details["channel_label"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["R1"]);
     }
 
     const TEST_RATE: f64 = 2_400_000.0;

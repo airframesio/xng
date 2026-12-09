@@ -1818,6 +1818,10 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
             .ok()
             .and_then(|v| v.get("scanners").cloned())
             .unwrap_or_else(|| json!([])),
+        "fpv_scan": serde_json::from_str::<Value>(&crate::fpv_scan::status_json())
+            .ok()
+            .and_then(|v| v.get("detectors").cloned())
+            .unwrap_or_else(|| json!([])),
         "receiver_estimate": d.receiver_estimate,
         "aircraft": d.aircraft.values().collect::<Vec<_>>(),
         "vessels": d.vessels.values().collect::<Vec<_>>(),
@@ -2218,6 +2222,8 @@ pub async fn run(
                     ("text/html; charset=utf-8", crate::outputs::video_web::PAGE.to_string())
                 } else if path.starts_with("/api/sonde/scan") {
                     ("application/json", crate::sonde_scan::status_json())
+                } else if path.starts_with("/api/fpv/scan") {
+                    ("application/json", crate::fpv_scan::status_json())
                 } else if path.starts_with("/api/radios") {
                     ("application/json", crate::radio_stats::radios_json())
                 } else if path.starts_with("/api/messages") {

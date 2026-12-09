@@ -180,6 +180,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Airband => None,
         // Navaid monitoring goes out over asf-2.0 only.
         Mode::Vor | Mode::Ils => None,
+        // Drone detections go out over asf-2.0 only.
+        Mode::Fpv => None,
         // Bluetooth sightings are shown locally and go out over asf-2.0.
         Mode::Ble | Mode::BtClassic | Mode::Ble5 => None,
         // Analog video reports go out over asf-2.0 only; pictures stay local.
