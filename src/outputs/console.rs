@@ -632,16 +632,50 @@ pub fn summary(msg: &Message) -> String {
             s
         }
         MessageBody::AdsL { kind, details } => {
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str());
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
             let mut s = format!("ADS-L {kind}");
-            for (key, label) in [("address", "addr"), ("aircraft_type", "type"), ("ground_speed", "gs"), ("track", "trk"), ("altitude", "alt")] {
-                if let Some(v) = details.get(key) {
-                    s.push_str(&format!(" {label}={v}"));
-                }
+            if let Some(a) = text("address") {
+                s.push_str(&format!(" {}:{a}", text("address_type").unwrap_or("?")));
             }
-            if let (Some(lat), Some(lon)) =
-                (details.get("lat").and_then(|v| v.as_f64()), details.get("lon").and_then(|v| v.as_f64()))
-            {
+            if let Some(c) = text("aircraft_category") {
+                s.push_str(&format!(" {c}"));
+            }
+            if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
                 s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
+            }
+            if let Some(v) = num("alt_hae_m") {
+                s.push_str(&format!(" alt={v:.0}m"));
+            }
+            if let Some(v) = num("ground_speed_mps") {
+                s.push_str(&format!(" gs={v:.1}m/s"));
+            }
+            if let Some(v) = num("track_deg") {
+                s.push_str(&format!(" trk={v:.0}"));
+            }
+            if let Some(v) = num("vertical_rate_mps") {
+                s.push_str(&format!(" vs={v:+.1}m/s"));
+            }
+            if let Some(e) = text("emergency").filter(|e| !matches!(*e, "undefined" | "no_emergency")) {
+                s.push_str(&format!(" EMERGENCY={e}"));
+            }
+            if let Some(st) = text("uplink_station") {
+                s.push_str(&format!(" via={st}"));
+            }
+            // Status: what the device can hear.
+            if let Some(m) = text("m_band_receive") {
+                s.push_str(&format!(
+                    " rx m={m} ldr={} hdr={} v{}",
+                    text("o_band_ldr_receive").unwrap_or("?"),
+                    text("o_band_hdr_receive").unwrap_or("?"),
+                    details.get("max_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0),
+                ));
+            }
+            if let (Some(k), Some(v)) = (text("info_key"), text("info_value")) {
+                s.push_str(&format!(" {k}={v:?}"));
+            }
+            if let Some(b) = text("band") {
+                s.push_str(&format!(" [{b}]"));
             }
             s
         }

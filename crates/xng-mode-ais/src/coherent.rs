@@ -9,6 +9,7 @@
 //! correlation. NRZI is decoded inside the trellis transitions; the
 //! HDLC deframer and FCS downstream arbitrate as always.
 
+use crate::localphase::NoiseFloor;
 use num_complex::Complex;
 use std::collections::VecDeque;
 use std::f32::consts::PI;
@@ -21,8 +22,18 @@ const MAX_PAYLOAD_BITS: usize = 280;
 /// CFO search grid (Hz): ships ±400 Hz plus receiver ppm.
 const CFO_STEP_HZ: f32 = 150.0;
 const CFO_RANGE_HZ: f32 = 1_200.0;
-/// Burst gate: power must exceed the tracked floor by this factor.
+/// Burst gate: one bit's power must exceed the tracked floor
+/// ([`NoiseFloor`], ≈ 0.45× the mean noise) by this factor ...
 const GATE_FACTOR: f32 = 2.0;
+/// ... and the 16 bits ahead by this one (noise averages ≈ 2.2× the
+/// floor; a burst keeps its power up, and the hunt is costly).
+const GATE16_FACTOR: f32 = 3.0;
+/// An anchor is only decoded when the 64 bits after the template carry
+/// this much power over the floor: template matches on noise were most
+/// of this path's CPU, and every decodable burst clears it.
+const ANCHOR_ENERGY: f32 = 3.0;
+/// Template metric memo size (power of two, > one hunt span).
+const METRIC_MEMO: usize = 1 << 12;
 /// Correlation acceptance (normalized 0..1).
 /// Anchor acceptance at live effort: cheap, proven safe.
 const CORR_THRESHOLD_LIVE: f32 = 0.72;
@@ -30,7 +41,6 @@ const CORR_THRESHOLD_LIVE: f32 = 0.72;
 /// bursts peak at 0.56–0.60); the rescue acceptance policy absorbs
 /// the extra false anchors, CPU pays ~3×.
 const CORR_THRESHOLD_MAX: f32 = 0.55;
-const NOISE_ALPHA: f32 = 5e-4;
 
 /// Linearly interpolated sample at fractional position `pos`.
 #[inline]
@@ -188,6 +198,30 @@ fn valid_frame(bits: &[u8]) -> Option<crate::frame::AisFrame> {
     bits.iter().find_map(|&b| df.push_bit(b))
 }
 
+/// The transmitted bits after the opening flag for a frame's wire
+/// bytes: LSB-first, a zero stuffed after five ones, closing flag.
+fn stuffed_bits(wire: &[u8]) -> Vec<u8> {
+    let mut bits = Vec::with_capacity(wire.len() * 9 + 8);
+    let mut ones = 0;
+    for &b in wire {
+        for i in 0..8 {
+            let bit = (b >> i) & 1;
+            bits.push(bit);
+            if bit == 1 {
+                ones += 1;
+                if ones == 5 {
+                    bits.push(0);
+                    ones = 0;
+                }
+            } else {
+                ones = 0;
+            }
+        }
+    }
+    bits.extend([0, 1, 1, 1, 1, 1, 1, 0]);
+    bits
+}
+
 /// First FCS-valid candidate: returns (bits consumed incl. closing
 /// flag, the raw stuffed payload bits actually transmitted).
 fn first_valid(candidates: &[Vec<u8>]) -> Option<(usize, Vec<u8>)> {
@@ -211,7 +245,12 @@ pub struct CoherentDemod {
     /// Absolute index of buf[0] in the stream.
     base: u64,
     cursor: u64,
-    noise: f32,
+    floor: NoiseFloor,
+    /// Training-sequence starts of bursts another demod decoded, with
+    /// their wire bytes until the burst has been cancelled.
+    decoded: VecDeque<(u64, u64, Option<Vec<u8>>)>,
+    /// Template metric memo, keyed by absolute position + 1 (0 = empty).
+    metric_memo: Vec<(u64, f32)>,
     template: Vec<Complex<f32>>,
     /// Burst window currently being gathered: (start_abs, samples needed).
     pending: Option<u64>,
@@ -239,7 +278,9 @@ impl CoherentDemod {
             buf: VecDeque::new(),
             base: 0,
             cursor: 0,
-            noise: 1e-6,
+            floor: NoiseFloor::new(),
+            decoded: VecDeque::new(),
+            metric_memo: vec![(0, 0.0); METRIC_MEMO],
             template,
             pending: None,
             fs: fs as f32,
@@ -294,6 +335,67 @@ impl CoherentDemod {
         out
     }
 
+    /// A burst another demod already decoded (absolute sample span from
+    /// the training sequence to the closing flag): anchors inside it
+    /// skip the rescue decode, the expensive part of this path, which
+    /// could only find it again. The first one cancels it (the bits are
+    /// known) so a burst colliding with it still gets a pass.
+    pub fn mark_decoded(&mut self, start: u64, end: u64, wire_bytes: &[u8], mmsi: u32) {
+        // Its source is confirmed for the rescue acceptance policy too.
+        self.known_mmsis.insert(mmsi);
+        self.decoded
+            .push_back((start, end, Some(wire_bytes.to_vec())));
+        while self.decoded.len() > 32 {
+            self.decoded.pop_front();
+        }
+    }
+
+    /// (span end, wire bytes) when an anchor lands inside a decoded
+    /// burst; the wire bytes only the first time (it is cancelled once).
+    fn covered(&mut self, anchor: u64) -> Option<(u64, Vec<u8>)> {
+        // The span estimate is good to a few bits (stuffing).
+        let tol = 12 * SPB as u64;
+        self.decoded
+            .iter_mut()
+            .find(|(s, e, _)| anchor + tol >= *s && anchor < *e)
+            .map(|(_, e, w)| (*e, w.take().unwrap_or_default()))
+    }
+
+    /// Successive interference cancellation: reconstruct the confirmed
+    /// burst at the window start (bits known, the synthesis is the
+    /// modulator's), subtract it, and give a colliding weaker burst its
+    /// own pass. Returns the accepted candidates.
+    fn sic(&mut self, window: &[Complex<f32>], frame_bits: &[u8]) -> Vec<Vec<u8>> {
+        let Some(residual) = self.subtract_burst(window, frame_bits) else {
+            return Vec::new();
+        };
+        // The colliding burst's template can sit anywhere in the
+        // residual: scan for the best anchor.
+        let tmpl_len = self.template.len();
+        let mut best = (0.0f32, 0usize);
+        let mut off = 0usize;
+        while off + tmpl_len + SPB < residual.len() {
+            let m = Self::template_metric(&self.template, &residual[off..off + tmpl_len]);
+            if m > best.0 {
+                best = (m, off);
+            }
+            off += 1;
+        }
+        if best.0 <= self.corr_threshold {
+            return Vec::new();
+        }
+        let rescued = self.try_decode(&residual[best.1..]);
+        if std::env::var("AIS_DEBUG").is_ok() {
+            eprintln!(
+                "  SIC anchor m={:.3} at {}: {} candidate(s)",
+                best.0,
+                best.1,
+                rescued.len()
+            );
+        }
+        self.accept(rescued, true)
+    }
+
     /// Max effort lowers the anchor threshold to the deep-weak floor.
     pub fn set_max_effort(&mut self, max: bool) {
         self.corr_threshold =
@@ -321,6 +423,24 @@ impl CoherentDemod {
                 let s0 = (start - self.base) as usize;
                 let window: Vec<Complex<f32>> =
                     self.buf.iter().skip(s0).take(burst_len).copied().collect();
+                if let Some((end, wire)) = self.covered(start) {
+                    if !wire.is_empty() {
+                        let sic = self.sic(&window, &stuffed_bits(&wire));
+                        out.extend(sic);
+                    }
+                    self.pending = None;
+                    self.cursor = end.max(start + tmpl_len as u64);
+                    continue;
+                }
+                // The shortest AIS frame keeps the carrier up for ~100
+                // bits past the flag; a template match on noise does not.
+                let span = &window[tmpl_len..(tmpl_len + 64 * SPB).min(window.len())];
+                let e = span.iter().map(|c| c.norm_sqr()).sum::<f32>() / span.len().max(1) as f32;
+                if e < self.floor.get() * ANCHOR_ENERGY {
+                    self.pending = None;
+                    self.cursor = start + SPB as u64;
+                    continue;
+                }
                 let mut decoded = self.try_decode_nominal(&window);
                 let mut rescued = false;
                 if first_valid(&decoded).is_none() {
@@ -359,36 +479,8 @@ impl CoherentDemod {
                 // known, the synthesis is the modulator's) and subtract;
                 // a colliding weaker burst then gets its own pass.
                 if let Some((_bits_used, frame_bits)) = first_valid(&decoded) {
-                    if let Some(residual) = self.subtract_burst(&window, &frame_bits) {
-                        // The colliding burst's template can sit anywhere
-                        // in the residual: scan for the best anchor.
-                        let tmpl_len = self.template.len();
-                        let mut best = (0.0f32, 0usize);
-                        let mut off = 0usize;
-                        while off + tmpl_len + SPB < residual.len() {
-                            let m = Self::template_metric(
-                                &self.template,
-                                &residual[off..off + tmpl_len],
-                            );
-                            if m > best.0 {
-                                best = (m, off);
-                            }
-                            off += 1;
-                        }
-                        if best.0 > self.corr_threshold {
-                            let rescued = self.try_decode(&residual[best.1..]);
-                            if std::env::var("AIS_DEBUG").is_ok() {
-                                eprintln!(
-                                    "  SIC anchor m={:.3} at {}: {} candidate(s)",
-                                    best.0,
-                                    best.1,
-                                    rescued.len()
-                                );
-                            }
-                            let sic = self.accept(rescued, true);
-                            out.extend(sic);
-                        }
-                    }
+                    let sic = self.sic(&window, &frame_bits);
+                    out.extend(sic);
                 }
                 out.extend(self.accept(decoded, rescued));
                 self.pending = None;
@@ -406,8 +498,20 @@ impl CoherentDemod {
             }
             let p: f32 = self.buf.iter().skip(rel).take(SPB).map(|c| c.norm_sqr()).sum::<f32>()
                 / SPB as f32;
-            if p < self.noise * GATE_FACTOR {
-                self.noise += NOISE_ALPHA * (p - self.noise);
+            self.floor.update(p);
+            if p < self.floor.get() * GATE_FACTOR {
+                self.cursor += SPB as u64;
+                continue;
+            }
+            let p16: f32 = self
+                .buf
+                .iter()
+                .skip(rel)
+                .take(SPB * 16)
+                .map(|c| c.norm_sqr())
+                .sum::<f32>()
+                / (SPB * 16) as f32;
+            if p16 < self.floor.get() * GATE16_FACTOR {
                 self.cursor += SPB as u64;
                 continue;
             }
@@ -453,44 +557,79 @@ impl CoherentDemod {
         bits.extend([0, 1, 1, 1, 1, 1, 1, 0]);
         bits.extend_from_slice(payload_bits);
         let wave = gmsk_waveform(&nrzi_levels(&bits));
-        let n = wave.len().min(window.len());
 
-        // CFO estimate over the whole known waveform (phase slope of
-        // halves), then complex least-squares amplitude.
-        let mut c1 = Complex::new(0.0f32, 0.0);
-        let mut c2 = Complex::new(0.0f32, 0.0);
-        for k in 0..n {
-            let v = window[k] * wave[k].conj();
-            if k < n / 2 {
-                c1 += v;
-            } else {
-                c2 += v;
+        // The anchor is good to a few samples and a misaligned
+        // reconstruction subtracts nothing, so fit at every offset in
+        // ±4 samples and keep the best. Per offset: CFO from the phase
+        // steps between 20-sample blocks of window·conj(wave)
+        // (unambiguous to ±1200 Hz; the burst is far too long to take
+        // the phase slope between its halves), then the complex
+        // least-squares amplitude.
+        const BLK: usize = 20;
+        struct Fit {
+            share: f32,
+            scale: Complex<f32>,
+            step: Complex<f32>,
+            k0: usize,
+            k1: usize,
+        }
+        let fit = |d: i64| -> Option<Fit> {
+            // wave[k] lines up with window[k + d]
+            let k0 = if d < 0 { (-d) as usize } else { 0 };
+            let k1 = wave.len().min((window.len() as i64 - d).max(0) as usize);
+            if k1 <= k0 + 4 * BLK {
+                return None;
+            }
+            let mut prev: Option<Complex<f32>> = None;
+            let mut acc = Complex::new(0.0f32, 0.0);
+            let mut k = k0;
+            while k + BLK <= k1 {
+                let mut b = Complex::new(0.0f32, 0.0);
+                for j in k..k + BLK {
+                    b += window[(j as i64 + d) as usize] * wave[j].conj();
+                }
+                if let Some(p) = prev {
+                    acc += b * p.conj();
+                }
+                prev = Some(b);
+                k += BLK;
+            }
+            let step = Complex::from_polar(1.0, acc.arg() / BLK as f32);
+            let mut rot = Complex::new(1.0f32, 0.0);
+            let mut num = Complex::new(0.0f32, 0.0);
+            let mut den = 0.0f32;
+            let mut win_energy = 0.0f32;
+            for j in k0..k1 {
+                let w = wave[j] * rot;
+                let x = window[(j as i64 + d) as usize];
+                num += x * w.conj();
+                den += w.norm_sqr();
+                win_energy += x.norm_sqr();
+                rot *= step;
+            }
+            let scale = num / den.max(1e-12);
+            let share = scale.norm_sqr() * den / win_energy.max(1e-20);
+            Some(Fit { share, scale, step, k0, k1 })
+        };
+        let mut best: Option<(i64, Fit)> = None;
+        for d in -4i64..=4 {
+            if let Some(f) = fit(d) {
+                if best.as_ref().is_none_or(|(_, b)| f.share > b.share) {
+                    best = Some((d, f));
+                }
             }
         }
-        let dphi = (c2 * c1.conj()).arg();
-        let cfo_step = Complex::from_polar(1.0, dphi / (n as f32 / 2.0));
-        let mut rot = Complex::new(1.0f32, 0.0);
-        let mut num = Complex::new(0.0f32, 0.0);
-        let mut den = 0.0f32;
-        for k in 0..n {
-            let w = wave[k] * rot;
-            num += window[k] * w.conj();
-            den += w.norm_sqr();
-            rot *= cfo_step;
-        }
-        let scale = num / den.max(1e-12);
+        let (d, Fit { share, scale, step, k0, k1 }) = best?;
         // Sanity: the fit must explain a meaningful share of the
         // window energy, else subtraction just injects the template.
-        let fit_energy = scale.norm_sqr() * den;
-        let win_energy: f32 = window[..n].iter().map(|c| c.norm_sqr()).sum();
-        if fit_energy < 0.25 * win_energy {
+        if share < 0.25 {
             return None;
         }
         let mut residual = window.to_vec();
         let mut rot = Complex::new(1.0f32, 0.0);
-        for k in 0..n {
-            residual[k] -= scale * wave[k] * rot;
-            rot *= cfo_step;
+        for j in k0..k1 {
+            residual[(j as i64 + d) as usize] -= scale * wave[j] * rot;
+            rot *= step;
         }
         Some(residual)
     }
@@ -526,14 +665,28 @@ impl CoherentDemod {
         let buf = self.buf.as_slices().0; // contiguous after make_contiguous
         // Stride-2 coarse pass, then ±1 refinement around the winner:
         // the metric's peak is several samples wide and the fractional
-        // refine absorbs ±1 anyway. Halves the hunt cost.
+        // refine absorbs ±1 anyway. Halves the hunt cost. Consecutive
+        // hunts overlap by most of their span (a miss only advances the
+        // cursor 8 bits), so metrics are memoized by absolute position.
+        let base = self.base;
+        let template = &self.template;
+        let metric_at = |memo: &mut [(u64, f32)], s0: usize| -> f32 {
+            let abs = base + s0 as u64;
+            let slot = &mut memo[(abs as usize) & (METRIC_MEMO - 1)];
+            if slot.0 == abs + 1 {
+                return slot.1;
+            }
+            let m = Self::template_metric(template, &buf[s0..s0 + tmpl_len]);
+            *slot = (abs + 1, m);
+            m
+        };
         let mut off = 0;
         while off < span {
             let s0 = rel + off;
             if s0 + tmpl_len >= buf.len() {
                 break;
             }
-            let m = Self::template_metric(&self.template, &buf[s0..s0 + tmpl_len]);
+            let m = metric_at(&mut self.metric_memo, s0);
             if m > best.0 {
                 best = (m, off);
             }
@@ -542,7 +695,7 @@ impl CoherentDemod {
         for off in [best.1.saturating_sub(1), best.1 + 1] {
             let s0 = rel + off;
             if s0 + tmpl_len < buf.len() {
-                let m = Self::template_metric(&self.template, &buf[s0..s0 + tmpl_len]);
+                let m = metric_at(&mut self.metric_memo, s0);
                 if m > best.0 {
                     best = (m, off);
                 }
