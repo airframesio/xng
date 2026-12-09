@@ -880,7 +880,7 @@ mod tests {
     }
 
     fn target(host: &str, port: u16, proto: Proto, id: &str) -> AirframesTarget {
-        AirframesTarget { host: host.into(), port, proto, station_id: id.into() }
+        AirframesTarget { host: host.into(), port, proto, station_id: id.into(), station_uuid: None }
     }
 
     #[test]
@@ -896,6 +896,8 @@ mod tests {
                 route(Some("rtl0"), 15555, "A"),
                 route(None, 5552, "WILD"),
             ],
+            quic: None,
+            links: Vec::new(),
         };
         let ports = |v: Vec<&AirframesTarget>| v.iter().map(|t| t.port).collect::<Vec<_>>();
         assert_eq!(ports(r.resolve_all(Mode::Vdl2, Some("rtl0"))), [5552, 15555]);
@@ -937,7 +939,7 @@ mod tests {
                 target: target("[::1]", port(s.local_addr().unwrap()), Proto::Udp, "XX-TEST-ACARS"),
             });
         }
-        let router = AirframesRouter { routes };
+        let router = AirframesRouter { routes, quic: None, links: Vec::new() };
         let (tx, rx) = broadcast::channel(4);
         let task = tokio::spawn(run(rx, router));
         tx.send(Arc::new(acars_hello())).unwrap();
@@ -973,6 +975,8 @@ mod tests {
                 mode: Mode::AcarsPoa,
                 target: target("127.0.0.1", sock.local_addr().unwrap().port(), Proto::Udp, "XX-TEST-ACARS"),
             }],
+            quic: None,
+            links: Vec::new(),
         };
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
