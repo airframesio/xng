@@ -122,7 +122,7 @@ names.
 
 - The corpus is 175 frames with the values each one carries. Like every
   xng corpus it lives in **airframesio/xng-corpus**, at
-  `frames/fanet/fanet_corpus.jsonl` (with a `manifest.jsonl` and a
+  `iq/fanet/fanet_corpus.jsonl` (with a `manifest.jsonl` and a
   `SOURCES.md`). The crate keeps a 54-frame slice,
   `crates/xng-mode-lora/tests/data/fanet_fixture.jsonl` (the first eight
   frames of each kind), so CI checks every decoder path without the

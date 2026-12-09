@@ -47,7 +47,7 @@ fn corpus() -> Vec<Entry> {
 /// `XNG_CORPUS`. `None` (and the test is skipped) when it is not there.
 fn full_corpus() -> Option<Vec<Entry>> {
     let root = std::env::var_os("XNG_CORPUS")?;
-    let path = std::path::Path::new(&root).join("frames/fanet/fanet_corpus.jsonl");
+    let path = std::path::Path::new(&root).join("iq/fanet/fanet_corpus.jsonl");
     match std::fs::read_to_string(&path) {
         Ok(text) => Some(parse(&text)),
         Err(e) => {

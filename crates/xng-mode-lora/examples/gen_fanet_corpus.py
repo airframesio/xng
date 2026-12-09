@@ -16,7 +16,7 @@ The whole corpus belongs in airframesio/xng-corpus, and the crate keeps
 only a small slice of it (the first frames of each kind) so that CI still
 checks the decoder:
 
-  python3 gen_fanet_corpus.py > $XNG_CORPUS/frames/fanet/fanet_corpus.jsonl
+  python3 gen_fanet_corpus.py > $XNG_CORPUS/iq/fanet/fanet_corpus.jsonl
   python3 gen_fanet_corpus.py --fixture > ../tests/data/fanet_fixture.jsonl
 """
 import json
