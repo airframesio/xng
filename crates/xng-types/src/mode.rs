@@ -75,6 +75,9 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// RF drone fingerprinting: make/model and link type of drones and
+    /// their controllers from the signal alone (wideband, no payload read).
+    DroneRf,
     /// DJI DroneID: the vendor identification broadcast of DJI drones
     /// (OcuSync OFDM bursts on 2.4 / 5.8 GHz; legacy Wi-Fi beacon element).
     DjiDroneid,
@@ -140,6 +143,7 @@ impl Mode {
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::DroneRf => "drone-rf",
             Mode::DjiDroneid => "dji-droneid",
             Mode::DroneLink => "drone-link",
             Mode::RidWifi => "rid-wifi",
@@ -185,6 +189,7 @@ impl Mode {
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
+            Mode::DroneRf,
             Mode::DjiDroneid,
             Mode::DroneLink,
             Mode::RidWifi,
@@ -237,6 +242,7 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "drone-rf" | "dronerf" | "rf-fingerprint" | "drone-fingerprint" => Ok(Mode::DroneRf),
             "dji-droneid" | "dji_droneid" | "djidroneid" | "droneid" | "dji" => Ok(Mode::DjiDroneid),
             "drone-link" | "dronelink" | "drone-links" | "ocusync" | "elrs" => Ok(Mode::DroneLink),
             "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {

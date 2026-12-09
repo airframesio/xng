@@ -35,6 +35,7 @@ use xng_mode_time::TimeChannelDecoder;
 use xng_mode_ble5::Ble5ChannelDecoder;
 use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
+use xng_mode_dronerf::DroneRfDecoder;
 use xng_mode_dronelink::DroneLinkDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
 use xng_mode_rid_wifi::RidWifiSdrDecoder;
@@ -442,6 +443,8 @@ pub(crate) enum ModeChannel {
     BtClassic(Box<ClassicChannelDecoder>),
     /// DME / TACAN ground transponder (receive only).
     Dme(Box<DmeChannelDecoder>),
+    /// RF drone fingerprinting over the whole capture.
+    DroneRf(Box<DroneRfDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
     Navaid(Box<NavaidChannelDecoder>),
     /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
@@ -609,6 +612,21 @@ impl ModeChannel {
             // Airband channels are built together (shared front end and the
             // session's per-channel settings) by `collapse_airband`.
             Mode::Airband => Ok(Self::AirbandPending),
+            // Drone RF fingerprinting takes the whole capture, like ADS-B.
+            Mode::DroneRf => {
+                if offset.abs() > 1e-6 {
+                    return Err("drone-rf uses the whole capture: pass one channel equal to the centre (-c)".into());
+                }
+                let mut dec = DroneRfDecoder::new(sample_rate)?.with_center(freq);
+                // Profiles enrolled by the user are added to the built-in set.
+                if let Ok(path) = std::env::var("XNG_DRONERF_PROFILES") {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("XNG_DRONERF_PROFILES {path}: {e}"))?;
+                    let db = xng_mode_dronerf::profiles::ProfileDb::from_json(&text)
+                        .map_err(|e| format!("XNG_DRONERF_PROFILES {path}: {e}"))?;
+                    dec.profiles_mut().merge(db);
+                }
+                Ok(Self::DroneRf(Box::new(dec)))
+            }
             // DME: the channel frequency names the X/Y channel and its pulse
             // spacing (reply or interrogation side).
             Mode::Dme => Ok(Self::Dme(Box::new(
@@ -690,7 +708,7 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::DroneRf | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -747,6 +765,7 @@ impl ModeChannel {
             Self::Ble(d) => d.channel_rate(),
             Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
+            Self::DroneRf(_) => xng_mode_dronerf::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
             Self::DroneLink(d) => d.sample_rate(),
@@ -798,6 +817,7 @@ impl ModeChannel {
             Self::Ble(d) => d.level_dbfs(),
             Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
+            Self::DroneRf(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::DjiDroneid(d) => d.level_dbfs(),
             Self::DroneLink(d) => d.level_dbfs(),
@@ -1143,6 +1163,16 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, seen)
             }
+            Self::DroneRf(dec) => {
+                let det = dec.process(iq);
+                let seen = det.len() as u64;
+                let level = dec.level_dbfs();
+                let msgs = det
+                    .iter()
+                    .map(|d| xng_mode_dronerf::to_message(d, level, prov.clone()))
+                    .collect();
+                (msgs, seen, seen)
+            }
             Self::Dme(dec) => {
                 let events = dec.process(iq);
                 let seen = events.len() as u64;
@@ -1361,6 +1391,16 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::DroneRf(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_dronerf::CHANNEL_RATE);
+            let det = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = det.len() as u64;
+            let msgs = det.iter().map(|d| xng_mode_dronerf::to_message(d, level, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
             return;
         }
         if let Self::DroneLink(dec) = self {
