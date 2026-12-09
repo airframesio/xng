@@ -134,7 +134,7 @@ Chance is 2.7 % (1 in 37). The misses on clean recordings are look-alikes:
 the Autel EVO Nano (its profile is one vague emitter), the DJI Mini 4 Pro
 at 20 MHz taken for the Avata 2 (same link generation, right answer
 second), the SIYI MK32 taken for the MK15 (right answer second), and in
-validation one Radiolink AT9S Pro taken for the AT10 II. "Added noise" is
+validation the WFLY ET10 taken for the ET16S (right answer second). "Added noise" is
 white noise across the whole 100 MHz, measured against the recording's own
 mean power, so "as strong as the recording" already buries everything but
 the bursts' peaks.
