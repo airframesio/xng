@@ -39,7 +39,11 @@ struct TuneOpts {
     /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
     /// ble5 (Bluetooth 5 extended advertising and long range),
     /// analog-video (PAL/NTSC drone video, tuned to the carrier),
-    /// or drone-rf (drone and controller RF fingerprinting)
+    /// or drone-rf (drone and controller RF fingerprinting);
+    /// rid-bt (drone Remote ID over Bluetooth) listens on a Bluetooth
+    /// advertising channel (2402, 2426 or 2480 MHz at 2 MS/s or more), and
+    /// `decode` also takes a pcap, pcapng or btsnoop capture, or `-` for one
+    /// piped on stdin
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -754,6 +758,13 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Devices { filter } => commands::devices::run(&filter),
         Command::Decode { file, format, tune, output, airband } => {
+            // Remote ID over Bluetooth reads a packet capture. (An IQ
+            // recording of a Bluetooth channel, named by --format or its
+            // extension, takes the normal path below.)
+            if tune.mode.parse() == Ok(xng_types::Mode::RidBt) && format.is_none() && IqFormat::from_extension(&file).is_none() {
+                let (outputs, station_ident) = output.build()?;
+                return commands::rid_bt::run(&file, station_ident, outputs);
+            }
             // "-" reads IQ from stdin (ECO-15): KiwiSDR/GNU Radio/rx_sdr pipes.
             let is_stdin = file.as_os_str() == "-";
             // A mono WAV (or --format audio) is receiver audio, not IQ: it is

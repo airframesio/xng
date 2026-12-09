@@ -182,6 +182,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         // Airband audio feeds the ATC aggregator (`--atc-feed`), not the
         // per-port message ingests.
         Mode::Airband => None,
+        // Drone Remote ID goes out over asf-2.0 only.
+        Mode::RidBt => None,
         // Navaid monitoring goes out over asf-2.0 only.
         Mode::Vor | Mode::Ils => None,
         // Drone detections go out over asf-2.0 only.
