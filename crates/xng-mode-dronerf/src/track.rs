@@ -78,6 +78,11 @@ fn med_of<F: Fn(&BurstFeatures) -> Option<f64>>(b: &[&BurstFeatures], f: F) -> O
     median(&mut v)
 }
 
+fn med_any<F: Fn(&BurstFeatures) -> Option<f64>>(b: &[&BurstFeatures], f: F) -> Option<f64> {
+    let mut v: Vec<f64> = b.iter().filter_map(|x| f(x)).collect();
+    median(&mut v)
+}
+
 /// ln of how far `x / y` is from the nearest ratio n/m with n, m <= 4.
 pub fn harmonic_ratio(x: f64, y: f64) -> f64 {
     let mut best = f64::INFINITY;
@@ -177,6 +182,35 @@ pub fn emitters(bursts: &[BurstFeatures], window_s: f64) -> Vec<Emitter> {
             None => clusters.push(Cluster { m: b.modulation, bw: b.bandwidth_hz, clock: c, dur: b.duration_s, items: vec![b] }),
         }
     }
+    // In noise the modulation test misses on some bursts of an emitter and
+    // leaves them as `Other`. Bursts of the same width and length as a
+    // recognised cluster belong to it.
+    for k in &mut clusters {
+        k.bw = median(&mut k.items.iter().map(|x| x.bandwidth_hz).collect::<Vec<_>>()).unwrap_or(k.bw);
+        k.dur = median(&mut k.items.iter().map(|x| x.duration_s).collect::<Vec<_>>()).unwrap_or(k.dur);
+    }
+    let mut i = 0;
+    while i < clusters.len() {
+        if clusters[i].m == Modulation::Other {
+            let (bw, dur) = (clusters[i].bw, clusters[i].dur);
+            let n_other = clusters[i].items.len();
+            let home = clusters
+                .iter()
+                .position(|k| {
+                    k.m != Modulation::Other
+                        && 3 * k.items.len() >= n_other
+                        && (bw / k.bw).ln().abs() < 0.20
+                        && (dur / k.dur).ln().abs() < 0.20
+                });
+            if let Some(h) = home {
+                let moved = clusters.remove(i);
+                let h = if h > i { h - 1 } else { h };
+                clusters[h].items.extend(moved.items);
+                continue;
+            }
+        }
+        i += 1;
+    }
     let mut out: Vec<Emitter> = clusters
         .into_iter()
         .filter(|c| c.items.len() >= MIN_BURSTS)
@@ -217,8 +251,14 @@ fn describe(m: Modulation, b: &[&BurstFeatures], window_s: f64) -> Emitter {
         },
         chirp_rate_hz_s: chirp,
         spreading_factor: chirp.map(|k| (bw * bw / k.abs()).log2()),
-        ofdm_symbol_us: med_of(b, |x| x.ofdm_symbol_us),
-        cp_corr: med_of(b, |x| x.cp_corr.map(f64::from)),
+        // Bursts the test missed on were merged in; the ones it read speak
+        // for the emitter.
+        ofdm_symbol_us: if m == Modulation::Ofdm { med_any(b, |x| x.ofdm_symbol_us) } else { med_of(b, |x| x.ofdm_symbol_us) },
+        cp_corr: if m == Modulation::Ofdm {
+            med_any(b, |x| x.cp_corr.map(f64::from))
+        } else {
+            med_of(b, |x| x.cp_corr.map(f64::from))
+        },
         rise_us: med_of(b, |x| x.rise_us.map(f64::from)),
         snr_db: med_of(b, |x| Some(x.snr_db as f64)).unwrap_or(0.0),
         power_db: med_of(b, |x| Some(x.power_db as f64)).unwrap_or(0.0),

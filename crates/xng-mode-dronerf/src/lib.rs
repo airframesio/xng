@@ -38,7 +38,7 @@ pub const WINDOW_S: f64 = 1.0;
 /// A window shorter than this at end of stream is not reported.
 const MIN_WINDOW_S: f64 = 0.1;
 /// Weakest emitter reported, dB.
-const MIN_SNR_DB: f64 = 8.0;
+const MIN_SNR_DB: f64 = 5.0;
 /// Lowest profile score that names a make and model.
 pub const MATCH_SCORE: f64 = 0.5;
 /// Lowest sample rate the decoder accepts, Hz.

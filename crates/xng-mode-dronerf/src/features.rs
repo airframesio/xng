@@ -89,6 +89,10 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
     // centre and width when the box was much wider than the signal.
     let mut centre = burst.center_offset_hz;
     let mut bw = burst.bandwidth_hz.max(fs / 2000.0);
+    // Noise density (power per Hz) under the burst, from the segmenter's
+    // floor: the box held signal plus noise at `snr` over the noise.
+    let snr_box = 10f64.powf(burst.snr_db as f64 / 10.0);
+    let noise_hz = 10f64.powf(burst.power_db as f64 / 10.0) / (snr_box + 1.0) / burst.bandwidth_hz.max(1.0);
     let mut pass = 0;
     let (y, fs_b, lead_b, bw_fine) = loop {
         let d = ((fs / (OVERSAMPLE * bw)).floor() as usize).clamp(1, 512);
@@ -100,7 +104,7 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
         }
         let body = &y[lead_b..];
         let n = body.len();
-        let (dc, bw_fine) = occupied(&body[n / 10..n - n / 10], fs_b).unwrap_or((0.0, bw));
+        let (dc, bw_fine) = occupied(&body[n / 10..n - n / 10], fs_b, noise_hz * fs_b).unwrap_or((0.0, bw));
         centre += dc;
         pass += 1;
         if pass >= 3 || (bw_fine > 0.7 * bw && dc.abs() < 0.1 * bw) {
@@ -132,18 +136,32 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
 
     // Noise inside the analysis filter (1.5 x bandwidth) adds 1/(2 SNR)
     // to the squared envelope spread; take it off before the test.
-    let snr_f = (10f32.powf(burst.snr_db / 10.0) / 1.5).max(1.0);
-    let cv_signal = (env_cv * env_cv - 0.5 / snr_f).max(0.0).sqrt();
-    let constant = cv_signal < 0.30;
-    let chirp = if constant { chirp_rate(inner, fs_b, bw_fine) } else { None };
+    //
+    // A constant-envelope signal in noise has a Rician envelope, whose
+    // spread grows towards the Rayleigh value (0.523) as the SNR falls; a
+    // Gaussian-like signal (OFDM) sits at 0.523 whatever the SNR. The test
+    // sits 30 % of the way up from the Rician value, and is undecided once
+    // the two are too close.
+    let snr_f = ((10f64.powf(burst.snr_db as f64 / 10.0)) * burst.bandwidth_hz / (1.5 * bw_fine).max(burst.bandwidth_hz))
+        .max(0.05);
+    const RAYLEIGH_CV2: f64 = 0.2732;
+    let rician_cv2 = 1.0 / (2.0 * snr_f + 1.0 / RAYLEIGH_CV2 - 2.2 * snr_f / (1.0 + snr_f));
+    let cv2 = (env_cv as f64) * (env_cv as f64);
+    let decided = RAYLEIGH_CV2 - rician_cv2 > 0.06;
+    let constant = decided && cv2 < rician_cv2 + 0.3 * (RAYLEIGH_CV2 - rician_cv2);
+    let snr_lin = snr_f as f32;
     let (ofdm_symbol_us, cp_corr) = if !constant && bw_fine > 1.0e6 {
-        match cp_peak(inner, fs_b, bw_fine) {
+        match cp_peak(inner, fs_b, bw_fine, snr_lin) {
             Some((t, c)) => (Some(t * 1e6), Some(c)),
             None => (None, None),
         }
     } else {
         (None, None)
     };
+    // Undecided envelope: a chirp line may still say so, unless the cyclic
+    // prefix already did.
+    let chirp = if constant || (!decided && ofdm_symbol_us.is_none()) { chirp_rate(inner, fs_b, bw_fine) } else { None };
+    let constant = constant || chirp.is_some();
     let modulation = if chirp.is_some() {
         Modulation::Chirp
     } else if constant {
@@ -215,7 +233,12 @@ fn downconvert(x: &[Complex<f32>], f_hz: f64, fs: f64, d: usize, bw: f64) -> Vec
 
 /// Centre (relative to 0) and width of the occupied band, from an averaged
 /// periodogram: the band holding 98 % of the power above the noise floor.
-fn occupied(y: &[Complex<f32>], fs_b: f64) -> Option<(f64, f64)> {
+///
+/// `noise_var` is the noise power per sample at this rate. The floor taken
+/// off each bin is that noise plus two standard deviations of its estimate,
+/// so that at low SNR the noise in the analysis filter's skirts is not
+/// counted as signal.
+fn occupied(y: &[Complex<f32>], fs_b: f64, noise_var: f64) -> Option<(f64, f64)> {
     let nfft = 256usize;
     if y.len() < nfft {
         return None;
@@ -242,7 +265,9 @@ fn occupied(y: &[Complex<f32>], fs_b: f64) -> Option<(f64, f64)> {
     // does not depend on how peaky the spectrum is (FSK tones, preambles).
     let mut sorted = psd.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
-    let floor = sorted[nfft / 8];
+    // Hann window: sum of w² is 3/8 of the length.
+    let expected = (frames as f64 * noise_var * 0.375 * nfft as f64 * (1.0 + 2.0 / (frames as f64).sqrt())) as f32;
+    let floor = sorted[nfft / 8].max(expected);
     let clean: Vec<f64> = psd.iter().map(|&v| (v - floor).max(0.0) as f64).collect();
     let total: f64 = clean.iter().sum();
     if total <= 0.0 {
@@ -391,7 +416,7 @@ fn symbol_rate(fd: &[f32], fs_b: f64, bw: f64) -> Option<f64> {
 
 /// Cyclic-prefix correlation: the lag (s) and height of the strongest
 /// autocorrelation peak between 2 µs and 150 µs.
-fn cp_peak(y: &[Complex<f32>], fs_b: f64, bw: f64) -> Option<(f64, f32)> {
+fn cp_peak(y: &[Complex<f32>], fs_b: f64, bw: f64, snr: f32) -> Option<(f64, f32)> {
     let n = y.len().min(1 << 17);
     let nfft = (2 * n).next_power_of_two();
     let mut planner = FftPlanner::<f32>::new();
@@ -418,8 +443,11 @@ fn cp_peak(y: &[Complex<f32>], fs_b: f64, bw: f64) -> Option<(f64, f32)> {
     let mut sorted = r.clone();
     let mid = sorted.len() / 2;
     sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    if pv > 0.04 && pv > 6.0 * sorted[mid] {
-        Some(((pk + lmin) as f64 / fs_b, pv))
+    // Noise adds to the zero-lag power only: scale the peak back to what
+    // the signal alone would show, so profiles compare across SNR.
+    let pc = pv * (1.0 + 1.0 / snr.max(0.05));
+    if pc > 0.04 && pv > 6.0 * sorted[mid] {
+        Some(((pk + lmin) as f64 / fs_b, pc))
     } else {
         None
     }

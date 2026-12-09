@@ -123,22 +123,29 @@ model apart; one unit per model in the corpus is not enough to claim more.
 other seconds of the same recording are identified against all profiles.
 An answer is right when the best-scoring device is the file's own.
 
-| seconds scored | added noise | strongest emitter SNR (median) | right (best match) | right (in best three) |
-|---|---|---|---|---|
-| held-out test, 45 files | none | 40 dB | **43 (95.6 %)** | 44 |
-| validation, 45 files, scored once | none | 40 dB | **42 (93.3 %)** | 44 |
-| test | as strong as the recording | 24 dB | 34 (75.6 %) | 43 |
-| validation | as strong as the recording | 24 dB | 37 (82.2 %) | 42 |
-| test | 10 dB stronger | 14 dB | 22 (48.9 %) | 31 |
-| test | 20 dB stronger | about 0 dB | 4 (8.9 %) | 14 |
+| added noise | strongest emitter SNR (median) | held-out test, 45 files | validation, 45 files |
+|---|---|---|---|
+| none | 40 dB | **42 (93.3 %)**, 44 in best three | **42 (93.3 %)**, 44 in best three |
+| as strong as the recording | 24 dB | 40 (88.9 %), 45 in best three | 40 (88.9 %), 43 in best three |
+| 10 dB stronger | 14 dB | 26 (57.8 %), 38 in best three | 26 (57.8 %), 36 in best three |
+| 20 dB stronger | 7 dB | 15 (33.3 %), 21 in best three | not run |
 
 Chance is 2.7 % (1 in 37). The misses on clean recordings are look-alikes:
-the Autel EVO Nano taken for a SIYI MK15, the DJI Mini 4
-Pro at 20 MHz taken for the Avata 2 (same link generation, right answer
-second), and in validation one Radiolink AT9S Pro taken for the AT10 II.
-"Added noise" is white noise across the whole 100 MHz, measured against
-the recording's own mean power, so "as strong as the recording" already
-buries everything but the bursts' peaks. Numbers are in
+the Autel EVO Nano (its profile is one vague emitter), the DJI Mini 4 Pro
+at 20 MHz taken for the Avata 2 (same link generation, right answer
+second), the SIYI MK32 taken for the MK15 (right answer second), and in
+validation one Radiolink AT9S Pro taken for the AT10 II. "Added noise" is
+white noise across the whole 100 MHz, measured against the recording's own
+mean power, so "as strong as the recording" already buries everything but
+the bursts' peaks.
+
+The first version of the detector scored 34, 22 and 4 of 45 at the three
+noise levels. Three changes brought that to 40, 26 and 15: the bandwidth
+estimate takes off the known noise floor (it used to count noise in the
+filter skirts as signal), the constant-envelope test compares against what
+a constant signal looks like at that SNR (Rician), and the OFDM
+cyclic-prefix correlation is corrected for noise, with bursts the test
+missed on folded into the emitter they match. Numbers are in
 `bench/dronerf/results.json`.
 
 How this compares with published work on the same kind of task (numbers
@@ -162,17 +169,24 @@ noise hurts (see the table above).
 - **Same session.** Enrolment and test seconds come from the same
   recording of the same unit. Accuracy across sessions, distances, units
   and receivers is unknown and will be lower.
-- **Tuning.** The scoring was tuned with the test seconds in view. The
-  validation seconds (the middle of each recording, shorter excerpts) were
-  fetched afterwards and scored once.
-- **No head-to-head.** RFUAV's own trained models were not run on these
-  excerpts, so "meets or exceeds" is not shown against it; the table above
-  compares against published figures on different splits.
+- **Tuning.** The scoring was tuned with the test seconds in view, and the
+  noise changes were worked out on one DJI test file. The validation
+  seconds (the middle of each recording, shorter excerpts) were only ever
+  scored, never looked into.
+- **No head-to-head yet.** RFUAV publishes trained models for the five DJI
+  drones only (`weight/exp1`, `exp2`), not for all 37 devices.
+  `bench/dronerf/rfuav_ref.py` runs those models on the same DJI files and
+  the same noise, using a clone of their repository as a black box. It has
+  not been run (it needs about 10 GB and a machine where third-party code
+  may run), so "meets or exceeds" is not shown; the table above compares
+  against published figures on different splits.
 - **Other datasets.** DroneRF (Mendeley), DroneDetect and CardRF (IEEE
   DataPort) need a browser or a login to download; the bench takes a local
   folder of cf32 files, so they can be added when someone has them.
-- **Noise.** Identification degrades quickly once added noise reaches the
-  capture's own power; wide OFDM downlinks go first.
+- **Noise.** Identification holds until added noise reaches the capture's
+  own power and falls beyond that. A burst must still stand 6 dB over the
+  floor in single spectrogram cells to be found; averaging cells would
+  find wide OFDM downlinks several dB lower.
 - **Speed.** One thread runs at about half real time on 100 MS/s, and
   faster than real time at 20 MS/s.
 
@@ -181,7 +195,9 @@ noise hurts (see the table above).
 - Swap the private segmenter for `xng_mode_dronelink`'s shared extractor.
 - Cross-session and cross-unit recordings; per-unit fingerprints (clock
   offset, ramp shape, I/Q imbalance) need several units of one model.
-- Run RFUAV's published weights on the same excerpts for a head-to-head.
+- Run `bench/dronerf/rfuav_ref.py` (RFUAV's published DJI models) for a
+  head-to-head; find or train a 37-device reference.
+- Burst finding on averaged spectrogram cells for weak wide signals.
 - 5.8 GHz analog and digital FPV video is covered by the FPV and
   analog-video modes; this mode reports what it sees there as
   `ofdm-video` or `unknown`.
