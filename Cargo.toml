@@ -63,6 +63,7 @@ xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
 xng-wifi = { path = "crates/xng-wifi" }
 xng-mode-rid-wifi = { path = "crates/xng-mode-rid-wifi" }
+xng-mode-fpv = { path = "crates/xng-mode-fpv" }
 xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
 prost = "0.13"
 tonic = "0.12"
@@ -162,6 +163,7 @@ xng-mode-lora.workspace = true
 xng-mode-ble5.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
+xng-mode-fpv.workspace = true
 xng-mode-bluetooth.workspace = true
 xng-mode-airband.workspace = true
 xng-wifi.workspace = true

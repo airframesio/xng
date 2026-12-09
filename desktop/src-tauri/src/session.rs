@@ -258,6 +258,7 @@ fn start_single(req: &SessionRequest) -> anyhow::Result<Started> {
         max_ppm: tune.max_ppm,
         airband: Default::default(),
         sonde: Default::default(),
+        fpv: Default::default(),
     };
 
     let engine = Engine::start(vec![(source, cfg)], EngineOptions { handle_signals: false })?;

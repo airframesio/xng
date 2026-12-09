@@ -3031,7 +3031,8 @@ function renderSdr(s) {
   const n = sess.length;
   document.getElementById('sdrsum').textContent =
     (n ? `${n} receiver${n > 1 ? 's' : ''} · ${[...new Set(sess.map(x => x.mode).filter(Boolean))].join(', ')}` : 'none') +
-    ((s.sonde_scan || []).length ? ` · ${(s.sonde_scan || []).reduce((a, sc) => a + (sc.channels || []).length, 0)} sonde(s) decoding` : '');
+    ((s.sonde_scan || []).length ? ` · ${(s.sonde_scan || []).reduce((a, sc) => a + (sc.channels || []).length, 0)} sonde(s) decoding` : '') +
+    ((s.fpv_scan || []).length ? ` · ${(s.fpv_scan || []).reduce((a, sc) => a + (sc.active || []).length, 0)} FPV transmitter(s)` : '');
   const body = document.getElementById('sdrbody');
   if (body.hidden) return; // skip the table build while collapsed
   if (!n) { body.innerHTML = '<span class="sub">no active receivers</span>'; return; }
@@ -3057,7 +3058,38 @@ function renderSdr(s) {
   }).join('');
   body.innerHTML = `<table class="sdrtab">` +
     `<tr class="sdrhdr-row"><th>rx</th><th>mode</th><th>freq MHz</th><th>ch</th><th>last msg</th></tr>` +
-    `${rows}</table>` + (s.sonde_scan || []).map(sondeScanHtml).join('');
+    `${rows}</table>` + (s.sonde_scan || []).map(sondeScanHtml).join('') +
+    (s.fpv_scan || []).map(fpvScanHtml).join('');
+}
+
+// Analog FPV detector: every plan channel it has measured as a bar (level
+// over the noise floor; green where a transmitter is confirmed video, amber
+// where a carrier has no line sync), then the transmitters on the air.
+function fpvScanHtml(sc) {
+  const lv = (sc.levels || []).slice().sort((a, b) => a.freq_hz - b.freq_hz);
+  const act = sc.active || [];
+  const near = f => act.find(t => Math.abs(t.channel_hz - f) < 2e6);
+  const w = lv.length ? 100 / lv.length : 100, bw = Math.min(w * 0.8, 3);
+  const bars = lv.map((l, i) => {
+    const t = near(l.freq_hz);
+    const h = Math.max(4, Math.min(100, l.level_db * 3.3));
+    const fill = t ? (t.video ? '#9ece6a' : '#e0af68') : (l.level_db > 6 ? '#7aa2f7' : '#3b4261');
+    return `<rect x="${(i * w + (w - bw) / 2).toFixed(2)}%" width="${bw.toFixed(2)}%" y="${100 - h}%" height="${h}%" fill="${fill}">` +
+      `<title>${escapeHtml(l.label)} ${(l.freq_hz / 1e6).toFixed(0)} MHz, ${l.level_db.toFixed(0)} dB over the floor</title></rect>`;
+  }).join('');
+  const rows = act.map(t =>
+    `<tr><td class="freq">${escapeHtml((t.channels || []).join('/') || '')}</td><td class="freq">${(t.channel_hz / 1e6).toFixed(0)}</td>` +
+    `<td>${t.video ? escapeHtml((t.standard || 'video').toUpperCase()) : 'no sync'}</td>` +
+    `<td>${t.snr_db.toFixed(0)} dB</td><td>${(t.bandwidth_hz / 1e6).toFixed(1)} MHz</td>` +
+    `<td class="${t.video ? 'live' : 'stale'}">${Math.round(t.confidence * 100)}%</td><td>${fmtAge(Math.round(t.age_s))}</td></tr>`).join('');
+  const span = lv.length ? `${(lv[0].freq_hz / 1e6).toFixed(0)}–${(lv[lv.length - 1].freq_hz / 1e6).toFixed(0)} MHz` : `${(sc.center_hz / 1e6).toFixed(0)} MHz`;
+  const how = sc.scanning ? `${sc.hops} hops${sc.sweep_s ? `, ${sc.sweep_s.toFixed(1)} s a sweep` : ''}` : `fixed at ${(sc.center_hz / 1e6).toFixed(1)} MHz`;
+  return `<div class="sdrhead">FPV ${sc.scanning ? 'scan' : 'detector'} <span class="sub">${sc.scanning ? span + ' · ' : ''}${how} · ${act.length} transmitter${act.length === 1 ? '' : 's'}</span></div>` +
+    `<svg class="sscan" width="100%" height="34" preserveAspectRatio="none"><rect width="100%" height="100%" fill="#11141c"/>${bars}</svg>` +
+    (lv.length ? `<div class="sscan-ax"><span>${escapeHtml(lv[0].label)} ${(lv[0].freq_hz / 1e6).toFixed(0)}</span>` +
+      (lv.length > 1 ? `<span>${escapeHtml(lv[lv.length - 1].label)} ${(lv[lv.length - 1].freq_hz / 1e6).toFixed(0)}</span>` : '') + `</div>` : '') +
+    (rows ? `<table class="sdrtab"><tr class="sdrhdr-row"><th>ch</th><th>MHz</th><th>video</th><th>SNR</th><th>width</th><th>conf</th><th>on air</th></tr>${rows}</table>`
+          : '<span class="sub">no analog video heard</span>');
 }
 
 // Sonde band scanner: the watched part of 400-406 MHz as a strip (signals
