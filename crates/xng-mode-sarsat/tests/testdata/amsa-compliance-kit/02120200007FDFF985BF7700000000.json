@@ -1,0 +1,10 @@
+{"messageType":"Standard Location (Short)",
+"hexData":"02120200007FDFF985BF7700000000",
+"hexId":"0424040000FFBFF",
+"countryCode":33,
+"protocolType":"Maritime MMSI",
+"shipMmsi":8192,
+"specificBeaconNumber":"0",
+"errorCorrectingCode1":"001100001011011111101",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true}
