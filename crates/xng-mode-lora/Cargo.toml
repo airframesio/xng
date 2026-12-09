@@ -1,6 +1,6 @@
 [package]
 name = "xng-mode-lora"
-description = "Native LoRa (chirp spread spectrum) receiver for xng with Meshtastic and MeshCore packet decoding"
+description = "Native LoRa (chirp spread spectrum) receiver for xng with Meshtastic, MeshCore and FANET packet decoding"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -33,6 +33,11 @@ pub struct AirbandOpts {
     /// Follow carrier offsets up to this many Hz (AFC; off by default)
     #[arg(long)]
     pub afc: Option<f32>,
+    /// AM with the auto squelch: also open on a steady carrier found in a
+    /// narrow FFT bin, which hears calls too weak for the power test
+    /// (default true; false keeps only the power test)
+    #[arg(long)]
+    pub carrier_squelch: Option<bool>,
     /// Audio gain in dB
     #[arg(long)]
     pub audio_gain: Option<f32>,
@@ -245,6 +250,9 @@ impl AirbandOpts {
         d.notch_hz = self.notch;
         if let Some(v) = self.afc {
             d.afc_max_hz = v;
+        }
+        if let Some(v) = self.carrier_squelch {
+            d.carrier_squelch = v;
         }
         if let Some(v) = self.audio_gain {
             d.gain_db = v;
