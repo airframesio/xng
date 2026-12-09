@@ -34,6 +34,7 @@ pub mod qseries;
 pub mod reasm;
 pub mod short_ops;
 pub mod sublabel;
+pub mod wxrq;
 pub mod wxobs;
 
 use serde::Serialize;
@@ -102,6 +103,8 @@ pub enum AcarsApp {
     /// airline gate, stand and parking messages on 10, 11, 21, 25, 3M, 3T,
     /// 40, 41, 42, 5Z and C1.
     Gate(gate::GateInfo),
+    /// Weather report request (label 5U, and the label 32/17 CSV header).
+    WeatherRequest(wxrq::WeatherRequest),
     /// ARINC 622 character application: D-ATIS (TI2), AFN logon (AFN),
     /// departure (DC1) and oceanic (OC1) clearances, flight system
     /// messages (FS1).
@@ -142,11 +145,12 @@ pub struct AppDecode {
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub oooi: Option<oooi::Oooi>,
     /// Latitude/longitude extracted from a free-text position report
-    /// (labels `20`/POS, `4J`, `H1` POS).
+    /// (labels `20`/POS, `4J`, `H1` POS and `*POS`, `16`, `17`/`32` CSV).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<position::Position>,
     /// Winds-aloft / met fields from a position-weather report (label `4J`
-    /// POSWX).
+    /// POSWX), and the altitude, winds and temperature of label `16`,
+    /// `17`/`32` and H1 `*POS` position reports.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub met: Option<met::Met>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -272,8 +276,13 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         "RA" => gate::parse(text)
             .map(AcarsApp::Gate)
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m)))),
-        _ => qseries::decode(label, text)
-            .map(AcarsApp::QSeries)
+        // Weather requests (5U, and the 17/32 CSV header) before the
+        // generic short-label parsers.
+        _ => matches!(label, "5U" | "17" | "32")
+            .then(|| wxrq::parse(label, text))
+            .flatten()
+            .map(AcarsApp::WeatherRequest)
+            .or_else(|| qseries::decode(label, text).map(AcarsApp::QSeries))
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m))))
             // A loadsheet behind a short-label header (label 30) is richer
             // than the header alone, so it is tried first.
@@ -373,6 +382,7 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Military(m) => Some(m.summary()),
         AcarsApp::Loadsheet(l) => Some(l.summary()),
         AcarsApp::Gate(g) => Some(g.summary()),
+        AcarsApp::WeatherRequest(w) => Some(w.summary()),
         AcarsApp::FansText(f) => Some(f.summary()),
         AcarsApp::AgmUplink(a) => Some(a.summary()),
         AcarsApp::Undelivered(u) => Some(u.summary()),
