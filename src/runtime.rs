@@ -2510,7 +2510,38 @@ fn fpv_messages(
         }
     }
     crate::fpv_scan::publish_status(key, det.status());
-    events.iter().map(|e| xng_mode_fpv::to_message(e, prov.clone())).collect()
+    let live = crate::video::hub().frequencies();
+    events
+        .iter()
+        .map(|e| {
+            let mut m = xng_mode_fpv::to_message(e, prov.clone());
+            if e.kind != xng_mode_fpv::EventKind::Lost {
+                if let Some(url) = fpv_video_url(e.report.channel_hz, e.report.center_hz, &live) {
+                    if let xng_types::MessageBody::Drone { details, .. } = &mut m.body {
+                        if let Some(o) = details.as_object_mut() {
+                            o.insert("video_url".into(), serde_json::Value::String(url));
+                        }
+                    }
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// Farthest an analog-video channel may sit from a detected carrier and
+/// still be showing that transmitter (FPV channels are 18 MHz or more
+/// apart within a band; the picture decoder pulls in a few MHz of offset).
+const FPV_VIDEO_MATCH_HZ: u64 = 4_000_000;
+
+/// The live-view link for a detection: set only when an analog-video channel
+/// is decoding that carrier, so the dashboard never links to a blank page.
+fn fpv_video_url(channel_hz: u64, center_hz: u64, live: &[u64]) -> Option<String> {
+    live.iter()
+        .copied()
+        .filter(|f| f.abs_diff(channel_hz).min(f.abs_diff(center_hz)) <= FPV_VIDEO_MATCH_HZ)
+        .min_by_key(|f| f.abs_diff(center_hz))
+        .map(xng_mode_atv::video_url)
 }
 
 /// FPV sessions: one detector over the whole capture, with the session's
@@ -2943,6 +2974,19 @@ mod tests {
             msgs.push((*m).clone());
         }
         (msgs, source)
+    }
+
+    #[test]
+    fn fpv_detection_links_to_the_live_view_only_when_that_carrier_is_decoded() {
+        // No analog-video channel: no link.
+        assert_eq!(fpv_video_url(5_800_000_000, 5_800_300_000, &[]), None);
+        // A channel on another FPV channel (F4 is 5800, F5 is 5820): no link.
+        assert_eq!(fpv_video_url(5_800_000_000, 5_800_300_000, &[5_820_000_000]), None);
+        // A channel on this carrier, tuned a little off: its page.
+        assert_eq!(
+            fpv_video_url(5_800_000_000, 5_800_300_000, &[5_740_000_000, 5_801_000_000]).as_deref(),
+            Some("/video?f=5801000000")
+        );
     }
 
     fn fpv_scene() -> xng_mode_fpv::modulate::Scene {

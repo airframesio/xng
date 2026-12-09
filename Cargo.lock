@@ -4943,6 +4943,7 @@ dependencies = [
  "num-complex",
  "serde",
  "serde_json",
+ "xng-mode-fpv",
  "xng-types",
 ]
 

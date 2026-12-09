@@ -9,13 +9,11 @@
 //!
 //! * [`standard`]: PAL and NTSC timing.
 //! * [`decoder`]: the receiver.
-//! * [`channels`]: names of the FPV channels (band and number).
 //! * [`modulate`]: a synthetic transmitter for tests and benchmarks.
 //!
 //! Written from the television standards (ITU-R BT.470 / BT.1700, SMPTE
 //! 170M). No code from other decoders; see PROVENANCE.md.
 
-pub mod channels;
 pub mod decoder;
 pub mod dsp;
 pub mod modulate;
@@ -49,7 +47,7 @@ pub fn to_message(ev: &AtvEvent, frequency_hz: u64, source: Provenance) -> Optio
     let mut details = serde_json::to_value(report).ok()?;
     let map = details.as_object_mut()?;
     let mhz = frequency_hz as f64 / 1e6;
-    let channel = channels::nearest(frequency_hz, 3_000_000);
+    let channel = xng_mode_fpv::channels::nearest(frequency_hz, 3_000_000);
     let mut description = format!(
         "{} {} analog video, {mhz:.1} MHz",
         report.standard.as_str().to_uppercase(),

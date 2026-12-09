@@ -76,6 +76,7 @@ position, so it is listed, not mapped.
 | `clipped` | the capture never held the whole carrier |
 | `hits`, `age_s` | dwells it was seen in; seconds since first seen |
 | `transport` | `analog_fm` |
+| `video_url` | `/video?f=<Hz>`: the live picture of this transmitter, present only while an `analog-video` channel ([ANALOG_VIDEO.md](ANALOG_VIDEO.md)) is decoding a carrier within 4 MHz of it; the Drones detail card links to it |
 
 `GET /api/fpv/scan` (and `fpv_scan` in `/api/state`) gives the detector's own
 view: the scan state (`scanning`, `hops`, `sweeps`, `sweep_s`), the
