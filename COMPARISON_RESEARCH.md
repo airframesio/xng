@@ -6,6 +6,59 @@
 
 ---
 
+## Where this stands at v0.36.0 (2026-12-09)
+
+This research was written before most of the work it proposed. It is kept
+as the record of the gap analysis; it is **not** the current state. Read it
+with these corrections:
+
+- **Also in v0.36.0, outside the mode list:** more ACARS position and
+  weather-request bodies decoded (PR 270), a narrower VDL2 channelizer
+  passband that lifts multi-channel VDL2 (PR 225), a cheaper wide
+  channelizer and Airspy sample path (PRs 223, 224), RTL-SDR streams that
+  start on first read so several dongles no longer log a startup overflow
+  (PR 336), two crash fixes on malformed input (PR 375) and dashboard
+  output escaping (PR 376). Numbers are in
+  [docs/notes/BENCHMARKS.md](docs/notes/BENCHMARKS.md).
+- **Current feature list:** the "Supported modes" tables in
+  [README.md](README.md). Many leaves marked ❌ or ⚠️ below have since been
+  built (ACARS text bodies such as OOOI, positions, weather, loadsheets and
+  `#CFB` reports; ADS-B target state and operational status; AIS
+  application messages and distress tagging; HFDL performance and frequency
+  data, the aircraft-ID cache and positions on the map; STD-C area decode;
+  Aero log-on, system-table and assignment SUs).
+- **Current measured comparisons:** [docs/notes/BENCHMARKS.md](docs/notes/BENCHMARKS.md).
+  Where Part A says xng trails the reference demodulator, the measurements
+  now say otherwise:
+
+  | Section | Said then | Measured now (same recording, both decoders) |
+  |---|---|---|
+  | A1 VHF ACARS | no off-air benchmark; cannot claim acarsdec parity | 18 CRC-OK frames vs acarsdec 3.7's 18; 13 vs 7 with noise raised to 2 dB (coherent MSK and AM, PR 345) |
+  | A2 VDL2 | 44 vs 41 | unchanged, plus 13 vs dumpvdl2 2.6.0's 12 on a second capture |
+  | A3 HFDL | 36 of dumphfdl's 37 (97 %) | 38 vs 37, 198 vs 184 over a noise sweep, at about half the CPU (PR 341); 19 vs 18 on a 6661 kHz capture (PR 374) |
+  | A4 Aero L-band | 600/1200 discriminator about 2 dB less sensitive than JAERO; no curve vs JAERO | 36 vs 30 (600 bps) and 372 vs 366 (10.5 kbps) unique ISUs on JAERO's samples, ahead at every noise level (PR 339) |
+  | A5 Aero C-band | loopback only | both public 1200 bps burst recordings decode (PR 359); JAERO not run on them; 10.5 kbps bursts not decoded |
+  | A8 AIS | 91 % of AIS-catcher | 87 messages vs AIS-catcher v0.71's 80 (default) and 87 (model 2), about 17x less CPU than before (PR 351) |
+  | A9 Mode S / ADS-B | 98-99 % of readsb / dump1090-fa | 185 vs readsb's 171 and 173 vs dump1090-fa's 162 unique frames; level CPU on quiet RF, about 5x readsb's on saturated traffic (PR 356) |
+
+- **Part D candidates that are now modes:** UAT 978, COSPAS-SARSAT 406
+  (first and second generation), DSC (MF/HF and VHF channel 70), NAVTEX,
+  radiosondes (every type radiosonde_auto_rx decodes), EOT/HOT, ADS-L,
+  FANET, APRS/AX.25, POCSAG, FLEX, ATCS, VDES ASM (older AIS-style link
+  only), plus airband voice, DME/VOR/ILS, Meshtastic/MeshCore and time
+  stations, which Part D did not rank.
+- **Not covered by this research at all:** the drone modes added in
+  v0.36.0 (Open Drone ID over Wi-Fi beacon, Wi-Fi NAN and Bluetooth 4/5,
+  DJI DroneID, Bluetooth LE / Classic / Bluetooth 5, analog FPV detection
+  and analog video, encrypted drone link detection, RF fingerprinting).
+  Their reference decoders and comparison results are in
+  [docs/notes/DRONES.md](docs/notes/DRONES.md) and the per-mode notes, and
+  summarized in BENCHMARKS.md ("Drone and short-range modes").
+
+Everything below this section is the original text, unchanged.
+
+---
+
 ## How to read this doc
 
 - **Status-marker legend** (applied per leaf, mode-by-mode and feature-by-feature)
