@@ -129,7 +129,7 @@ impl VideoHub {
         let channels: Vec<Value> = map
             .iter()
             .map(|(freq, c)| {
-                let name = xng_mode_atv::channels::nearest(*freq, 3_000_000);
+                let name = xng_mode_fpv::channels::nearest(*freq, 3_000_000);
                 json!({
                     "freq_hz": freq,
                     "channel_label": name.map(|n| n.label()),
