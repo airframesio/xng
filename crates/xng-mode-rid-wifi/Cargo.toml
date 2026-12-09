@@ -14,4 +14,6 @@ chrono = { workspace = true }
 xng-types = { workspace = true }
 xng-wifi = { workspace = true }
 xng-odid = { workspace = true }
+xng-mode-rid-nan = { workspace = true }
+xng-wifi-ofdm = { workspace = true }
 num-complex = { workspace = true }

@@ -78,6 +78,10 @@ pub enum Mode {
     /// DJI DroneID: the vendor identification broadcast of DJI drones
     /// (OcuSync OFDM bursts on 2.4 / 5.8 GHz; legacy Wi-Fi beacon element).
     DjiDroneid,
+    /// Encrypted drone link detection: control and video links (DJI
+    /// OcuSync, ExpressLRS, Crossfire, ...) found by their signal shape,
+    /// timing and hopping, without decoding. Receive only.
+    DroneLink,
     /// Drone Remote ID over Wi-Fi: ASTM F3411 / EN 4709-002 beacon and NAN
     /// frames and the French beacon format, from a Wi-Fi adapter, a pcap or
     /// SDR IQ (802.11b DSSS).
@@ -137,6 +141,7 @@ impl Mode {
             Mode::Vor => "vor",
             Mode::Ils => "ils",
             Mode::DjiDroneid => "dji-droneid",
+            Mode::DroneLink => "drone-link",
             Mode::RidWifi => "rid-wifi",
             Mode::Fpv => "fpv",
             Mode::RidBt => "rid-bt",
@@ -181,6 +186,7 @@ impl Mode {
             Mode::Vor,
             Mode::Ils,
             Mode::DjiDroneid,
+            Mode::DroneLink,
             Mode::RidWifi,
             Mode::Fpv,
             Mode::Ble,
@@ -231,7 +237,8 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
-            "dji-droneid" | "dji_droneid" | "djidroneid" | "droneid" | "dji" | "ocusync" => Ok(Mode::DjiDroneid),
+            "dji-droneid" | "dji_droneid" | "djidroneid" | "droneid" | "dji" => Ok(Mode::DjiDroneid),
+            "drone-link" | "dronelink" | "drone-links" | "ocusync" | "elrs" => Ok(Mode::DroneLink),
             "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {
                 Ok(Mode::RidWifi)
             }

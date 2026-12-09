@@ -186,6 +186,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Vor | Mode::Ils => None,
         // Drone identification goes out over asf-2.0 only.
         Mode::DjiDroneid => None,
+        // Drone link detections stay local: no Airframes ingest.
+        Mode::DroneLink => None,
         // Drone detections go out over asf-2.0 only.
         Mode::Fpv => None,
         // Bluetooth sightings are shown locally and go out over asf-2.0.

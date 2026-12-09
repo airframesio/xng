@@ -1,0 +1,16 @@
+[package]
+name = "xng-mode-dronelink"
+description = "Encrypted drone link detection for xng: finds drone control and video links (DJI OcuSync, ExpressLRS, Crossfire, FrSky, FlySky, Spektrum, generic OFDM video) from burst shape, timing, hopping and OFDM numerology, without decoding content"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+num-complex = { workspace = true }
+rustfft = { workspace = true }
+xng-types = { workspace = true }

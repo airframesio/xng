@@ -1,6 +1,6 @@
 # DJI DroneID — implementation notes
 
-`xng-mode-droneid`, `--mode dji-droneid` (also `droneid`, `dji`, `ocusync`).
+`xng-mode-droneid`, `--mode dji-droneid` (also `droneid`, `dji`).
 
 DroneID is DJI's own identification broadcast. It predates standard
 Remote ID and is separate from it (Open Drone ID is `xng-odid`): an

@@ -79,12 +79,13 @@ impl WifiDecoders {
             String::new()
         };
         format!(
-            "{} frame(s), {} bad FCS, {} beacon(s), {} Remote ID element(s) ({} repeat(s) \
-             suppressed, {} malformed), {} message(s), {} transmitter(s)",
+            "{} frame(s), {} bad FCS, {} beacon(s), {} Remote ID element(s), {} NAN Remote ID \
+             frame(s) ({} repeat(s) suppressed, {} malformed), {} message(s), {} transmitter(s)",
             s.frames,
             s.bad_fcs,
             s.beacons,
             s.rid_elements,
+            s.nan_frames,
             s.duplicates,
             s.malformed,
             s.messages,

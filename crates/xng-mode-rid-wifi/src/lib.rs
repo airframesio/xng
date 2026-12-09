@@ -59,6 +59,8 @@ pub struct Stats {
     pub duplicates: u64,
     /// Messages produced.
     pub messages: u64,
+    /// NAN Service Discovery Frames carrying the Remote ID service.
+    pub nan_frames: u64,
 }
 
 /// Where a Remote ID payload was found, for the `link` details.
@@ -142,6 +144,10 @@ impl RidWifiDecoder {
             self.stats.bad_fcs += 1;
             return Vec::new();
         }
+        // Remote ID as a NAN publish arrives in an action frame.
+        if let Some(msg) = self.handle_nan(frame, level_dbfs, source) {
+            return msg.into_iter().collect();
+        }
         if !beacon::is_candidate(frame) {
             return Vec::new();
         }
@@ -192,6 +198,72 @@ impl RidWifiDecoder {
             out.extend(msg);
         }
         out
+    }
+
+    /// Remote ID from a Wi-Fi NAN Service Discovery Frame. The outer
+    /// `None` means the frame is not one; the inner one that it was a
+    /// repeat or did not decode. The NAN layer is `xng-mode-rid-nan`; its
+    /// link fields (cluster ID, instance, conformance anomalies) go in
+    /// `link.nan`.
+    fn handle_nan(
+        &mut self,
+        frame: &WifiFrame,
+        level_dbfs: Option<f32>,
+        source: &Provenance,
+    ) -> Option<Option<Message>> {
+        let (hdr, nan) = xng_mode_rid_nan::parse_mpdu(&frame.data).ok()?;
+        if nan.kind != xng_mode_rid_nan::FrameKind::ServiceDiscovery {
+            return None;
+        }
+        let rid = nan.remote_id()?;
+        self.stats.nan_frames += 1;
+        let frequency_hz = frame.frequency_hz.unwrap_or(self.default_frequency_hz);
+        let link = LinkInfo {
+            ssid: None,
+            bssid: Some(hdr.addr3),
+            channel: frame.channel,
+            ds_channel: None,
+            rate_kbps: frame.rate_kbps,
+            frame: "nan_sdf",
+            fcs_checked: frame.fcs_ok == Some(true),
+            rssi_unit: match (frame.rssi_dbm, level_dbfs) {
+                (Some(_), _) => Some("dBm"),
+                (None, Some(_)) => Some("dBFS"),
+                _ => None,
+            },
+        };
+        let rx = xng_mode_rid_nan::RxInfo {
+            frequency_hz: frame.frequency_hz,
+            rate_kbps: frame.rate_kbps,
+        };
+        let mut msg = self.handle_odid(
+            Transport::WifiNan,
+            hdr.addr2,
+            rid.message_counter,
+            rid.odid,
+            frame.timestamp,
+            frequency_hz,
+            frame.rssi_dbm.map(f32::from).or(level_dbfs),
+            &link,
+            Some(frame.data.clone()),
+            source,
+        );
+        if let Some(Message { body: MessageBody::Drone { details: Value::Object(d), .. }, .. }) =
+            &mut msg
+        {
+            if let (Some(Value::Object(l)), Value::Object(mut n)) =
+                (d.get_mut("link"), xng_mode_rid_nan::link_json(&hdr, &nan, &rx))
+            {
+                // The NAN fields go in their own object: a transmitter
+                // heard over beacons as well keeps one `link`, and the
+                // NAN facts must not read as facts about its beacons.
+                for k in ["phy", "frame", "frequency_hz", "channel", "rate_kbps"] {
+                    n.remove(k);
+                }
+                l.insert("nan".into(), Value::Object(n));
+            }
+        }
+        Some(msg)
     }
 
     /// The frequency to report: what the receiver was tuned to, else the
@@ -392,6 +464,9 @@ fn link_json(l: &LinkInfo) -> Value {
 /// with at least 11 MS/s (20 MS/s recommended).
 pub struct RidWifiSdrDecoder {
     rx: DsssReceiver,
+    /// OFDM (802.11a/g) receiver, run beside the DSSS one when the
+    /// capture is at its 20 MS/s. Loopback-validated only so far.
+    ofdm: Option<xng_wifi_ofdm::OfdmReceiver>,
     decoder: RidWifiDecoder,
     level_dbfs: f32,
     sample_rate: f64,
@@ -405,6 +480,8 @@ impl RidWifiSdrDecoder {
     pub fn new(sample_rate: f64) -> Result<Self, String> {
         Ok(Self {
             rx: DsssReceiver::new(sample_rate)?,
+            ofdm: ((sample_rate - xng_wifi_ofdm::SAMPLE_RATE).abs() < 1.0)
+                .then(xng_wifi_ofdm::OfdmReceiver::new),
             decoder: RidWifiDecoder::new(),
             level_dbfs: f32::NEG_INFINITY,
             sample_rate,
@@ -459,6 +536,33 @@ impl RidWifiSdrDecoder {
                 }
             }
             out.extend(msgs);
+        }
+        if let Some(rx) = &mut self.ofdm {
+            for f in rx.process(iq) {
+                seen += 1;
+                if !f.fcs_ok {
+                    continue;
+                }
+                ok += 1;
+                let mut frame = WifiFrame::bare(f.psdu[..f.psdu.len() - 4].to_vec());
+                let micros = (f.sample_index as f64 / self.sample_rate * 1e6) as i64;
+                frame.timestamp = self.epoch + Duration::microseconds(micros);
+                frame.frequency_hz = Some(frequency_hz);
+                frame.channel = xng_wifi::channels::mhz_to_channel((frequency_hz / 1_000_000) as u32);
+                frame.rate_kbps = Some(f.rate_kbps);
+                frame.fcs_ok = Some(true);
+                let mut msgs = self.decoder.handle_frame(&frame, Some(f.level_dbfs), source);
+                for m in &mut msgs {
+                    m.timestamp = now;
+                    m.signal.freq_skew_hz = Some(f.cfo_hz);
+                    if let MessageBody::Drone { details: Value::Object(d), .. } = &mut m.body {
+                        if let Some(Value::Object(l)) = d.get_mut("link") {
+                            l.insert("phy".into(), json!("ofdm"));
+                        }
+                    }
+                }
+                out.extend(msgs);
+            }
         }
         (out, seen, ok)
     }

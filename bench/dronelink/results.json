@@ -1,0 +1,2289 @@
+{
+ "summary": {
+  "captures_with_a_link": 84,
+  "xng_detected": 80,
+  "xng_named_correctly": 80,
+  "xng_wrong_family": 1,
+  "baseline_detected": 51,
+  "captures_without_a_link": 4,
+  "xng_false_alarms": 0,
+  "baseline_false_alarms": 1
+ },
+ "captures": [
+  {
+   "capture": "elrs24-500",
+   "what": "ExpressLRS 2.4 GHz 500 Hz LoRa",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.78,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-500",
+   "what": "ExpressLRS 2.4 GHz 500 Hz LoRa",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 5.36,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-500",
+   "what": "ExpressLRS 2.4 GHz 500 Hz LoRa",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.97,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 1.32
+  },
+  {
+   "capture": "elrs24-500",
+   "what": "ExpressLRS 2.4 GHz 500 Hz LoRa",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.34,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs24-500",
+   "what": "ExpressLRS 2.4 GHz 500 Hz LoRa",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.79,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs24-150",
+   "what": "ExpressLRS 2.4 GHz 150 Hz LoRa",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0023,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.49,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-150",
+   "what": "ExpressLRS 2.4 GHz 150 Hz LoRa",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0023,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.82,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 1.44
+  },
+  {
+   "capture": "elrs24-150",
+   "what": "ExpressLRS 2.4 GHz 150 Hz LoRa",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0023,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.26,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs24-150",
+   "what": "ExpressLRS 2.4 GHz 150 Hz LoRa",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0023,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.23,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs24-150",
+   "what": "ExpressLRS 2.4 GHz 150 Hz LoRa",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0023,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.9,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs24-f1000",
+   "what": "ExpressLRS 2.4 GHz 1000 Hz FLRC",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9994,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.38,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-f1000",
+   "what": "ExpressLRS 2.4 GHz 1000 Hz FLRC",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0004,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.0,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-f1000",
+   "what": "ExpressLRS 2.4 GHz 1000 Hz FLRC",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0004,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.43,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-f1000",
+   "what": "ExpressLRS 2.4 GHz 1000 Hz FLRC",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0004,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.46,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs24-f1000",
+   "what": "ExpressLRS 2.4 GHz 1000 Hz FLRC",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0004,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.55,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs900-200",
+   "what": "ExpressLRS 915 MHz 200 Hz LoRa",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9996,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.37,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "elrs900-200",
+   "what": "ExpressLRS 915 MHz 200 Hz LoRa",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0046,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.12,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-200",
+   "what": "ExpressLRS 915 MHz 200 Hz LoRa",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0046,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.58,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-200",
+   "what": "ExpressLRS 915 MHz 200 Hz LoRa",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0046,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.2,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-200",
+   "what": "ExpressLRS 915 MHz 200 Hz LoRa",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0046,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.53,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-50",
+   "what": "ExpressLRS 868 MHz 50 Hz LoRa",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0096,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.9,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-50",
+   "what": "ExpressLRS 868 MHz 50 Hz LoRa",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0096,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.48,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-50",
+   "what": "ExpressLRS 868 MHz 50 Hz LoRa",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0096,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.4,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-50",
+   "what": "ExpressLRS 868 MHz 50 Hz LoRa",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0096,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 4.35,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "elrs900-50",
+   "what": "ExpressLRS 868 MHz 50 Hz LoRa",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "elrs",
+   "xng_families": [
+    "elrs"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0096,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 3.89,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "crossfire-150",
+   "what": "Crossfire 150 Hz FSK",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "crossfire",
+   "xng_families": [
+    "crossfire"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0006,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.12,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "crossfire-150",
+   "what": "Crossfire 150 Hz FSK",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "crossfire",
+   "xng_families": [
+    "crossfire"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0007,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.77,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "crossfire-150",
+   "what": "Crossfire 150 Hz FSK",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "crossfire",
+   "xng_families": [
+    "crossfire"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0007,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.72,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "crossfire-150",
+   "what": "Crossfire 150 Hz FSK",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "crossfire",
+   "xng_families": [
+    "crossfire"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0007,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.59,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "crossfire-150",
+   "what": "Crossfire 150 Hz FSK",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "crossfire",
+   "xng_families": [
+    "crossfire"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.0007,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 3.99,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "frsky",
+   "what": "FrSky ACCST, 9 ms frames",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "frsky",
+   "xng_families": [
+    "frsky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9979,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.86,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "frsky",
+   "what": "FrSky ACCST, 9 ms frames",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "frsky",
+   "xng_families": [
+    "frsky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.78,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "frsky",
+   "what": "FrSky ACCST, 9 ms frames",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "frsky",
+   "xng_families": [
+    "frsky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 3.96,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "frsky",
+   "what": "FrSky ACCST, 9 ms frames",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "frsky",
+   "xng_families": [
+    "frsky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.42,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "frsky",
+   "what": "FrSky ACCST, 9 ms frames",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "frsky",
+   "xng_families": [
+    "frsky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 5.71,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "flysky",
+   "what": "FlySky AFHDS 2A, 3.85 ms frames",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "flysky",
+   "xng_families": [
+    "flysky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9994,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.63,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "flysky",
+   "what": "FlySky AFHDS 2A, 3.85 ms frames",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "flysky",
+   "xng_families": [
+    "flysky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.57,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "flysky",
+   "what": "FlySky AFHDS 2A, 3.85 ms frames",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "flysky",
+   "xng_families": [
+    "flysky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.47,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "flysky",
+   "what": "FlySky AFHDS 2A, 3.85 ms frames",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "flysky",
+   "xng_families": [
+    "flysky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 5.0,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "flysky",
+   "what": "FlySky AFHDS 2A, 3.85 ms frames",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "flysky",
+   "xng_families": [
+    "flysky"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9995,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.92,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "spektrum",
+   "what": "Spektrum DSMX, 11 ms frames sent twice",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "spektrum",
+   "xng_families": [
+    "spektrum"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.39,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "spektrum",
+   "what": "Spektrum DSMX, 11 ms frames sent twice",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "spektrum",
+   "xng_families": [
+    "spektrum"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.68,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "spektrum",
+   "what": "Spektrum DSMX, 11 ms frames sent twice",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "spektrum",
+   "xng_families": [
+    "spektrum"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.66,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "spektrum",
+   "what": "Spektrum DSMX, 11 ms frames sent twice",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "spektrum",
+   "xng_families": [
+    "spektrum"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.01,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "spektrum",
+   "what": "Spektrum DSMX, 11 ms frames sent twice",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "spektrum",
+   "xng_families": [
+    "spektrum"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 4.58,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "fhss-7ms",
+   "what": "unknown hopper on a 7 ms clock",
+   "snr_db": 4,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "fhss-control",
+   "xng_families": [
+    "fhss-control"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.55,
+   "xng_realtime_factor": 4.94,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "fhss-7ms",
+   "what": "unknown hopper on a 7 ms clock",
+   "snr_db": 6,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "fhss-control",
+   "xng_families": [
+    "fhss-control"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.55,
+   "xng_realtime_factor": 4.66,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "fhss-7ms",
+   "what": "unknown hopper on a 7 ms clock",
+   "snr_db": 8,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "fhss-control",
+   "xng_families": [
+    "fhss-control"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.55,
+   "xng_realtime_factor": 5.06,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "fhss-7ms",
+   "what": "unknown hopper on a 7 ms clock",
+   "snr_db": 12,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "fhss-control",
+   "xng_families": [
+    "fhss-control"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.55,
+   "xng_realtime_factor": 4.67,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "fhss-7ms",
+   "what": "unknown hopper on a 7 ms clock",
+   "snr_db": 20,
+   "rate": 10000000,
+   "seconds": 4,
+   "expect": "fhss-control",
+   "xng_families": [
+    "fhss-control"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9985,
+   "xng_confidence": 0.55,
+   "xng_realtime_factor": 4.7,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "ocusync-10",
+   "what": "10 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 0,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.85,
+   "xng_realtime_factor": 1.7,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ocusync-10",
+   "what": "10 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 2,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 1.67,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "TELEMETRY",
+   "baseline_alarm_after_s": 0.24
+  },
+  {
+   "capture": "ocusync-10",
+   "what": "10 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 4,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 1.71,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.16
+  },
+  {
+   "capture": "ocusync-10",
+   "what": "10 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 8,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.004,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 1.84,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.2
+  },
+  {
+   "capture": "ocusync-10",
+   "what": "10 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 14,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.004,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 1.67,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.2
+  },
+  {
+   "capture": "ocusync-20",
+   "what": "20 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 0,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.9979,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 1.64,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ocusync-20",
+   "what": "20 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 2,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.004,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 1.77,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ocusync-20",
+   "what": "20 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 4,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.004,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 1.72,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ocusync-20",
+   "what": "20 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 8,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.004,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 1.56,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ocusync-20",
+   "what": "20 MHz OFDM, 15 kHz spacing, 4 of 6 ms",
+   "snr_db": 14,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 2.004,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 1.64,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ofdm-unknown",
+   "what": "17 MHz OFDM, 43 kHz spacing, 8 of 10 ms",
+   "snr_db": 0,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "ofdm-video",
+   "xng_families": [
+    "ofdm-video"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.4,
+   "xng_realtime_factor": 2.04,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ofdm-unknown",
+   "what": "17 MHz OFDM, 43 kHz spacing, 8 of 10 ms",
+   "snr_db": 2,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "ofdm-video",
+   "xng_families": [
+    "ofdm-video"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.4,
+   "xng_realtime_factor": 1.67,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ofdm-unknown",
+   "what": "17 MHz OFDM, 43 kHz spacing, 8 of 10 ms",
+   "snr_db": 4,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "ofdm-video",
+   "xng_families": [
+    "ofdm-video"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.4,
+   "xng_realtime_factor": 1.7,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ofdm-unknown",
+   "what": "17 MHz OFDM, 43 kHz spacing, 8 of 10 ms",
+   "snr_db": 8,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "ofdm-video",
+   "xng_families": [
+    "ofdm-video"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.4,
+   "xng_realtime_factor": 1.61,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "ofdm-unknown",
+   "what": "17 MHz OFDM, 43 kHz spacing, 8 of 10 ms",
+   "snr_db": 14,
+   "rate": 20000000,
+   "seconds": 4,
+   "expect": "ofdm-video",
+   "xng_families": [
+    "ofdm-video"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 1.998,
+   "xng_confidence": 0.4,
+   "xng_realtime_factor": 1.51,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "wifi",
+   "what": "802.11 OFDM traffic",
+   "snr_db": 15,
+   "rate": 20000000,
+   "seconds": 12,
+   "expect": null,
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": null,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 1.75,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 3,
+    "wifi": 10
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "bluetooth",
+   "what": "Bluetooth traffic",
+   "snr_db": 15,
+   "rate": 20000000,
+   "seconds": 12,
+   "expect": null,
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": null,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 2.44,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 30,
+    "unclassified": 30,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "FHSS",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "lte",
+   "what": "LTE downlink (cellular band)",
+   "snr_db": 15,
+   "rate": 20000000,
+   "seconds": 12,
+   "expect": null,
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": null,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 1.7,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 10,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "noise",
+   "what": "noise only",
+   "snr_db": 15,
+   "rate": 10000000,
+   "seconds": 12,
+   "expect": null,
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": null,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 4.95,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "DJI_inspire_2_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge",
+    "fhss-control"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [
+    "fhss-control"
+   ],
+   "xng_reported_after_s": 0.6622,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.21,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_inspire_2_5G_1of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.3284,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.14,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_inspire_2_5G_2of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.3229,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.14,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_matrice_100_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6446,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.2,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_matrice_210_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6547,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.23,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_matrice_210_5G_1of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.3285,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.14,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_matrice_210_5G_2of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.3298,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.16,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_mavic_mini_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "wifi",
+   "xng_families": [
+    "wifi"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6652,
+   "xng_confidence": 0.65,
+   "xng_realtime_factor": 0.26,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "DJI_mavic_pro_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "dji-ocusync",
+   "xng_families": [
+    "dji-ocusync"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6415,
+   "xng_confidence": 0.95,
+   "xng_realtime_factor": 0.22,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "DJI_phantom_4_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6551,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.24,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_phantom_4_pro_plus_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6594,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.22,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_phantom_4_pro_plus_5G_1of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.324,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.14,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "DJI_phantom_4_pro_plus_5G_2of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "dji-lightbridge",
+   "xng_families": [
+    "dji-lightbridge"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.3259,
+   "xng_confidence": 0.8,
+   "xng_realtime_factor": 0.13,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": true,
+   "baseline_class": "VIDEO_DIGITAL",
+   "baseline_alarm_after_s": 0.12
+  },
+  {
+   "capture": "Parrot_disco_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "unknown",
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": false,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 0.29,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "Parrot_mambo_control_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "unknown",
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": false,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 0.34,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "Parrot_mambo_video_2G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "unknown",
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": false,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 0.32,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "Yuneec_typhoon_h_2G_1of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "yuneec",
+   "xng_families": [
+    "yuneec"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.647,
+   "xng_confidence": 0.65,
+   "xng_realtime_factor": 0.3,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "Yuneec_typhoon_h_2G_2of2.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 120000000.0,
+   "seconds": 1.0,
+   "expect": "yuneec",
+   "xng_families": [
+    "yuneec"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
+   "xng_false_links": [],
+   "xng_reported_after_s": 0.6512,
+   "xng_confidence": 0.65,
+   "xng_realtime_factor": 0.3,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  },
+  {
+   "capture": "Yuneec_typhoon_h_5G.bin",
+   "what": "recorded",
+   "snr_db": null,
+   "rate": 200000000.0,
+   "seconds": 0.5,
+   "expect": "unknown",
+   "xng_families": [],
+   "xng_detected": false,
+   "xng_named": false,
+   "xng_false_links": [],
+   "xng_reported_after_s": null,
+   "xng_confidence": null,
+   "xng_realtime_factor": 0.19,
+   "xng_rejected": {
+    "analog_video": 0,
+    "bluetooth": 0,
+    "unclassified": 0,
+    "wifi": 0
+   },
+   "baseline_alarm": false,
+   "baseline_class": null,
+   "baseline_alarm_after_s": null
+  }
+ ]
+}
