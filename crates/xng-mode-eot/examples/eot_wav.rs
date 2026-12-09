@@ -3,7 +3,13 @@
 //!
 //! `cargo run --release -p xng-mode-eot --example eot_wav -- FILE.wav [--json]`
 //!
-//! Prints one line per packet and a final `packets: N` count.
+//! Prints one line per packet and a final `packets: N` count. With `--json`,
+//! one object per line: `{"t", "corrected", "bits", "frame"}` for an EOT
+//! packet (`bits` the 74 packet bits after any repair, `t` the time in
+//! seconds into the file at the end of the 256-sample chunk in which it was
+//! reported, so up to 256 samples after the packet ends), and
+//! `{"t", "hot"}` for a HOT command. That is enough to line the output up
+//! with another decoder's.
 
 use xng_mode_eot::EotAudioDecoder;
 
@@ -58,11 +64,17 @@ fn main() {
     let (rate, audio) = read_wav(&std::fs::read(path).expect("read")).expect("wav");
     let mut dec = EotAudioDecoder::new(rate);
     let mut n = 0;
-    for chunk in audio.chunks(4096) {
+    let mut pos = 0;
+    // Short chunks, so that `t` is close to the packet's end.
+    for chunk in audio.chunks(256) {
+        pos += chunk.len();
+        let t = pos as f64 / rate;
         for f in dec.process(chunk) {
             n += 1;
             if json {
-                println!("{}", serde_json::to_string(&f.frame).unwrap());
+                let bits: String = f.packet_bits.iter().map(|&b| char::from(b'0' + b)).collect();
+                let line = serde_json::json!({"t": t, "corrected": f.corrected, "bits": bits, "frame": f.frame});
+                println!("{line}");
             } else {
                 let fr = &f.frame;
                 println!(
@@ -83,7 +95,7 @@ fn main() {
         for c in dec.take_commands() {
             n += 1;
             if json {
-                println!("{}", serde_json::to_string(&c).unwrap());
+                println!("{}", serde_json::json!({"t": t, "hot": c}));
             } else {
                 println!(
                     "HOT command {} (0x{:02X}) to unit {} copies_ok {} fixed {}",
