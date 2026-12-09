@@ -4782,6 +4782,7 @@ dependencies = [
  "xng-mode-aprs",
  "xng-mode-atcs",
  "xng-mode-atv",
+ "xng-mode-bluetooth",
  "xng-mode-dme",
  "xng-mode-dsc",
  "xng-mode-eot",
@@ -4933,6 +4934,18 @@ dependencies = [
  "num-complex",
  "serde",
  "serde_json",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-bluetooth"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-dsp",
  "xng-types",
 ]
 

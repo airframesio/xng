@@ -79,6 +79,11 @@ struct Dash {
     /// LoRa mesh nodes (Meshtastic node number / MeshCore public key),
     /// keyed by "proto:id": name, hardware, battery, last text, position.
     mesh_nodes: HashMap<String, Value>,
+    /// Bluetooth devices: BLE advertisers by address and Classic piconets
+    /// by LAP (or full address once an inquiry response gave it), keyed by
+    /// "ble:addr" / "classic:id". No position; capped at [`BT_MAX`] because
+    /// private addresses rotate.
+    bt_devices: HashMap<String, Value>,
     /// VOR / localizer / glideslope channels, keyed by "kind:frequency_hz":
     /// the latest radial or DDM, ident, status and C/N0 (no position).
     navaids: HashMap<String, Value>,
@@ -235,6 +240,101 @@ fn time_update(d: &mut Dash, freq: u64, station: &str, det: &Value) {
         let n = o.get("frames").and_then(Value::as_u64).unwrap_or(0);
         o.insert("frames".into(), json!(n + 1));
     }
+    o.insert("seen".into(), json!(now_s()));
+}
+
+/// Most Bluetooth devices kept at once; the longest-unseen go first.
+const BT_MAX: usize = 3000;
+
+/// Fold one BLE advertisement or Bluetooth Classic sighting into the
+/// Bluetooth device table.
+fn bluetooth_update(d: &mut Dash, mode: xng_types::Mode, kind: &str, details: &Value, signal: &xng_types::SignalQuality) {
+    let st = |k: &str| details.get(k).and_then(Value::as_str);
+    let classic = mode == xng_types::Mode::BtClassic;
+    // Inquiry scans name no device.
+    if classic && kind == "inquiry" {
+        return;
+    }
+    let id = if classic { st("bd_addr").or_else(|| st("lap")) } else { st("address") };
+    let Some(id) = id.map(str::to_string) else { return };
+    let proto = if classic { "classic" } else { "ble" };
+    if d.bt_devices.len() >= BT_MAX {
+        let mut seen: Vec<u64> = d.bt_devices.values().map(|v| v["seen"].as_u64().unwrap_or(0)).collect();
+        seen.sort_unstable();
+        let cut = seen[seen.len() / 10];
+        d.bt_devices.retain(|_, v| v["seen"].as_u64().unwrap_or(0) > cut);
+    }
+    // A piconet first known by LAP is re-keyed once its UAP is recovered.
+    if classic && kind == "piconet" {
+        if let (Some(lap), Some(_)) = (st("lap"), st("uap")) {
+            if let Some(old) = d.bt_devices.remove(&format!("classic:??:??:??:{}:{}:{}", &lap[0..2], &lap[2..4], &lap[4..6])) {
+                d.bt_devices.entry(format!("{proto}:{id}")).or_insert(old);
+            }
+        }
+    }
+    let e = d.bt_devices.entry(format!("{proto}:{id}")).or_insert_with(|| json!({ "first": now_s() }));
+    let o = e.as_object_mut().unwrap();
+    o.insert("proto".into(), json!(proto));
+    o.insert("id".into(), json!(id));
+    o.insert("kind".into(), json!(kind));
+    for (k, dk) in [
+        ("address_type", "addr_type"),
+        ("name", "name"),
+        ("vendor", "vendor"),
+        ("tx_power_dbm", "tx_power"),
+        ("channel", "channel"),
+        ("lap", "lap"),
+        ("uap", "uap"),
+        ("packet_type", "packet_type"),
+        ("packets", "packets"),
+        ("remote_id", "remote_id"),
+    ] {
+        if let Some(v) = details.get(k) {
+            o.insert(dk.into(), v.clone());
+        }
+    }
+    if let Some(c) = details.get("manufacturer").and_then(|m| m.get("company")) {
+        o.entry("vendor").or_insert_with(|| c.clone());
+    }
+    if let Some(c) = details.get("appearance").and_then(|a| a.get("category")) {
+        o.insert("class".into(), c.clone());
+    }
+    if let Some(c) = details.get("class_of_device").and_then(|a| a.get("major")) {
+        o.insert("class".into(), c.clone());
+    }
+    // Tags and service names accumulate across advertising and scan
+    // response PDUs.
+    let mut merge = |key: &str, new: Vec<Value>| {
+        if new.is_empty() {
+            return;
+        }
+        let list = o.entry(key).or_insert_with(|| json!([]));
+        if let Some(a) = list.as_array_mut() {
+            for v in new {
+                if !a.contains(&v) && a.len() < 16 {
+                    a.push(v);
+                }
+            }
+        }
+    };
+    merge("tags", details.get("tags").and_then(Value::as_array).cloned().unwrap_or_default());
+    let services = details
+        .get("services")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(details.get("service_data").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(|s| s.get("name").or_else(|| s.get("uuid")).cloned())
+        .collect();
+    merge("services", services);
+    if let Some(r) = signal.rssi_db {
+        o.insert("rssi".into(), json!((r as f64 * 10.0).round() / 10.0));
+    }
+    if let Some(r) = signal.snr_db {
+        o.insert("snr".into(), json!((r as f64 * 10.0).round() / 10.0));
+    }
+    let n = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(n + 1));
     o.insert("seen".into(), json!(now_s()));
 }
 
@@ -1444,6 +1544,10 @@ fn update(d: &mut Dash, m: &Message) {
         MessageBody::Drone { protocol, kind, details } => {
             drone_update(d, m, protocol, kind, details);
         }
+        // BLE advertisers and Bluetooth Classic piconets → a device entity.
+        MessageBody::Bluetooth { kind, details } => {
+            bluetooth_update(d, m.mode, kind, details, &m.signal);
+        }
         // Rail EOT/HOT telemetry → a "train" entity keyed by unit address (no
         // GPS position — table-only). kind = eot (telemetry) | hot (command).
         MessageBody::Eot { kind, details } => {
@@ -1564,6 +1668,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     d.drone_senders.retain(|_, key| live.contains_key(key));
     d.pagers.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.mesh_nodes.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.bt_devices.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.navaids.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.time_stations.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let alert_cut = now_s().saturating_sub(ALERT_EXPIRE_S);
@@ -1591,6 +1696,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "drones": d.drones.values().collect::<Vec<_>>(),
         "pagers": d.pagers.values().collect::<Vec<_>>(),
         "mesh_nodes": d.mesh_nodes.values().collect::<Vec<_>>(),
+        "bt_devices": d.bt_devices.values().collect::<Vec<_>>(),
         "navaids": d.navaids.values().collect::<Vec<_>>(),
         "time_stations": d.time_stations.values().collect::<Vec<_>>(),
         "alerts": d.alerts.values().collect::<Vec<_>>(),
@@ -2061,6 +2167,40 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn bluetooth_devices_merge_by_address_and_rekey_on_uap() {
+        let mut d = Dash::default();
+        let sig = xng_types::SignalQuality { rssi_db: Some(-41.26), ..Default::default() };
+        bluetooth_update(&mut d, Mode::Ble, "adv_ind", &json!({
+            "address": "C4:11:22:33:44:55", "address_type": "random_static", "channel": 37,
+            "manufacturer": { "company": "Apple", "company_id": 76 },
+            "services": [{ "uuid": "feaa", "name": "Eddystone" }], "tags": ["beacon"],
+        }), &sig);
+        bluetooth_update(&mut d, Mode::Ble, "scan_rsp", &json!({
+            "address": "C4:11:22:33:44:55", "address_type": "random_static", "name": "Tag", "tags": ["beacon", "tracker"],
+        }), &sig);
+        assert_eq!(d.bt_devices.len(), 1);
+        let e = &d.bt_devices["ble:C4:11:22:33:44:55"];
+        assert_eq!(e["name"], "Tag");
+        assert_eq!(e["vendor"], "Apple");
+        assert_eq!(e["msgs"], 2);
+        assert_eq!(e["rssi"], -41.3);
+        assert_eq!(e["tags"], json!(["beacon", "tracker"]));
+        assert_eq!(e["services"], json!(["Eddystone"]));
+
+        // Classic: an inquiry scan is not a device; a piconet is, and it
+        // keeps its history when the UAP completes more of the address.
+        bluetooth_update(&mut d, Mode::BtClassic, "inquiry", &json!({ "lap": "9E8B33" }), &sig);
+        assert_eq!(d.bt_devices.len(), 1);
+        bluetooth_update(&mut d, Mode::BtClassic, "piconet", &json!({ "lap": "5F2A1C", "bd_addr": "??:??:??:5F:2A:1C", "packets": 2 }), &sig);
+        bluetooth_update(&mut d, Mode::BtClassic, "piconet", &json!({ "lap": "5F2A1C", "uap": "4E", "bd_addr": "??:??:4E:5F:2A:1C", "packets": 9 }), &sig);
+        assert_eq!(d.bt_devices.len(), 2);
+        let p = &d.bt_devices["classic:??:??:4E:5F:2A:1C"];
+        assert_eq!(p["msgs"], 2);
+        assert_eq!(p["uap"], "4E");
+        assert_eq!(p["packets"], 9);
     }
 
     #[test]

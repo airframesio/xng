@@ -271,7 +271,6 @@ struct OtherTypes {
     mts01_tones: narrow::ToneDetector,
     mts01: mts01::Mts01Decoder,
     imet_fir: narrow::Fir,
-    imet_fm: narrow::FmDemod,
     imet: imet::ImetDecoder,
     /// SRS-C50/C34 audio FSK, from the whole channel's discriminator
     /// (its 4.8 kHz tone plus the deviation does not fit the narrow
@@ -315,7 +314,7 @@ const PRE_CUTOFF_HZ: f64 = 8_000.0;
 const C4800_CUTOFF_HZ: f64 = 5_200.0;
 const DFM_CUTOFF_HZ: f64 = 4_000.0;
 const MTS01_CUTOFF_HZ: f64 = 1_700.0;
-const IMET4_CUTOFF_HZ: f64 = 4_200.0;
+const IMET4_CUTOFF_HZ: f64 = 5_000.0;
 /// Tone offsets from the carrier (half the shift), measured on the
 /// radiosonde_auto_rx sample recordings. DFM's tones peak at 2.85 kHz, but
 /// its shaped transitions pull a symbol's mean frequency in: correlating at
@@ -385,7 +384,7 @@ impl OtherTypes {
             MTS01_CUTOFF_HZ,
             dec(dfm_fir.rate(), 12_000.0),
         );
-        let imet_fir = narrow::Fir::new(r48, IMET4_CUTOFF_HZ, dec(r48, 24_000.0));
+        let imet_fir = narrow::Fir::new(r48, IMET4_CUTOFF_HZ, dec(r48, 12_000.0));
         let wide = if input_rate >= WXR_RATE - 1e-6 {
             Some((WXR_RATE, WXR_PASSBAND_HZ))
         } else if input_rate >= OTHER_RATE - 1e-6 {
@@ -442,7 +441,6 @@ impl OtherTypes {
             mts01_tones: narrow::ToneDetector::new(mts01_fir.rate(), MTS01_DEV_HZ, mts01::BAUD),
             mts01: mts01::Mts01Decoder::new(mts01_fir.rate()),
             mts01_fir,
-            imet_fm: narrow::FmDemod::new(imet_fir.rate()),
             imet: imet::ImetDecoder::new(imet_fir.rate()),
             imet_fir,
             srs: srs::SrsDecoder::new(rate),
@@ -651,9 +649,7 @@ impl OtherTypes {
 
         self.band.clear();
         self.imet_fir.process(narrow, &mut self.band);
-        self.freq.clear();
-        self.imet_fm.process(&self.band, &mut self.freq);
-        report(self.imet.process(&self.freq), out);
+        report(self.imet.process_iq(&self.band), out);
     }
 }
 

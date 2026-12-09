@@ -69,6 +69,12 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// Bluetooth Low Energy advertising (LE 1M GFSK on 2402/2426/2480 MHz):
+    /// device sightings with decoded advertising data.
+    Ble,
+    /// Bluetooth Classic (BR/EDR) baseband: piconet access codes (LAP),
+    /// packet headers, UAP recovery and inquiry-response FHS packets.
+    BtClassic,
     /// Analog video (PAL / NTSC composite on an FM or AM carrier, as sent
     /// by analog FPV drone video transmitters): lock, signal details and the
     /// live picture.
@@ -108,6 +114,8 @@ impl Mode {
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::Ble => "ble",
+            Mode::BtClassic => "bt-classic",
             Mode::AnalogVideo => "analog-video",
             Mode::Extern => "extern",
         }
@@ -144,6 +152,8 @@ impl Mode {
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
+            Mode::Ble,
+            Mode::BtClassic,
             Mode::AnalogVideo,
         ]
     }
@@ -188,6 +198,10 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
+            "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
+                Ok(Mode::BtClassic)
+            }
             "analog-video" | "analogvideo" | "atv" | "video" | "fpv-video" => Ok(Mode::AnalogVideo),
             other => Err(format!("unknown mode: {other}")),
         }

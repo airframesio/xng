@@ -34,6 +34,7 @@ struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, vor, ils (localizer and glideslope),
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic
     /// or analog-video (PAL/NTSC drone video, tuned to the carrier)
     #[arg(short, long, default_value = "acars")]
     mode: String,
@@ -515,7 +516,7 @@ enum Command {
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
         /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot,
-        /// flex, vdes, time, meshtastic, meshcore
+        /// flex, vdes, time, meshtastic, meshcore, ble, bt-classic
         #[arg(short, long, default_value = "acars")]
         mode: String,
         /// Capture sample rate in Hz (the mode's plan default when omitted)
