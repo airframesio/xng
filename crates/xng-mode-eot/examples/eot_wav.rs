@@ -80,6 +80,17 @@ fn main() {
                 );
             }
         }
+        for c in dec.take_commands() {
+            n += 1;
+            if json {
+                println!("{}", serde_json::to_string(&c).unwrap());
+            } else {
+                println!(
+                    "HOT command {} (0x{:02X}) to unit {} copies_ok {} fixed {}",
+                    c.command_text, c.command, c.unit_addr, c.copies_ok, c.corrected
+                );
+            }
+        }
     }
     println!("packets: {n}");
 }
