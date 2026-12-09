@@ -271,6 +271,27 @@ else
   echo "skip: paging / EOT WAVs not present (release assets)"
 fi
 
+# Drone Remote ID over Wi-Fi: the Open Drone ID project's two sample
+# captures (vendored), one message per Remote ID beacon. Exact agreement
+# with Wireshark on these is checked by bench/rid-wifi/compare.py.
+rid=0
+for cap in crates/xng-wifi/tests/data/odid_wifi_bcn_sample.pcap crates/xng-wifi/tests/data/odid_wifi_sample.pcap; do
+  n=$("$XNG" wifi --pcap "$cap" --json --all-frames 2>/dev/null | grep -c '"protocol":"open_drone_id"' || true)
+  rid=$((rid + n))
+done
+check rid_wifi_pcap "$rid"
+
+# The same beacons through the SDR path: modulated as 802.11b DSSS at
+# 20 MS/s with 60 kHz carrier offset and noise at -2 dB SNR per sample
+# (about 11 dB per symbol after despreading; all 21 decode, 16 do at -4 dB),
+# then decoded from IQ. The noise is seeded, so the count is repeatable.
+rid_iq=$(mktemp --suffix=.cf32)
+cargo run --release -q -p xng-wifi --example pcap_to_iq -- \
+  crates/xng-wifi/tests/data/odid_wifi_bcn_sample.pcap "$rid_iq" --snr-db -2 --cfo-hz 60000 2>/dev/null
+rid_sdr=$(count_crc "$rid_iq" cf32 rid-wifi 20000000 2437000000 2437)
+rm -f "$rid_iq"
+check rid_wifi_sdr_m2db "${rid_sdr:-0}"
+
 # BLE advertising: three off-air packets on channel 37 (BTLE project sample,
 # vendored with the crate's tests). More in bench/bluetooth/run.sh.
 ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)

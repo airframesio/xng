@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use xng_mode_droneid::WifiDroneIdDecoder;
 use xng_mode_rid_wifi::RidWifiDecoder;
 use xng_types::{AppInfo, Message, Provenance, StationIdentity};
 use xng_wifi::capture::{ChannelHopper, MonitorCapture};
@@ -40,6 +41,8 @@ pub struct WifiOpts {
 /// protocols are added here.
 struct WifiDecoders {
     rid: RidWifiDecoder,
+    /// DJI's own DroneID element (older and Wi-Fi-link DJI drones).
+    dji: WifiDroneIdDecoder,
 }
 
 impl WifiDecoders {
@@ -48,15 +51,33 @@ impl WifiDecoders {
         if all_frames {
             rid.set_dedup(None);
         }
-        Self { rid }
+        let mut dji = WifiDroneIdDecoder::new();
+        dji.set_report_repeats(all_frames);
+        Self { rid, dji }
     }
 
     fn decode(&mut self, frame: &WifiFrame, source: &Provenance) -> Vec<Message> {
-        self.rid.handle_frame(frame, None, source)
+        let mut msgs = self.rid.handle_frame(frame, None, source);
+        if frame.fcs_usable() {
+            msgs.extend(self.dji.handle_frame(
+                &frame.data,
+                frame.timestamp,
+                frame.frequency_hz,
+                frame.rssi_dbm.map(f32::from),
+                source,
+            ));
+        }
+        msgs
     }
 
     fn summary(&self) -> String {
         let s = self.rid.stats();
+        let d = self.dji.stats();
+        let dji = if d.elements > 0 {
+            format!("; DJI DroneID: {} element(s), {} message(s)", d.elements, d.messages)
+        } else {
+            String::new()
+        };
         format!(
             "{} frame(s), {} bad FCS, {} beacon(s), {} Remote ID element(s), {} NAN Remote ID \
              frame(s) ({} repeat(s) suppressed, {} malformed), {} message(s), {} transmitter(s)",
@@ -69,7 +90,7 @@ impl WifiDecoders {
             s.malformed,
             s.messages,
             self.rid.drones()
-        )
+        ) + &dji
     }
 }
 

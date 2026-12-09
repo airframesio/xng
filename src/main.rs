@@ -34,7 +34,7 @@ struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
-    /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel),
+    /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel), dji-droneid (DJI drones, 15.36 MS/s),
     /// fpv (analog FPV video transmitter detection),
     /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
     /// ble5 (Bluetooth 5 extended advertising and long range),
