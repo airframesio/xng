@@ -13,7 +13,11 @@ only; no code from any decoder was read or ported):
   (value +48, +56 above 39), fill bits, XOR checksum, multi-sentence
   fragmentation.
 - Textbook DSP (frequency-discriminator GMSK demodulation, timing
-  recovery).
+  recovery; MSK as offset-QPSK and Laurent's GMSK decomposition for the
+  local-phase demod, `localphase.rs`, with a squared-sample (data-removed)
+  carrier phase estimate). AIS-catcher was used only as a black-box
+  benchmark on the same recordings (message counts and payloads); none of
+  its code was ported.
 
 The end-to-end test is anchored to a widely published example AIVDM
 sentence (type 1, MMSI 477553000) reconstructed back to wire bits, so the
