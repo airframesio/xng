@@ -17,7 +17,7 @@ and keeps the first --seconds of each. Files are named SLUG.cf32, or
 SLUG@FOLDER.cf32 when the archive has several folders (DJI video bandwidths).
 
 Usage: fetch_rfuav.py OUT [--sets enr,test,val] [--seconds 0.5] [--only SLUG,...]
-Needs: curl, bsdtar. About 0.4 GB per file at 0.5 s.
+Needs: curl, bsdtar (libarchive-tools) and unar (for the XML sidecars). About 0.4 GB per file at 0.5 s.
 """
 import argparse, json, os, subprocess, tempfile, urllib.parse, urllib.request
 
@@ -90,16 +90,22 @@ def fetch_member(url, main, member, dst, keep_bytes):
             f.write(rng(url, 0, 7))
             f.write(rng(url, main["off"], main["off"] + main["len"] - 1))
         a, b = member["off"], member["off"] + member["len"] - 1
-        if member["len"] < 1 << 20:
+        small = member["len"] < 1 << 20
+        if small:
             with open(part, "ab") as f:
-                f.write(rng(url, a, b))
+                # A little of what follows: the decoder reads ahead.
+                f.write(rng(url, a, b + 4096))
         else:
             subprocess.run(["curl", "-s", "-L", "-m", "900", "--retry", "3", "-r", f"{a}-{b}", "-o", part + ".m", url], check=False)
             with open(part, "ab") as f, open(part + ".m", "rb") as m:
                 while chunk := m.read(1 << 24):
                     f.write(chunk)
             os.remove(part + ".m")
-        subprocess.run(["bsdtar", "-xf", part, "-C", td], stderr=subprocess.DEVNULL, check=False)
+        if small:
+            # libarchive writes zeros for these tiny compressed members.
+            subprocess.run(["unar", "-q", "-f", "-o", td, part], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        else:
+            subprocess.run(["bsdtar", "-xf", part, "-C", td], stderr=subprocess.DEVNULL, check=False)
         os.remove(part)
         for root, _, files in os.walk(td):
             for fn in files:
@@ -150,8 +156,11 @@ def main():
             iq = [m for m in members if m["name"].endswith(".iq") and m["data"] > 50_000_000]
             xml = [m for m in members if m["name"].endswith(".xml")]
             meta = os.path.join(args.out, "meta", tag + ".xml")
-            if xml and not os.path.exists(meta):
-                fetch_member(url, main_hdr, xml[0], meta, 1 << 20)
+            if xml and not (os.path.exists(meta) and any(open(meta, "rb").read())):
+                for m in xml:
+                    fetch_member(url, main_hdr, m, meta, 1 << 20)
+                    if os.path.exists(meta) and any(open(meta, "rb").read()):
+                        break
             if len(iq) < 3:
                 print(tag, "fewer than three one-second files, skipped", flush=True)
                 continue

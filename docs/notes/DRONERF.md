@@ -98,7 +98,7 @@ Measured by this crate on RFUAV (2.4 GHz and 5.8 GHz, 100 MS/s):
 
 ## Device profiles
 
-`data/rfuav_profiles.json` ships @@NPROF@@ profiles for 37 devices
+`data/rfuav_profiles.json` ships 45 profiles for 37 devices
 (DJI models have one per video-bandwidth setting), each the emitters this
 crate measured in half a second of an RFUAV recording. A profile is a
 handful of numbers per emitter; adding a device is one command on a
@@ -123,7 +123,23 @@ model apart; one unit per model in the corpus is not enough to claim more.
 other seconds of the same recording are identified against all profiles.
 An answer is right when the best-scoring device is the file's own.
 
-@@RESULTS@@
+| seconds scored | added noise | strongest emitter SNR (median) | right (best match) | right (in best three) |
+|---|---|---|---|---|
+| held-out test, 45 files | none | 40 dB | **43 (95.6 %)** | 44 |
+| validation, 45 files, scored once | none | 40 dB | **42 (93.3 %)** | 44 |
+| test | as strong as the recording | 24 dB | 34 (75.6 %) | 43 |
+| validation | as strong as the recording | 24 dB | 37 (82.2 %) | 42 |
+| test | 10 dB stronger | 14 dB | 22 (48.9 %) | 31 |
+| test | 20 dB stronger | about 0 dB | 4 (8.9 %) | 14 |
+
+Chance is 2.7 % (1 in 37). The misses on clean recordings are look-alikes:
+the Autel EVO Nano taken for a SIYI MK15, the DJI Mini 4
+Pro at 20 MHz taken for the Avata 2 (same link generation, right answer
+second), and in validation one Radiolink AT9S Pro taken for the AT10 II.
+"Added noise" is white noise across the whole 100 MHz, measured against
+the recording's own mean power, so "as strong as the recording" already
+buries everything but the bursts' peaks. Numbers are in
+`bench/dronerf/results.json`.
 
 How this compares with published work on the same kind of task (numbers
 are the papers' own, on their own splits; none was re-run here):

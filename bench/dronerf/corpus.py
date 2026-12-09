@@ -46,13 +46,17 @@ def sha(path):
 
 
 def center(data, tag):
-    for t in (tag, tag.partition("@")[0]):
-        p = os.path.join(data, "meta", t + ".xml")
+    """RF centre from the recording's XML sidecar. A few sidecars do not
+    extract; then another setting of the same device is used, then 2.44 GHz
+    (the dataset's usual centre). Returns (hz, read_from_own_sidecar)."""
+    slug = tag.partition("@")[0]
+    own = [os.path.join(data, "meta", t + ".xml") for t in (tag, slug)]
+    for p in own + sorted(glob.glob(os.path.join(data, "meta", slug + "@*.xml"))):
         if os.path.exists(p):
             m = re.search(r"<CenterFrequency>([0-9.]+)", open(p, errors="replace").read())
             if m:
-                return int(float(m.group(1)))
-    return None
+                return int(float(m.group(1))), p in own
+    return 2_440_000_000, False
 
 
 def main():
@@ -66,9 +70,10 @@ def main():
                 slug, _, variant = tag.partition("@")
                 size = os.path.getsize(f)
                 make, model = devices.get(slug, ["", ""])
+                hz, own = center(data, tag)
                 man.write(json.dumps({
                     "file": f"{s}/{tag}.cf32", "mode": "drone-rf", "format": "cf32", "rate": RATE,
-                    "center": center(data, tag), "bytes": size, "seconds": size / 8 / RATE,
+                    "center": hz, "center_from_sidecar": own, "bytes": size, "seconds": size / 8 / RATE,
                     "sha256": sha(f), "set": s, "device": slug, "variant": variant, "make": make, "model": model,
                     "stored": False,
                     "source": {"dataset": "BEBO0o/RFUAV", "member": open(f[:-5] + ".src").read().strip()},

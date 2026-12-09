@@ -14,7 +14,7 @@ Identification of real drones and controllers from RF alone, on the
 | `results.json` | the last recorded run |
 
 ```bash
-sudo apt-get install -y libarchive-tools curl        # bsdtar reads RAR5
+sudo apt-get install -y libarchive-tools unar curl   # bsdtar and unar read RAR5
 cargo build --release -p xng-mode-dronerf --example dronerf_bench
 bench/dronerf/fetch_rfuav.py /data/rfuav             # about 50 GB, resumable
 bench/dronerf/run.py /data/rfuav --write-profiles crates/xng-mode-dronerf/data/rfuav_profiles.json
@@ -35,3 +35,10 @@ included).
 Other datasets (DroneRF, DroneDetect, CardRF) need a browser or a login to
 download. Convert a recording to interleaved float32 and use
 `dronerf_bench run` or `classify` on it directly.
+
+Known gap: 12 of the 45 XML sidecars do not extract with the free RAR5
+readers (the recordings themselves do). For those the centre frequency is
+taken from another setting of the same device, or assumed to be 2.44 GHz;
+the manifest marks them `center_from_sidecar: false`. The centre only
+affects the reported frequency and the band test of the link-family rules,
+not the identification scores.

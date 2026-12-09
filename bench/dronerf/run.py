@@ -24,13 +24,17 @@ def split(tag):
 
 
 def center(data, tag):
-    for t in (tag, split(tag)[0]):
-        p = os.path.join(data, "meta", t + ".xml")
+    """RF centre from the recording's XML sidecar. A few sidecars do not
+    extract; then another setting of the same device is used, then 2.44 GHz
+    (the dataset's usual centre). Returns (hz, read_from_own_sidecar)."""
+    slug = tag.partition("@")[0]
+    own = [os.path.join(data, "meta", t + ".xml") for t in (tag, slug)]
+    for p in own + sorted(glob.glob(os.path.join(data, "meta", slug + "@*.xml"))):
         if os.path.exists(p):
             m = re.search(r"<CenterFrequency>([0-9.]+)", open(p, errors="replace").read())
             if m:
-                return str(int(float(m.group(1))))
-    return "2440000000"
+                return int(float(m.group(1))), p in own
+    return 2_440_000_000, False
 
 
 def enroll(data):
@@ -42,7 +46,7 @@ def enroll(data):
         make, model = devices.get(slug, ["", ""])
         src = open(f[:-5] + ".src").read().strip()
         out = subprocess.run(
-            [BENCH, "enroll", slug.replace("_", " "), variant, make, model, "RFUAV " + src, f, RATE, center(data, tag), "0.5"],
+            [BENCH, "enroll", slug.replace("_", " "), variant, make, model, "RFUAV " + src, f, RATE, str(center(data, tag)[0]), "0.5"],
             capture_output=True, text=True, check=True).stdout
         profiles.append(json.loads(out))
     return {"profiles": profiles}
