@@ -145,6 +145,10 @@ pub struct Transcript {
     /// Mean token probability (0..1), when the engine reports one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f32>,
+    /// The whole transmission was transcribed and held no speech (`text` is
+    /// empty): a carrier, noise or a key click. Airframes ATC hides such calls.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_speech: bool,
 }
 
 impl AudioEvent {
@@ -296,7 +300,7 @@ impl AudioHub {
                     }
                 }
             }
-            AudioEvent::Transcript(t) => {
+            AudioEvent::Transcript(t) if !t.no_speech => {
                 let mut r = self.recent.lock().unwrap();
                 if let Some(rec) = r.iter_mut().rev().find(|x| x.stream == t.stream && x.tx == t.tx) {
                     match &mut rec.transcript {

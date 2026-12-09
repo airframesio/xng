@@ -1,0 +1,1748 @@
+{
+ "fields": {
+  "ACC": {
+   "label": "Active Clearance Control Feedback",
+   "unit": "%"
+  },
+  "ACW1": {
+   "label": "APU Control Word 1",
+   "kind": "text"
+  },
+  "ACW2": {
+   "label": "APU Control Word 2",
+   "kind": "text"
+  },
+  "ACW3": {
+   "label": "APU Control Word 3",
+   "kind": "text"
+  },
+  "ACW4": {
+   "label": "APU Control Word 4",
+   "kind": "text"
+  },
+  "ACYC": {
+   "label": "APU Start Cycles"
+  },
+  "AHRS": {
+   "label": "APU Operating Hours"
+  },
+  "AILL": {
+   "label": "Left Aileron Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "AILR": {
+   "label": "Right Aileron Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "ALT": {
+   "label": "Standard Altitude",
+   "unit": "ft"
+  },
+  "ALT_2": {
+   "label": "Altitude"
+  },
+  "AOA": {
+   "label": "Corrected Angle of Attack",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "AP": {
+   "label": "Auto Pilot Status",
+   "kind": "text"
+  },
+  "APU": {
+   "label": "APU Bleed Valve State"
+  },
+  "ASN": {
+   "label": "APU Serial Number"
+  },
+  "BAF": {
+   "label": "2.5 bleed Actuator Feedback",
+   "unit": "%"
+  },
+  "BLEED1": {
+   "label": "LH Wing AI/V Pos (Closed = 0), Eng.1 Nacelle AI Pos (Open = 1), Eng.1 PRV Pos (Fully Closed = 0), Eng.1 HPV Pos (Fully Closed = 0)"
+  },
+  "BLEED2": {
+   "label": "Eng.2 HPV Pos (Fully Closed = 0), Eng.2 PRV Pos (Fully Closed = 0), Eng.2 Nacelle AI Pos (Open = 1), RH Wing AI/V Pos (Closed = 0)"
+  },
+  "BVP": {
+   "label": "Engine Scavenge Valve Position"
+  },
+  "CAS": {
+   "label": "Computed Air Speed",
+   "unit": "knots"
+  },
+  "CFPG": {
+   "label": "Calculated Flight Path Acceleration",
+   "decimals": 4,
+   "unit": "g"
+  },
+  "CG": {
+   "label": "Center of Gravity",
+   "decimals": 1,
+   "unit": "% MAC"
+  },
+  "CIVV": {
+   "label": "Calculated Inertial Vertical Speed",
+   "unit": "ft/min"
+  },
+  "CNT1": {
+   "label": "Counter for spoiler 4 extensions: 0 Deg > Spoiler >= -5"
+  },
+  "CNT2": {
+   "label": "Counter for spoiler 4 extensions: -5 Deg > Spoiler >= -10"
+  },
+  "CNT3": {
+   "label": "Counter for spoiler 4 extensions: -10 Deg > Spoiler >= -15"
+  },
+  "CNT4": {
+   "label": "Counter for spoiler 4 extensions: -15 Deg > Spoiler >= -20"
+  },
+  "CNT5": {
+   "label": "Counter for spoiler 4 extensions: Spoiler < -20 Deg"
+  },
+  "COT": {
+   "label": "Pack Compressor Outlet Temperature",
+   "unit": "C"
+  },
+  "CPC": {
+   "label": "System in Control"
+  },
+  "DEPR1": {
+   "label": "T/O Delta EPR Summary, value 1"
+  },
+  "DEPR2": {
+   "label": "T/O Delta EPR Summary, value 2"
+  },
+  "DEPR3": {
+   "label": "T/O Delta EPR Summary, value 3"
+  },
+  "DEPR4": {
+   "label": "T/O Delta EPR Summary, value 4"
+  },
+  "DEPR5": {
+   "label": "T/O Delta EPR Summary, value 5"
+  },
+  "DEPR6": {
+   "label": "T/O Delta EPR Summary, value 6"
+  },
+  "DEPR7": {
+   "label": "T/O Delta EPR Summary, value 7"
+  },
+  "DEPR8": {
+   "label": "T/O Delta EPR Summary, value 8"
+  },
+  "DIV": {
+   "label": "Parameter Divergence"
+  },
+  "DN11": {
+   "label": "T/O delta N1 summary, value 1"
+  },
+  "DN12": {
+   "label": "T/O delta N1 summary, value 2"
+  },
+  "DN13": {
+   "label": "T/O delta N1 summary, value 3"
+  },
+  "DN14": {
+   "label": "T/O delta N1 summary, value 4"
+  },
+  "DN15": {
+   "label": "T/O delta N1 summary, value 5"
+  },
+  "DN16": {
+   "label": "T/O delta N1 summary, value 6"
+  },
+  "DN17": {
+   "label": "T/O delta N1 summary, value 7"
+  },
+  "DN18": {
+   "label": "T/O delta N1 summary, value 8"
+  },
+  "DNZKPI1": {
+   "label": "Hard landing vertical load KPI (touchdown 1)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "DNZKPI2": {
+   "label": "Hard landing vertical load KPI (bounce / touchdown 2)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "E": {
+   "label": "Exceedance Engine Position"
+  },
+  "ECW1": {
+   "label": "Engine Control Word 1",
+   "kind": "text"
+  },
+  "ECW2": {
+   "label": "Engine Control Word 2",
+   "kind": "text"
+  },
+  "ECW3": {
+   "label": "Engine Control Word 3",
+   "kind": "text"
+  },
+  "ECW4": {
+   "label": "Engine Control Word 4",
+   "kind": "text"
+  },
+  "ECW5": {
+   "label": "Engine Control Word 5",
+   "kind": "text"
+  },
+  "ECYC": {
+   "label": "Engine Cycle"
+  },
+  "EGT": {
+   "label": "Selected T495 (Exhaust Gas Temperature)",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "EGTA": {
+   "label": "APU Exhaust Gas Temperature",
+   "unit": "C"
+  },
+  "EGTB": {
+   "label": "Unbiased EGT",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "EGTK": {
+   "label": "Corrected Exhaust Gas Temperature",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "EGTM": {
+   "label": "Maximum EGT during Take Off observing time period",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "EGTP": {
+   "label": "APU EGT Peak",
+   "unit": "C"
+  },
+  "EGT_2": {
+   "label": "Selected T494 (Exhaust Gas Temperature)",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "EHRS": {
+   "label": "Engine Flight Hours",
+   "unit": "hours"
+  },
+  "ELEV": {
+   "label": "Elevator Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "EPR": {
+   "label": "EPR Actual",
+   "decimals": 3
+  },
+  "EPRC": {
+   "label": "EPR Command",
+   "decimals": 3
+  },
+  "EPRT": {
+   "label": "EPR Take Off",
+   "decimals": 3
+  },
+  "ERT": {
+   "label": "Engine Running Time",
+   "unit": "hours"
+  },
+  "ESN": {
+   "label": "Engine Serial Number"
+  },
+  "EVM": {
+   "label": "Engine Vibration Status Word",
+   "kind": "text"
+  },
+  "E_2": {
+   "label": "Engine Position"
+  },
+  "F": {
+   "label": "O/F, second flag"
+  },
+  "FCV": {
+   "label": "Flow Control Valve Status"
+  },
+  "FD": {
+   "label": "Fuel Density",
+   "decimals": 3,
+   "unit": "kg/l"
+  },
+  "FF": {
+   "label": "Engine Fuel Flow",
+   "mass": "fuel"
+  },
+  "FFK": {
+   "label": "Corrected Engine Fuel Flow",
+   "mass": "fuel"
+  },
+  "FLAP": {
+   "label": "Flap Actual Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "FLAP_2": {
+   "label": "Flap Actual Position",
+   "kind": "text"
+  },
+  "FMV": {
+   "label": "Fuel metering valve position (FMV)",
+   "decimals": 1,
+   "unit": "%"
+  },
+  "FT": {
+   "label": "Fuel Temperature",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "FT_2": {
+   "label": "Wing Fuel Temperature",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "GLA": {
+   "label": "APU Generator Load",
+   "unit": "%"
+  },
+  "GLE": {
+   "label": "Engine Generator Load",
+   "unit": "%"
+  },
+  "GW": {
+   "label": "Gross Weight",
+   "mass": "weight"
+  },
+  "HPT": {
+   "label": "High-Pressure Turbine Clearance Position",
+   "unit": "%"
+  },
+  "HPTACC": {
+   "label": "HPT active clearance control valve",
+   "unit": "%"
+  },
+  "IGV": {
+   "label": "IGV Position",
+   "unit": "degrees"
+  },
+  "K": {
+   "label": "Actual Value of K"
+  },
+  "LATA": {
+   "label": "Lateral Acceleration",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "LATP": {
+   "label": "Latitude Position",
+   "kind": "text"
+  },
+  "LCDT": {
+   "label": "Load Compressor Discharge Temperature",
+   "unit": "C"
+  },
+  "LCIT": {
+   "label": "Load Compressor Inlet Temperature",
+   "unit": "C"
+  },
+  "LIM": {
+   "label": "Programmable Limit Which Was Exceeded"
+  },
+  "LIM_2": {
+   "label": "Programmed EGT limit",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "LONA": {
+   "label": "Longitudinal Acceleration",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "LONP": {
+   "label": "Longitude Position",
+   "kind": "text"
+  },
+  "LP": {
+   "label": "LPT ACC Solenoid Position"
+  },
+  "LPTACC": {
+   "label": "LPT active clearance control valve",
+   "unit": "%"
+  },
+  "MAX": {
+   "label": "Maximum Value of the Exceeded Parameter"
+  },
+  "MAX_2": {
+   "label": "Maximal EGT During Engine Start Phase",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "MN": {
+   "label": "Mach Number",
+   "decimals": 3
+  },
+  "N1": {
+   "label": "Selected N1 Actual",
+   "decimals": 1,
+   "unit": "% rpm"
+  },
+  "N1C": {
+   "label": "N1 command (N1C)",
+   "decimals": 1,
+   "unit": "% rpm"
+  },
+  "N1K": {
+   "label": "Corrected N1",
+   "unit": "% rpm"
+  },
+  "N1MX": {
+   "label": "Maximum N1 take-off rating (N1MX)",
+   "decimals": 1,
+   "unit": "% rpm"
+  },
+  "N2": {
+   "label": "Selected N2 Actual",
+   "decimals": 1,
+   "unit": "% rpm"
+  },
+  "N2K": {
+   "label": "Corrected N2",
+   "unit": "% rpm"
+  },
+  "NA": {
+   "label": "APU Rotation Speed",
+   "decimals": 1,
+   "unit": "% rpm"
+  },
+  "NL": {
+   "label": "Number of Data Lines Without Lines EC and EE"
+  },
+  "NPA": {
+   "label": "NA at EGTP",
+   "decimals": 1,
+   "unit": "%"
+  },
+  "NYKPI1": {
+   "label": "Hard landing lateral load KPI (touchdown 1)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "NYKPI2": {
+   "label": "Hard landing lateral load KPI (bounce / touchdown 2)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "O": {
+   "label": "O/F, first flag"
+  },
+  "OIP": {
+   "label": "Engine Oil Pressure",
+   "unit": "psia"
+  },
+  "OIQH": {
+   "label": "Oil Consumption from the previous flight",
+   "decimals": 2,
+   "unit": "qt/h"
+  },
+  "OIT": {
+   "label": "Engine Oil Temperature",
+   "unit": "C"
+  },
+  "OTA": {
+   "label": "APU Oil Sump Temperature",
+   "unit": "C"
+  },
+  "OVP": {
+   "label": "Outflow Valve Position",
+   "unit": "%"
+  },
+  "P": {
+   "label": "Precooler Engine Inlet Pressure",
+   "unit": "psi"
+  },
+  "P0": {
+   "label": "Ambient static pressure",
+   "decimals": 1,
+   "unit": "psia"
+  },
+  "P125": {
+   "label": "P125 Static Air Pressure at Position 12.5",
+   "decimals": 3,
+   "unit": "psia"
+  },
+  "P125_2": {
+   "label": "PS125 Static Air Pressure at Position 12.5",
+   "decimals": 3,
+   "unit": "psia"
+  },
+  "P2": {
+   "label": "PT2 Total Air Pressure at Position 2",
+   "decimals": 3,
+   "unit": "psia"
+  },
+  "P25": {
+   "label": "Total Air Pressure at Position 2.5",
+   "decimals": 3,
+   "unit": "psia"
+  },
+  "P2A": {
+   "label": "APU Inlet Pressure",
+   "decimals": 3,
+   "unit": "bar"
+  },
+  "P2_2": {
+   "label": "Total Air Pressure at Position 2",
+   "decimals": 3,
+   "unit": "psia"
+  },
+  "P3": {
+   "label": "Selected PS3 (Burner Pressure)",
+   "decimals": 1,
+   "unit": "psia"
+  },
+  "P49": {
+   "label": "Pressure on position 4.9",
+   "decimals": 3,
+   "unit": "psia"
+  },
+  "PACK1": {
+   "label": "LH Pack Flow",
+   "decimals": 2,
+   "unit": "kg/s",
+   "mass": "flow"
+  },
+  "PACK2": {
+   "label": "RH Pack Flow",
+   "decimals": 2,
+   "unit": "kg/s",
+   "mass": "flow"
+  },
+  "PARA": {
+   "label": "Label of the Exceedance Parameter",
+   "kind": "text"
+  },
+  "PBV": {
+   "label": "Pack Bypass Valve Position",
+   "unit": "%"
+  },
+  "PCSW": {
+   "label": "Pressure Controller Status Word",
+   "kind": "text"
+  },
+  "PD": {
+   "label": "Precooler Inlet Pressure",
+   "unit": "psi"
+  },
+  "PDC": {
+   "label": "Cabin Differential Pressure",
+   "decimals": 1,
+   "unit": "psi"
+  },
+  "PF": {
+   "label": "Pack Flow",
+   "decimals": 2,
+   "unit": "kg/s",
+   "mass": "flow"
+  },
+  "PFAD": {
+   "label": "APU Performance Adjustment",
+   "kind": "text"
+  },
+  "PHA": {
+   "label": "FAN Pick Up Phase Angle",
+   "unit": "degrees"
+  },
+  "PHT": {
+   "label": "Turbine rear frame phase angle (PHT)",
+   "unit": "degrees"
+  },
+  "PS": {
+   "label": "Primary or Secondary System Fault"
+  },
+  "PS13": {
+   "label": "Fan exit static pressure (PS13)"
+  },
+  "PSB": {
+   "label": "Number 4 Bearing Engine Pressure",
+   "unit": "psia"
+  },
+  "PSEL": {
+   "label": "Parameter / sensor selection word (PSEL)",
+   "kind": "text"
+  },
+  "PT": {
+   "label": "Bleed Air Pressure",
+   "decimals": 2,
+   "unit": "bar"
+  },
+  "PTCH": {
+   "label": "Pitch Angle",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "PTCR": {
+   "label": "Body Pitch Rate",
+   "decimals": 1,
+   "unit": "degrees/s"
+  },
+  "QA": {
+   "label": "Aircraft Quality Number, Report Stability"
+  },
+  "QE": {
+   "label": "Engine Quality Number, Report Stability"
+  },
+  "RALR": {
+   "label": "Radio Altitude Rate",
+   "decimals": 1,
+   "unit": "ft/s"
+  },
+  "RALT": {
+   "label": "Radio altitude (radio height)",
+   "unit": "ft"
+  },
+  "RALT_2": {
+   "label": "Radio Height",
+   "unit": "ft"
+  },
+  "REF": {
+   "label": "N2 at Stall Detection",
+   "decimals": 1,
+   "unit": "% rpm"
+  },
+  "REF_2": {
+   "label": "Actual deltaEGTref or deltaTNref value of PH 5.1",
+   "unit": "C"
+  },
+  "REF_3": {
+   "label": "Actual deltaEGTref or deltaTNref value",
+   "unit": "C"
+  },
+  "RI": {
+   "label": "Pack Ram Air Inlet Position",
+   "unit": "%"
+  },
+  "RO": {
+   "label": "Ram Air Outlet Door Position",
+   "unit": "%"
+  },
+  "ROLL": {
+   "label": "Roll Angle",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "ROLLI1": {
+   "label": "Touchdown roll impact KPI (touchdown 1)",
+   "decimals": 1,
+   "unit": "degrees/s"
+  },
+  "ROLLI2": {
+   "label": "Touchdown roll impact KPI (bounce / touchdown 2)",
+   "decimals": 1,
+   "unit": "degrees/s"
+  },
+  "ROLR": {
+   "label": "Body Roll Rate",
+   "decimals": 1,
+   "unit": "degrees/s"
+  },
+  "RSP2": {
+   "label": "Roll Spoiler 2 Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "RSP3": {
+   "label": "Roll Spoiler 3 Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "RSP4": {
+   "label": "Roll Spoiler 4 Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "RSP5": {
+   "label": "Roll Spoiler 5 Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "RUDD": {
+   "label": "Rudder Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "RUDT": {
+   "label": "Rudder Trim Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "RV": {
+   "label": "Trim Air Pass Reg. Valve Status"
+  },
+  "SAT": {
+   "label": "Static Air Temperature",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "SC1": {
+   "label": "Selected Cockpit Compt Temperature",
+   "decimals": 1,
+   "cabin": true
+  },
+  "SC2": {
+   "label": "Selected FWD Cabin Compartment Temperature",
+   "decimals": 1,
+   "cabin": true
+  },
+  "SC3": {
+   "label": "Selected AFT Cabin Compartment Temperature",
+   "decimals": 1,
+   "cabin": true
+  },
+  "SLAT": {
+   "label": "Slat Actual Position",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "SLAT_2": {
+   "label": "Slat Actual Position",
+   "kind": "text"
+  },
+  "SLP": {
+   "label": "Side Slip Angle",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "SM": {
+   "label": "Start Mode"
+  },
+  "SSEL": {
+   "label": "Sensor selection (SSEL)",
+   "kind": "text"
+  },
+  "STA": {
+   "label": "APU Start Time",
+   "unit": "s"
+  },
+  "STAB": {
+   "label": "Stabilizer Position #1",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "SVA": {
+   "label": "Stator Vane Actuator Feedback",
+   "unit": "%"
+  },
+  "T12": {
+   "label": "Fan inlet total temperature (T12)",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "T2": {
+   "label": "T2 Temperature",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "T25": {
+   "label": "Selected T25",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "T3": {
+   "label": "Temperature at Position 3",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "T3_2": {
+   "label": "Selected T3",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "T5": {
+   "label": "Station 5 temperature (T5)",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "TAT": {
+   "label": "Total Air Temperature",
+   "decimals": 1,
+   "unit": "C"
+  },
+  "THDG": {
+   "label": "True Heading (BCD)",
+   "decimals": 1,
+   "unit": "degrees"
+  },
+  "TLA": {
+   "label": "Throttle Lever Angle Position",
+   "decimals": 2,
+   "unit": "degrees"
+  },
+  "TN": {
+   "label": "Nacelle Temperature",
+   "unit": "C"
+  },
+  "TOL": {
+   "label": "Time Over Limit"
+  },
+  "TP": {
+   "label": "Pack Outlet Temperature",
+   "unit": "C"
+  },
+  "TPO": {
+   "label": "Precooler Engine Outlet Temperature",
+   "unit": "C"
+  },
+  "TR": {
+   "label": "Thrust reverser status (TR)"
+  },
+  "TRP": {
+   "label": "Thrust Reverser Position",
+   "unit": "%"
+  },
+  "TTF": {
+   "label": "Time from SAV open to Fuel Shut-Off Valve = open"
+  },
+  "TTP": {
+   "label": "Time To Peak"
+  },
+  "TTP_2": {
+   "label": "Time from SAV open to max EGT or to start abort"
+  },
+  "TW": {
+   "label": "Pack Water Extr. Temperature",
+   "unit": "C"
+  },
+  "VA": {
+   "label": "Cabin Temperature Reg. Valve Position Group 3",
+   "unit": "%"
+  },
+  "VB1": {
+   "label": "N1 Vibration",
+   "decimals": 1
+  },
+  "VB2": {
+   "label": "N2 Vibration",
+   "decimals": 1
+  },
+  "VBV": {
+   "label": "Variable bleed valve position (VBV)"
+  },
+  "VC": {
+   "label": "Fan vibration, N2 track (VC)"
+  },
+  "VF": {
+   "label": "Cabin Temperature Reg. Valve Position Group 1",
+   "unit": "%"
+  },
+  "VH": {
+   "label": "Turbine rear frame vibration, N2 track (VH)"
+  },
+  "VL": {
+   "label": "Turbine rear frame vibration, N1 track (VL)"
+  },
+  "VN": {
+   "label": "Fan vibration, N1 track (VN)"
+  },
+  "VRTA": {
+   "label": "Normal Acceleration",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "VRTAMA1": {
+   "label": "Maximum normal acceleration (touchdown 1)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "VRTAMA2": {
+   "label": "Maximum normal acceleration (bounce / touchdown 2)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "VRTAMI1": {
+   "label": "Minimum normal acceleration (touchdown 1)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "VRTAMI2": {
+   "label": "Minimum normal acceleration (bounce / touchdown 2)",
+   "decimals": 2,
+   "unit": "g"
+  },
+  "VSCB": {
+   "label": "Cabin V/s"
+  },
+  "VSV": {
+   "label": "Variable stator vane position (VSV)"
+  },
+  "VW": {
+   "label": "Cabin Temperature Reg. Valve Position Group 2",
+   "unit": "%"
+  },
+  "WB": {
+   "label": "Bleed Air Flow",
+   "decimals": 2,
+   "unit": "kg/s",
+   "mass": "flow"
+  },
+  "WD": {
+   "label": "WIND Direction - True",
+   "unit": "degrees"
+  },
+  "WFQ": {
+   "label": "Fuel Quantity Inner Cell",
+   "unit": "kg"
+  },
+  "WS": {
+   "label": "Wind Speed",
+   "unit": "knots"
+  },
+  "XFEED": {
+   "label": "Cross Feed Valve Pos (Fully Closed = 0)"
+  },
+  "Y1": {
+   "label": "Programmed Pre-event Interval",
+   "unit": "s"
+  },
+  "Y2": {
+   "label": "Programmed Post-event Interval",
+   "unit": "s"
+  },
+  "YAW": {
+   "label": "Body Axis Yaw Rate",
+   "decimals": 1,
+   "unit": "degrees/s"
+  },
+  "YAW_2": {
+   "label": "Yaw Rate",
+   "decimals": 1,
+   "unit": "degrees/s"
+  },
+  "ZCB": {
+   "label": "Cabin Altitude"
+  },
+  "ZLD": {
+   "label": "Landing Elevation"
+  }
+ },
+ "reports": {
+  "10": {
+   "title": "Engine Start Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC",
+     "ESN EHRS ECYC AP Y1 Y2"
+    ],
+    [
+     "EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "N1",
+     "E_2 MAX_2 LIM_2 TOL TTP_2 TTF FF PD SM"
+    ],
+    [
+     "S1 S2 S3 S4 S5 S6 S7",
+     "EGT_2 N1 N2 FF P2_2 T25 PD"
+    ],
+    [
+     "T1 T2 T3 T4 T5 T6 T7",
+     "P3 T3 SVA BAF T2 OIT ECW5"
+    ],
+    [
+     "S8 S9 S0 U1 U2 U3 U4 U5 U6 U7 U8 U9 U0",
+     "EGT_2? N1? N2? FF? P2_2? T25? PD?"
+    ],
+    [
+     "T8 T9 T0 V1 V2 V3 V4 V5 V6 V7 V8 V9 V0",
+     "P3? T3? SVA? BAF? T2? OIT? ECW5?"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC",
+     "ESN EHRS ERT ECYC AP Y1 Y2"
+    ],
+    [
+     "EE",
+     "ESN EHRS ERT ECYC AP"
+    ],
+    [
+     "N1",
+     "E_2 MAX_2 LIM_2 TOL TTP_2 TTF FF PD SM"
+    ],
+    [
+     "S1 S2 S3 S4 S5 S6 S7 S8 S9 S0 U1 U2 U3 U4 U5 U6 U7 U8 U9 U0",
+     "N1 N2 EGT_2 FF FMV T25 PD"
+    ],
+    [
+     "T1 T2 T3 T4 T5 T6 T7 T8 T9 T0 V1 V2 V3 V4 V5 V6 V7 V8 V9 V0",
+     "P3 T3 VSV VBV T5 OIT ECW5"
+    ]
+   ]
+  },
+  "11": {
+   "title": "Engine Run Up Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "EPR EGT_2 N1 N2 FF P125_2"
+    ],
+    [
+     "S1 S2",
+     "P25 T25 P3 T3 P49 SVA"
+    ],
+    [
+     "T1 T2",
+     "BAF ACC LP GLE PD TN P2_2 T2"
+    ],
+    [
+     "V1 V2",
+     "ECW1 ECW2 EVM VB1 VB2 PHA"
+    ],
+    [
+     "V3 V4",
+     "OIP OIT EGTK N1K N2K FFK"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC EE",
+     "ESN EHRS ERT ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "N1 N1C N2 EGT_2 FF PS13"
+    ],
+    [
+     "S1 S2",
+     "P25 T25 P3 T3 T5 VSV VBV"
+    ],
+    [
+     "T1 T2",
+     "HPTACC LPTACC GLE PD TN P2_2"
+    ],
+    [
+     "V1 V2",
+     "VN VL PHA PHT VC VH EVM"
+    ],
+    [
+     "V3 V4",
+     "OIP OIT ECW1 SSEL"
+    ],
+    [
+     "X1 X2",
+     "EGTK N1K N2K FFK"
+    ]
+   ]
+  },
+  "13": {
+   "title": "APU MES/IDLE Report",
+   "engine": false,
+   "lines": [
+    [
+     "E1",
+     "ASN AHRS ACYC PFAD"
+    ],
+    [
+     "N1 N2 N3",
+     "ESN ACW1 ACW2 NA EGTA IGV"
+    ],
+    [
+     "N1 N2 N3",
+     "ESN ACW1 ACW2 NA EGTA IGV -"
+    ],
+    [
+     "N1 N2 N3",
+     "ESN ACW1 ACW2 NA EGTA"
+    ],
+    [
+     "S1 S2 S3",
+     "P2A LCIT WB PT LCDT OTA GLA"
+    ],
+    [
+     "S1 S2 S3",
+     "P2A LCIT WB PT LCDT OTA GLA -"
+    ],
+    [
+     "V1",
+     "STA EGTP NPA OTA LCIT"
+    ]
+   ]
+  },
+  "14": {
+   "title": "APU Shutdown Report",
+   "engine": false,
+   "lines": [
+    [
+     "E1",
+     "ASN AHRS ACYC PFAD ACW3 ACW4"
+    ],
+    [
+     "N0 N1 N2 N3 N4 N5 N6 N7 N8 N9 1N 2N 3N 4N 5N 6N 7N 8N 9N 0N S1",
+     "NA EGTA OTA IGV WB LCIT PT GLA"
+    ]
+   ]
+  },
+  "15": {
+   "title": "Load Report",
+   "engine": false,
+   "allEngines": true,
+   "lines": [
+    [
+     "EC EE",
+     "ESN EHRS AP FLAP_2 SLAT_2"
+    ],
+    [
+     "E1",
+     "MAX LIM CNT1 CNT2 CNT3 CNT4 CNT5"
+    ],
+    [
+     "E1",
+     "MAX? LIM?"
+    ],
+    [
+     "S1 S2 T1 T2",
+     "RALT_2 RALR PTCH PTCR ROLL ROLR YAW_2"
+    ],
+    [
+     "S1 S2 T1 T2",
+     "VRTA LONA LATA"
+    ],
+    [
+     "S3 S4 T3 T4",
+     "VRTA LONA LATA"
+    ],
+    [
+     "U1",
+     "DNZKPI1 NYKPI1 ROLLI1"
+    ],
+    [
+     "U1",
+     "DNZKPI1 NYKPI1 ROLLI1 VRTAMA1 VRTAMI1"
+    ],
+    [
+     "U2",
+     "DNZKPI2 NYKPI2 ROLLI2"
+    ],
+    [
+     "U2",
+     "DNZKPI2 NYKPI2 ROLLI2 VRTAMA2 VRTAMI2"
+    ],
+    [
+     "G1 G2 G3 G4 G5 G6 G7 G8 H1 H2 H3 H4 H5 H6 H7 H8 I1 I2 I3 I4 I5 I6 I7 I8 J0 J1 J2 J3 J4 J5 J6 J7 J8 K1 K2 K3 K4 K5 K6 K7 K8 L1 L2 L3 L4 L5 L6 L7 L8 M1 M2 M3 M4 M5 M6 M7 M8 N1 N2 N3 N4 N5 N6 N7 N8 O1 O2 O3 O4 O5 O6 O7 O8 P0 P1 P2 P3 P4 P5 P6 P7 P8 Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 R1 R2 R3 R4 R5 R6 R7 R8",
+     "VRTA LATA PTCH PTCR ROLL ROLR YAW_2"
+    ]
+   ]
+  },
+  "19": {
+   "title": "ECS Report",
+   "engine": false,
+   "allEngines": true,
+   "lines": [
+    [
+     "EC",
+     "ESN EHRS ECYC AP Y1 NL"
+    ],
+    [
+     "EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "E1 N1 2E 2N",
+     "N1 N2 PF COT RI RO PBV FCV"
+    ],
+    [
+     "S1 T1 2S 2T",
+     "P3 T3_2 TW TP TPO P ALT_2 PS"
+    ],
+    [
+     "V1 2V",
+     "TAT SAT ZCB ZLD SC1 SC2 SC3 RV"
+    ],
+    [
+     "X0 X1 X2 X3 X4 X5 X6 X7 X8 X9 1X 2X",
+     "PCSW VSCB PDC VF VW VA OVP CPC"
+    ],
+    [
+     "E2 E3 E4 E5 E6 E7 E8 E9 E0 1E 3E 4E 5E 6E 7E 8E 9E 0E N2 N3 N4 N5 N6 N7 N8 N9 N0 1N 3N 4N 5N 6N 7N 8N 9N 0N",
+     "N1? N2? PF? COT? RI? RO? PBV? FCV?"
+    ],
+    [
+     "S2 S3 S4 S5 S6 S7 S8 S9 S0 1S 3S 4S 5S 6S 7S 8S 9S 0S T2 T3 T4 T5 T6 T7 T8 T9 T0 1T 3T 4T 5T 6T 7T 8T 9T 0T",
+     "P3? T3_2? TW? TP? TPO? P? ALT_2? PS?"
+    ],
+    [
+     "V2 V3 V4 V5 V6 V7 V8 V9 V0 1V 3V 4V 5V 6V 7V 8V 9V 0V",
+     "TAT? SAT? ZCB? ZLD? SC1? SC2? SC3? RV?"
+    ]
+   ]
+  },
+  "01": {
+   "title": "Engine Cruise Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC",
+     "ESN EHRS ECYC AP QE"
+    ],
+    [
+     "EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "EPR EPRC EGT N1 N2 FF P125"
+    ],
+    [
+     "S1 S2",
+     "P25 T25 P3 T3 P49 SVA"
+    ],
+    [
+     "T1 T2",
+     "BAF ACC LP GLE PD TN P2 T2"
+    ],
+    [
+     "V1 V2",
+     "ECW1 ECW2 EVM OIP OIT OIQH"
+    ],
+    [
+     "V3 V4",
+     "VB1 VB2 PHA"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC",
+     "ESN EHRS ERT ECYC AP QE"
+    ],
+    [
+     "EE",
+     "ESN EHRS ERT ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "N1 N1C N2 EGT FF PS13"
+    ],
+    [
+     "S1 S2",
+     "P25 T25 P3 T3 T5 VSV VBV"
+    ],
+    [
+     "T1 T2",
+     "HPTACC LPTACC GLE PD TN P2_2 OIQH"
+    ],
+    [
+     "V1 V2",
+     "VN VL PHA PHT VC VH EVM"
+    ],
+    [
+     "V3 V4 V5 V6",
+     "VN VL PHA PHT N1"
+    ],
+    [
+     "V7 V8",
+     "OIP OIT ECW1 SSEL"
+    ]
+   ]
+  },
+  "02": {
+   "title": "Cruise Performance Report",
+   "engine": true,
+   "lines": [
+    [
+     "CN",
+     "TAT ALT CAS MN GW CG"
+    ],
+    [
+     "EC",
+     "ESN EHRS ECYC AP QA QE"
+    ],
+    [
+     "EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "EPR EPRC EGT N1 N2 FF P125_2"
+    ],
+    [
+     "S1 S2",
+     "P25 T25 P3 T3 P49 SVA"
+    ],
+    [
+     "T1 T2",
+     "BAF ACC LP GLE PD TN P2_2 T2"
+    ],
+    [
+     "V1 V2",
+     "ECW1 ECW2 EVM OIP OIT OIQH"
+    ],
+    [
+     "V3 V4",
+     "VB1 VB2 PHA"
+    ],
+    [
+     "X1 X2",
+     "WFQ ELEV AOA SLP CFPG CIVV"
+    ],
+    [
+     "X3",
+     "RUDD RUDT AILL AILR STAB ROLL YAW"
+    ],
+    [
+     "X4 X5",
+     "RSP2 RSP3 RSP4 RSP5 FLAP SLAT"
+    ],
+    [
+     "X6 X7",
+     "THDG LONP LATP WS WD FT FD"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC",
+     "ESN EHRS ERT ECYC AP QA QE"
+    ],
+    [
+     "EE",
+     "ESN EHRS ERT ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "N1 N1C N2 EGT FF PS13"
+    ],
+    [
+     "S1 S2",
+     "P25 T25 P3 T3 T5 VSV VBV"
+    ],
+    [
+     "T1 T2",
+     "HPTACC LPTACC GLE PD TN P2_2 OIQH"
+    ],
+    [
+     "V1 V2",
+     "VN VL PHA PHT VC VH EVM"
+    ],
+    [
+     "V3 V4 V5 V6",
+     "VN VL PHA PHT N1"
+    ],
+    [
+     "V7 V8",
+     "OIP OIT ECW1 SSEL"
+    ]
+   ]
+  },
+  "04": {
+   "title": "Engine Take-Off Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "DEPR1 DEPR2 DEPR3 DEPR4 DEPR5 DEPR6 DEPR7 DEPR8 EGTM EGTB"
+    ],
+    [
+     "S1 S2",
+     "EPR EGT_2 N1 N2 FF EPRT EPRC"
+    ],
+    [
+     "T1 T2",
+     "P3 T3 GLE P2_2 T2 P49"
+    ],
+    [
+     "V1 V2",
+     "ECW1 ECW2 EVM OIP OIT FT_2 O F"
+    ],
+    [
+     "V3 V4",
+     "VB1 VB2 PHA PSB TLA BVP"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC EE",
+     "ESN EHRS ERT ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "DN11 DN12 DN13 DN14 DN15 DN16 DN17 DN18 EGTM"
+    ],
+    [
+     "S1 S2",
+     "N1 N1C N2 EGT_2 FF P3 N1MX"
+    ],
+    [
+     "T1 T2",
+     "T3 T25 T12 P0 T5 VSV VBV"
+    ],
+    [
+     "V1 V2",
+     "VN VL PHA PHT VC VH EVM"
+    ],
+    [
+     "V3 V4",
+     "OIP OIT O F ECW1 ECW2 PSEL"
+    ],
+    [
+     "X1 X2",
+     "P2_2 FT_2 HPTACC LPTACC RALT"
+    ],
+    [
+     "N1 N2",
+     "DN11 DN12 DN13 DN14 DN15 DN16 DN17 DN18"
+    ],
+    [
+     "X1 X2",
+     "EVM? ECW1? ECW2? HPTACC? LPTACC? RALT?"
+    ]
+   ]
+  },
+  "05": {
+   "title": "Engine Report On Request",
+   "engine": true,
+   "lines": [
+    [
+     "EC EE",
+     "ESN EHRS ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "ECW3 ECW4 EVM"
+    ],
+    [
+     "S1 T1 S2 T2 S3 T3 S4 T4 S5 T5 S6 T6 S7 T7 S8 T8 S9 T9 S0 T0 V1 X1",
+     "EPR EGT_2 N1 N2 FF VB1 VB2"
+    ],
+    [
+     "C3",
+     "TAT ALT MN PACK1 BLEED1 XFEED BLEED2 PACK2 APU"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC EE",
+     "ESN EHRS ERT ECYC AP"
+    ],
+    [
+     "N1 N2",
+     "ECW2 ECW5 EVM"
+    ],
+    [
+     "S1 T1 S2 T2 S3 T3 S4 T4 S5 T5 S6 T6 S7 T7 S8 T8 S9 T9 S0 T0 V1 X1",
+     "N1 N1C N2 EGT_2 FF VN VC VH VL"
+    ]
+   ]
+  },
+  "06": {
+   "title": "Engine Gas Path Advisory Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC EE",
+     "ESN EHRS ECYC AP HPT SVA BAF LP"
+    ],
+    [
+     "N1",
+     "E MAX LIM REF TOL TTP Y1 Y2 PARA"
+    ],
+    [
+     "S1 T1 S2 T2 S3 T3 S4 T4 S5 T5 S6 T6 S7 T7 S8 T8 S9 T9",
+     "EPR EGT N1 N2 FF P3 T3"
+    ],
+    [
+     "V1 X1 V2 X2 V3 X3 V4 X4 V5 X5 V6 X6 V7 X7 V8 X8 V9 X9",
+     "EPRC T2 P2_2 MN ECW3 ECW4 TRP"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC EE",
+     "ESN EHRS ERT ECYC AP TR"
+    ],
+    [
+     "N1",
+     "E MAX LIM REF TOL TTP Y1 Y2 PSEL"
+    ],
+    [
+     "S1 T1 S2 T2 S3 T3 S4 T4 S5 T5 S6 T6 S7 T7 S8 T8 S9 T9",
+     "N1 N1C N2 EGT FF P3 T3"
+    ],
+    [
+     "V1 X1 V2 X2 V3 X3 V4 X4 V5 X5 V6 X6 V7 X7 V8 X8 V9 X9",
+     "T5 P25 T25 P2_2 ECW1 VSV VBV"
+    ]
+   ]
+  },
+  "07": {
+   "title": "Engine Mechanical Advisory Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC",
+     "ESN EHRS ECYC AP ECW4 Y1 Y2"
+    ],
+    [
+     "EE",
+     "ESN EHRS ECYC AP ECW4"
+    ],
+    [
+     "N1",
+     "E MAX LIM REF TOL TTP EVM PARA"
+    ],
+    [
+     "S1 S2 S3 S4 S5 S6 S7 S8 S9 S0",
+     "N1 N2 VB1 VB2 PHA OIT OIP PSB BVP"
+    ],
+    [
+     "T1 T2 T3 T4 T5 T6 T7 T8 T9 T0",
+     "N1? N2? VB1? VB2? PHA? OIT? OIP? PSB? BVP?"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC EE",
+     "ESN EHRS ERT ECYC AP ECW1"
+    ],
+    [
+     "N1",
+     "E MAX LIM REF TOL TTP EVM"
+    ],
+    [
+     "S1 S2 S3 S4 S5 S6 S7 S8 S9 S0 T1 T2 T3 T4 T5 T6 T7 T8 T9 T0",
+     "N1 N2 VN VC VH VL PHA PHT OIT OIP"
+    ],
+    [
+     "S1 S2 S3 S4 S5 S6 S7 S8 S9 S0 T1 T2 T3 T4 T5 T6 T7 T8 T9 T0",
+     "N1? N2? EGT? - - - OIT? OIP?"
+    ]
+   ]
+  },
+  "09": {
+   "title": "Engine Divergence Report",
+   "engine": true,
+   "lines": [
+    [
+     "EC EE",
+     "ESN EHRS ECYC AP SVA BAF"
+    ],
+    [
+     "N1",
+     "E DIV REF_2 K ECW3 ECW4 PARA"
+    ],
+    [
+     "S1 T1 S2 T2 S3 T3 S4 T4 S5 T5 S6 T6 S7 T7",
+     "EPR EGT_2 N1 N2 FF TN EPRC"
+    ]
+   ],
+   "cfm": [
+    [
+     "EC EE",
+     "ESN EHRS ERT ECYC AP VSV VBV"
+    ],
+    [
+     "N1",
+     "E DIV REF_3 K ECW1 ECW2 PARA"
+    ],
+    [
+     "S1 T1 S2 T2 S3 T3 S4 T4 S5 T5 S6 T6 S7 T7",
+     "N1 N1C N2 EGT_2 FF TN"
+    ]
+   ]
+  }
+ },
+ "phases": {
+  "10": "Engine shutdown",
+  "11": "Engine start",
+  "51": "Climb",
+  "71": "Final approach",
+  "01": "Electrical power on",
+  "02": "Taxi out",
+  "03": "Take-off roll",
+  "04": "Take-off roll",
+  "05": "Take-off climb",
+  "06": "Cruise",
+  "07": "Descent",
+  "08": "Landing roll",
+  "09": "Taxi in"
+ },
+ "engines": {
+  "C": "CFM56",
+  "I": "IAE V2500",
+  "W": "Pratt & Whitney PW1100G",
+  "F": "CFM LEAP-1A"
+ },
+ "vendors": {
+  "S": "Sagem",
+  "T": "Teledyne"
+ },
+ "common_triggers": {
+  "1000": "Manual request from the MCDU",
+  "2000": "Manual request from the remote print button",
+  "3000": "Airline-programmed start logic",
+  "8100": "Requested from the ground (uplink), sent at once",
+  "8200": "Requested from the ground (uplink), sent at the next occurrence"
+ },
+ "report_triggers": {
+  "10": {
+   "4410": "Start abort: starter air valve fault",
+   "4420": "Start abort: HP fuel shut-off valve failed",
+   "4430": "Start abort: EGT overtemperature",
+   "4440": "Start abort: stall",
+   "4450": "Start abort: ignition failure",
+   "4460": "Hung start",
+   "4470": "Start abort: start data failed",
+   "4480": "Slow start",
+   "5000": "EGT above the start limit",
+   "6000": "Scheduled (every set number of starts)",
+   "700X": "One of a series of consecutive start reports"
+  },
+  "13": {
+   "4000": "Scheduled (first main engine start from the APU in each operating-hour interval)"
+  },
+  "14": {
+   "4000": "APU shutdown by its control box",
+   "4110": "APU shutdown: no flame",
+   "4120": "APU shutdown: reverse flow",
+   "4130": "APU shutdown: loss of DC power",
+   "4140": "APU shutdown: high oil temperature",
+   "4160": "APU shutdown: air intake not open",
+   "4170": "APU shutdown: generator high oil temperature",
+   "4180": "APU shutdown: overtemperature",
+   "4190": "APU shutdown: sensor failure",
+   "4200": "APU shutdown: no acceleration",
+   "4210": "APU shutdown: start time exceeded",
+   "4220": "APU shutdown: overspeed",
+   "4230": "APU shutdown: control box failure",
+   "4240": "APU shutdown: low oil pressure",
+   "4250": "APU shutdown: loss of speed",
+   "4260": "APU shutdown: inlet guide vane failure"
+  },
+  "15": {
+   "4100": "Hard landing: excessive sink rate",
+   "4310": "Red level overweight hard landing with bounce",
+   "4320": "Amber level overweight hard landing with bounce",
+   "4400": "Hard landing: excessive vertical acceleration",
+   "4410": "Red level overweight hard landing",
+   "4420": "Amber level overweight hard landing",
+   "4500": "Hard landing with bounce: excessive vertical acceleration",
+   "4510": "Red level hard landing with bounce",
+   "4520": "Amber level hard landing with bounce",
+   "4610": "Red level hard landing",
+   "4620": "Amber level hard landing",
+   "4800": "Overweight landing: excessive sink rate",
+   "4900": "Overweight landing: excessive vertical acceleration",
+   "5100": "Turbulence: vertical acceleration above the positive limit, flaps up",
+   "5200": "Turbulence: vertical acceleration below the negative limit, flaps up",
+   "5300": "Turbulence: vertical acceleration out of limits, flaps extended",
+   "5400": "Spoiler excursion counter overflow",
+   "5600": "Amber level lateral acceleration in flight",
+   "5700": "Red level lateral acceleration in flight",
+   "7000": "Normal landing (sent after every landing)"
+  },
+  "19": {
+   "4000": "Air conditioning fault (one of the 41xx-43xx conditions)",
+   "4110": "Duct overheat: flight deck",
+   "4120": "Duct overheat: forward cabin",
+   "4130": "Duct overheat: aft cabin",
+   "4140": "Duct temperature limit exceeded four times: flight deck",
+   "4150": "Duct temperature limit exceeded four times: forward cabin",
+   "4160": "Duct temperature limit exceeded four times: aft cabin",
+   "4210": "Pack 1 compressor outlet above 230 C four times",
+   "4220": "Pack 2 compressor outlet above 230 C four times",
+   "4230": "Pack 1 compressor outlet above 260 C, or pack outlet above 95 C",
+   "4240": "Pack 2 compressor outlet above 260 C, or pack outlet above 95 C",
+   "4310": "Excessive cabin altitude warning",
+   "5100": "Cabin altitude above its limit",
+   "5200": "Cabin differential pressure above its limit"
+  },
+  "01": {
+   "4000": "Scheduled (every set number of flight hours or legs)",
+   "5000": "Scheduled with the cruise performance report",
+   "7000": "Follow-up to an engine divergence report <09>",
+   "600X": "Stable-frame search, one of a programmed series of reports"
+  },
+  "02": {
+   "5000": "Scheduled (every set number of flight hours or legs)"
+  },
+  "04": {
+   "4000": "Scheduled take-off (highest combined EGT in the take-off window)",
+   "4100": "Scheduled take-off, postponed while anti-ice was on",
+   "500X": "One of a series of consecutive take-off reports"
+  },
+  "06": {
+   "4000": "Engine stall",
+   "5100": "EGT above limit 1 during take-off",
+   "5200": "EGT above limit 2",
+   "5300": "EGT above limit 3",
+   "5400": "N1 above limit 1",
+   "5500": "N1 above limit 2",
+   "5600": "N2 above limit 1",
+   "5700": "N2 above limit 2",
+   "6000": "Fuel shut-off valve closed in flight"
+  },
+  "07": {
+   "4110": "Oil temperature above limit 1",
+   "4120": "Oil temperature above limit 2",
+   "4130": "Oil temperature above limit 3 for longer than the set time",
+   "4210": "Low oil pressure on the ground",
+   "4220": "Low oil pressure in flight",
+   "4230": "High oil pressure",
+   "4310": "Vibration (VB1) above advisory level",
+   "4320": "Vibration (VB2) above advisory level",
+   "4400": "PSB above its limit"
+  },
+  "09": {
+   "4110": "EGT divergence between engines, threshold 1",
+   "4120": "EGT divergence between engines, threshold 2",
+   "4130": "EGT divergence between engines, threshold 3",
+   "4140": "EGT divergence between engines, threshold 4",
+   "4150": "Nacelle temperature divergence, threshold 1",
+   "4160": "Nacelle temperature divergence, threshold 2",
+   "4170": "Nacelle temperature divergence, threshold 3",
+   "4180": "Nacelle temperature divergence, threshold 4"
+  }
+ },
+ "tentative_triggers": {
+  "15": {
+   "9900": "Landing (operator-programmed)"
+  },
+  "22": {
+   "4000": "Scheduled, once per flight"
+  },
+  "26": {
+   "4000": "Scheduled, once per flight"
+  },
+  "27": {
+   "4000": "Scheduled, once per flight"
+  },
+  "03": {
+   "4000": "Scheduled, once per flight"
+  }
+ },
+ "trigger_rules": [
+  "1. The report's own table (report_triggers[report]) by the exact code.",
+  "2. A report key ending in X (600X) covers the codes whose first three characters match and whose last character is a digit 1-9: 6001-6009, never 6000.",
+  "3. The common table (common_triggers) by the exact code.",
+  "4. Any other four-digit code starting with 3 is airline-programmed start logic: common_triggers['3000'].",
+  "5. The report's tentative table (tentative_triggers[report]), with ' (tentative)' appended.",
+  "6. Otherwise there is no meaning: leave trigger_meaning out and keep the code in trigger."
+ ]
+}

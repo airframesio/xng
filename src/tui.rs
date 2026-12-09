@@ -32,9 +32,10 @@ struct App {
     channels_hz: Vec<u64>,
 }
 
-pub fn run(mut source: Box<dyn IqSource>, cfg: SessionConfig) -> anyhow::Result<()> {
+pub fn run(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> anyhow::Result<()> {
     let sample_rate = source.sample_rate();
     let capture_center = if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
+    runtime::drop_out_of_capture(&mut cfg, sample_rate, capture_center, "")?;
     let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg)?;
 
     let bus = MessageBus::new();
@@ -403,6 +404,10 @@ fn detail_pretty(m: &Message) -> String {
                 out.push_str(&a.text);
                 out.push('\n');
             }
+            if let Some(lines) = a.app.as_ref().and_then(app_detail) {
+                out.push('\n');
+                out.push_str(&lines);
+            }
         }
         MessageBody::Vdl2 { details, .. }
         | MessageBody::Hfdl { details, .. }
@@ -424,6 +429,21 @@ fn detail_pretty(m: &Message) -> String {
         ));
     }
     out
+}
+
+/// Readable lines for a decoded ACARS application, when xng has wording
+/// for it (ADS-C groups).
+fn app_detail(app: &serde_json::Value) -> Option<String> {
+    let app = xng_acars::structured_app(app);
+    match app.get("app")?.as_str()? {
+        "adsc" => {
+            let m: xng_acars::adsc::AdscMessage = serde_json::from_value(app.clone()).ok()?;
+            let items = m.items();
+            let width = items.iter().map(|(l, _)| l.len()).max()?;
+            Some(items.iter().map(|(l, v)| format!("{l:<width$}  {v}\n")).collect())
+        }
+        _ => None,
+    }
 }
 
 fn walk_json(v: &serde_json::Value, indent: usize, out: &mut String) {

@@ -1,0 +1,10 @@
+{"messageType":"Standard Location (Short)",
+"hexData":"0E360000007FDFFE20FAF600000000",
+"hexId":"1C6C000000FFBFF",
+"countryCode":227,
+"protocolType":"EPIRB - Serial",
+"cSTypeApproval":0,
+"beaconSerialNumber":0,
+"errorCorrectingCode1":"110001000001111101011",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":false}

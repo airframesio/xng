@@ -30,6 +30,9 @@
 //! mode = "vdl2"          # rate/center/channels from the mode's plan
 //! feed = false           # decode locally but don't feed this decoder
 //! ```
+//!
+//! Sessions naming the same `sdr` share the radio: it is opened once, at a
+//! rate and center that hold all their channels (see `shared_capture`).
 
 use crate::outputs::airframes::{
     auto_suffix, default_endpoint, has_serializer, AirframesRouter, AirframesTarget, Route,
@@ -42,6 +45,10 @@ use xng_types::Mode;
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StationFile {
     pub station_id: String,
+    /// The station's UUID on Airframes (see `outputs::station_uuid`). Keeps
+    /// the feed on its station when the station is renamed. Optional: xng
+    /// keeps one per station by itself.
+    pub station_uuid: Option<String>,
     #[serde(default)]
     pub outputs: OutputsToml,
     #[serde(rename = "session")]
@@ -56,6 +63,9 @@ pub struct OutputsToml {
     /// Airband audio outputs: recordings, UDP, Icecast, scanner, ATC feed.
     #[serde(default)]
     pub airband: crate::airband::AirbandOutputs,
+    /// Radiosonde tracking, history, SondeHub and APRS (`[outputs.sonde]`).
+    #[serde(default)]
+    pub sonde: crate::outputs::sonde::SondeOutputs,
     pub jsonl: Option<PathBuf>,
     pub metrics: Option<String>,
     #[serde(default)]
@@ -115,6 +125,8 @@ pub struct AirframesToml {
     pub enabled: bool,
     /// Base station id; defaults to the top-level `station-id`.
     pub station_id: Option<String>,
+    /// UUID of the base station; defaults to the top-level `station-uuid`.
+    pub station_uuid: Option<String>,
     /// Derive a per-mode station id by appending the mode suffix
     /// (e.g. `KE-KSEA` → `KE-KSEA-ACARS`). Off by default (id used verbatim).
     #[serde(default)]
@@ -126,6 +138,21 @@ pub struct AirframesToml {
     /// Inmarsat Aero (both `aero-l` and `aero-c` sessions).
     pub aero: Option<AirframesModeToml>,
     pub iridium: Option<AirframesModeToml>,
+    /// Radiosondes (payload summaries to the sonde intake, UDP 5573).
+    pub sonde: Option<AirframesModeToml>,
+    /// `quic` (default): every feed as its own stream on one connection to
+    /// the feed gateway (TLS over TCP when UDP is blocked), per port while it
+    /// is down; or `ports`: one UDP/TCP/HTTP ingest per mode only (modes
+    /// with no per-port ingest are then not sent). Also `quic-only` and
+    /// `tls`. A mode with its own `host` (not Airframes) stays per port.
+    pub transport: Option<String>,
+    /// Feed gateway `host:port` (default feed.airframes.io:5580).
+    pub quic_endpoint: Option<String>,
+    /// PEM certificate/CA to trust for a self-hosted feed gateway.
+    pub quic_ca: Option<std::path::PathBuf>,
+    /// Lab only: no certificate check for the feed gateway.
+    #[serde(default)]
+    pub quic_insecure: bool,
 }
 
 /// Per-mode override block under `[outputs.airframes.<mode>]`.
@@ -136,6 +163,8 @@ pub struct AirframesModeToml {
     pub enabled: Option<bool>,
     /// Station id for this mode (overrides `auto-suffix` and the base).
     pub station_id: Option<String>,
+    /// UUID of that station (with `station-id`).
+    pub station_uuid: Option<String>,
     /// Override the ingest host (default: the verified public ingest).
     pub host: Option<String>,
     /// Override the ingest port.
@@ -155,6 +184,7 @@ impl AirframesToml {
             Mode::Ais => self.ais.as_ref(),
             Mode::AeroL | Mode::AeroC => self.aero.as_ref(),
             Mode::Iridium => self.iridium.as_ref(),
+            Mode::Sonde => self.sonde.as_ref(),
             _ => None,
         }
     }
@@ -199,9 +229,17 @@ pub struct SessionToml {
     pub feed: Option<bool>,
     /// Override the Airframes station id used for this decoder's messages.
     pub airframes_station_id: Option<String>,
+    /// UUID of that station (with `airframes-station-id`).
+    pub airframes_station_uuid: Option<String>,
     /// Airband channel defaults, per-channel overrides and the mix stream.
     #[serde(default)]
     pub airband: crate::airband::AirbandConfig,
+    /// Sonde band scanning (`[session.sonde]`).
+    #[serde(default)]
+    pub sonde: crate::sonde_scan::SondeScanSettings,
+    /// Analog FPV detection and band scanning (`[session.fpv]`).
+    #[serde(default)]
+    pub fpv: crate::fpv_scan::FpvSettings,
 }
 
 pub fn load(path: &Path) -> anyhow::Result<StationFile> {
@@ -239,6 +277,9 @@ impl StationFile {
         if let Some(a) = &mut self.outputs.airband.atc {
             fix(&mut a.credentials);
             fix(&mut a.ca);
+        }
+        if let Some(a) = &mut self.outputs.airframes {
+            fix(&mut a.quic_ca);
         }
         for s in &mut self.sessions {
             fix(&mut s.file);
@@ -288,6 +329,10 @@ pub fn build(
         zmq: st.outputs.zmq.clone(),
         airframes: Some(airframes_router(&st)),
         own_ship_mmsi: st.outputs.own_ship_mmsi,
+        sonde: {
+            st.outputs.sonde.validate().map_err(|e| anyhow::anyhow!("[outputs.sonde]: {e}"))?;
+            st.outputs.sonde.clone()
+        },
         airband: {
             st.outputs.airband.validate().map_err(|e| anyhow::anyhow!("[outputs.airband]: {e}"))?;
             st.outputs.airband.clone()
@@ -300,7 +345,11 @@ pub fn build(
     }
     if let Some(src) = &st.outputs.iridium_satmap {
         match crate::satmap::init(src) {
-            Ok(n) => tracing::info!("iridium satmap: {n} satellites ({src})"),
+            Ok(n) => {
+                tracing::info!("iridium satmap: {n} satellites ({src})");
+                // Receiver location from ring-alert Doppler needs the TLEs.
+                crate::doppler_locate::enable(0.0);
+            }
             Err(e) => tracing::warn!("iridium satmap disabled: {e}"),
         }
     }
@@ -319,7 +368,55 @@ pub fn build(
             Err(e) => tracing::warn!("APRS satellite correlation disabled: {e}"),
         }
     }
-    let mut sessions = Vec::new();
+    // Sessions naming the same SDR share one capture (see shared_capture).
+    let mut by_sdr: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, sess) in st.sessions.iter().enumerate() {
+        if let Some(sdr) = &sess.sdr {
+            by_sdr.entry(sdr.trim()).or_default().push(i);
+        }
+    }
+    let shared_group = |i: usize| -> Option<&Vec<usize>> {
+        st.sessions[i].sdr.as_deref().and_then(|s| by_sdr.get(s.trim())).filter(|g| g.len() > 1)
+    };
+
+    let make_cfg = |sess: &SessionToml,
+                    tune: &crate::tuning::Tune,
+                    mode: xng_types::Mode,
+                    center_hz: u64,
+                    channels: Vec<u64>,
+                    sdr_info: Option<xng_types::SdrInfo>|
+     -> anyhow::Result<crate::runtime::SessionConfig> {
+        Ok(crate::runtime::SessionConfig {
+            mode,
+            center_hz,
+            channels_hz: channels,
+            station_ident: st.station_id.clone(),
+            sdr: sdr_info,
+            outputs: outputs.clone(),
+            receiver_pos: parse_receiver_pos(&sess.receiver_pos)?,
+            label_filter: Default::default(),
+            ais_filter: crate::runtime::AisFilter {
+                include_types: sess.ais_include_types.clone(),
+                exclude_types: sess.ais_exclude_types.clone(),
+                include_mmsi: sess.ais_include_mmsi.clone(),
+                exclude_mmsi: sess.ais_exclude_mmsi.clone(),
+                min_interval_s: sess.ais_min_interval,
+                dedup_window_s: sess.ais_dedup_window,
+            },
+            demod_effort: tune.demod_effort.unwrap_or(crate::runtime::DemodEffort::Live),
+            max_ppm: tune.max_ppm,
+            airband: sess.airband.clone(),
+            sonde: crate::sonde_scan::SondeScanSettings {
+                channels_listed: !sess.channels.is_empty(),
+                ..sess.sonde.clone()
+            },
+            fpv: sess.fpv.clone(),
+        })
+    };
+
+    let mut slots: Vec<Option<(Box<dyn xng_sdr::IqSource>, crate::runtime::SessionConfig)>> =
+        (0..st.sessions.len()).map(|_| None).collect();
+    let mut tunes = Vec::with_capacity(st.sessions.len());
     for (i, sess) in st.sessions.iter().enumerate() {
         let label = format!("session {} ({})", i + 1, sess.mode);
         sess.airband.validate().map_err(|e| anyhow::anyhow!("{label} [session.airband]: {e}"))?;
@@ -331,7 +428,7 @@ pub fn build(
         }
         // Tuning: explicit values, or the mode plan via the same
         // derivation the TUI uses.
-        let tune = crate::tuning::Tune {
+        tunes.push(crate::tuning::Tune {
             mode: sess.mode.clone(),
             sample_rate: sess.sample_rate,
             center_freq: sess.center.clone(),
@@ -346,14 +443,22 @@ pub fn build(
                 .transpose()
                 .map_err(|e: String| anyhow::anyhow!("{label}: {e}"))?,
             max_ppm: sess.max_ppm,
-        };
+        });
+    }
+
+    for (i, sess) in st.sessions.iter().enumerate() {
+        if shared_group(i).is_some() {
+            continue;
+        }
+        let label = format!("session {} ({})", i + 1, sess.mode);
+        let tune = &tunes[i];
         let (mode, rate, center_hz, channels) = if tune.sample_rate.is_some()
             && tune.center_freq.is_some()
             && !tune.channels.is_empty()
         {
-            parse_tune(&tune)?
+            parse_tune(tune)?
         } else if let Some(sdr) = &sess.sdr {
-            resolve_tune_auto(&tune, sdr)?
+            resolve_tune_auto(tune, sdr)?
         } else {
             anyhow::bail!("{label}: file sessions need sample-rate, center, and channels");
         };
@@ -362,8 +467,10 @@ pub fn build(
             match (&sess.sdr, &sess.file) {
                 (Some(sdr), None) => {
                     let (src, backend) = open_sdr(sdr, rate, center_hz, sess.gain)?;
+                    let (src, radio) = crate::radio_stats::tap(src, sdr, backend);
+                    let src = crate::radio_stats::meter(src, &radio, mode.as_str());
                     let info = xng_types::SdrInfo {
-                        id: sdr.clone(),
+                        id: sdr.trim().to_string(),
                         driver: backend.to_string(),
                         serial: None,
                     };
@@ -389,32 +496,90 @@ pub fn build(
                 }
                 _ => unreachable!("validated in station::load"),
             };
-
-        sessions.push((
-            source,
-            crate::runtime::SessionConfig {
-                mode,
-                center_hz,
-                channels_hz: channels,
-                station_ident: st.station_id.clone(),
-                sdr: sdr_info,
-                outputs: outputs.clone(),
-                receiver_pos: parse_receiver_pos(&sess.receiver_pos)?,
-                label_filter: Default::default(),
-                ais_filter: crate::runtime::AisFilter {
-                    include_types: sess.ais_include_types.clone(),
-                    exclude_types: sess.ais_exclude_types.clone(),
-                    include_mmsi: sess.ais_include_mmsi.clone(),
-                    exclude_mmsi: sess.ais_exclude_mmsi.clone(),
-                    min_interval_s: sess.ais_min_interval,
-                    dedup_window_s: sess.ais_dedup_window,
-                },
-                demod_effort: tune.demod_effort.unwrap_or(crate::runtime::DemodEffort::Live),
-                max_ppm: tune.max_ppm,
-                airband: sess.airband.clone(),
-            },
-        ));
+        slots[i] = Some((source, make_cfg(sess, tune, mode, center_hz, channels, sdr_info)?));
     }
+
+    // Shared radios: one capture that holds every session's channels.
+    let mut groups: Vec<&Vec<usize>> = by_sdr.values().filter(|g| g.len() > 1).collect();
+    groups.sort();
+    for group in groups {
+        let sdr = st.sessions[group[0]].sdr.as_deref().expect("sdr session").trim().to_string();
+        let names: Vec<String> = group.iter().map(|&i| format!("{} ({})", i + 1, st.sessions[i].mode)).collect();
+        let label = format!("sessions {} on {sdr}", names.join(", "));
+        let mut members = Vec::with_capacity(group.len());
+        for &i in group {
+            let mode: xng_types::Mode =
+                tunes[i].mode.parse().map_err(|e: String| anyhow::anyhow!("{label}: {e}"))?;
+            let channels = tunes[i]
+                .channels
+                .iter()
+                .map(|c| crate::freq::parse_hz(c))
+                .collect::<anyhow::Result<Vec<u64>>>()?;
+            members.push(crate::shared_capture::Member { mode, auto: channels.is_empty(), channels });
+        }
+        // One gain for the radio.
+        let gains: Vec<f64> = group.iter().filter_map(|&i| st.sessions[i].gain).collect();
+        anyhow::ensure!(
+            gains.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9),
+            "{label}: sessions sharing a radio must use the same gain"
+        );
+        let gain = gains.first().copied();
+        let caps = crate::sdr_open::probe_rate_caps(&sdr);
+        let rtl = crate::sdr_args::SdrArgs::parse(&sdr)
+            .driver
+            .is_some_and(|d| d.eq_ignore_ascii_case("rtlsdr"));
+        // A `sample-rate` or `center` set on any of the sessions is the
+        // radio's: the ones that are set must agree.
+        let rates: Vec<f64> = group.iter().filter_map(|&i| st.sessions[i].sample_rate).collect();
+        anyhow::ensure!(
+            rates.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-6),
+            "{label}: sessions sharing a radio must use the same sample-rate"
+        );
+        let explicit_rate = rates.first().copied();
+        if let Some(r) = explicit_rate {
+            anyhow::ensure!(
+                !rtl || r <= crate::shared_capture::RTL_MAX_RATE + 1e-6,
+                "{label}: sample-rate {:.2} MS/s is above the {:.1} MS/s an RTL-SDR captures reliably",
+                r / 1e6,
+                crate::shared_capture::RTL_MAX_RATE / 1e6
+            );
+        }
+        let centers = group
+            .iter()
+            .filter_map(|&i| st.sessions[i].center.as_deref())
+            .map(|c| crate::freq::parse_hz(c).map_err(|e| anyhow::anyhow!("{label}: center: {e}")))
+            .collect::<anyhow::Result<Vec<u64>>>()?;
+        anyhow::ensure!(
+            centers.windows(2).all(|w| w[0] == w[1]),
+            "{label}: sessions sharing a radio must use the same center"
+        );
+        let cap = explicit_rate
+            .or_else(|| crate::shared_capture::max_rate(&caps, rtl))
+            .unwrap_or_else(|| {
+                members.iter().map(|m| crate::commands::scan::plan(m.mode).0).fold(0.0, f64::max)
+            });
+        let budget = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 4;
+        let fixed = crate::shared_capture::Fixed { rate: explicit_rate, center: centers.first().copied() };
+        let shared = crate::shared_capture::plan(&members, &caps, cap, budget, fixed)
+            .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+        tracing::info!(
+            "{label}: one capture at {:.0} S/s centered {:.3} MHz",
+            shared.sample_rate,
+            shared.center_hz as f64 / 1e6
+        );
+        let (src, backend) = open_sdr(&sdr, shared.sample_rate, shared.center_hz, gain)?;
+        let (src, radio) = crate::radio_stats::tap(src, &sdr, backend);
+        let handles = crate::shared_capture::split(src, group.len(), false, sdr.clone());
+        for (k, (handle, channels)) in handles.into_iter().zip(shared.channels).enumerate() {
+            let i = group[k];
+            let handle = crate::radio_stats::meter(handle, &radio, members[k].mode.as_str());
+            let info = xng_types::SdrInfo { id: sdr.clone(), driver: backend.to_string(), serial: None };
+            let cfg =
+                make_cfg(&st.sessions[i], &tunes[i], members[k].mode, shared.center_hz, channels, Some(info))?;
+            slots[i] = Some((handle, cfg));
+        }
+    }
+    let sessions: Vec<_> = slots.into_iter().map(|s| s.expect("every session resolved")).collect();
     // Airband streams are named by frequency, so a frequency may be heard by
     // one session only.
     let mut seen = std::collections::HashSet::new();
@@ -455,8 +620,27 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
         return AirframesRouter::default();
     }
 
+    let quic = match crate::outputs::airframes_quic::QuicSettings::for_transport(
+        af.transport.as_deref(),
+        af.quic_endpoint.clone(),
+        af.quic_ca.clone(),
+        af.quic_insecure,
+    ) {
+        Ok(q) => q,
+        Err(e) => {
+            tracing::error!("{e:#}; feeding per port");
+            None
+        }
+    };
     let base = af.station_id.clone().unwrap_or_else(|| f.station_id.clone());
+    let base_uuid = af
+        .station_uuid
+        .clone()
+        .or_else(|| f.station_uuid.clone())
+        .or_else(crate::outputs::station_uuid::from_env);
     let mut routes = Vec::new();
+    let mut links = Vec::new();
+    let mut gateway_only = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
     for sess in &f.sessions {
@@ -471,9 +655,46 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
         if mode_cfg.and_then(|m| m.enabled) == Some(false) {
             continue;
         }
-        let Some((dhost, dport, proto)) = default_endpoint(mode) else {
-            // STD-C/ADS-B/UAT/...: no per-port ingest.
-            if mode_cfg.is_some() {
+        // A session is one SDR (or a file); messages carry this id in their
+        // provenance, letting the router target it precisely.
+        let sdr_id = sess.sdr.as_deref().map_or_else(|| "file".to_string(), |s| s.trim().to_string());
+        // The station and its UUID slot: where its name is set, so renaming
+        // it keeps the UUID (see `outputs::station_uuid`).
+        // AeroL and AeroC share one `[outputs.airframes.aero]` block and one
+        // auto-suffixed ident, so they share their mode/base slots too.
+        let slot_mode = match mode {
+            Mode::AeroL | Mode::AeroC => "aero",
+            m => m.as_str(),
+        };
+        let (station_id, slot, explicit_uuid) = if let Some(id) = &sess.airframes_station_id {
+            (id.clone(), format!("session:{sdr_id}:{}", mode.as_str()), sess.airframes_station_uuid.clone())
+        } else if let Some(id) = mode_cfg.and_then(|m| m.station_id.clone()) {
+            (id, format!("mode:{slot_mode}"), mode_cfg.and_then(|m| m.station_uuid.clone()))
+        } else if af.auto_suffix {
+            (auto_suffix(&base, mode), format!("base:{slot_mode}"), None)
+        } else {
+            (base.clone(), "base".to_string(), base_uuid.clone())
+        };
+        let station_uuid = crate::outputs::station_uuid::resolve(&slot, &station_id, explicit_uuid.as_deref());
+        // Once linked to an account, the station's name on Airframes.
+        let station_id = crate::outputs::station_uuid::effective_ident(&slot, &station_id);
+        if let Some(source_type) = crate::outputs::station_link::source_type(mode) {
+            if !links.iter().any(|l: &crate::outputs::station_link::StationLink| l.slot == slot) {
+                links.push(crate::outputs::station_link::StationLink {
+                    slot: slot.clone(),
+                    ident: station_id.clone(),
+                    uuid: station_uuid.clone(),
+                    source_type,
+                    explicit_uuid: explicit_uuid.as_deref().and_then(crate::outputs::station_uuid::parse).is_some(),
+                });
+            }
+        }
+        let per_port = default_endpoint(mode).filter(|_| has_serializer(mode));
+        let Some((dhost, dport, proto)) = per_port else {
+            if quic.is_some() && crate::outputs::airframes_quic::gateway_eligible(mode) {
+                // No per-port ingest: through the feed gateway once it lists the mode.
+                gateway_only.push((Some(sdr_id), mode, station_id, Some(station_uuid)));
+            } else if mode_cfg.is_some() {
                 tracing::info!(
                     "airframes: {} has no public per-port ingest — fed via asf-2.0 only",
                     mode.as_str()
@@ -481,22 +702,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
             }
             continue;
         };
-        if !has_serializer(mode) {
-            if mode_cfg.is_some() {
-                tracing::info!(
-                    "airframes: {} feed configured but its native serializer isn't implemented yet — fed via asf-2.0 only",
-                    mode.as_str()
-                );
-            }
-            continue;
-        }
 
-        let station_id = sess
-            .airframes_station_id
-            .clone()
-            .or_else(|| mode_cfg.and_then(|m| m.station_id.clone()))
-            .or_else(|| af.auto_suffix.then(|| auto_suffix(&base, mode)))
-            .unwrap_or_else(|| base.clone());
         let host = mode_cfg.and_then(|m| m.host.clone()).unwrap_or_else(|| dhost.to_string());
         let port = mode_cfg.and_then(|m| m.port).unwrap_or(dport);
 
@@ -507,17 +713,17 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
             );
         }
 
-        // A station session is one SDR (or a file); messages carry this id in
-        // their provenance, letting the router target it precisely.
-        let sdr_id = sess.sdr.clone().unwrap_or_else(|| "file".to_string());
         routes.push(Route {
             sdr_id: Some(sdr_id),
             mode,
-            target: AirframesTarget { host, port, proto, station_id },
+            target: AirframesTarget { host, port, proto, station_id, station_uuid: Some(station_uuid) },
         });
     }
 
-    AirframesRouter { routes }
+    let quic = quic.filter(|_| !routes.is_empty() || !gateway_only.is_empty());
+    let mut router = AirframesRouter { routes, quic, links };
+    crate::outputs::airframes::add_gateway_routes(&mut router, &gateway_only);
+    router
 }
 
 #[cfg(test)]
@@ -639,6 +845,34 @@ mode = "vdl2"
     }
 
     #[test]
+    fn airframes_transport_quic() {
+        let toml = r#"
+station-id = "KE-KSEA"
+[outputs.airframes]
+transport = "quic"
+quic-endpoint = "gw.example:5580"
+[[session]]
+sdr = "rtl-acars"
+mode = "acars"
+"#;
+        let f: StationFile = toml::from_str(toml).unwrap();
+        let q = airframes_router(&f).quic.expect("quic uplink");
+        // A mode with no per-port ingest is routed through the gateway only.
+        let with_stdc = format!("{toml}[[session]]\nsdr = \"rtl-stdc\"\nmode = \"std-c\"\n");
+        let r = airframes_router(&toml::from_str(&with_stdc).unwrap());
+        let stdc = r.routes.iter().find(|x| x.mode == Mode::StdC).expect("std-c route");
+        assert_eq!(stdc.target.proto, crate::outputs::airframes::Proto::Gateway);
+        assert_eq!(q.endpoint, "gw.example:5580");
+        assert_eq!(q.transport, "auto");
+        // Default: the feed gateway too.
+        let f: StationFile = toml::from_str(&toml.replace("transport = \"quic\"\n", "")).unwrap();
+        assert_eq!(airframes_router(&f).quic.expect("quic by default").transport, "auto");
+        // `ports` opts out: per-port only.
+        let f: StationFile = toml::from_str(&toml.replace("transport = \"quic\"", "transport = \"ports\"")).unwrap();
+        assert!(airframes_router(&f).quic.is_none());
+    }
+
+    #[test]
     fn airframes_block_resolves_per_session() {
         let toml = r#"
 station-id = "KE-KSEA"
@@ -665,6 +899,62 @@ airframes-station-id = "KE-KSEA-CUSTOM"
         let s3 = r.routes.iter().find(|x| x.sdr_id.as_deref() == Some("rtl-acars3")).unwrap();
         assert_eq!(s3.target.station_id, "KE-KSEA-CUSTOM"); // session override wins
         assert!(r.routes.iter().all(|x| x.sdr_id.as_deref() != Some("rtl-acars2")));
+    }
+
+    #[test]
+    fn airframes_routes_carry_station_uuids() {
+        let toml = r#"
+station-id = "KE-UUID"
+station-uuid = "3F2B8C1E-7D4A-4C9E-9B1F-2A6E5D4C3B2A"
+[outputs.airframes]
+[outputs.airframes.vdl2]
+station-id = "KE-UUID-VDL2"
+station-uuid = "11111111-2222-4333-8444-555555555555"
+[[session]]
+sdr = "uuid-acars"
+mode = "acars"
+[[session]]
+sdr = "uuid-vdl2"
+mode = "vdl2"
+[[session]]
+sdr = "uuid-hfdl"
+mode = "hfdl"
+airframes-station-id = "KE-UUID-HF"
+"#;
+        let f: StationFile = toml::from_str(toml).unwrap();
+        let r = airframes_router(&f);
+        let by = |sdr: &str| r.routes.iter().find(|x| x.sdr_id.as_deref() == Some(sdr)).unwrap();
+        // The base station takes the top-level UUID, lower-cased.
+        assert_eq!(by("uuid-acars").target.station_uuid.as_deref(), Some("3f2b8c1e-7d4a-4c9e-9b1f-2a6e5d4c3b2a"));
+        assert_eq!(by("uuid-vdl2").target.station_uuid.as_deref(), Some("11111111-2222-4333-8444-555555555555"));
+        // No UUID set: one is kept for the session's slot, first derived from
+        // its ident.
+        let hf = by("uuid-hfdl").target.station_uuid.clone().unwrap();
+        assert!(crate::outputs::station_uuid::parse(&hf).is_some());
+        assert_eq!(airframes_router(&f).routes[2].target.station_uuid.as_deref(), Some(hf.as_str()));
+    }
+
+    #[test]
+    fn aero_l_and_aero_c_share_one_station_uuid() {
+        // Both read `[outputs.airframes.aero]`, so they feed one station.
+        // After a rename, a newly added aero-c session must keep the UUID
+        // the aero-l one saved.
+        let tag = uuid::Uuid::new_v4().simple().to_string()[..8].to_uppercase();
+        let old = format!(
+            "station-id = \"KE-{tag}\"\n[outputs.airframes]\n[outputs.airframes.aero]\nstation-id = \"KE-{tag}-OLD\"\n[[session]]\nsdr = \"aero-l\"\nmode = \"aero-l\"\n"
+        );
+        let f: StationFile = toml::from_str(&old).unwrap();
+        let first = airframes_router(&f).routes[0].target.station_uuid.clone().unwrap();
+        let renamed = format!(
+            "{}[[session]]\nsdr = \"aero-c\"\nmode = \"aero-c\"\n",
+            old.replace("-OLD", "-NEW")
+        );
+        let f: StationFile = toml::from_str(&renamed).unwrap();
+        let r = airframes_router(&f);
+        assert_eq!(r.routes.len(), 2);
+        for route in &r.routes {
+            assert_eq!(route.target.station_uuid.as_deref(), Some(first.as_str()));
+        }
     }
 
     #[test]

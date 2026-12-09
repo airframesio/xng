@@ -149,7 +149,24 @@ impl From<&Message> for asf2::DecodedMessage {
             | MessageBody::Eot { kind, details }
             | MessageBody::Flex { kind, details }
             | MessageBody::Vdes { kind, details }
-            | MessageBody::Airband { kind, details } => {
+            | MessageBody::Airband { kind, details }
+            | MessageBody::Meshtastic { kind, details }
+            | MessageBody::MeshCore { kind, details }
+            | MessageBody::Fanet { kind, details }
+            | MessageBody::Dme { kind, details }
+            | MessageBody::Bluetooth { kind, details } => {
+                Some(asf2::decoded_message::Body::Generic(asf2::GenericBody {
+                    kind: kind.clone(),
+                    details_json: details.to_string(),
+                }))
+            }
+            // Drone: the generic body has no field for the protocol, and the
+            // mode does not imply it, so it travels inside the details.
+            MessageBody::Drone { protocol, kind, details } => {
+                let mut details = details.clone();
+                if let Some(o) = details.as_object_mut() {
+                    o.insert("protocol".into(), protocol.clone().into());
+                }
                 Some(asf2::decoded_message::Body::Generic(asf2::GenericBody {
                     kind: kind.clone(),
                     details_json: details.to_string(),
@@ -159,6 +176,13 @@ impl From<&Message> for asf2::DecodedMessage {
             MessageBody::Time { station, details } => {
                 Some(asf2::decoded_message::Body::Generic(asf2::GenericBody {
                     kind: station.clone(),
+                    details_json: details.to_string(),
+                }))
+            }
+            // Navaid observation: the ident is also inside the details.
+            MessageBody::Navaid { kind, details, .. } => {
+                Some(asf2::decoded_message::Body::Generic(asf2::GenericBody {
+                    kind: kind.clone(),
                     details_json: details.to_string(),
                 }))
             }

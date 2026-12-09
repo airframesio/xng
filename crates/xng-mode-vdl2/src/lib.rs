@@ -9,14 +9,17 @@
 //!
 //! See PROVENANCE.md for clean-room sourcing (no GPL decoder code used).
 
+pub mod asn1per;
 pub mod atn;
 pub mod atn_cpdlc;
 pub mod avlc;
+pub mod cpdlc_text;
 pub mod demod;
 pub mod header;
 pub mod interleave;
 pub mod modulate;
 pub mod scramble;
+pub mod ulcs;
 
 use chrono::Utc;
 use num_complex::Complex;
@@ -52,6 +55,100 @@ pub struct Vdl2Frame {
     pub noise_dbfs: f32,
 }
 
+/// Decodes the content of AVLC frames (ACARS, ATN) and keeps the X.25,
+/// CLNP and COTP reassembly state of one channel.
+pub struct AvlcDecoder {
+    x25: atn::X25Reassembler,
+    clnp: atn::ClnpReassembler,
+    cotp: atn::CotpReassembler,
+}
+
+impl Default for AvlcDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AvlcDecoder {
+    pub fn new() -> Self {
+        Self {
+            x25: atn::X25Reassembler::new(),
+            clnp: atn::ClnpReassembler::new(),
+            cotp: atn::CotpReassembler::new(),
+        }
+    }
+
+    /// Decode one frame from its octets (addresses through FCS), the form
+    /// dumpvdl2's raw frame files store. `now` (seconds) drives the
+    /// reassembly timeouts. `None` when the FCS is wrong.
+    pub fn decode_octets(&mut self, octets: &[u8], now: f64) -> Option<Vdl2Frame> {
+        avlc::parse_octets(octets.to_vec()).map(|f| self.decode_frame(f, now))
+    }
+
+    /// Decode the information field of an ATN I-frame on its own, for
+    /// decoders that print only that (vdlm2dec's hex): `air` is true when
+    /// the aircraft sent it, `None` when unknown; `src`/`dst` name the link
+    /// for reassembly. The result is the frame's `atn` value.
+    pub fn decode_atn_info(
+        &mut self,
+        info: &[u8],
+        air: Option<bool>,
+        src: &str,
+        dst: &str,
+        now: f64,
+    ) -> Option<serde_json::Value> {
+        let link = AtnLink {
+            air,
+            src: src.into(),
+            dst: dst.into(),
+        };
+        decode_atn(
+            info,
+            &link,
+            &mut self.x25,
+            &mut self.clnp,
+            &mut self.cotp,
+            now,
+        )
+    }
+
+    fn decode_frame(&mut self, frame: avlc::AvlcFrame, now: f64) -> Vdl2Frame {
+        let acars = match frame.payload {
+            avlc::Payload::Acars => {
+                let start = frame.info.iter().position(|&b| b != 0xFF).unwrap_or(0);
+                xng_acars::block::parse(&frame.info[start..])
+            }
+            _ => None,
+        };
+        // ATN transport rides in I-frame info fields: an ISO 8208
+        // packet (most links) or bare CLNP/ES-IS/IDRP.
+        let atn = if acars.is_none() && matches!(frame.control, avlc::Control::Info { .. }) {
+            let link = AtnLink::of(&frame);
+            decode_atn(
+                &frame.info,
+                &link,
+                &mut self.x25,
+                &mut self.clnp,
+                &mut self.cotp,
+                now,
+            )
+        } else {
+            None
+        };
+        Vdl2Frame {
+            avlc: frame,
+            acars,
+            atn,
+            rs_corrected: 0,
+            freq_skew_hz: 0.0,
+            snr_db: 0.0,
+            burst_len_octets: 0,
+            hdr_bits_fixed: 0,
+            noise_dbfs: 0.0,
+        }
+    }
+}
+
 /// Preferred channel rate (an exact 10 samples/symbol), used when the capture
 /// rate is an integer multiple of it.
 const CHANNEL_RATE_NATIVE: f64 = 105_000.0;
@@ -64,13 +161,10 @@ const CHANNEL_RATE_NATIVE: f64 = 105_000.0;
 /// removes it. Otherwise prefer the high channel rate when the capture divides
 /// into it; 50 kS/s remains the floor (and the vendored-fixture rate).
 fn channel_rate_for(input_rate: f64) -> f64 {
-    if input_rate >= CHANNEL_RATE_NATIVE
-        && (input_rate / CHANNEL_RATE_NATIVE).fract().abs() < 1e-9
+    if input_rate >= CHANNEL_RATE_NATIVE && (input_rate / CHANNEL_RATE_NATIVE).fract().abs() < 1e-9
     {
         CHANNEL_RATE_NATIVE
-    } else if input_rate >= CHANNEL_RATE_HI
-        && (input_rate / CHANNEL_RATE_HI).fract().abs() < 1e-9
-    {
+    } else if input_rate >= CHANNEL_RATE_HI && (input_rate / CHANNEL_RATE_HI).fract().abs() < 1e-9 {
         CHANNEL_RATE_HI
     } else {
         CHANNEL_RATE
@@ -103,9 +197,7 @@ struct ChannelBack {
     select_buf: Vec<Complex<f32>>,
     demod: demod::Vdl2Demod,
     rs: ReedSolomon,
-    x25: atn::X25Reassembler,
-    clnp: atn::ClnpReassembler,
-    cotp: atn::CotpReassembler,
+    frames: AvlcDecoder,
 }
 
 impl ChannelBack {
@@ -129,9 +221,7 @@ impl ChannelBack {
             select_buf: Vec::new(),
             demod: demod::Vdl2Demod::new(channel_rate),
             rs: interleave::vdl2_rs(),
-            x25: atn::X25Reassembler::new(),
-            clnp: atn::ClnpReassembler::new(),
-            cotp: atn::CotpReassembler::new(),
+            frames: AvlcDecoder::new(),
         }
     }
 
@@ -149,33 +239,14 @@ impl ChannelBack {
         let mut out = Vec::new();
         for burst in self.demod.process(selected, &self.rs) {
             for frame in burst.frames {
-                let acars = match frame.payload {
-                    avlc::Payload::Acars => {
-                        let start = frame.info.iter().position(|&b| b != 0xFF).unwrap_or(0);
-                        xng_acars::block::parse(&frame.info[start..])
-                    }
-                    _ => None,
-                };
-                // ATN transport rides in I-frame info fields: an ISO 8208
-                // packet (most links) or bare CLNP/ES-IS/IDRP.
-                let atn = if acars.is_none()
-                    && matches!(frame.control, avlc::Control::Info { .. })
-                {
-                    decode_atn(&frame.info, &mut self.x25, &mut self.clnp, &mut self.cotp, now)
-                } else {
-                    None
-                };
-                out.push(Vdl2Frame {
-                    avlc: frame,
-                    acars,
-                    atn,
-                    rs_corrected: burst.rs_corrected,
-                    freq_skew_hz: burst.freq_skew_hz,
-                    snr_db: burst.snr_db,
-                    burst_len_octets: burst.tl_bits.div_ceil(8),
-                    hdr_bits_fixed: burst.hdr_bits_fixed,
-                    noise_dbfs: burst.noise_dbfs,
-                });
+                let mut f = self.frames.decode_frame(frame, now);
+                f.rs_corrected = burst.rs_corrected;
+                f.freq_skew_hz = burst.freq_skew_hz;
+                f.snr_db = burst.snr_db;
+                f.burst_len_octets = burst.tl_bits.div_ceil(8);
+                f.hdr_bits_fixed = burst.hdr_bits_fixed;
+                f.noise_dbfs = burst.noise_dbfs;
+                out.push(f);
             }
         }
         out
@@ -197,7 +268,12 @@ impl Vdl2ChannelDecoder {
         let ddc = if (input_rate - channel_rate).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
         } else {
-            Some(Ddc::new(input_rate, channel_rate, freq_offset_hz, CHANNEL_PASSBAND_HZ)?)
+            Some(Ddc::new(
+                input_rate,
+                channel_rate,
+                freq_offset_hz,
+                CHANNEL_PASSBAND_HZ,
+            )?)
         };
         Ok(Self {
             ddc,
@@ -240,15 +316,23 @@ impl Vdl2ChannelDecoder {
 }
 
 /// One-sided passband of the channelizer front end, which filters every
-/// channel to it: this is VDL2's channel filter on the channelized path
-/// (the back end's own selectivity FIR is skipped there). 10.5 kHz is the
-/// symbol rate, the same cutoff as that FIR — flat through the RC band edge
-/// (±8.4 kHz), the transition in the noise-only region. The channelizer's
-/// residual-vs-bin-edge rule is sized from it too. Passing that rule does not make a critically sampled bin
-/// flat there: a channel 37.5 kHz off a 100 kHz bin center still sits in the
-/// prototype's roll-off; the 2× bank the default uses is flat there (see
+/// channel to it: this is VDL2's channel filter on the channelized path (the
+/// back end's own selectivity FIR is skipped there).
+///
+/// The RC(α=0.6) spectrum ends at ±8.4 kHz and is about 26 dB down at
+/// 7.5 kHz, so a wider passband adds mostly noise. In
+/// `examples/sensitivity_wide` the default 2× bank decodes 75–80 of 100
+/// bursts at 18 dB in-channel SNR, against 18–19 at 10.5 kHz. The edge still
+/// leaves room for a transmitter 5 ppm off frequency (685 Hz at 137 MHz).
+/// Narrower gives that margin up: at 6.5 kHz a burst 1 kHz off decodes worse
+/// than at 10.5 kHz.
+///
+/// The channelizer's residual-vs-bin-edge rule is sized from it too. Passing
+/// that rule does not make a critically sampled bin flat there: a channel
+/// 37.5 kHz off a 100 kHz bin center still sits in the prototype's roll-off;
+/// the 2× bank the default uses is flat there (see
 /// [`Vdl2MultiChannelDecoder::new`]).
-pub const CHANNELIZER_PASSBAND_HZ: f64 = 10_500.0;
+pub const CHANNELIZER_PASSBAND_HZ: f64 = 7_500.0;
 
 /// One-sided passband for the shared-decimation front end at `channel_rate`.
 ///
@@ -341,7 +425,12 @@ impl Vdl2MultiChannelDecoder {
                 })?,
             ),
         };
-        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+        Ok(Self::with_front(
+            front,
+            input_rate,
+            channel_rate,
+            offsets.len(),
+        ))
     }
 
     /// Build with the shared-decimation front end explicitly (no fallback).
@@ -353,7 +442,12 @@ impl Vdl2MultiChannelDecoder {
             offsets,
             shared_front_passband_hz(channel_rate),
         )?);
-        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+        Ok(Self::with_front(
+            front,
+            input_rate,
+            channel_rate,
+            offsets.len(),
+        ))
     }
 
     /// Build with the critically sampled channelizer front end explicitly
@@ -379,7 +473,12 @@ impl Vdl2MultiChannelDecoder {
             CHANNELIZER_PASSBAND_HZ,
             oversample,
         )?);
-        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+        Ok(Self::with_front(
+            front,
+            input_rate,
+            channel_rate,
+            offsets.len(),
+        ))
     }
 
     fn with_front(front: Front, input_rate: f64, channel_rate: f64, channels: usize) -> Self {
@@ -389,7 +488,9 @@ impl Vdl2MultiChannelDecoder {
         };
         Self {
             front,
-            backs: (0..channels).map(|_| ChannelBack::new(channel_rate, source)).collect(),
+            backs: (0..channels)
+                .map(|_| ChannelBack::new(channel_rate, source))
+                .collect(),
             channel_bufs: vec![Vec::new(); channels],
             samples_seen: 0,
             input_rate,
@@ -446,9 +547,34 @@ impl Vdl2MultiChannelDecoder {
     }
 }
 
+/// Who sent an ATN frame: `air` is true for the aircraft, and the AVLC
+/// addresses key compressed CLNP reassembly.
+#[derive(Debug, Clone, Default)]
+struct AtnLink {
+    air: Option<bool>,
+    src: String,
+    dst: String,
+}
+
+impl AtnLink {
+    fn of(frame: &avlc::AvlcFrame) -> Self {
+        let air = match frame.src.kind {
+            avlc::AddressType::Aircraft => Some(true),
+            avlc::AddressType::GroundIcao | avlc::AddressType::GroundDelegated => Some(false),
+            _ => None,
+        };
+        AtnLink {
+            air,
+            src: frame.src.addr.clone(),
+            dst: frame.dst.addr.clone(),
+        }
+    }
+}
+
 /// Decode an I-frame information field as ATN transport.
 fn decode_atn(
     info: &[u8],
+    link: &AtnLink,
     x25: &mut atn::X25Reassembler,
     clnp: &mut atn::ClnpReassembler,
     cotp: &mut atn::CotpReassembler,
@@ -459,7 +585,10 @@ fn decode_atn(
         v["layer"] = serde_json::json!("x25");
         if pkt.kind == "data" {
             if let Some(full) = x25.push(&pkt, now) {
-                if let Some(net) = decode_network(&full, clnp, cotp, now) {
+                if full.len() != pkt.payload.len() {
+                    v["x25_reassembled"] = serde_json::json!(true);
+                }
+                if let Some(net) = decode_network(&full, link, clnp, cotp, now) {
                     v["network"] = net;
                 }
             } else {
@@ -467,13 +596,13 @@ fn decode_atn(
             }
         } else if !pkt.payload.is_empty() {
             // Call user data names the network protocol.
-            if let Some(net) = decode_network(&pkt.payload, clnp, cotp, now) {
+            if let Some(net) = decode_network(&pkt.payload, link, clnp, cotp, now) {
                 v["network"] = net;
             }
         }
         return Some(v);
     }
-    decode_network(info, clnp, cotp, now)
+    decode_network(info, link, clnp, cotp, now)
 }
 
 /// Parse an ATN network-layer payload, reassembling segmented CLNP data
@@ -485,29 +614,50 @@ fn decode_atn(
 /// arrives.
 fn decode_network(
     b: &[u8],
+    link: &AtnLink,
     clnp: &mut atn::ClnpReassembler,
     cotp: &mut atn::CotpReassembler,
     now: f64,
 ) -> Option<serde_json::Value> {
-    // Only CLNP (NLPID 0x81) is segmentable here; other protocols pass
-    // straight through.
+    let air = link.air;
+    // Full CLNP (NLPID 0x81) and compressed-header derived PDUs are
+    // segmentable; other protocols pass straight through.
     if b.first() == Some(&0x81) {
         match clnp.push(b, now) {
             Some(full) => {
-                let mut v = atn::parse_network(&full)?;
-                cotp_reassemble(&full, &mut v, cotp, now);
+                let mut v = atn::parse_network_dir(&full, air)?;
+                if let Some(tpdu) = atn::clnp_cotp_tpdu(&full) {
+                    cotp_reassemble(tpdu, &mut v, cotp, link, now);
+                }
                 Some(v)
             }
             None => {
                 // Incomplete data unit: surface this fragment's header plus a
                 // reassembling marker.
-                let mut v = atn::parse_network(b)?;
+                let mut v = atn::parse_network_dir(b, air)?;
+                v["reassembling"] = serde_json::json!(true);
+                Some(v)
+            }
+        }
+    } else if atn::clnp_compressed_segment(b).is_some() {
+        match clnp.push_compressed(b, (&link.src, &link.dst), now) {
+            Some((first, payload)) => {
+                let mut v = atn::parse_clnp_compressed_reassembled(&first, &payload, air)?;
+                cotp_reassemble(&payload, &mut v, cotp, link, now);
+                Some(v)
+            }
+            None => {
+                let mut v = atn::parse_network_dir(b, air)?;
                 v["reassembling"] = serde_json::json!(true);
                 Some(v)
             }
         }
     } else {
-        atn::parse_network(b)
+        let mut v = atn::parse_network_dir(b, air)?;
+        if let Some(tpdu) = atn::clnp_compressed_cotp_tpdu(b) {
+            cotp_reassemble(tpdu, &mut v, cotp, link, now);
+        }
+        Some(v)
     }
 }
 
@@ -518,39 +668,44 @@ fn decode_network(
 /// here we only act on the reassembled (multi-DT) case, and mark a DT that is
 /// still awaiting further segments.
 fn cotp_reassemble(
-    full: &[u8],
+    tpdu: &[u8],
     v: &mut serde_json::Value,
     cotp: &mut atn::CotpReassembler,
+    link: &AtnLink,
     now: f64,
 ) {
-    let Some(tpdu) = atn::clnp_cotp_tpdu(full) else { return };
-    // Only DT TPDUs carry a segmentable TSDU.
-    let Some((_, eot, seq, _)) = atn::cotp_dt_segment(tpdu) else { return };
-    // A lone complete TSDU (seq 0, EOT) is handled inline already.
-    let multi_segment = !(seq == 0 && eot);
-    if !multi_segment {
-        return;
-    }
-    match cotp.push(tpdu, now) {
-        Some(tsdu) => {
-            if let Some(app) = atn::parse_cotp_user_app(&tsdu) {
-                if let Some(c) = v.get_mut("cotp") {
-                    c["app"] = app;
-                    c["tsdu_reassembled"] = serde_json::json!(true);
-                    c["tsdu_len"] = serde_json::json!(tsdu.len());
-                }
+    match cotp.push((&link.src, &link.dst), tpdu, now) {
+        Some(atn::CotpPush::Reassembled(tsdu)) => {
+            if let Some(c) = v.get_mut("cotp") {
+                c.as_object_mut().map(|m| m.remove("tsdu_segment"));
+                atn::merge_user_app(c, &tsdu, link.air);
+                c["tsdu_reassembled"] = serde_json::json!(true);
+                c["reasm_status"] = serde_json::json!("complete");
+                c["tsdu_len"] = serde_json::json!(tsdu.len());
             }
         }
-        None => {
+        Some(atn::CotpPush::Pending) => {
             if let Some(c) = v.get_mut("cotp") {
                 c["tsdu_reassembling"] = serde_json::json!(true);
+                c["reasm_status"] = serde_json::json!("in progress");
             }
         }
+        Some(atn::CotpPush::Whole) => {
+            if let Some(c) = v.get_mut("cotp") {
+                c["reasm_status"] = serde_json::json!("skipped");
+            }
+        }
+        None => {}
     }
 }
 
 /// Convert a decoded frame into the normalized message model.
-pub fn to_message(f: &Vdl2Frame, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
+pub fn to_message(
+    f: &Vdl2Frame,
+    frequency_hz: u64,
+    level_dbfs: f32,
+    source: Provenance,
+) -> Message {
     let (body, crc_ok, errors) = match &f.acars {
         Some(b) => {
             // ACARS-over-AVLC: the body is the shared ACARS core, but the AVLC
@@ -638,10 +793,7 @@ fn avlc_body(frame: &avlc::AvlcFrame, atn: Option<&serde_json::Value>) -> Messag
         }
     }
     if !frame.info.is_empty() {
-        // XID fields are short, and the dumpvdl2 feed re-checks their whole
-        // layout, so they're kept in full; other payloads show 64 octets.
-        let cap = if kind == "xid" { frame.info.len() } else { 64 };
-        let shown = &frame.info[..frame.info.len().min(cap)];
+        let shown = &frame.info[..frame.info.len().min(64)];
         details["info_hex"] =
             serde_json::json!(shown.iter().map(|b| format!("{b:02x}")).collect::<String>());
         details["info_len"] = serde_json::json!(frame.info.len());
@@ -678,7 +830,8 @@ mod cotp_pipeline_tests {
         // COTP DT TPDUs (seq 0 EOT=0, seq 1 EOT=1) on one connection. The
         // first segment is reported as a TSDU fragment; the second completes
         // the TSDU, which decodes as a CPDLC WILCO.
-        let apdu = atn_cpdlc::build_downlink_wilco_for_test();
+        let wilco = atn_cpdlc::build_downlink_wilco_for_test();
+        let apdu = ulcs::fully_encoded(&wilco, wilco.len() * 8);
         assert!(apdu.len() >= 2, "need at least two octets to split");
         let split = apdu.len() / 2;
         let s0 = cotp_dt(0x0001, false, 0, &apdu[..split]);
@@ -688,14 +841,28 @@ mod cotp_pipeline_tests {
         let mut cotp = atn::CotpReassembler::new();
 
         // First CLNP DT (carrying COTP segment 0): TSDU still reassembling.
-        let v0 = decode_network(&clnp_dt(&s0), &mut clnp, &mut cotp, 0.0).unwrap();
+        let v0 = decode_network(
+            &clnp_dt(&s0),
+            &AtnLink::default(),
+            &mut clnp,
+            &mut cotp,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(v0["cotp"]["tpdu"], "DT");
         assert_eq!(v0["cotp"]["tsdu_segment"], true);
         assert!(v0["cotp"].get("app").is_none());
         assert_eq!(v0["cotp"]["tsdu_reassembling"], true);
 
         // Second CLNP DT (COTP segment 1, EOT): TSDU completes → CPDLC app.
-        let v1 = decode_network(&clnp_dt(&s1), &mut clnp, &mut cotp, 1.0).unwrap();
+        let v1 = decode_network(
+            &clnp_dt(&s1),
+            &AtnLink::default(),
+            &mut clnp,
+            &mut cotp,
+            1.0,
+        )
+        .unwrap();
         assert_eq!(v1["cotp"]["tsdu_reassembled"], true);
         let app = &v1["cotp"]["app"];
         assert_eq!(app["application"], "CPDLC");
@@ -707,12 +874,56 @@ mod cotp_pipeline_tests {
     fn single_segment_cotp_still_decodes_inline() {
         // A single complete DT (EOT, seq 0) still decodes the app inline,
         // unchanged from the pre-reassembly behaviour.
-        let apdu = atn_cpdlc::build_downlink_wilco_for_test();
+        let wilco = atn_cpdlc::build_downlink_wilco_for_test();
+        let apdu = ulcs::fully_encoded(&wilco, wilco.len() * 8);
         let dt = cotp_dt(0x0002, true, 0, &apdu);
         let mut clnp = atn::ClnpReassembler::new();
         let mut cotp = atn::CotpReassembler::new();
-        let v = decode_network(&clnp_dt(&dt), &mut clnp, &mut cotp, 0.0).unwrap();
+        let v = decode_network(
+            &clnp_dt(&dt),
+            &AtnLink::default(),
+            &mut clnp,
+            &mut cotp,
+            0.0,
+        )
+        .unwrap();
         assert_eq!(v["cotp"]["app"]["pdu"], "send");
         assert!(v["cotp"].get("tsdu_reassembled").is_none());
+    }
+
+    #[test]
+    fn compressed_clnp_segments_reassemble() {
+        // One compressed CLNP data PDU split in two derived segments: type 7
+        // (more to follow) at offset 0, then type 6 (last). The payload is a
+        // COTP DT carrying a CPDLC WILCO.
+        let wilco = atn_cpdlc::build_downlink_wilco_for_test();
+        let user = ulcs::fully_encoded(&wilco, wilco.len() * 8);
+        let mut payload = cotp_dt(0x0003, true, 0, &[]);
+        payload.extend(&user);
+        let split = 4;
+        let total = payload.len() as u16;
+        let seg = |kind: u8, offset: u16, data: &[u8]| {
+            let mut b = vec![(kind << 4) | 0x0B, 100, 0xC0, 66, 0x12, 0x34];
+            b.extend(offset.to_be_bytes());
+            b.extend(total.to_be_bytes());
+            b.extend(data);
+            b
+        };
+        let link = AtnLink {
+            air: Some(true),
+            src: "A1B2C3".into(),
+            dst: "10ABCD".into(),
+        };
+        let mut clnp = atn::ClnpReassembler::new();
+        let mut cotp = atn::CotpReassembler::new();
+        let first = seg(7, 0, &payload[..split]);
+        let v0 = decode_network(&first, &link, &mut clnp, &mut cotp, 0.0).unwrap();
+        assert_eq!(v0["reassembling"], true);
+        assert_eq!(v0["segmented"], true);
+        let last = seg(6, split as u16, &payload[split..]);
+        let v1 = decode_network(&last, &link, &mut clnp, &mut cotp, 1.0).unwrap();
+        assert_eq!(v1["reassembled"], true);
+        assert_eq!(v1["pdu_id"], 0x1234);
+        assert_eq!(v1["cotp"]["app"]["pdu"], "send");
     }
 }

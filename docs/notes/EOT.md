@@ -6,107 +6,89 @@ telemetry link between the locomotive (HOT, Head-of-Train, at the front)
 and the rear-car device (EOT, End-of-Train): the EOT periodically reports
 brake-pipe pressure, motion, marker-light and battery status to the head
 end, and the head end can command the EOT (e.g. emergency brake). On air
-it is narrowband **1200-baud binary FSK with Manchester line coding**
-(two opposite chips per data bit), on two channels:
+it is narrowband FM carrying **1200 bit/s audio FSK**: NRZ bits, mark
+(logical 1) on a **1200 Hz** tone and space (logical 0) on **1800 Hz**, on
+two channels:
 
 - EOT → HOT (rear-to-front telemetry): **457.9375 MHz**
 - HOT → EOT (front-to-rear command):   **452.9375 MHz**
 
-Direction (telemetry vs command) is **not** a wire field — it is chosen
-by the **receive frequency**, and surfaces as the `kind` of the emitted
-message (`"eot"` vs `"hot"`).
+Direction comes from the layout: the rear unit's 144-bit telemetry
+block is `kind: "eot"`, the head end's 672-bit command frame is
+`kind: "hot"` (`hot.rs`).
 
-Reverse-engineered: there is **no public formal AAR standard** for this
-link. The bit layout, field semantics, and the BCH check are anchored to
+The link standard is AAR S-5701 (MSRP Section K Part I). It is not public;
+Kevin's licensed copy was read in December 2026 (not redistributed, facts
+only) and confirms everything below; see "S-5701 check". Before that the
+bit layout, field semantics, and the BCH check are anchored to
 the field map shared byte-for-byte by two independent public decoders
-(ereuter/PyEOT and russinnes/EOTDecode) plus the on-air RF facts from
-SIGIDWIKI; each is cited inline below and in the source. The **decode /
-framing layer** (74-bit packet → fields + BCH) is verified against a
-hand-built spec packet laid out exactly per that documented field map.
-The **demod** (IQ → chips) is validated **only** by a synthetic
-`modulate → AWGN → demod` test — **no off-air IQ is available**, so no
-real-RF claim is made.
+(ereuter/PyEOT and russinnes/EOTDecode). The modulation comes from PyEOT's
+GNU Radio flowgraph (NBFM receive to audio, shift the audio by 1500 Hz,
+quadrature demod, clock recovery at 1200 bit/s, slice; no Manchester
+step) and from its sample recording, whose energy all sits between 900
+and 2100 Hz.
 
-Status: **WIRED, SYNTHETIC-ONLY.** Runtime mode `Mode::Eot`, body
-`MessageBody::Eot { kind, details }`, and an `EotChannelDecoder` that owns
-an `xng_dsp::Ddc`. The framing core is spec-anchored; the IQ front end is
-exercised only by self-generated waveforms (no recorded capture exists).
+Status: **OFF-AIR CHECKED.** PyEOT's `demo3eot.wav` (three EOT bursts)
+decodes 3 of 3 packets, all BCH-clean (units 39572, 10690, 19472). Until
+December 2026 xng modelled the link as direct FSK on the carrier with
+Manchester chips and decoded **0** of those packets; the self-made
+modulator matched that wrong model, so the synthetic tests passed.
 
 ## Pipeline
 
 ```
 wideband capture IQ
   → Ddc                      mix by freq_offset_hz, decimate to CHANNEL_RATE (24 000 S/s)
-  → demod::FskDemod          freq discriminator + DC tracker + 2400-chip timing → 1 chip/symbol
-  → demod::manchester_decode pair chips [1,0]→1 / [0,1]→0 (both pairing phases tried)
-logical bit stream
-  → scan_bits                hunt 101010 + 11-bit frame sync, slice 74-bit packets
-  → frame::parse_packet      frame-sync check, LSB-first field map, BCH verify
+  → FM discriminator         arg(x · conj(x_prev)) = receiver audio
+receiver audio (or a WAV recording: EotAudioDecoder / xng decode FILE.wav)
+  → demod::AfskDemod         1200/1800 Hz one-bit tone correlators, 2 slicers x 8 clock phases
+  → hunt                     101010 + 11-bit frame sync (one error allowed in the 6-bit tail)
+  → bch::repair              up to 2 bit errors over the 63 protected bits
+  → frame::parse_packet      LSB-first field map
   → frame::EotFrame          (serde JSON) → to_message → xng_types::Message bus form
 ```
 
-Two entry points:
+Entry points:
 
 - `EotChannelDecoder::new(input_rate, freq_offset_hz)` — channelized IQ
-  entry (mirrors the NAVTEX `NavtexChannelDecoder` contract). `process(iq)`
-  feeds the DDC + demod, accumulates the channel's Manchester **chip**
-  history (EOT bursts are short, so chips are buffered and re-scanned), and
-  emits an `EotDecodedFrame` per recovered packet. It tries **both**
-  Manchester pairing phases (0 and 1) and lets the frame-sync hunt reject
-  the wrong one. Dedups by raw packet-bit identity so a growing buffer does
-  not re-emit the same packet. When `input_rate == CHANNEL_RATE` and offset
-  is 0 the DDC is skipped (IQ is already channelized).
-- `scan_bits(bits)` — the verified bit-stream → frames core (in `lib.rs`):
-  scans a logical bit stream for the hunt pattern and decodes every aligned
-  74-bit packet that follows. Returns the parsed `EotFrame`s.
+  (mirrors the NAVTEX `NavtexChannelDecoder` contract). `CHANNEL_RATE =
+  24 000` (20 samples per bit), `CHANNEL_PASSBAND_HZ = 6 000` (one-sided:
+  about ±3 kHz deviation plus the 1800 Hz tone and some tuning offset).
+- `EotAudioDecoder::new(rate)` — receiver audio at any rate ≥ 8 kS/s
+  (`examples/eot_wav.rs` decodes a WAV with it; `xng decode FILE.wav -m eot`
+  FM-modulates a mono WAV back into IQ and goes through the channel
+  decoder).
+- `scan_bits(bits)` — hard-bit helper: hunt + parse over a logical bit
+  stream.
 
-`to_message(frame, frequency_hz, level_dbfs, is_hot, source)` normalizes
-an `EotDecodedFrame` into the bus `Message`: `mode = Mode::Eot`, body
-`MessageBody::Eot { kind, details }` where `kind` is `"hot"` when
-`is_hot` else `"eot"` (caller picks it from the receive frequency),
-`details` is the `EotFrame` JSON, `decode.crc_ok = frame.bch_ok`, RSSI
-from the channel level, and the 74 packed packet bits travel as `raw`
-(one byte per bit).
+## AFSK demod (`demod.rs`)
 
-`params` carries the on-air constants (informational, SIGIDWIKI EOTD):
-`BAUD = 1200.0`, `FREQ_EOT_TO_HOT = 457_937_500`,
-`FREQ_HOT_TO_EOT = 452_937_500`. `CHANNEL_RATE = 24_000.0` S/s
-(10 samples per Manchester chip at the 2400-chip rate) and
-`CHANNEL_PASSBAND_HZ = 4_000.0` (one-sided; passes the ±FSK tones plus
-the Manchester chip-rate sidebands and a realistic tuning offset while
-staying inside the ~8 kHz EOT channel).
+- Mark and space tone correlators: the audio is mixed with 1200 Hz and
+  1800 Hz oscillators and summed over a one-bit sliding window; the tone
+  magnitudes `|M|`, `|S|` drive the slicers.
+- Two slicers: raw `|M| - |S|`, and the same with each tone divided by
+  its own peak envelope (24-bit time constant). De-emphasised or
+  pre-emphasised audio tilts one tone well below the other; the
+  normalised slicer still splits them.
+- Eight bit-clock phases per slicer, free running at 1200 bit/s. A burst
+  is about 100 bits, so crystal error never slips a bit inside one, and
+  one of the eight phases always samples within 1/16 bit of the ideal
+  point. No timing loop, so noise cannot walk the clock off.
+- Each of the 16 lanes checks every new bit: the last 80 bits must start
+  with the hunt run, then `bch::repair` must succeed with at most two
+  fixes in all (tail errors + BCH fixes).
+- A packet seen by several lanes within 0.5 s is reported once.
+  Identical packets further apart (a real retransmission) are reported
+  again.
 
-## IQ front end (`demod.rs`)
-
-The 1200-baud Manchester-FSK demodulator, structured after the same
-narrow-shift FSK chain the NAVTEX core uses but for a Manchester-coded
-2-FSK signal. Input is complex channel IQ at `CHANNEL_RATE`, already mixed
-to baseband by the crate's `Ddc`.
-
-- per-sample **frequency discriminator** `arg(x · conj(x_prev))`;
-- a **slow DC tracker** (`FREQ_ALPHA = 0.0005`) that absorbs residual
-  carrier/tuning offset so only the FSK swing remains;
-- per-**chip** integrate-and-dump at the Manchester chip rate
-  (`CHIP_RATE = 2 · BAUD = 2400`) with zero-crossing timing recovery
-  (`TIMING_GAIN = 0.10`); Manchester coding makes chip transitions dense,
-  so the loop gets plenty of edges;
-- mark (positive discriminator) / space slicing → **one chip decision per
-  chip period** (1 = mark / positive freq, 0 = space / negative).
-
-`FskDemod::new()` asserts ≥ 4 samples/chip for timing (24000/2400 = 10).
-`level_dbfs()` reports smoothed channel power (`LEVEL_ALPHA = 0.002`).
-
-`manchester_decode(chips, phase)` pairs the chip stream into logical bits
-starting at chip offset `phase` (0 or 1): `[1,0] → 1`, `[0,1] → 0`. An
-**ambiguous** pair (`[0,0]` or `[1,1]`, e.g. from noise) decodes to the
-first chip's value as a soft fallback so the sync hunt can still slide
-over it. The channel decoder runs both phases because the demod has no
-absolute chip-pair alignment; only the frame-sync hunt distinguishes the
-correct pairing.
+Measured on PyEOT's recording, FM-modulated (±3 kHz) with complex noise
+added, 5 seeds per level, carrier-to-noise in 12.5 kHz: 15/15 packets at
+6 dB and above, 10/15 at 5 dB, 7/15 at 4 dB, 0 at 3 dB. No packet from a
+minute of pure noise.
 
 ## Frame sync and packet hunt (`lib.rs` / `frame.rs`)
 
-After Manchester decode the logical stream is hunted for a **17-bit run**
+The logical bit stream is hunted for a **17-bit run**
 `10101011100010010` (cited PyEOT/EOTDecode search):
 
 - `BIT_SYNC_TAIL = 101010` — the 6-bit tail of the alternating bit-sync
@@ -122,8 +104,7 @@ skips past the packet so it does not re-match inside it.
 
 ## AAR S-9152 packet layout (`frame.rs`)
 
-Both cited decoders model a **74-bit packet** after Manchester decode +
-bit sync:
+Both cited decoders model a **74-bit packet** after the bit sync:
 
 ```text
   packet[ 0:11]  frame sync word  = 11100010010   (11 bits)
@@ -188,7 +169,13 @@ arithmetic exactly:
 3. XOR the remainder with `CIPHER`;
 4. a frame is valid when that equals `packet[56:74]` (sets `bch_ok`).
 
-This is **error detection only** — the data block is not corrected.
+`repair(word)` corrects up to **two** bit errors anywhere in the 63
+protected bits (data + check), from a table of the syndromes of every one-
+and two-bit error pattern (the code is linear: XOR-ing the cipher back out
+leaves a plain BCH syndrome). BCH(63,45) has minimum distance 7, so three
+could be corrected; stopping at two keeps the chance that a noise word
+passes as a packet near 1 in 130 (after the 17-bit hunt run already
+matched).
 
 ## Bus message mapping
 
@@ -197,125 +184,83 @@ This is **error detection only** — the data block is not corrected.
 - `mode = Mode::Eot`;
 - `body = MessageBody::Eot { kind, details }`, `kind` ∈ {`"eot"`,`"hot"`}
   from `is_hot`, `details` = `EotFrame` JSON;
-- `decode.crc_ok = frame.bch_ok` (`fec_corrected`/`errors` are `None` —
-  no correction is performed);
+- `decode.crc_ok = frame.bch_ok` (always true for packets the demod
+  reports, which passed the check after any repair);
+  `decode.fec_corrected` = bits the BCH repair flipped;
 - `signal.rssi_db` from the channel `level_dbfs`;
-- `raw` = the 74 packet bits, one byte per bit, rebuilt by
-  `packet_bits_of` (which re-slices the parsed fields LSB-first and
-  recomputes the ciphered check so `raw` round-trips through BCH verify).
+- `raw` = the 74 packet bits as received (after repair), one byte per bit.
 
 ## Validation / oracles
 
-The framing/decode layer is anchored to the **documented field map**
-shared by the two independent public decoders; the demod is validated
-**only synthetically**. There is **no off-air IQ and no real-RF result.**
-
 | Layer | Fact / table | Oracle | How verified |
 |---|---|---|---|
-| Packet layout + field map | frame sync `11100010010`, `[0:11]`/`[11:56]`/`[56:74]` split, every data-block slice, battery-condition table, arm-status, LSB-first field convention | **ereuter/PyEOT** `eot_decoder.py` and **russinnes/EOTDecode** `eot_decoder.py` (byte-for-byte identical) | `decodes_spec_field_map_and_bch` hand-builds the exact 74 bits per the documented layout and asserts the decoder recovers **every** field; `battery_condition_table_matches_cited_decoders`; `arm_status_for_status_message_type` |
-| BCH check | `GENERATOR`, `CIPHER`, 18-bit ciphered remainder, the reverse→mod2div→XOR verify path | **PyEOT/EOTDecode** `helpers.checkbits`/`mod2div`; classic CRC worked examples | `generator_and_cipher_match_cited_decoders` re-derives both bit strings; `checkbits_matches_reference_mod2div` anchors the GF(2) division against the cited `mod2div` and the Wikipedia "Computation of CRC" example (`11010011101100` ÷ `1011` → `100`); `decodes_spec_field_map_and_bch` asserts the spec packet's documented check **verifies**; `bch_detects_corrupted_data_bit` flips one data bit and requires `bch_ok` to drop |
-| Hunt / sync | the `10101011100010010` search run, packet offset after the 6-bit bit-sync tail | **PyEOT/EOTDecode** (`buffer[6:]` after match) | `hunt_pattern_is_cited_search_run`; `scan_finds_packet_after_bit_sync_preamble` prepends an alternating clock run and requires exactly one decoded packet |
-| RF facts | 1200-baud FSK, EOT→HOT 457.9375 MHz, HOT→EOT 452.9375 MHz | **SIGIDWIKI** "End of Train Device (EOTD)" | `params_are_documented_values`; `channel_rate_is_integer_chip_multiple` |
+| Modulation | NBFM, 1200 bit/s NRZ AFSK, 1200 Hz mark / 1800 Hz space | **PyEOT** `EOT.grc` (audio shift by 1500 Hz, quadrature demod, 1200 bit/s clock) and its `demo3eot.wav` spectrum | `examples/eot_wav.rs` and `xng decode demo3eot.wav -m eot` give 3/3 BCH-clean packets; bench gate `eot_offair` |
+| Packet layout + field map | frame sync `11100010010`, `[0:11]`/`[11:56]`/`[56:74]` split, every data-block slice, battery-condition table, arm-status, LSB-first field convention | **ereuter/PyEOT** `eot_decoder.py` and **russinnes/EOTDecode** `eot_decoder.py` | `decodes_spec_field_map_and_bch` hand-builds the 74 bits per the documented layout; the off-air packets pass BCH, which only a right field split allows |
+| BCH check | `GENERATOR`, `CIPHER`, 18-bit ciphered remainder | **PyEOT/EOTDecode** `helpers.checkbits`/`mod2div` | `generator_and_cipher_match_cited_decoders`, `checkbits_matches_reference_mod2div`, `repair_fixes_one_and_two_bit_errors` |
+| Hunt / sync | the `10101011100010010` search run | **PyEOT/EOTDecode** (`buffer[6:]` after match) | `hunt_pattern_is_cited_search_run` |
+| RF facts | EOT→HOT 457.9375 MHz, HOT→EOT 452.9375 MHz | **SIGIDWIKI** "End of Train Device (EOTD)" | `params_are_documented_values` |
 
-**Spec-cited framing ground truth.** `build_spec_packet` assembles a
-plausible EOT→HOT report (unit `0x1A2B3`, 75 psig, moving, marker light on,
-turbine charging, battery OK) per the documented field map, computes the
-documented ciphered BCH check, and asserts the crate's **independent**
-field extraction and BCH verify pass together — spec-cited ground truth,
-**not** a self-modulator round-trip.
-
-**Synthetic modulate → AWGN → demod (the only demod proof).** The
-`*_synth_iq` tests in `tests/end_to_end.rs` build the on-air
-Manchester-FSK waveform (`modulate.rs`) for a known spec-built packet and
-run it through the **real** `EotChannelDecoder` (DDC + discriminator +
-chip timing + Manchester pairing + sync hunt + the verified framing core):
-
-- `channel_decoder_recovers_clean_synth_iq` — clean IQ at `CHANNEL_RATE`,
-  offset 0; recovers a BCH-clean frame, fields exact.
-- `channel_decoder_recovers_with_carrier_offset_via_ddc_synth_iq` — a
-  96 kS/s capture with a +12 kHz carrier offset; the DDC mixes it down and
-  the DC tracker absorbs the residual tuning error.
-- `synthetic_awgn_ber_frame_recovery` — modulate → complex AWGN at a
-  controlled SNR → demod, over 12 LCG-seeded trials. At the chosen
-  per-component `sigma = 0.18` against amplitude `0.8` (≈ 10 dB SNR) it
-  requires **≥ 75 %** of trials to recover a BCH-clean, field-exact frame.
-  Because the BCH check is strict, a single residual bit error fails a
-  trial. These SNR/threshold numbers are **synthetic-test parameters, not
-  measured off-air performance.**
-- `to_message_emits_eot_body_from_synth_iq` — confirms the bus mapping:
-  `Mode::Eot`, `MessageBody::Eot { kind: "eot", details }`, `crc_ok` set,
-  RSSI present, `raw` present, and the `details` JSON fields.
-
-The **modulator is not an external reference** (`modulate.rs`): it only
-proves the demod inverts this modulation. The FSK `SHIFT_HZ = 1800` is an
-explicit **modulator choice** for the synthetic test (a conventional
-~1.5 modulation index near the 1200-baud rate that sits inside the ~8 kHz
-channel), **not** a claimed spec value; the on-air shift is not documented
-by the cited sources.
+The `*_synth_iq` tests in `tests/end_to_end.rs` run the real
+`EotChannelDecoder` on `modulate.rs` output (AFSK over FM, clean, through
+the DDC at a +12 kHz offset, and with noise). The modulator is not an
+external reference; the off-air recording is.
 
 ## Known limitations / deferred
 
-- **No off-air validation. No real-RF result.** No recorded EOT/HOT IQ is
-  available; the entire demod chain is proven only on self-generated
-  synthetic waveforms. Every demod tolerance (SNR, offset, timing) is
-  untested against a real capture.
-- **Modulation parameters are not fully pinned.** The FSK shift is a
-  modulator choice (`SHIFT_HZ = 1800`); the cited sources give the baud
-  rate and channels but not the deviation, so `CHANNEL_PASSBAND_HZ` and
-  `SHIFT_HZ` are educated, not spec-confirmed.
-- **Reverse-engineered, no formal standard.** There is no public AAR
-  S-9152 document; field semantics follow the two cited open decoders. If
-  they share a mistake, this crate inherits it.
-- **Chaining bits unpinned.** `packet[11:13]` are BCH-protected but
-  unnamed by either decoder; they are surfaced raw with no interpretation.
-- **Detection, not correction.** The ciphered BCH check only *detects*
-  errors in the 45-bit data block; there is no correction and no time
-  diversity, so any corrupted packet is simply dropped (no `fec_corrected`).
-- **No carrier/channel search.** Acquisition relies on the caller's DDC
-  `freq_offset_hz` plus the demod's slow DC tracker; there is no automatic
-  EOT carrier acquisition.
-- **Direction is out-of-band.** `eot` vs `hot` is decided by the caller
-  from the receive frequency (`is_hot`), not by any wire field; a capture
-  tuned to the wrong channel would still parse but be mislabeled.
-- **HOT command semantics not modeled.** Only the (telemetry-style) field
-  map is decoded; HOT→EOT command packets are parsed with the same 74-bit
-  layout, and command-specific field meanings are not separately documented.
-- **No position output.** EOT carries no fix, so a decoded frame has no map
-  location; it surfaces as a telemetry/message record only.
+- **One public recording.** PyEOT's three bursts are clean; more off-air
+  EOT and any HOT recording would widen the check (SIGIDWIKI has an MP3
+  that the cloud build host cannot fetch).
+- **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
+  S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
+  units. The battery charge, spare and turbine names follow PyEOT.
+- **HOT commands checked on synthetic IQ only.** No real HOT -> EOT
+  recording yet. The parity bit order is not stated in S-5701, so both
+  orders are accepted (`parity_msb_first` shows up in the JSON if the
+  unexpected one matched).
+- **No position output.** EOT carries no fix.
+
+## S-5701 check (2026-12-09)
+
+EOT -> HOT, all as xng already decoded it:
+- 1200 bit/s FFSK, mark 1200 Hz = 1, space 1800 Hz = 0; EOT -> HOT on
+  457.9375 MHz, HOT -> EOT on 452.9375 MHz.
+- 69 bits of bit sync starting with 0, the 11-bit frame sync
+  `11100010010`, 45 information bits sent field LSB first (chaining 0-1,
+  battery condition 2-3, message type 4-6 with 111 = arming, unit address
+  7-23, brake pipe pressure 24-30, discretionary 31-41, motion 42, marker
+  battery 43, marker light 44), 18 check bits, one trailing bit.
+- The check is BCH(63,45) with generator 0x782CF; the remainder is XORed
+  with 0x03BB5 and sent lowest power first, with the first information bit
+  as the highest power. That is exactly PyEOT's reversed generator and
+  cipher strings (`bch.rs` tests both forms against each other).
+
+HOT -> EOT (new, `hot.rs`): 456 bits of bit sync, a 24-bit frame sync
+`100011110001000100101001`, then one 64-bit block sent three times. A block
+is BCH(63,30) (generator 0x37CD0EB67, no mask) plus an odd parity bit. The
+30 information bits are chaining (11), message type (000), the 17-bit unit
+ID of the target EOT and an 8-bit command (0x55 status request, 0xAA
+emergency), both LSB first. xng checks each copy (repairing up to two bit
+errors), then a bitwise majority.
 
 ## Gotchas
 
-1. The packet hunt runs on the **Manchester-decoded logical bit stream**,
-   not on chips; the demod emits chips and the channel decoder pairs them.
-2. Manchester pairing has **two phases** — the channel decoder tries both
-   (0 and 1) and lets the frame-sync hunt reject the wrong one. Do not
-   assume a fixed chip-pair alignment.
+1. The tones are **audio** on FM: never slice the RF discriminator sign
+   (that was the old bug). The IQ path FM-demodulates first.
+2. 1200 Hz is **1**, 1800 Hz is **0** (PyEOT multiplies its quadrature
+   demod output by -1 after shifting by 1500 Hz).
 3. The hunt key is **17 bits** (`101010` + the 11-bit sync); the packet
-   begins at the match index **+ 6** (the frame sync becomes `packet[0:11]`).
-4. Multi-bit fields are **LSB-first on the wire** (`field_rev` reverses the
-   slice); single status bits are read directly.
+   begins at the match index **+ 6**.
+4. Multi-bit fields are **LSB-first on the wire** (`field_rev`).
 5. The BCH path reverses the data block, divides by `GENERATOR`, **then
-   XORs `CIPHER`** — omitting the cipher XOR makes every frame fail verify.
-6. `bch_ok` is **detection only**; `crc_ok`/`fec_corrected` reflect that
-   (no correction is ever applied).
-7. `CHANNEL_RATE = 24000` is exactly **10 samples/chip** at the 2400-chip
-   rate; `FskDemod::new` asserts ≥ 4 samples/chip.
-8. Frames are deduped by **raw packet-bit identity**; `packet_bits_of`
-   recomputes the ciphered check when rebuilding `raw`, so `raw`
-   round-trips through BCH verify.
+   XORs `CIPHER`**.
 
 ## Key references
 
-- **ereuter/PyEOT** (`eot_decoder.py`, `helpers.py`,
-  https://github.com/ereuter/PyEOT) — the reverse-engineered 74-bit field
-  map, battery-condition / arm-status semantics, the hunt run, and the
-  ciphered BCH(63,45) generator/cipher and verify path (facts only).
-- **russinnes/EOTDecode** (`eot_decoder.py`, `helpers.py`,
-  https://github.com/russinnes/EOTDecode) — the second independent decoder;
-  agrees byte-for-byte with PyEOT on the field map and BCH constants.
-- **SIGIDWIKI** "End of Train Device (EOTD)" — on-air RF facts: 1200-baud
-  FSK, EOT→HOT 457.9375 MHz, HOT→EOT 452.9375 MHz.
-- **Wikipedia** "Computation of CRC" — the GF(2) long-division worked
-  example used to anchor `checkbits` independently of the EOT key.
-- `docs/notes/NAVTEX.md` — the sibling narrow-shift FSK channel-decoder
-  template this crate's IQ front end and `*ChannelDecoder` contract follow.
+- **ereuter/PyEOT** (GPL-3.0; https://github.com/ereuter/PyEOT, also
+  26hz/PyEOT) — field map, hunt run, BCH constants, the flowgraph that
+  shows the modulation, and `demo3eot.wav` (facts and test data only; no
+  code copied).
+- **russinnes/EOTDecode** — the second independent decoder.
+- **SIGIDWIKI** "End of Train Device (EOTD)" — channels.
+- **AAR MSRP Section K Part I, S-5701** — the link standard (licensed copy,
+  not redistributed; facts only).

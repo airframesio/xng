@@ -26,6 +26,7 @@
 //! and AFC pull-in asserted. The design is clean-room: RTLSDR-Airband and
 //! airband-hub (both GPL) were read for the feature set and behaviour only.
 
+pub mod carrier;
 pub mod codec;
 pub mod ctcss;
 pub mod filters;
@@ -33,6 +34,7 @@ pub mod modulate;
 pub mod scan;
 pub mod squelch;
 
+use carrier::{CarrierDetector, CarrierReading};
 use ctcss::CtcssGate;
 use filters::{Biquad, Deemphasis};
 use num_complex::Complex;
@@ -59,6 +61,10 @@ const BLOCK_LEN: usize = (CHANNEL_RATE * BLOCK_S) as usize;
 pub const FRONT_PASSBAND_HZ: f64 = 7_000.0;
 /// AFC correction limit per 10 ms block (Hz): pulls in 2.5 kHz in 1 s.
 const AFC_MAX_STEP_HZ: f64 = 25.0;
+/// A carrier gap at least this long (blocks) followed by a carrier this far
+/// away (Hz) is a new transmitter: the open call is split there.
+const SPLIT_GAP_BLOCKS: u32 = 3;
+const SPLIT_HZ: f32 = 60.0;
 
 /// Voice modulation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,7 +106,10 @@ pub struct ChannelConfig {
     /// spacing with margin for carrier offset), 12.5 kHz for NFM.
     pub bandwidth_hz: Option<f64>,
     pub squelch: SquelchMode,
-    /// Signal must persist this long before the squelch opens (ms).
+    /// Signal must persist this long before the squelch opens (ms). The
+    /// audio of that wait is kept as pre-roll, so a longer wait costs only
+    /// latency, while it keeps impulses, key clicks and other blips (which
+    /// carry no speech) from becoming transmissions.
     pub open_ms: u32,
     /// Squelch stays open this long after the signal drops (ms).
     pub hang_ms: u32,
@@ -125,7 +134,16 @@ pub struct ChannelConfig {
     pub tau_us: f32,
     /// NFM deviation that maps to full-scale audio (Hz).
     pub nfm_deviation_hz: f32,
+    /// AM with the auto squelch: also open on a steady carrier found by the
+    /// narrowband detector (`carrier` module), which hears calls whose
+    /// channel power is too close to the noise for the power test.
+    pub carrier_squelch: bool,
 }
+
+/// Default `open_ms`. A real AM call keeps its carrier for the whole
+/// transmission, so waiting 200 ms loses nothing (it is pre-roll); a
+/// dongle-wide impulse or a key click is shorter and no longer opens.
+pub const DEFAULT_OPEN_MS: u32 = 200;
 
 impl Default for ChannelConfig {
     fn default() -> Self {
@@ -133,7 +151,7 @@ impl Default for ChannelConfig {
             modulation: Modulation::Am,
             bandwidth_hz: None,
             squelch: SquelchMode::default(),
-            open_ms: 20,
+            open_ms: DEFAULT_OPEN_MS,
             hang_ms: 250,
             ctcss_hz: None,
             notch_hz: None,
@@ -145,6 +163,7 @@ impl Default for ChannelConfig {
             afc_max_hz: 0.0,
             tau_us: 200.0,
             nfm_deviation_hz: 2_500.0,
+            carrier_squelch: true,
         }
     }
 }
@@ -250,16 +269,25 @@ pub struct AirbandChannelDecoder {
 
     // squelch
     squelch: Squelch,
+    carrier_det: Option<CarrierDetector>,
+    block_iq: Vec<Complex<f32>>,
     ctcss: Option<CtcssGate>,
     block_power: f64,
     block_raw: Vec<f32>,
     block_audio: Vec<f32>,
-    preroll: VecDeque<Vec<f32>>,
+    /// Audio blocks (with their power) from before the squelch opened.
+    preroll: VecDeque<(Vec<f32>, f32, bool)>,
     pos: u64,
     level_db: f32,
 
     // current transmission
     tx_start: u64,
+    /// Carrier offset of the open transmission (Hz), from the detector.
+    tx_carrier_hz: Option<f32>,
+    /// Blocks without a carrier since it was last seen in this transmission.
+    carrier_gap: u32,
+    /// Sample position where this transmission's carrier was last seen.
+    tx_carrier_seen: u64,
     tx_last_loud: u64,
     tx_peak: f32,
     tx_sum_db: f64,
@@ -300,6 +328,10 @@ impl AirbandChannelDecoder {
         let squelch =
             Squelch::new(cfg.squelch, BLOCK_S as f32, cfg.open_ms as f32 / 1_000.0, cfg.hang_ms as f32 / 1_000.0);
         let ctcss = cfg.ctcss_hz.map(|t| CtcssGate::new(t, rate));
+        let carrier_det = (cfg.carrier_squelch
+            && cfg.modulation == Modulation::Am
+            && matches!(cfg.squelch, SquelchMode::Auto { .. }))
+        .then(|| CarrierDetector::new(half_bw));
         Ok(Self {
             gain: 10f32.powf(cfg.gain_db / 20.0),
             cfg,
@@ -321,6 +353,8 @@ impl AirbandChannelDecoder {
             lp,
             notch,
             squelch,
+            carrier_det,
+            block_iq: Vec::with_capacity(BLOCK_LEN),
             ctcss,
             block_power: 0.0,
             block_raw: Vec::with_capacity(BLOCK_LEN),
@@ -329,6 +363,9 @@ impl AirbandChannelDecoder {
             pos: 0,
             level_db: f32::NEG_INFINITY,
             tx_start: 0,
+            tx_carrier_hz: None,
+            carrier_gap: 0,
+            tx_carrier_seen: 0,
             tx_last_loud: 0,
             tx_peak: f32::NEG_INFINITY,
             tx_sum_db: 0.0,
@@ -392,6 +429,12 @@ impl AirbandChannelDecoder {
     /// Force-close the squelch and clear filter state (scanning receivers
     /// call this after a retune). Returns the `End` event if a transmission
     /// was open.
+    /// End of input: the `End` of a transmission still open (it ran to the
+    /// end of the recording), if any.
+    pub fn finish(&mut self) -> Option<AirbandEvent> {
+        self.retune_reset()
+    }
+
     pub fn retune_reset(&mut self) -> Option<AirbandEvent> {
         let end = self.squelch.is_open().then(|| self.end_event());
         self.squelch.reset();
@@ -399,6 +442,10 @@ impl AirbandChannelDecoder {
         self.block_raw.clear();
         self.block_audio.clear();
         self.block_power = 0.0;
+        self.block_iq.clear();
+        if let Some(d) = &mut self.carrier_det {
+            d.reset();
+        }
         self.carrier = 0.0;
         self.env_fast = 0.0;
         self.afc_acc = Complex::new(0.0, 0.0);
@@ -454,6 +501,9 @@ impl AirbandChannelDecoder {
 
     #[inline]
     fn sample(&mut self, x0: Complex<f32>, events: &mut Vec<AirbandEvent>) {
+        if self.carrier_det.is_some() {
+            self.block_iq.push(x0);
+        }
         // AFC: rotate by the tracked carrier offset.
         let x = if self.afc_hz != 0.0 {
             self.afc_phase = (self.afc_phase - TAU * self.afc_hz / CHANNEL_RATE) % TAU;
@@ -559,12 +609,30 @@ impl AirbandChannelDecoder {
                 noise_dbfs: self.squelch.noise_db(),
             });
         }
-        match self.squelch.update(power_db, tone_ok) {
+        let reading = match &mut self.carrier_det {
+            Some(d) => {
+                let r = d.push(&self.block_iq);
+                self.block_iq.clear();
+                r
+            }
+            None => None,
+        };
+        let carrier = reading.is_some_and(|r| r.present);
+        match self.squelch.update_with_carrier(power_db, tone_ok, carrier) {
             Transition::Opened => {
-                let pre: Vec<Vec<f32>> = self.preroll.drain(..).collect();
+                // Leading blocks without carrier (kept while a CTCSS tone was
+                // being confirmed) are noise, not part of the call.
+                let quiet = self.squelch.threshold_db() - squelch::HYSTERESIS_DB;
+                while self.preroll.front().is_some_and(|&(_, p, c)| p < quiet && !c) {
+                    self.preroll.pop_front();
+                }
+                let pre: Vec<Vec<f32>> = self.preroll.drain(..).map(|(b, _, _)| b).collect();
                 let pre_len: usize = pre.iter().map(|b| b.len()).sum();
                 let start = block_start - pre_len as u64;
                 self.tx_start = start;
+                self.tx_carrier_hz = reading.filter(|r| r.present).map(|r| r.offset_hz);
+                self.carrier_gap = 0;
+                self.tx_carrier_seen = self.pos;
                 self.tx_last_loud = self.pos;
                 self.tx_peak = power_db;
                 self.tx_sum_db = power_db as f64;
@@ -593,10 +661,29 @@ impl AirbandChannelDecoder {
                 if let Some(g) = &mut self.ctcss {
                     g.reset();
                 }
-                self.remember_preroll(block, power_db);
+                self.remember_preroll(block, power_db, carrier);
             }
             Transition::None => {
-                if self.squelch.is_open() {
+                if self.squelch.is_open() && self.carrier_changed(reading) {
+                    // Another transmitter answered inside the hang time:
+                    // end the call and start the reply as its own.
+                    let e = self.end_event();
+                    events.push(e);
+                    self.tx_start = block_start;
+                    self.tx_last_loud = self.pos;
+                    self.tx_peak = power_db;
+                    self.tx_sum_db = power_db as f64;
+                    self.tx_blocks = 1;
+                    events.push(AirbandEvent::Start {
+                        sample: block_start,
+                        level_dbfs: power_db,
+                        noise_dbfs: self.squelch.noise_db(),
+                    });
+                    self.fade_pos = 0;
+                    let mut block = block;
+                    apply_fade(&mut self.fade_pos, &mut block);
+                    push_audio(events, block_start, block);
+                } else if self.squelch.is_open() {
                     if !self.squelch.in_hang() {
                         self.tx_last_loud = self.pos;
                         self.tx_peak = self.tx_peak.max(power_db);
@@ -607,19 +694,54 @@ impl AirbandChannelDecoder {
                     apply_fade(&mut self.fade_pos, &mut block);
                     push_audio(events, block_start, block);
                 } else {
-                    self.remember_preroll(block, power_db);
+                    self.remember_preroll(block, power_db, carrier);
                 }
             }
         }
     }
 
-    fn remember_preroll(&mut self, block: Vec<f32>, power_db: f32) {
+    /// While a transmission is open: true when the carrier came back after
+    /// a gap on a clearly different frequency, i.e. another transmitter
+    /// (the reply). Each transmitter's carrier sits at its own small offset,
+    /// so the reply that follows within the hang time no longer merges into
+    /// the call before it.
+    fn carrier_changed(&mut self, reading: Option<CarrierReading>) -> bool {
+        let Some(r) = reading else { return false };
+        if !r.present {
+            self.carrier_gap = self.carrier_gap.saturating_add(1);
+            return false;
+        }
+        let gap = std::mem::take(&mut self.carrier_gap);
+        let last_seen = std::mem::replace(&mut self.tx_carrier_seen, self.pos);
+        match self.tx_carrier_hz {
+            Some(f0) if gap >= SPLIT_GAP_BLOCKS && (r.offset_hz - f0).abs() > SPLIT_HZ => {
+                self.tx_carrier_hz = Some(r.offset_hz);
+                // The call ended where its carrier did.
+                self.tx_last_loud = self.tx_last_loud.min(last_seen.max(self.tx_start));
+                true
+            }
+            Some(f0) => {
+                self.tx_carrier_hz = Some(f0 + 0.1 * (r.offset_hz - f0));
+                false
+            }
+            None => {
+                self.tx_carrier_hz = Some(r.offset_hz);
+                false
+            }
+        }
+    }
+
+    fn remember_preroll(&mut self, block: Vec<f32>, power_db: f32, carrier: bool) {
         // Keep as many blocks as it takes the squelch to open, minus the one
         // that will be passed directly. With CTCSS, a carrier waits for its
         // tone to be confirmed (up to two gate windows, since the carrier can
         // start mid-window), so keep that carrier's audio too; a block with
         // no carrier drops back to the short pre-roll.
         let mut keep = self.squelch.open_blocks().saturating_sub(1) as usize;
+        if self.carrier_det.is_some() {
+            // A carrier-only open waits longer; keep its audio too.
+            keep += squelch::CARRIER_EXTRA_BLOCKS as usize;
+        }
         if let Some(g) = &self.ctcss {
             if power_db >= self.squelch.threshold_db() {
                 keep += 2 * g.window_len().div_ceil(BLOCK_LEN) + 1;
@@ -629,7 +751,7 @@ impl AirbandChannelDecoder {
             self.preroll.clear();
             return;
         }
-        self.preroll.push_back(block);
+        self.preroll.push_back((block, power_db, carrier));
         while self.preroll.len() > keep {
             self.preroll.pop_front();
         }
@@ -714,6 +836,12 @@ impl AirbandMultiChannelDecoder {
     }
 
     /// Feed capture IQ; returns each channel's events (index-aligned).
+    /// End of input: close every channel whose squelch is still open, so a
+    /// call that runs to the end of a recording is still reported.
+    pub fn finish(&mut self) -> Vec<Vec<AirbandEvent>> {
+        self.chans.iter_mut().map(|d| d.finish().into_iter().collect()).collect()
+    }
+
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Vec<AirbandEvent>> {
         match &mut self.front {
             Front::PerChannel => vec![self.chans[0].process(input)],
@@ -864,6 +992,60 @@ mod tests {
     }
 
     #[test]
+    fn weak_call_opens_on_its_carrier() {
+        // Carrier 3 dB under the noise in the 8 kHz channel: the power test
+        // never opens, the narrowband carrier test does, for the whole call.
+        let iq = am_capture(RATE, 4.0, 25_000.0, &[burst(1.0, 2.0, 0.004)], 1e-3, 21);
+        let mut dec = AirbandChannelDecoder::new(RATE, 25_000.0, ChannelConfig::default()).unwrap();
+        let (txs, _) = collect(&run(&mut dec, &iq));
+        assert_eq!(txs.len(), 1, "{txs:?}");
+        let (s, e) = (txs[0].0 as f64 / CHANNEL_RATE, txs[0].1 as f64 / CHANNEL_RATE);
+        assert!((s - 1.0).abs() < 0.08, "start {s}");
+        assert!((e - 3.25).abs() < 0.15, "end {e}");
+
+        let cfg = ChannelConfig { carrier_squelch: false, ..Default::default() };
+        let mut dec = AirbandChannelDecoder::new(RATE, 25_000.0, cfg).unwrap();
+        let (txs, _) = collect(&run(&mut dec, &iq));
+        assert!(txs.is_empty(), "{txs:?}");
+    }
+
+    #[test]
+    fn reply_inside_the_hang_time_is_its_own_transmission() {
+        // Two transmitters 150 Hz apart, the second keying 100 ms after the
+        // first stops (inside the 250 ms hang): two calls, not one.
+        let a = am_capture(RATE, 3.0, 25_000.0, &[burst(0.5, 1.0, 0.05)], 1e-5, 31);
+        let b = am_capture(RATE, 3.0, 25_150.0, &[burst(1.6, 1.0, 0.02)], 0.0, 32);
+        let iq: Vec<Complex<f32>> = a.iter().zip(&b).map(|(x, y)| x + y).collect();
+        let mut dec = AirbandChannelDecoder::new(RATE, 25_000.0, ChannelConfig::default()).unwrap();
+        let (txs, _) = collect(&run(&mut dec, &iq));
+        assert_eq!(txs.len(), 2, "{txs:?}");
+        let second = txs[1].0 as f64 / CHANNEL_RATE;
+        assert!((second - 1.6).abs() < 0.08, "reply starts {second}");
+        assert_eq!(dec.transmissions(), 2);
+        assert!((dec.airtime_s() - 2.0).abs() < 0.15, "airtime {}", dec.airtime_s());
+
+        // The same transmitter keying again that quickly stays one call.
+        let iq = am_capture(RATE, 3.0, 25_000.0, &[burst(0.5, 1.0, 0.05), burst(1.6, 1.0, 0.05)], 1e-5, 33);
+        let mut dec = AirbandChannelDecoder::new(RATE, 25_000.0, ChannelConfig::default()).unwrap();
+        let (txs, _) = collect(&run(&mut dec, &iq));
+        assert_eq!(txs.len(), 1, "{txs:?}");
+    }
+
+    #[test]
+    fn call_running_to_the_end_is_closed_by_finish() {
+        let iq = am_capture(RATE, 3.0, 25_000.0, &[burst(1.0, 5.0, 0.05)], 1e-5, 41);
+        let mut dec = AirbandChannelDecoder::new(RATE, 25_000.0, ChannelConfig::default()).unwrap();
+        let mut ev = run(&mut dec, &iq);
+        assert!(dec.is_open());
+        ev.extend(dec.finish());
+        let (txs, _) = collect(&ev);
+        assert_eq!(txs.len(), 1, "{txs:?}");
+        assert!(!dec.is_open());
+        assert!(dec.finish().is_none());
+        assert!((dec.airtime_s() - 2.0).abs() < 0.1, "airtime {}", dec.airtime_s());
+    }
+
+    #[test]
     fn am_bursts_segment_and_demodulate() {
         let bursts = [burst(1.0, 1.5, 0.05), burst(3.5, 0.8, 0.02)];
         let iq = am_capture(RATE, 5.0, 25_000.0, &bursts, 1e-5, 7);
@@ -914,6 +1096,19 @@ mod tests {
         let mut dec = AirbandChannelDecoder::new(RATE, 10_000.0, ChannelConfig::default()).unwrap();
         assert!(run(&mut dec, &iq).is_empty());
         assert!((dec.noise_dbfs() - dec.level_dbfs()).abs() < 2.0);
+    }
+
+    #[test]
+    fn short_impulse_is_not_a_transmission() {
+        // A 130 ms burst (an impulse across the dongle, a key click) used to
+        // open every channel it hit; a real call after it still opens, from
+        // its first sample.
+        let iq = am_capture(RATE, 3.0, 0.0, &[burst(0.5, 0.13, 0.05), burst(1.5, 1.0, 0.05)], 1e-5, 13);
+        let mut dec = AirbandChannelDecoder::new(RATE, 0.0, ChannelConfig::default()).unwrap();
+        let (txs, _) = collect(&run(&mut dec, &iq));
+        assert_eq!(txs.len(), 1, "{txs:?}");
+        let start = txs[0].0 as f64 / CHANNEL_RATE;
+        assert!((start - 1.5).abs() < 0.03, "{start}");
     }
 
     #[test]

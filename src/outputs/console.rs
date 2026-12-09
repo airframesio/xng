@@ -18,34 +18,32 @@ pub enum ConsoleFormat {
 
 /// Best-effort one-liner from the decoded application layer JSON.
 fn app_summary(app: &serde_json::Value) -> Option<String> {
+    let app = xng_acars::structured_app(app);
     match app.get("app")?.as_str()? {
-        "adsc" => {
-            let tags = app.get("tags")?.as_array()?;
-            for t in tags {
-                if t.get("tag")?.as_str()? == "report" {
-                    return Some(format!(
-                        "ADS-C {:.4} {:.4} {} ft",
-                        t.get("lat")?.as_f64()?,
-                        t.get("lon")?.as_f64()?,
-                        t.get("alt_ft")?.as_i64()?
-                    ));
-                }
-            }
-            Some(format!("ADS-C {}", tags.first()?.get("tag")?.as_str()?))
-        }
+        "adsc" => serde_json::from_value::<xng_acars::adsc::AdscMessage>(app.clone()).ok()?.summary(),
         "cpdlc" => {
             // Decoded element text when available, IMI fallback otherwise.
             if let Some(text) = app.get("text").and_then(|t| t.as_str()) {
-                let more = app
-                    .get("more_elements")
-                    .and_then(|m| m.as_bool())
-                    .unwrap_or(false);
-                Some(format!("CPDLC {text}{}", if more { " (+more)" } else { "" }))
+                let partial = app.get("complete").and_then(|m| m.as_bool()) == Some(false);
+                Some(format!("CPDLC {text}{}", if partial { " (partial)" } else { "" }))
             } else {
                 Some(format!("CPDLC {}", app.get("imi")?.as_str()?))
             }
         }
-        "media_advisory" => Some("MEDIA-ADV".to_owned()),
+        "media_advisory" => {
+            let link = app.get("current_link_name")?.as_str()?;
+            let state = if app.get("established")?.as_bool()? { "established" } else { "lost" };
+            let mut s = format!("MEDIA-ADV {link} {state} at {}", app.get("time")?.as_str()?);
+            if let Some(names) = app.get("available_names").and_then(|v| v.as_array()) {
+                let names: Vec<&str> = names.iter().filter_map(|n| n.as_str()).collect();
+                if names.is_empty() {
+                    s.push_str(", no link available");
+                } else {
+                    s.push_str(&format!(", {} available", names.join(", ")));
+                }
+            }
+            Some(s)
+        }
         "military" => {
             let mut s = format!("MIL {}", app.get("kind")?.as_str()?);
             if let Some(c) = app.get("callsign").and_then(|v| v.as_str()) {
@@ -597,41 +595,101 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Sonde { kind, details } => {
             let mut s = format!("SONDE {}", kind.to_uppercase());
-            for (key, label) in [("serial", "id"), ("frame_num", "frame"), ("battery_v", "batt"), ("num_sv", "sv")] {
+            for (key, label) in [("serial", "id"), ("frame_num", "frame"), ("battery_v", "batt")] {
                 if let Some(v) = details.get(key) {
                     s.push_str(&format!(" {label}={v}"));
                 }
             }
-            if let (Some(lat), Some(lon)) =
-                (details.get("lat").and_then(|v| v.as_f64()), details.get("lon").and_then(|v| v.as_f64()))
-            {
-                s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
-                if let Some(alt) = details.get("alt_m").and_then(|v| v.as_f64()) {
+            if let Some(fix) = super::sonde_summary::sonde_fix(details) {
+                s.push_str(&format!(" pos={:.4},{:.4}", fix.lat, fix.lon));
+                if let Some(alt) = fix.alt_m {
                     s.push_str(&format!(" {alt:.0}m"));
                 }
+                if let Some(climb) = fix.climb_ms {
+                    s.push_str(&format!(" {climb:+.1}m/s"));
+                }
+                if let Some(sv) = fix.num_sv {
+                    s.push_str(&format!(" sv={sv}"));
+                }
+            } else {
+                s.push_str(" no fix");
+            }
+            if let Some(t) = details.get("temp_c").and_then(|v| v.as_f64()) {
+                s.push_str(&format!(" T={t:.1}C"));
+            }
+            if let Some(rh) = details.get("humidity_pct").and_then(|v| v.as_f64()) {
+                s.push_str(&format!(" RH={rh:.0}%"));
+            }
+            if let Some(p) = details.get("pressure_hpa").and_then(|v| v.as_f64()) {
+                s.push_str(&format!(" P={p:.1}hPa"));
+            }
+            if details.get("burst").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" BURST");
+            }
+            if details.get("encrypted").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" encrypted");
             }
             s
         }
         MessageBody::AdsL { kind, details } => {
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str());
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
             let mut s = format!("ADS-L {kind}");
-            for (key, label) in [("address", "addr"), ("aircraft_type", "type"), ("ground_speed", "gs"), ("track", "trk"), ("altitude", "alt")] {
-                if let Some(v) = details.get(key) {
-                    s.push_str(&format!(" {label}={v}"));
-                }
+            if let Some(a) = text("address") {
+                s.push_str(&format!(" {}:{a}", text("address_type").unwrap_or("?")));
             }
-            if let (Some(lat), Some(lon)) =
-                (details.get("lat").and_then(|v| v.as_f64()), details.get("lon").and_then(|v| v.as_f64()))
-            {
+            if let Some(c) = text("aircraft_category") {
+                s.push_str(&format!(" {c}"));
+            }
+            if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
                 s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
+            }
+            if let Some(v) = num("alt_hae_m") {
+                s.push_str(&format!(" alt={v:.0}m"));
+            }
+            if let Some(v) = num("ground_speed_mps") {
+                s.push_str(&format!(" gs={v:.1}m/s"));
+            }
+            if let Some(v) = num("track_deg") {
+                s.push_str(&format!(" trk={v:.0}"));
+            }
+            if let Some(v) = num("vertical_rate_mps") {
+                s.push_str(&format!(" vs={v:+.1}m/s"));
+            }
+            if let Some(e) = text("emergency").filter(|e| !matches!(*e, "undefined" | "no_emergency")) {
+                s.push_str(&format!(" EMERGENCY={e}"));
+            }
+            if let Some(st) = text("uplink_station") {
+                s.push_str(&format!(" via={st}"));
+            }
+            // Status: what the device can hear.
+            if let Some(m) = text("m_band_receive") {
+                s.push_str(&format!(
+                    " rx m={m} ldr={} hdr={} v{}",
+                    text("o_band_ldr_receive").unwrap_or("?"),
+                    text("o_band_hdr_receive").unwrap_or("?"),
+                    details.get("max_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0),
+                ));
+            }
+            if let (Some(k), Some(v)) = (text("info_key"), text("info_value")) {
+                s.push_str(&format!(" {k}={v:?}"));
+            }
+            if let Some(b) = text("band") {
+                s.push_str(&format!(" [{b}]"));
             }
             s
         }
         MessageBody::Atcs { kind, details } => {
             let mut s = format!("ATCS {kind}");
-            for (key, label) in [("source", "src"), ("destination", "dst"), ("priority", "pri"), ("service_signal", "svc"), ("control", "ctl")] {
+            for (key, label) in [("source", "src"), ("destination", "dst"), ("channel_group", "grp"), ("send_seq", "ps"), ("recv_seq", "pr")] {
                 if let Some(v) = details.get(key) {
-                    s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                    if !v.is_null() {
+                        s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                    }
                 }
+            }
+            if let Some(t) = details.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+                s.push_str(&format!(" · {t}"));
             }
             s
         }
@@ -668,9 +726,51 @@ pub fn summary(msg: &Message) -> String {
             }
             s
         }
+        MessageBody::Drone { protocol, kind, details } => {
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str()).filter(|t| !t.is_empty());
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
+            let mut s = format!("DRONE {protocol} {kind} {}", text("id").unwrap_or("?"));
+            if let Some(t) = text("ua_type") {
+                s.push_str(&format!(" {t}"));
+            }
+            if let Some(t) = text("status") {
+                s.push_str(&format!(" {t}"));
+            }
+            if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
+                s.push_str(&format!(" pos={lat:.5},{lon:.5}"));
+            }
+            for (key, label, unit) in [
+                ("alt_geo_m", "alt", "m"),
+                ("height_m", "hgt", "m"),
+                ("speed_mps", "spd", "m/s"),
+                ("track_deg", "trk", "°"),
+                ("confidence", "conf", ""),
+            ] {
+                if let Some(v) = num(key) {
+                    s.push_str(&format!(" {label}={v:.1}{unit}"));
+                }
+            }
+            if let Some(op) = details.get("operator") {
+                if let Some(id) = op.get("id").and_then(|v| v.as_str()) {
+                    s.push_str(&format!(" op={id}"));
+                }
+                if let (Some(lat), Some(lon)) =
+                    (op.get("lat").and_then(|v| v.as_f64()), op.get("lon").and_then(|v| v.as_f64()))
+                {
+                    s.push_str(&format!(" op-pos={lat:.5},{lon:.5}"));
+                }
+            }
+            if let Some(t) = text("description") {
+                s.push_str(&format!(" | {t}"));
+            }
+            if details.get("emergency").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" EMERGENCY");
+            }
+            s
+        }
         MessageBody::Eot { kind, details } => {
             let mut s = format!("{} ", kind.to_uppercase());
-            for (key, label) in [("unit_addr", "unit"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
+            for (key, label) in [("unit_addr", "unit"), ("command_text", "cmd"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
                 if let Some(v) = details.get(key) {
                     s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
                 }
@@ -703,7 +803,9 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Time { station, details } => {
             let mut s = format!("TIME {station}");
-            if let Some(utc) = details.get("utc").and_then(|v| v.as_str()) {
+            if details.get("kind").and_then(|v| v.as_str()) == Some("minute_sync") {
+                s.push_str(" minute mark");
+            } else if let Some(utc) = details.get("utc").and_then(|v| v.as_str()) {
                 s.push_str(&format!(" {utc}"));
             } else {
                 // Format-B / partial: surface whatever fields decoded.
@@ -718,6 +820,13 @@ pub fn summary(msg: &Message) -> String {
             }
             if details.get("leap_pending").and_then(|v| v.as_bool()) == Some(true) {
                 s.push_str(" LEAP");
+            }
+            if let Some(snr) = details.get("snr_db").and_then(|v| v.as_f64()) {
+                s.push_str(&format!(" SNR {snr:.0} dB"));
+            }
+            if let Some(off) = details.get("clock_offset_ms").and_then(|v| v.as_f64()) {
+                // Positive: the local clock is ahead of the station.
+                s.push_str(&format!(" clock {off:+.1} ms"));
             }
             if details.get("valid").and_then(|v| v.as_bool()) == Some(false) {
                 s.push_str(" [unverified]");
@@ -745,8 +854,257 @@ pub fn summary(msg: &Message) -> String {
             }
             s
         }
+        MessageBody::Meshtastic { kind, details } => mesh_summary("MESHTASTIC", kind, details),
+        MessageBody::MeshCore { kind, details } => mesh_summary("MESHCORE", kind, details),
+        MessageBody::Fanet { kind, details } => fanet_summary(kind, details),
+        MessageBody::Dme { kind, details } => dme_summary(kind, details),
+        MessageBody::Navaid { kind, ident, details } => navaid_summary(kind, ident.as_deref(), details),
+        MessageBody::Bluetooth { kind, details } => bluetooth_summary(msg.mode, kind, details),
         MessageBody::Undecoded => format!("FRAME ({} raw bytes)", msg.raw.as_ref().map_or(0, |r| r.len())),
     }
+}
+
+/// "DME ident SFO (... ..-. ---) 77X ↔ VOR 113.000 MHz"
+/// "DME status 77X reply 2712 pp/s (ident 0) snr 18.4 dB ident SFO"
+fn dme_summary(kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    let num = |k: &str| d.get(k).and_then(|v| v.as_f64());
+    let mut s = format!("DME {kind}");
+    if kind == "ident" {
+        if let Some(id) = st("ident") {
+            s.push_str(&format!(" {id}"));
+        }
+        if let Some(m) = st("morse") {
+            s.push_str(&format!(" ({m})"));
+        }
+    }
+    match (st("channel"), num("spacing_us")) {
+        (Some(c), _) => s.push_str(&format!(" {c}")),
+        (None, Some(us)) => s.push_str(&format!(" {us:.0}us")),
+        _ => {}
+    }
+    if kind == "status" {
+        if let Some(r) = st("role") {
+            s.push_str(&format!(" {r}"));
+        }
+        if let Some(p) = num("pps") {
+            s.push_str(&format!(" {p:.0} pp/s"));
+        }
+        if let Some(p) = num("ident_pps") {
+            s.push_str(&format!(" (ident {p:.0})"));
+        }
+        if let Some(x) = num("snr_db") {
+            s.push_str(&format!(" snr {x:.1} dB"));
+        }
+        if d.get("tacan").and_then(|v| v.as_bool()) == Some(true) {
+            s.push_str(" TACAN");
+        }
+        if let Some(id) = st("last_ident") {
+            s.push_str(&format!(" ident {id}"));
+        }
+    }
+    if let (Some(k), Some(f)) = (st("paired_kind"), num("paired_vhf_hz")) {
+        s.push_str(&format!(" ↔ {} {:.3} MHz", k.to_ascii_uppercase(), f / 1e6));
+    }
+    s
+}
+
+/// "VOR SAC radial 123.4° ±0.6 C/N0 47 dB-Hz [normal]"
+/// "LOC ISAC DDM +0.050 (48 µA) SDM 40% | 2nd carrier -8 dB DDM +0.300 [normal]"
+fn navaid_summary(kind: &str, ident: Option<&str>, d: &serde_json::Value) -> String {
+    let f = |v: &serde_json::Value, k: &str| v.get(k).and_then(|x| x.as_f64());
+    let label = match kind {
+        "vor" => "VOR",
+        "localizer" => "LOC",
+        "glideslope" => "GS",
+        other => other,
+    };
+    let mut s = label.to_string();
+    if let Some(id) = ident {
+        s.push_str(&format!(" {id}"));
+    }
+    if let Some(v) = d.get("vor").filter(|v| !v.is_null()) {
+        if let (Some(r), Some(sd)) = (f(v, "radial_deg"), f(v, "radial_std_deg")) {
+            s.push_str(&format!(" radial {r:.1}° ±{sd:.1}"));
+        }
+    }
+    if let Some(ils) = d.get("ils").and_then(|v| v.as_array()) {
+        for (i, m) in ils.iter().enumerate() {
+            let (Some(ddm), Some(ua)) = (f(m, "ddm"), f(m, "ddm_ua")) else { continue };
+            if i == 0 {
+                s.push_str(&format!(" DDM {ddm:+.3} ({ua:.0} µA)"));
+                if let Some(sdm) = f(m, "sdm_pct") {
+                    s.push_str(&format!(" SDM {sdm:.0}%"));
+                }
+            } else {
+                let rel = f(m, "relative_db").unwrap_or(0.0);
+                s.push_str(&format!(" | 2nd carrier {rel:.0} dB DDM {ddm:+.3}"));
+            }
+        }
+    }
+    if let Some(c) = f(d, "cn0_dbhz") {
+        s.push_str(&format!(" C/N0 {c:.0} dB-Hz"));
+    }
+    if let Some(st) = d.get("status").and_then(|v| v.as_str()) {
+        s.push_str(&format!(" [{}]", st.replace('_', " ")));
+    }
+    s
+}
+
+/// "BLE adv_ind C4:11:22:33:44:55 (random static) "Tag" [Apple] ch37 #tracker"
+/// "BT piconet LAP 5F2A1C UAP 4E DM1 lt_addr 1"
+fn bluetooth_summary(mode: xng_types::Mode, kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    if mode == xng_types::Mode::BtClassic {
+        let mut s = format!("BT {kind}");
+        if let Some(a) = st("bd_addr") {
+            s.push_str(&format!(" {a}"));
+        } else if let Some(lap) = st("lap") {
+            s.push_str(&format!(" LAP {lap}"));
+            if let Some(uap) = st("uap") {
+                s.push_str(&format!(" UAP {uap}"));
+            }
+        }
+        if let Some(t) = st("packet_type") {
+            s.push_str(&format!(" {t}"));
+        }
+        if let Some(c) = d.get("class_of_device").and_then(|c| c.get("major")).and_then(|v| v.as_str()) {
+            s.push_str(&format!(" ({c})"));
+        }
+        if let Some(n) = st("name") {
+            s.push_str(&format!(" \"{n}\""));
+        }
+        return s;
+    }
+    let mut s = format!("BLE {kind}");
+    if let Some(a) = st("address") {
+        s.push_str(&format!(" {a}"));
+    }
+    if let Some(t) = st("address_type") {
+        s.push_str(&format!(" ({})", t.replace('_', " ")));
+    }
+    if let Some(a) = st("advertiser_address").or_else(|| st("target_address")) {
+        s.push_str(&format!(" > {a}"));
+    }
+    if let Some(n) = st("name") {
+        s.push_str(&format!(" \"{n}\""));
+    }
+    if let Some(v) = st("vendor") {
+        s.push_str(&format!(" [{v}]"));
+    }
+    if let Some(c) = d.get("channel").and_then(|v| v.as_u64()) {
+        s.push_str(&format!(" ch{c}"));
+    }
+    for t in d.get("tags").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|t| t.as_str()) {
+        s.push_str(&format!(" #{t}"));
+    }
+    s
+}
+
+/// "MESHTASTIC text !a1b2c3d4 > broadcast [LongFast] "hello""
+/// "MESHCORE advert Ridge Repeater (repeater) pos=38.68000,-120.99000"
+/// "FANET tracking 1103CE (FANET+) paraglider pos=46.50000,8.25000 1500m 37.5km/h -1.2m/s 90° snr=9.5dB"
+/// "FANET service 01010B (Skytraxx) pos=47.56550,10.30830 21.5C wind 270°/12.4 km/h gust 40 87% 1013.2hPa"
+fn fanet_summary(kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    let num = |k: &str| d.get(k).and_then(|v| v.as_f64());
+    let mut s = format!("FANET {kind} {}", st("address").unwrap_or("?"));
+    if let Some(to) = st("to") {
+        s.push_str(&format!(" > {to}"));
+    }
+    if let Some(m) = st("manufacturer") {
+        s.push_str(&format!(" ({m})"));
+    }
+    if let Some(t) = st("aircraft_type").or_else(|| st("ground_type")).or_else(|| st("subtype")) {
+        s.push_str(&format!(" {t}"));
+    }
+    if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
+        s.push_str(&format!(" pos={lat:.5},{lon:.5}"));
+    }
+    if let Some(a) = num("alt_m") {
+        s.push_str(&format!(" {a:.0}m"));
+    }
+    if let Some(v) = num("speed_kmh") {
+        s.push_str(&format!(" {v:.1}km/h"));
+    }
+    if let Some(v) = num("climb_ms") {
+        s.push_str(&format!(" {v:+.1}m/s"));
+    }
+    if let Some(v) = num("heading_deg") {
+        s.push_str(&format!(" {v:.0}°"));
+    }
+    if let Some(v) = num("temperature_c") {
+        s.push_str(&format!(" {v:.1}C"));
+    }
+    if let (Some(h), Some(v)) = (num("wind_heading_deg"), num("wind_speed_kmh")) {
+        s.push_str(&format!(" wind {h:.0}°/{v:.1} km/h"));
+        if let Some(g) = num("wind_gust_kmh") {
+            s.push_str(&format!(" gust {g:.0}"));
+        }
+    }
+    if let Some(v) = num("humidity_pct") {
+        s.push_str(&format!(" {v:.0}%"));
+    }
+    if let Some(v) = num("pressure_hpa") {
+        s.push_str(&format!(" {v:.1}hPa"));
+    }
+    if let Some(n) = st("name").or_else(|| st("device_type")) {
+        s.push_str(&format!(" {n}"));
+    }
+    if let Some(t) = st("text") {
+        s.push_str(&format!(" \"{}\"", t.replace('\n', "·")));
+    }
+    if d.get("distress").is_some() {
+        s.push_str(" DISTRESS");
+    }
+    if let Some(e) = st("error") {
+        s.push_str(&format!(" [{e}]"));
+    }
+    if let Some(snr) = d.get("lora").and_then(|l| l.get("snr_db")).and_then(|v| v.as_f64()) {
+        s.push_str(&format!(" snr={snr:.1}dB"));
+    }
+    s
+}
+
+fn mesh_summary(proto: &str, kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    let mut s = format!("{proto} {kind}");
+    if let Some(from) = st("from") {
+        s.push_str(&format!(" {from} > {}", st("to").unwrap_or("?")));
+    }
+    if let Some(n) = st("sender").or_else(|| st("name")).or_else(|| st("long_name")) {
+        s.push_str(&format!(" {n}"));
+    }
+    if let Some(t) = st("node_type") {
+        s.push_str(&format!(" ({t})"));
+    }
+    if let (Some(src), Some(dst)) = (st("src_hash"), st("dest_hash")) {
+        s.push_str(&format!(" {src} > {dst}"));
+    }
+    if let Some(c) = st("channel") {
+        s.push_str(&format!(" [{c}]"));
+    }
+    if let (Some(lat), Some(lon)) = (d.get("lat").and_then(|v| v.as_f64()), d.get("lon").and_then(|v| v.as_f64())) {
+        s.push_str(&format!(" pos={lat:.5},{lon:.5}"));
+    }
+    if let Some(dm) = d.get("telemetry").and_then(|t| t.get("device_metrics")) {
+        if let Some(b) = dm.get("battery_level") {
+            s.push_str(&format!(" batt={b}%"));
+        }
+        if let Some(v) = dm.get("voltage").and_then(|v| v.as_f64()) {
+            s.push_str(&format!(" {v:.2}V"));
+        }
+    }
+    if let Some(h) = d.get("hops_away").or_else(|| d.get("hops")) {
+        s.push_str(&format!(" hops={h}"));
+    }
+    if let Some(t) = st("text") {
+        s.push_str(&format!(" \"{}\"", t.replace('\n', "·")));
+    }
+    if let Some(snr) = d.get("lora").and_then(|l| l.get("snr_db")).and_then(|v| v.as_f64()) {
+        s.push_str(&format!(" snr={snr:.1}dB"));
+    }
+    s
 }
 
 /// Consume the bus until it closes, printing each message to stdout.
@@ -901,5 +1259,22 @@ mod tests {
             "departure": "YVR", "departure_gate": "C40", "arrival": "YYC",
         }));
         assert_eq!(s.as_deref(), Some("ARRIVAL GATE YVR->YYC dep gate C40 gate A17"));
+    }
+
+    #[test]
+    fn media_advisory_summary_names_links() {
+        let app = serde_json::to_value(xng_acars::AcarsApp::MediaAdvisory(
+            xng_acars::media_adv::parse("0LS090353V/").unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(
+            app_summary(&app).as_deref(),
+            Some("MEDIA-ADV Default SATCOM lost at 09:03:53, VHF ACARS available")
+        );
+        let s = app_summary(&json!({
+            "app": "media_advisory", "established": true, "current_link": "H",
+            "current_link_name": "HF", "time": "03:36:24", "available": [], "available_names": [],
+        }));
+        assert_eq!(s.as_deref(), Some("MEDIA-ADV HF established at 03:36:24, no link available"));
     }
 }

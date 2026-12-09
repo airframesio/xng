@@ -8,9 +8,12 @@ and `src/outputs/atc_feed.rs` (runtime, outputs, ATC feeder). Clean-room:
 RTLSDR-Airband and airband-hub (both GPL) were read for the feature list
 only; see `crates/xng-mode-airband/PROVENANCE.md`.
 
-**Status:** end to end on synthetic IQ (unit and integration tests), feeding
-verified against `aggregator-atc --dev` over QUIC and TLS/TCP. No off-air
-airband capture is vendored yet.
+**Status:** measured on real off-air IQ (SDRangel's public London airband
+sample, 7 active channels, 23 calls): xng opens on all 23 and covers 98% of
+their airtime with no false opens, where RTLSDR-Airband 7.0.1 finds 11 (54%)
+on the same file; details and method in `docs/notes/BENCHMARKS.md`
+("Airband voice"), CI gate `airband_offair`. Feeding verified against
+`aggregator-atc --dev` over QUIC and TLS/TCP.
 
 ## Signal chain (per channel)
 
@@ -52,10 +55,41 @@ Measured on 10 ms blocks of channel power.
 - `manual:<dBFS>`: a fixed open level.
 - `off`: always open (continuous audio).
 
-Close threshold = open threshold − 3 dB (hysteresis). `open-ms` (20 ms) is
+- **Carrier squelch** (AM with `auto`, on by default; `carrier-squelch =
+  false` / `--carrier-squelch false` turns it off). An AM call keeps a
+  steady carrier, a single spectral line: every 10 ms a 512-point FFT of the
+  channel (32 ms, 31 Hz bins, smoothed over a few frames, falls followed at
+  once) finds the strongest bin inside the filter (400 Hz in from its edge)
+  and compares it with the median bin (the noise now) and with that bin's own
+  background (down fast, up over 60 s in dB, so a birdie or stuck carrier
+  fades out like the power floor). 11 dB over both, the peak within two bins
+  of the last frame's, and the newest frame alone 3 dB over, is a carrier
+  (kept down to 8 dB). That is about 24 dB more sensitive than the power
+  test over 8 kHz, and it does not dip between words. A carrier counts as
+  signal for opening (after `open-ms` plus 100 ms, so a stretched impulse
+  cannot open; the wait is kept as pre-roll) and keeps the squelch from
+  closing; the power floor only creeps up under it at the open rate. The
+  background starts at the median, so a call already on the air when the
+  receiver starts opens too. On the London sample this found 11 calls the
+  power test missed, some with a carrier 3 dB under the noise in the channel
+  (hissy, but speech is there).
+- **Replies inside the hang time.** Each transmitter's carrier sits at its
+  own small offset. When the carrier comes back after a gap of 30 ms or more
+  more than 60 Hz away from where the open call's carrier was, the call ends
+  where its carrier did and the reply starts as its own transmission
+  (`tx_end` + `tx_start`, its own recording). The same station keying again
+  within the hang time stays one call.
+- **End of input.** `decode` closes every channel still open when the file
+  ends, so a call running to the end of a recording is reported and its
+  recording finished.
+
+Close threshold = open threshold − 3 dB (hysteresis). `open-ms` (200 ms) is
 how long a signal must last before opening; the blocks that waited are kept
-as pre-roll so the first syllable is not lost. `hang-ms` (250 ms) keeps the
-squelch open over short gaps.
+as pre-roll so the first syllable is not lost. An AM call keeps its carrier
+for the whole transmission, so the wait costs only latency, while impulses
+(one hit every channel of a dongle at once for 130 ms on a test feeder), key
+clicks and other blips no longer become transmissions (it used to be 20 ms).
+`hang-ms` (250 ms) keeps the squelch open over short gaps.
 
 ## Streams and the audio hub
 
@@ -103,9 +137,55 @@ airframesio/aggregator-atc): ALPN `airframes-atc/1`, port 4433.
   `location-precision-m`, and `hide_username` when `--atc-hide-username` /
   `hide-username` is set) → WELCOME → one OPEN per fed stream → OPENED. A
   channel stream is `mode: single`; the scan stream is `mode: scan` with up to
-  16 frequencies. A channel with `atc-frequency` sends that key; otherwise the
-  server resolves `freq_hz` from the station position, and a rejection lists
-  candidate keys in the log.
+  16 frequencies. A channel with `atc-frequency` sends that key. The others
+  are looked up in the ATC catalog before connecting (`catalog-match`, on by
+  default; `--atc-no-catalog-match` turns it off): api-server
+  `GET /v1/atc/frequencies/match` with the carrier and the station position
+  (rounded like HELLO's). The best candidate is used when it is clear (the
+  only one, or confidence >= 0.5 and 0.2 ahead, the rule aggregator-atc uses
+  for a bare `freq_hz`); otherwise the channel label breaks the tie by
+  airport ident (`KSFO` or `SFO`), service (`Tower`, `Ground`, `Approach`,
+  ...) and name words. The entry's key goes in the OPEN and, for a channel
+  without a label, its name becomes the feed label (`KSFO TWR (120.500)`).
+  Channels that stay ambiguous, or whose entry the network does not allow,
+  are not fed (the log names the candidates), so they cannot sink a scan
+  feed. Answers are kept across reconnects; failed lookups are retried at
+  the next connect, and meanwhile the channel goes with `freq_hz` only for
+  the server to resolve. `xng atc match --lat 37.62 --lon -122.38 120.5
+  "121.9=SJC Ground"` prints what the feeder would pick.
+- **Picking channels** (`--channels auto`): `decode`/`listen --mode airband
+  --channels auto --receiver-pos LAT,LON` asks api-server
+  `GET /v1/atc/frequencies?near=LAT,LON&radius_nm=30&band=VHF&status=active`
+  (`--atc-nearby-radius-nm`) for the catalog around the station, keeps AM
+  voice channels in 118-137 MHz that may be streamed (not ATIS, AWOS, ASOS,
+  VOLMET, emergency or military, which hold the squelch open or should not
+  be fed), scores each by service (tower 10, approach/departure 8, ground 6,
+  center 5, delivery 4, ... times `exp(-distance/range)`, where the range
+  is the service's usual reach) and takes the slice of 75% of the sample
+  rate less 50 kHz (1.75 MHz at the default `-r 2400000`) whose best
+  `--atc-nearby-max` (8) channels score highest; each further channel of a
+  service counts for less, so a cluster of CTAFs does not beat a tower and
+  its approach (the channels are chosen greedily by that discounted value).
+  The center goes near the middle, at least 10 kHz from every carrier and
+  at most 25 kHz off the middle, so every channel stays within 75% of the
+  capture. With `-c`, the center is kept and only channels inside that
+  capture are picked. `decode --channels auto` needs the recording's `-r`
+  and `-c`. Each pick is labeled (`KSFO TWR`) and carries its catalog key,
+  so no match lookup follows; `--labels` and `--atc-frequency` still win
+  for the channels they name. `--atc-nearby-services TWR,GND,APP` limits the
+  services. The pick runs once at start (restart to pick again) and is
+  printed. `xng atc nearby --lat .. --lon ..` prints it without tuning,
+  plus the equivalent fixed `--channels` command. Same scoring as
+  aggregator-atc's `atc-feed-nearby.py`.
+- **`xng atc setup`** does the same for every SDR on the station and writes
+  a station TOML (`~/.config/xng/atc-station.toml`, `--force` to replace):
+  position from `--lat/--lon`, else a rough IP lookup (ipinfo.io, then
+  ipapi.co); SDRs from `--sdr` (repeatable), else everything `xng devices`
+  lists (`--max-sdrs`). Each SDR takes the best window of the channels the
+  ones before it left (`atc_nearby::plan_many`), so no channel is fed twice.
+  RTL-SDRs that share a serial are refused (`rtl_eeprom -s`). With several
+  SDRs above 2.048 MS/s it warns about shared USB hubs. `--dry-run` prints
+  the file.
 - **Per transmission**: SQUELCH open (signal and noise dBFS), Opus AUDIO
   packets (16 kHz mono, 20 ms, default 24 kbit/s) with TX_START on the first
   and TX_END on the last, then SQUELCH close. Audio is squelch-gated, so a
@@ -130,6 +210,10 @@ airframesio/aggregator-atc): ALPN `airframes-atc/1`, port 4433.
   "engine_version": "2.0.2", "model": "parakeet-110m", "lang": "en"}`); a
   TRANSCRIPT repeats `engine`, `engine_version` or `lang` only when they
   differ from what its feed's OPEN said.
+  When the engine heard nothing in a whole transmission (not one piece of
+  a long one), the TRANSCRIPT has empty `text` and `"no_speech": true`, so
+  Airframes ATC can hide the call. Such transmissions are not put on the
+  message bus, the dashboard or recordings.
 - The mix stream cannot be fed: listeners need to know which frequency is
   active.
 
@@ -318,6 +402,9 @@ tables. See `contrib/station.airband.example.toml`.
   frequencies spread wider than its bandwidth). xng covers a band by
   channelizing one wide capture instead; hopping needs retune support in
   the SDR sources.
+- More off-air captures: the London sample is 45 s from one site. A long
+  US capture (RTL-SDR at 2.4 MS/s, a busy TRACON) would test birdies, NFM
+  and hours of noise for false opens.
 - An ARTCC (en-route centre) recording in the ATC speech corpus; the
   corpus has tower and departure audio only.
 - US-trained ATC model: SkyControl was trained on European audio; a

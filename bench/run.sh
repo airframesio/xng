@@ -19,6 +19,11 @@ count() { # file fmt mode rate center channels
     grep "session complete" | grep -o '[0-9]* frame' | grep -o '[0-9]*'
 }
 
+count_tx() { # file fmt rate center channels — airband transmissions (squelch opens)
+  "$XNG" decode "$1" -f "$2" -m airband -r "$3" -c "$4" --channels "$5" 2>&1 |
+    grep "session complete" | grep -o '[0-9]* transmission' | grep -o '[0-9]*'
+}
+
 count_crc() { # file fmt mode rate center channels — sums CRC-OK frames across channels
   # ACARS emits bad-CRC frames too (noise-dependent), so its gate counts only
   # frames with valid CRC, summed over the per-channel "N with valid CRC" lines.
@@ -80,6 +85,17 @@ else
   echo "skip: bench/data/hfdl_48k.cs16 not present (release asset)"
 fi
 
+# HFDL (second path): KuupaOrk's 6661 kHz off-air capture, 24 kS/s cs16,
+# 15 min of weak 300 bps downlinks. Head-to-head in LPDUs: xng 19 vs
+# dumphfdl 1.7.0 18. `xng decode` prints 26 frames (a logon resume and its
+# frequency data count as two). Release asset, published with KuupaOrk's OK.
+if [ -f bench/data/hfdl_6661khz_24k.cs16 ]; then
+  hfdl2=$(count bench/data/hfdl_6661khz_24k.cs16 cs16 hfdl 24000 6661000 6661k)
+  check hfdl_offair_6661 "$hfdl2"
+else
+  echo "skip: bench/data/hfdl_6661khz_24k.cs16 not present (release asset)"
+fi
+
 # VDL2: the sigidwiki off-air capture (release asset), 105 kS/s s16.
 if [ -f bench/data/vdl2_105k_conj.s16 ]; then
   vdl2=$(count bench/data/vdl2_105k_conj.s16 cs16 vdl2 105000 136975000 136.975)
@@ -104,8 +120,96 @@ fi
 if [ -f bench/data/sonde_96k.cf32 ]; then
   sonde=$(count bench/data/sonde_96k.cf32 cf32 sonde 96000 404000000 404M)
   check sonde_offair "$sonde"
+  # Weak-signal gate: the same capture with noise added to 7.0 dB Eb/N0
+  # (radiosonde_auto_rx's method, fixed seed). auto_rx decodes none at this
+  # level (its 50% point is 9.1 dB); see docs/notes/BENCHMARKS.md.
+  sonde_weak=$(cargo run --release -q -p xng-mode-sonde --example ebno_sweep -- \
+    --input bench/data/sonde_96k.cf32 --from 7 --to 7 --seeds 1 --ref 119 --json |
+    python3 -c "import json,sys;print(round(json.loads(sys.stdin.read())['frames']))")
+  check sonde_weak_7db "$sonde_weak"
 else
   echo "skip: bench/data/sonde_96k.cf32 not present (release asset)"
+fi
+
+# Radiosonde DFM-09: the radiosonde_auto_rx DFM09 test sample (release asset),
+# 96 kS/s cf32, serial 637797. One report per second with a full GPS set.
+if [ -f bench/data/sonde_dfm09_96k.cf32 ]; then
+  dfm=$(count bench/data/sonde_dfm09_96k.cf32 cf32 sonde 96000 403000000 403M)
+  check sonde_dfm_offair "$dfm"
+else
+  echo "skip: bench/data/sonde_dfm09_96k.cf32 not present (release asset)"
+fi
+
+# Radiosonde M10 / M20 / iMet-4 / iMet-54 / LMS6: the radiosonde_auto_rx
+# samples (release assets): 120 checksummed frames each for M10 (no GPS fix
+# yet) and M20, 119 GPS packets for iMet-4, 242 CRC-checked frames for
+# iMet-54, 120 CRC-checked frames for LMS6, 28 of 30 frames for MRZ-H1 (the
+# signal fades for the other two), 54 CRC-checked frames for MTS01, 119
+# Reed-Solomon-checked frames for RS92 (auto_rx: 120).
+for t in m10 m20 imet4 imet54 lms6 mrz mts01 rs92; do
+  if [ -f bench/data/sonde_${t}_96k.cf32 ]; then
+    n=$(count bench/data/sonde_${t}_96k.cf32 cf32 sonde 96000 403000000 403M)
+    check sonde_${t}_offair "$n"
+  else
+    echo "skip: bench/data/sonde_${t}_96k.cf32 not present (release asset)"
+  fi
+done
+
+# COSPAS-SARSAT 406 (vendored): the real first-generation EPIRB burst
+# (sigidwiki Epirbsignal.zip, 37.5 kS/s) and two real second-generation
+# (T.018 DSSS) bursts recorded by F4MLV (normal and self-test, cut to
+# 153.6 kS/s). dec406 publishes the same two SGB messages; xng matches them
+# bit for bit.
+epirb=$(count bench/data/sarsat_37500.cs16 cs16 sarsat 37500 406026600 406028000)
+check sarsat_epirb "$epirb"
+sgb=0
+for t in normal selftest; do
+  n=$(count bench/data/sgb/sgb_${t}_153600.cs8 cs8 sarsat 153600 406050000 406050000)
+  sgb=$((sgb + n))
+done
+check sarsat_sgb "$sgb"
+
+# VHF DSC channel 70 (vendored): five real off-air calls (UK south coast,
+# MIT vhf-dsc samples) FM-modulated onto 24 kS/s IQ, then 6.5 s of empty
+# channel that must decode nothing. vhf-dsc publishes 5/5 on the same calls.
+dsc_vhf=$(count bench/data/dsc_vhf_24000.cs8 cs8 dsc 24000 156525000 156525000)
+check dsc_vhf "$dsc_vhf"
+check_max dsc_vhf_max "$dsc_vhf"
+
+# ATCS real recordings (Signal Identification Wiki FM audio; redistribution
+# unconfirmed, so they live only in the private corpus). Runs when XNG_CORPUS
+# points at a clone with its LFS files and ffmpeg + numpy are present. Counts
+# S-5800 frames whose packet CRC passes after RS(16,12) correction:
+# ATCSspec200 = four inbound locomotive frames, Atcssample1 = two inbound
+# wayside indications.
+ATCS_DIR="${XNG_CORPUS:-}/iq/atcs"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null \
+  && python3 -c "import numpy" 2>/dev/null; then
+  tmp=$(mktemp -d)
+  for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
+    python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
+    check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
+  done
+  rm -rf "$tmp"
+fi
+
+# Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
+# sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at
+# 118.75 MHz (release asset). Four active channels hold 15 calls by a
+# carrier-level reference: strong and weak ones, calls already on the air
+# when the file starts and still on it when it ends, an offset carrier
+# (118.955) and a reply inside the hang time. RTLSDR-Airband 7.0.1 caught 6
+# of them on the full-rate file, xng without the carrier squelch 6; xng now
+# opens on all 15 (16 transmissions: one weak call is heard in two parts).
+# Four empty channels of the same capture must open nothing.
+if [ -f bench/data/airband_1m_118750.cu8 ]; then
+  ab=$(count_tx bench/data/airband_1m_118750.cu8 cu8 1000000 118750000 118.5,118.7,118.825,118.955)
+  check airband_offair "$ab"
+  check_max airband_offair_max "$ab"
+  abq=$(count_tx bench/data/airband_1m_118750.cu8 cu8 1000000 118750000 118.4,118.6,119.05,119.15)
+  check_max airband_quiet_max "$abq"
+else
+  echo "skip: bench/data/airband_1m_118750.cu8 not present (release asset)"
 fi
 
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,
@@ -127,5 +231,96 @@ if [ -f bench/data/acars_100k.cs16 ]; then
 else
   echo "skip: bench/data/acars_100k.cs16 not present (release asset)"
 fi
+
+# Drone Remote ID over Wi-Fi: the Open Drone ID project's two sample
+# captures (vendored), one message per Remote ID beacon. Exact agreement
+# with Wireshark on these is checked by bench/rid-wifi/compare.py.
+rid=0
+for cap in crates/xng-wifi/tests/data/odid_wifi_bcn_sample.pcap crates/xng-wifi/tests/data/odid_wifi_sample.pcap; do
+  n=$("$XNG" wifi --pcap "$cap" --json --all-frames 2>/dev/null | grep -c '"protocol":"open_drone_id"' || true)
+  rid=$((rid + n))
+done
+check rid_wifi_pcap "$rid"
+
+# The same beacons through the SDR path: modulated as 802.11b DSSS at
+# 20 MS/s with 60 kHz carrier offset and noise at -2 dB SNR per sample
+# (about 11 dB per symbol after despreading; all 21 decode, 16 do at -4 dB),
+# then decoded from IQ. The noise is seeded, so the count is repeatable.
+rid_iq=$(mktemp --suffix=.cf32)
+cargo run --release -q -p xng-wifi --example pcap_to_iq -- \
+  crates/xng-wifi/tests/data/odid_wifi_bcn_sample.pcap "$rid_iq" --snr-db -2 --cfo-hz 60000 2>/dev/null
+rid_sdr=$(count_crc "$rid_iq" cf32 rid-wifi 20000000 2437000000 2437)
+rm -f "$rid_iq"
+check rid_wifi_sdr_m2db "${rid_sdr:-0}"
+
+# Paging and rail telemetry (release assets): receiver-audio WAVs, read as
+# audio (`-f audio` FM-modulates them onto IQ). POCSAG: multimon-ng's three
+# test samples (512 / 1200 / 2400 bps, originally sigidwiki), one message each,
+# matching multimon-ng's expected output. FLEX: multimon-ng's P2000 1600 bps
+# 2-level sample: 34 pages, split pages joined, the two group calls with
+# their member pagers. EOT: PyEOT's demo recording, three BCH-clean
+# end-of-train packets.
+paging_present=1
+for f in pocsag_512_22050.wav pocsag_1200_22050.wav pocsag_2400_22050.wav \
+  flex_p2000_22050.wav eot_pyeot_48000.wav; do
+  [ -f "bench/data/$f" ] || paging_present=0
+done
+if [ "$paging_present" = 1 ]; then
+  pocsag=0
+  for b in 512 1200 2400; do
+    n=$(count bench/data/pocsag_${b}_22050.wav audio pocsag 48000 929000000 929M)
+    pocsag=$((pocsag + n))
+  done
+  check pocsag_offair "$pocsag"
+  check_max pocsag_offair_max "$pocsag"
+  flex=$(count bench/data/flex_p2000_22050.wav audio flex 64000 169650000 169.65M)
+  check flex_p2000 "$flex"
+  eot=$(count bench/data/eot_pyeot_48000.wav audio eot 48000 457937500 457.9375M)
+  check eot_offair "$eot"
+  check_max eot_offair_max "$eot"
+else
+  echo "skip: paging / EOT WAVs not present (release assets)"
+fi
+
+# Drone Remote ID over Wi-Fi: the Open Drone ID project's two sample
+# captures (vendored), one message per Remote ID beacon. Exact agreement
+# with Wireshark on these is checked by bench/rid-wifi/compare.py.
+rid=0
+for cap in crates/xng-wifi/tests/data/odid_wifi_bcn_sample.pcap crates/xng-wifi/tests/data/odid_wifi_sample.pcap; do
+  n=$("$XNG" wifi --pcap "$cap" --json --all-frames 2>/dev/null | grep -c '"protocol":"open_drone_id"' || true)
+  rid=$((rid + n))
+done
+check rid_wifi_pcap "$rid"
+
+# The same beacons through the SDR path: modulated as 802.11b DSSS at
+# 20 MS/s with 60 kHz carrier offset and noise at -2 dB SNR per sample
+# (about 11 dB per symbol after despreading; all 21 decode, 16 do at -4 dB),
+# then decoded from IQ. The noise is seeded, so the count is repeatable.
+rid_iq=$(mktemp --suffix=.cf32)
+cargo run --release -q -p xng-wifi --example pcap_to_iq -- \
+  crates/xng-wifi/tests/data/odid_wifi_bcn_sample.pcap "$rid_iq" --snr-db -2 --cfo-hz 60000 2>/dev/null
+rid_sdr=$(count_crc "$rid_iq" cf32 rid-wifi 20000000 2437000000 2437)
+rm -f "$rid_iq"
+check rid_wifi_sdr_m2db "${rid_sdr:-0}"
+
+# BLE advertising: three off-air packets on channel 37 (BTLE project sample,
+# vendored with the crate's tests). More in bench/bluetooth/run.sh.
+ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
+check ble_offair "$ble"
+
+# Navaids (release assets): real VOR, localizer and DME recordings. VOR KLO
+# and ARL and the 110.70 localizer are voracious' off-air AM fixtures (MIT)
+# rebuilt as IQ; the DME is 12 s of the Colmenar CNR reply channel (Daniel
+# Estevez, CC BY 4.0). Radial within 2 degrees of voracious' readings, DDM
+# within 0.010 of the envelope's own tones, the idents, and a DME pair rate
+# that multipath echoes no longer inflate (it read 2900/s before the gate).
+# Sources and checks: bench/navaid/offair_check.py, docs/notes/NAVAID.md.
+while read -r name value; do
+  case "$name" in
+    skip) echo "skip: navaid fixture $value not present (release asset)" ;;
+    *_max) check_max "$name" "$value" ;;
+    *) check "$name" "$value" ;;
+  esac
+done < <(python3 bench/navaid/offair_check.py "$XNG" bench/data)
 
 exit $fail

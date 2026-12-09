@@ -10,6 +10,7 @@
 //! REAUTH before it expires.
 
 use crate::airband::atc_auth::{self, AccessToken};
+use crate::airband::atc_catalog::{self, Resolution};
 use crate::airband::atc_proto as p;
 use crate::airband::config::{parse_streams, AtcFeedSettings};
 use crate::airband::opus_enc::OpusEncoder;
@@ -28,6 +29,8 @@ use xng_types::Message;
 #[derive(Clone, Debug, Default)]
 pub struct StationInfo {
     pub name: String,
+    /// Station UUID for HELLO `station.uuid`; filled in by [`run`] when unset.
+    pub uuid: Option<String>,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub alt_m: Option<f64>,
@@ -363,6 +366,9 @@ impl Feed {
         if let Some(c) = t.confidence {
             v["confidence"] = json!((c as f64 * 1000.0).round() / 1000.0);
         }
+        if t.no_speech {
+            v["no_speech"] = json!(true);
+        }
         link.send_json(p::TRANSCRIPT, &v)
     }
 
@@ -464,7 +470,12 @@ impl Feed {
 }
 
 /// OPEN payloads for the streams to feed, with their channel numbers.
-fn plan_feeds(s: &AtcFeedSettings, chans: &[Arc<ChannelMeta>], bitrate: u32) -> Vec<(StreamId, Value)> {
+fn plan_feeds(
+    s: &AtcFeedSettings,
+    chans: &[Arc<ChannelMeta>],
+    catalog: &atc_catalog::Matches,
+    bitrate: u32,
+) -> Vec<(StreamId, Value)> {
     let streams = parse_streams(&s.streams).unwrap_or_default();
     let wanted: Vec<StreamId> =
         if streams.is_empty() { chans.iter().map(|c| StreamId::Channel(c.freq_hz)).collect() } else { streams };
@@ -487,12 +498,27 @@ fn plan_feeds(s: &AtcFeedSettings, chans: &[Arc<ChannelMeta>], bitrate: u32) -> 
         r
     };
     let codec = json!({"name": "opus", "sample_rate": crate::airband::hub::AUDIO_RATE, "channels": 1, "frame_ms": 20, "bitrate": bitrate});
+    // The catalog entry found for a channel without a configured key.
+    let found = |c: &ChannelMeta| match (&c.atc_frequency, catalog.by_freq.get(&c.freq_hz)) {
+        (None, Some(Resolution::Matched(m))) => Some(m),
+        _ => None,
+    };
+    // Channels the catalog says not to feed: not allowed, or ambiguous (the
+    // server would reject it, and on a scan feed every frequency with it).
+    let skip = |c: &ChannelMeta| {
+        c.atc_frequency.is_none()
+            && matches!(catalog.by_freq.get(&c.freq_hz), Some(Resolution::NotAllowed(_) | Resolution::Ambiguous(_)))
+    };
     let freq_ref = |c: &ChannelMeta| {
         let mut f = json!({"freq_hz": c.freq_hz});
-        if let Some(k) = &c.atc_frequency {
+        if let Some(k) = c.atc_frequency.as_ref().or(found(c).map(|m| &m.id)) {
             f["id"] = json!(k);
         }
         f
+    };
+    let label = |c: &ChannelMeta| match (&c.label, found(c)) {
+        (None, Some(m)) => format!("{} ({:.3})", m.label(), c.freq_hz as f64 / 1e6),
+        _ => c.display(),
     };
     let announce = crate::airband::transcribe::announced();
     let transcript = |freqs: &[u64]| -> Option<Value> {
@@ -517,14 +543,25 @@ fn plan_feeds(s: &AtcFeedSettings, chans: &[Arc<ChannelMeta>], bitrate: u32) -> 
                     tracing::warn!("atc feed: no airband channel at {:.3} MHz to feed", *f as f64 / 1e6);
                     continue;
                 };
+                if skip(c) {
+                    continue;
+                }
                 json!({"ch": ch, "key": clean_key(&c.key), "mode": "single", "frequencies": [freq_ref(c)],
-                       "label": c.display(), "codec": codec, "receiver": receiver(Some(c))})
+                       "label": label(c), "codec": codec, "receiver": receiver(Some(c))})
             }
             StreamId::Scan => {
                 let locked: Vec<u64> =
                     hub().scan.lock().unwrap().as_ref().map(|s| s.locked_out.clone()).unwrap_or_default();
-                let fl: Vec<Value> =
-                    chans.iter().filter(|c| !locked.contains(&c.freq_hz)).take(16).map(|c| freq_ref(c)).collect();
+                let fl: Vec<Value> = chans
+                    .iter()
+                    .filter(|c| !locked.contains(&c.freq_hz) && !skip(c))
+                    .take(16)
+                    .map(|c| freq_ref(c))
+                    .collect();
+                if fl.is_empty() {
+                    tracing::warn!("atc feed: no frequency of the scan can be fed");
+                    continue;
+                }
                 if chans.len() > 16 {
                     tracing::warn!("atc feed: a scan feed carries at most 16 frequencies; the first 16 are declared");
                 }
@@ -572,6 +609,33 @@ pub async fn run(
             return Ok(());
         }
     };
+    let mut station = station;
+    let explicit_uuid = station.uuid.is_some()
+        || s.station_uuid.as_deref().and_then(crate::outputs::station_uuid::parse).is_some()
+        || std::env::var("XNG_ATC_STATION_UUID").ok().as_deref().and_then(crate::outputs::station_uuid::parse).is_some();
+    if station.uuid.is_none() {
+        station.uuid = Some(crate::outputs::station_uuid::resolve_atc(&feeder_id, s.station_uuid.as_deref()));
+    }
+    // The ATC station's name on Airframes (looked up once signed in; it
+    // takes effect from the next start).
+    if let Some(name) = crate::outputs::station_uuid::linked_name(crate::outputs::station_uuid::ATC_SLOT) {
+        station.name = name;
+    }
+    if s.token.is_none() {
+        if let Some(uuid) = station.uuid.clone() {
+            crate::outputs::station_link::spawn(
+                vec![crate::outputs::station_link::StationLink {
+                    slot: crate::outputs::station_uuid::ATC_SLOT.into(),
+                    ident: station.name.clone(),
+                    uuid,
+                    source_type: "atc",
+                    explicit_uuid,
+                }],
+                Some(creds.clone()),
+                None,
+            );
+        }
+    }
     let dialer = match Dialer::new(&s) {
         Ok(d) => d,
         Err(e) => {
@@ -590,9 +654,33 @@ pub async fn run(
             _ = tokio::time::sleep(Duration::from_millis(200)) => {}
         }
     };
+    let api = s.api.clone().unwrap_or_else(|| {
+        atc_auth::load(&creds).ok().and_then(|c| c.api).unwrap_or_else(|| atc_auth::DEFAULT_API.to_string())
+    });
+    // Channels to look up in the catalog: those without a configured key.
+    let lookups: Vec<(u64, Option<String>)> =
+        chans.iter().filter(|c| c.atc_frequency.is_none()).map(|c| (c.freq_hz, c.label.clone())).collect();
+    let mut catalog = atc_catalog::Matches::default();
     let mut backoff = Duration::from_secs(1);
     let mut quic_failures = 0u32;
     loop {
+        if let (true, Some(lat), Some(lon)) = (s.catalog_match && !lookups.is_empty(), station.lat, station.lon) {
+            if lookups.iter().any(|(f, _)| !catalog.by_freq.contains_key(f)) {
+                // The published (rounded) position is all the lookup needs.
+                let (lat, lon) =
+                    (p::round_coord(lat, s.location_precision_m), p::round_coord(lon, s.location_precision_m));
+                let (api, todo) = (api.clone(), lookups.clone());
+                let mut m = std::mem::take(&mut catalog);
+                let job = tokio::task::spawn_blocking(move || {
+                    m.fill(&api, lat, lon, &todo);
+                    m
+                });
+                catalog = tokio::select! {
+                    _ = &mut closed => return Ok(()),
+                    m = job => m.unwrap_or_default(),
+                };
+            }
+        }
         let use_quic = match s.transport.as_str() {
             "quic" => true,
             "tcp" => false,
@@ -600,7 +688,19 @@ pub async fn run(
         };
         let started = Instant::now();
         let mut opened = false;
-        let r = session(&s, &dialer, use_quic, &tokens, &feeder_id, &station, &chans, &mut closed, &mut opened).await;
+        let r = session(
+            &s,
+            &dialer,
+            use_quic,
+            &tokens,
+            &feeder_id,
+            &station,
+            &chans,
+            &catalog,
+            &mut closed,
+            &mut opened,
+        )
+        .await;
         match r {
             Ok(true) => break, // bus closed
             Ok(false) => {}
@@ -611,6 +711,22 @@ pub async fn run(
                     quic_failures += 1;
                 }
                 let fatal = e.downcast_ref::<Fatal>().is_some();
+                if atc_auth::is_signed_out(&e) {
+                    // Not signed in, or the server rejected the saved sign-in.
+                    // Keep the feed alive: pick up a new `xng atc login` at
+                    // once, and ask the server again now and then in case the
+                    // rejection was its mistake.
+                    tracing::warn!(
+                        "atc feed {}: {e:#}; waiting for a new sign-in (checking again in {} min)",
+                        s.server,
+                        SIGNED_OUT_RECHECK.as_secs() / 60
+                    );
+                    if wait_for_sign_in(&creds, &mut closed).await {
+                        break;
+                    }
+                    backoff = Duration::from_secs(1);
+                    continue;
+                }
                 tracing::warn!(
                     "atc feed {}: {e:#}; {}",
                     s.server,
@@ -634,7 +750,42 @@ pub async fn run(
     Ok(())
 }
 
-/// An error retrying will not fix (rejected sign-in, banned feeder).
+/// How long a feed with a rejected sign-in waits before asking the server
+/// again (a new sign-in in the credentials file is picked up sooner).
+const SIGNED_OUT_RECHECK: Duration = Duration::from_secs(15 * 60);
+
+/// Wait until the saved refresh token changes (a new `xng atc login`) or
+/// [`SIGNED_OUT_RECHECK`] passes. `true` when the bus closed meanwhile.
+async fn wait_for_sign_in(creds: &std::path::Path, closed: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>) -> bool {
+    let saved = |p: &std::path::Path| atc_auth::load(p).ok().and_then(|c| c.refresh_token);
+    let before = saved(creds);
+    let until = Instant::now() + SIGNED_OUT_RECHECK;
+    while Instant::now() < until {
+        tokio::select! {
+            _ = closed.as_mut() => return true,
+            _ = tokio::time::sleep(Duration::from_secs(10)) => {}
+        }
+        let now = saved(creds);
+        if now.is_some() && now != before {
+            tracing::info!("atc feed: new sign-in found, reconnecting");
+            return false;
+        }
+    }
+    false
+}
+
+/// When to renew an access token: this many seconds before it expires,
+/// spread over 5 to 20 minutes per session so feeders that connected
+/// together do not all renew in the same second.
+fn renew_before_s(feeder_id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    feeder_id.hash(&mut h);
+    now_us().hash(&mut h);
+    300 + h.finish() % 900
+}
+
+/// An error retrying will not fix (banned feeder).
 #[derive(Debug)]
 struct Fatal(String);
 impl std::fmt::Display for Fatal {
@@ -666,6 +817,7 @@ async fn session(
     feeder_id: &str,
     station: &StationInfo,
     chans: &[Arc<ChannelMeta>],
+    catalog: &atc_catalog::Matches,
     closed: &mut std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
     opened: &mut bool,
 ) -> anyhow::Result<bool> {
@@ -673,13 +825,10 @@ async fn session(
         _ = closed.as_mut() => return Ok(true),
         t = tokens.get() => t,
     };
-    let mut token = token.map_err(|e| {
-        if matches!(tokens, TokenSource::Saved(_)) && e.to_string().contains("xng atc login") {
-            anyhow::Error::from(Fatal(e.to_string()))
-        } else {
-            e
-        }
-    })?;
+    // A failed refresh never ends the feed: temporary failures are retried
+    // on the next reconnect, and a rejected sign-in waits for `xng atc login`
+    // (see `run`).
+    let mut token = token?;
     let link = tokio::select! {
         _ = closed.as_mut() => return Ok(true),
         l = dialer.dial(quic) => l,
@@ -687,6 +836,9 @@ async fn session(
     let mut link = link.map_err(|e| e.context(if quic { "QUIC" } else { "TLS/TCP" }))?;
 
     let mut st = json!({"name": station.name, "location_precision_m": s.location_precision_m});
+    if let Some(u) = &station.uuid {
+        st["uuid"] = json!(u);
+    }
     if let (Some(lat), Some(lon)) = (station.lat, station.lon) {
         st["lat"] = json!(p::round_coord(lat, s.location_precision_m).clamp(-90.0, 90.0));
         st["lon"] = json!(p::round_coord(lon, s.location_precision_m).clamp(-180.0, 180.0));
@@ -715,7 +867,7 @@ async fn session(
     let user = welcome.pointer("/user/username").and_then(|v| v.as_str()).unwrap_or("?").to_string();
 
     // Declare the feeds.
-    let mut plan = plan_feeds(s, chans, bitrate);
+    let mut plan = plan_feeds(s, chans, catalog, bitrate);
     if plan.len() > max_channels {
         tracing::warn!("atc feed: server allows {max_channels} channels; feeding the first {max_channels}");
         plan.truncate(max_channels);
@@ -793,6 +945,13 @@ async fn session(
     let mut ping_tick = tokio::time::interval(heartbeat);
     ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut reauth_pending = false;
+    let renew_before = renew_before_s(feeder_id);
+    // After a failed renewal: when to try again (1, 2, 4 ... 5 min apart).
+    // A rejected sign-in is not tried again on this connection: the server
+    // ends it when the token expires, and the reconnect waits for a login.
+    let mut renew_not_before = Instant::now();
+    let mut renew_wait = Duration::from_secs(60);
+    let mut renew_rejected = false;
     // A token refresh in flight; audio keeps flowing while it runs.
     let mut refresh: Option<tokio::task::JoinHandle<anyhow::Result<AccessToken>>> = None;
 
@@ -911,10 +1070,10 @@ async fn session(
                     if let Some(q) = finite(c.squelch_dbfs) { v["squelch_dbfs"] = json!(q); }
                     link.send_json(p::STATS, &v)?;
                 }
-                if token.remaining_s().is_some_and(|r| r < 600) {
+                if token.remaining_s().is_some_and(|r| r < renew_before) {
                     reauth_pending = true;
                 }
-                if reauth_pending && refresh.is_none() {
+                if reauth_pending && refresh.is_none() && !renew_rejected && Instant::now() >= renew_not_before {
                     if let TokenSource::Saved(path) = tokens {
                         let path = path.clone();
                         refresh = Some(tokio::task::spawn_blocking(move || atc_auth::refresh(&path)));
@@ -928,9 +1087,22 @@ async fn session(
                         token = t;
                         link.send_json(p::REAUTH, &json!({"token": token.token}))?;
                         reauth_pending = false;
+                        renew_wait = Duration::from_secs(60);
                         tracing::debug!("atc feed: access token refreshed");
                     }
-                    Err(e) => tracing::warn!("atc feed: token refresh failed: {e:#}"),
+                    Err(e) if atc_auth::is_signed_out(&e) => {
+                        renew_rejected = true;
+                        tracing::warn!("atc feed: token refresh rejected ({e:#}); feeding until the token expires");
+                    }
+                    Err(e) => {
+                        // Never wait past half the token's remaining life, nor
+                        // less than 30 s (an expired or unknown expiry).
+                        let left = Duration::from_secs(token.remaining_s().unwrap_or(0) / 2);
+                        let wait = renew_wait.min(left).max(Duration::from_secs(30));
+                        renew_not_before = Instant::now() + wait;
+                        tracing::warn!("atc feed: token refresh failed ({e:#}); trying again in {}s", wait.as_secs());
+                        renew_wait = (renew_wait * 2).min(Duration::from_secs(300));
+                    }
                 }
             }
             _ = ping_tick.tick() => {
@@ -966,6 +1138,42 @@ mod tests {
         })
     }
 
+    /// Catalog matches give the OPEN its key and label; ambiguous or
+    /// disallowed channels are left out, also from the scan feed.
+    #[test]
+    fn catalog_matches_shape_the_opens() {
+        use crate::airband::atc_catalog::Candidate;
+        let mut catalog = atc_catalog::Matches::default();
+        let twr = Candidate {
+            id: "airport:KSFO:TWR:120500".into(),
+            freq_hz: 120_500_000,
+            service: "TWR".into(),
+            facility_ident: Some("KSFO".into()),
+            streamable: true,
+            ..Default::default()
+        };
+        catalog.by_freq.insert(120_500_000, Resolution::Matched(twr.clone()));
+        catalog.by_freq.insert(121_900_000, Resolution::Ambiguous(vec![twr.clone(), twr.clone()]));
+        catalog.by_freq.insert(118_500_000, Resolution::NotAllowed(twr));
+        let mut configured = (*chan(118_500_000)).clone();
+        configured.atc_frequency = Some("airport:KXYZ:TWR:118500".into());
+        let chans = vec![chan(120_500_000), chan(121_900_000), Arc::new(configured), chan(119_000_000)];
+        let streams = ["120.5", "121.9", "118.5", "119.0", "scan"].map(String::from).to_vec();
+        let s = AtcFeedSettings { streams, ..Default::default() };
+        let plan = plan_feeds(&s, &chans, &catalog, 24_000);
+        let opens: Vec<&Value> = plan.iter().map(|(_, o)| o).collect();
+        assert_eq!(opens.len(), 4, "{opens:?}");
+        assert_eq!(opens[0]["frequencies"][0]["id"], "airport:KSFO:TWR:120500");
+        assert_eq!(opens[0]["label"], "KSFO TWR (120.500)");
+        // A configured key wins over what the catalog says.
+        assert_eq!(opens[1]["frequencies"][0]["id"], "airport:KXYZ:TWR:118500");
+        // No lookup answer: the carrier alone, for the server to match.
+        assert!(opens[2]["frequencies"][0].get("id").is_none());
+        let scan: Vec<u64> =
+            opens[3]["frequencies"].as_array().unwrap().iter().map(|f| f["freq_hz"].as_u64().unwrap()).collect();
+        assert_eq!(scan, vec![120_500_000, 118_500_000, 119_000_000]);
+    }
+
     fn transcript(f: u64, tx: u64, start_us: i64, end_us: i64) -> crate::airband::hub::Transcript {
         crate::airband::hub::Transcript {
             stream: StreamId::Channel(f),
@@ -980,6 +1188,7 @@ mod tests {
             model: "base.en".into(),
             language: Some("en".into()),
             confidence: Some(0.8),
+            no_speech: false,
         }
     }
 
@@ -1025,6 +1234,13 @@ mod tests {
             ..transcript(118_300_000, 4, 1_000_000, 2_900_000)
         };
         single.transcript(&link, &other).unwrap();
+        // A transmission without speech is reported as such.
+        let silent = crate::airband::hub::Transcript {
+            text: String::new(),
+            no_speech: true,
+            ..transcript(118_300_000, 6, 10_000_000, 10_900_000)
+        };
+        single.transcript(&link, &silent).unwrap();
         // The link's writer task sends in the background; read until quiet.
         let mut got = Vec::new();
         while let Ok(Ok(Some((kind, payload)))) =
@@ -1034,7 +1250,12 @@ mod tests {
                 got.push(serde_json::from_slice::<Value>(&payload).unwrap());
             }
         }
-        assert_eq!(got.len(), 3, "{got:?}");
+        assert_eq!(got.len(), 4, "{got:?}");
+        assert_eq!(
+            (got[3]["tx"].as_u64(), got[3]["text"].as_str(), got[3]["no_speech"].as_bool()),
+            (Some(6), Some(""), Some(true))
+        );
+        assert!(got[1].get("no_speech").is_none());
         assert_eq!((got[0]["ch"].as_u64(), got[0]["tx"].as_u64()), (Some(1), Some(4)));
         assert_eq!((got[1]["ch"].as_u64(), got[1]["tx"].as_u64()), (Some(2), Some(9)));
         assert_eq!(got[1]["text"], "Delta 22 roger");

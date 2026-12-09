@@ -1,152 +1,195 @@
-//! ATCS Spec-200 Layer-3 packet header decode.
-//!
-//! Inside each HDLC frame (see [`crate::frame`]) is a Spec-200 packet. Its
-//! header, per the AAR Standard Manual of ATCS, is:
+//! ATCS datagram (layer 3) decode: the packet carried in each radio frame
+//! (AAR S-5800 datagram header, formerly ATCS Specification 200).
 //!
 //! ```text
-//! Octet 1  control:  Q D 1 0 P P P A   (MSB -> LSB)
-//!     Q   service-signal indicator (0 on originate traffic)
-//!     D   network-service-signal confirmation request
-//!     10  fixed bits 5..4
-//!     PPP 3-bit priority level
-//!     A   ARQ-disable bit (1 disables automatic repeat request)
-//! Octets 2..4  reserved, zero on origination
-//! Octet 5  address length:
-//!     upper nibble = source address length      (count of BCD digits)
-//!     lower nibble = destination address length (count of BCD digits)
-//! Octet 6.. source address then destination address, BCD-packed
-//!           (two digits per octet, high nibble first), then user data.
+//! octet 1   Q D 1 0 G G G A   (MSB first): Q service signal, D delivery
+//!           confirmation, GGG logical channel group (odd: no ARQ, even:
+//!           ARQ; lower is higher priority), A acknowledgement bit
+//! octet 2   logical channel number
+//! octet 3   P(S) send sequence number in the top 7 bits
+//! octet 4   P(R) receive sequence number in the top 7 bits
+//! octet 5   source address length (high nibble), destination length (low),
+//!           in digits
+//! ...       destination digits then source digits, packed BCD, high
+//!           nibble first, digit 0 sent as hex A
+//! ...       facility length (low 6 bits), facilities, user data
 //! ```
 //!
-//! This decoder extracts the control fields, both addresses (via
-//! [`crate::address`]), and returns the remaining bytes as raw user data.
-//! The vendor codeline payload inside the user data (e.g. Genisys / ARES)
-//! is out of scope and is not interpreted.
+//! Radio-only short forms: an acknowledgement (GFI 0011) or inbound
+//! negative acknowledgement (GFI 0000) has octet 1, P(R), the address
+//! lengths and one address, nothing else.
 
 use crate::address::AtcsAddress;
 use serde::Serialize;
 
-/// A decoded Spec-200 packet header plus the raw user-data payload.
+/// A decoded ATCS datagram.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct Spec200Packet {
-    /// Octet 1, verbatim.
-    pub control: u8,
-    /// `Q` — service-signal indicator (bit 7).
-    pub service_signal: bool,
-    /// `D` — network-service-signal confirmation requested (bit 6).
-    pub confirm_request: bool,
-    /// 3-bit priority level (bits 3..1).
-    pub priority: u8,
-    /// `A` — ARQ disabled (bit 0). When false, automatic repeat request is
-    /// in effect.
-    pub arq_disabled: bool,
-    /// True iff bits 5..4 of the control octet are the expected `1 0`
-    /// pattern (a sanity flag; a Spec-200 origination packet sets these).
-    pub control_well_formed: bool,
-    /// Source ATCS address (the sender).
-    pub source: AtcsAddress,
-    /// Destination ATCS address (the addressee).
-    pub destination: AtcsAddress,
-    /// Direction summary derived from source vs. destination types:
-    /// "ground-to-field", "field-to-ground", or "other".
+pub struct Datagram {
+    /// "data", "ack", "nack", "rf-ack" (out of coverage) or "service-signal".
+    pub kind: &'static str,
+    /// General format identifier (top nibble of octet 1).
+    pub gfi: u8,
+    /// Delivery confirmation requested.
+    pub delivery_confirmation: bool,
+    /// Logical channel group 0-7 (lower is higher priority).
+    pub channel_group: u8,
+    /// True when the group uses ARQ (even groups).
+    pub arq: bool,
+    /// Acknowledgement bit.
+    pub ack_bit: bool,
+    /// Logical channel number (full header only).
+    pub channel: Option<u8>,
+    /// P(S), mod 128 (full header only).
+    pub send_seq: Option<u8>,
+    /// P(R), mod 128.
+    pub recv_seq: u8,
+    pub destination: Option<AtcsAddress>,
+    pub source: Option<AtcsAddress>,
+    /// "inbound" (to a ground host or the network), "outbound" (from the
+    /// ground) or "rf-to-rf".
     pub direction: &'static str,
-    /// Remaining user-data payload (vendor codeline protocol), undecoded.
-    #[serde(with = "hex_bytes")]
+    #[serde(with = "crate::hex_bytes")]
+    pub facilities: Vec<u8>,
+    /// User data (vendor codeline / application message), undecoded.
+    #[serde(with = "crate::hex_bytes")]
     pub user_data: Vec<u8>,
+    /// Printable ASCII found in the user data (runs of 4+ characters),
+    /// joined by spaces; empty when there is none.
+    pub text: String,
 }
 
-/// Serialize/deserialize `Vec<u8>` as a lowercase hex string for JSON.
-mod hex_bytes {
-    use serde::Serializer;
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for b in bytes {
-            out.push_str(&format!("{b:02x}"));
-        }
-        s.serialize_str(&out)
-    }
-}
-
-/// Pull `n` BCD digits (two per octet, high nibble first) starting at
-/// `bytes[off]`, returning the digit string and the number of octets
-/// consumed. An odd digit count consumes the final octet but takes only
-/// its high nibble.
-fn read_bcd(bytes: &[u8], off: usize, n: usize) -> Option<(String, usize)> {
-    let octets = n.div_ceil(2);
-    if off + octets > bytes.len() {
-        return None;
-    }
+/// Read `n` packed-BCD digits starting at nibble `nib` (high nibble of
+/// `bytes[0]` is nibble 0). Hex A is digit 0; B-F are invalid.
+fn read_digits(bytes: &[u8], nib: usize, n: usize) -> Option<String> {
     let mut s = String::with_capacity(n);
-    for i in 0..n {
-        let octet = bytes[off + i / 2];
-        let nib = if i % 2 == 0 { octet >> 4 } else { octet & 0x0F };
-        if nib > 9 {
-            return None; // not a valid BCD digit
-        }
-        s.push((b'0' + nib) as char);
+    for i in nib..nib + n {
+        let o = *bytes.get(i / 2)?;
+        let d = if i % 2 == 0 { o >> 4 } else { o & 0x0F };
+        let d = match d {
+            0xA | 0 => 0,
+            1..=9 => d,
+            _ => return None,
+        };
+        s.push((b'0' + d) as char);
     }
-    Some((s, octets))
+    Some(s)
 }
 
-/// Decode a Spec-200 packet from raw HDLC frame bytes (FCS already
-/// stripped). Returns `None` if the bytes are too short or the addresses
-/// are not valid BCD.
-pub fn decode_packet(bytes: &[u8]) -> Option<Spec200Packet> {
-    // Need at least: control(1) + reserved(3) + addr-len(1) = 5 octets.
-    if bytes.len() < 5 {
-        return None;
+fn address(bytes: &[u8], nib: usize, n: usize) -> Option<Option<AtcsAddress>> {
+    if n == 0 {
+        return Some(None);
     }
-    let control = bytes[0];
-    let service_signal = control & 0x80 != 0;
-    let confirm_request = control & 0x40 != 0;
-    let control_well_formed = (control & 0x30) == 0x20; // bits 5..4 == 10
-    let priority = (control >> 1) & 0x07;
-    let arq_disabled = control & 0x01 != 0;
+    Some(Some(AtcsAddress::parse(&read_digits(bytes, nib, n)?)?))
+}
 
-    // Octets 2..4 reserved; octet 5 is address length.
-    let addr_len = bytes[4];
-    let src_len = (addr_len >> 4) as usize;
-    let dst_len = (addr_len & 0x0F) as usize;
-    if src_len == 0 || dst_len == 0 {
-        return None;
-    }
-
-    let mut off = 5;
-    let (src_digits, used) = read_bcd(bytes, off, src_len)?;
-    off += used;
-    let (dst_digits, used) = read_bcd(bytes, off, dst_len)?;
-    off += used;
-
-    let source = AtcsAddress::parse(&src_digits)?;
-    let destination = AtcsAddress::parse(&dst_digits)?;
-
-    let direction = match (
-        source.addr_type.is_ground(),
-        destination.addr_type.is_field(),
-    ) {
-        (true, true) => "ground-to-field",
-        _ => {
-            if source.addr_type.is_field() && destination.addr_type.is_ground() {
-                "field-to-ground"
-            } else {
-                "other"
+fn printable_text(data: &[u8]) -> String {
+    let mut runs = Vec::new();
+    let mut cur = String::new();
+    for &b in data {
+        if (0x20..0x7F).contains(&b) {
+            cur.push(b as char);
+        } else {
+            if cur.trim().len() >= 4 {
+                runs.push(cur.split_whitespace().collect::<Vec<_>>().join(" "));
             }
+            cur.clear();
         }
+    }
+    if cur.trim().len() >= 4 {
+        runs.push(cur.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    runs.join(" ")
+}
+
+fn direction(src: &Option<AtcsAddress>, dst: &Option<AtcsAddress>) -> &'static str {
+    let ground = |a: &Option<AtcsAddress>| a.as_ref().is_some_and(|a| a.addr_type.is_ground());
+    if ground(dst) {
+        "inbound"
+    } else if ground(src) {
+        "outbound"
+    } else {
+        "rf-to-rf"
+    }
+}
+
+/// Decode a datagram. Returns `None` for an empty or malformed one.
+pub fn decode_datagram(b: &[u8]) -> Option<Datagram> {
+    let o1 = *b.first()?;
+    let gfi = o1 >> 4;
+    let channel_group = (o1 >> 1) & 0x07;
+    let ack_bit = o1 & 1 != 0;
+    let arq = channel_group % 2 == 0;
+
+    if gfi == 0b0011 || gfi == 0b0000 {
+        // Short acknowledgement / negative acknowledgement.
+        if b.len() < 3 {
+            return None;
+        }
+        let recv_seq = b[1] >> 1;
+        let (src_len, dst_len) = ((b[2] >> 4) as usize, (b[2] & 0x0F) as usize);
+        let destination = address(&b[3..], 0, dst_len)?;
+        let source = address(&b[3..], dst_len, src_len)?;
+        if destination.is_none() && source.is_none() {
+            return None;
+        }
+        return Some(Datagram {
+            kind: if gfi == 0b0011 { "ack" } else { "nack" },
+            gfi,
+            delivery_confirmation: false,
+            channel_group,
+            arq,
+            ack_bit,
+            channel: None,
+            send_seq: None,
+            recv_seq,
+            direction: direction(&source, &destination),
+            destination,
+            source,
+            facilities: Vec::new(),
+            user_data: Vec::new(),
+            text: String::new(),
+        });
+    }
+
+    // Full header: bits 6-5 of octet 1 must be 10.
+    if o1 & 0x30 != 0x20 || b.len() < 5 {
+        return None;
+    }
+    let service_signal = o1 & 0x80 != 0;
+    let (src_len, dst_len) = ((b[4] >> 4) as usize, (b[4] & 0x0F) as usize);
+    let destination = address(&b[5..], 0, dst_len)?;
+    let source = address(&b[5..], dst_len, src_len)?;
+    let mut off = 5 + (src_len + dst_len).div_ceil(2);
+    let (facilities, user_data) = if off < b.len() {
+        let flen = (b[off] & 0x3F) as usize;
+        off += 1;
+        let fend = (off + flen).min(b.len());
+        (b[off..fend].to_vec(), b[fend..].to_vec())
+    } else {
+        (Vec::new(), Vec::new())
     };
-
-    let user_data = bytes[off..].to_vec();
-
-    Some(Spec200Packet {
-        control,
-        service_signal,
-        confirm_request,
-        priority,
-        arq_disabled,
-        control_well_formed,
-        source,
+    let kind = if service_signal {
+        "service-signal"
+    } else if gfi == 0b0010 && user_data.is_empty() {
+        "rf-ack"
+    } else {
+        "data"
+    };
+    Some(Datagram {
+        kind,
+        gfi,
+        delivery_confirmation: o1 & 0x40 != 0,
+        channel_group,
+        arq,
+        ack_bit,
+        channel: Some(b[1]),
+        send_seq: Some(b[2] >> 1),
+        recv_seq: b[3] >> 1,
+        direction: direction(&source, &destination),
         destination,
-        direction,
+        source,
+        facilities,
+        text: printable_text(&user_data),
         user_data,
     })
 }
@@ -156,116 +199,49 @@ mod tests {
     use super::*;
     use crate::address::AddressType;
 
-    /// Build a spec-derived Spec-200 packet byte string per the AAR header
-    /// layout, then decode it. This is documented in PROVENANCE.md as
-    /// SPEC-DERIVED (no public raw capture exists): the bytes are laid out
-    /// by hand from the standard and the decode is checked against the
-    /// standard's field definitions and the sigidwiki worked example — not
-    /// against an encoder in this crate.
-    ///
-    /// Header byte layout:
-    ///   00: control = 0x24 -> Q=0 D=0 bits54=10 PPP=010(priority 2) A=0
-    ///   01..03: reserved = 00 00 00
-    ///   04: addr-len = 0xAA -> source 10 digits, dest 10 digits
-    ///   05..09: source BCD "5125013826" (field MCP, from sigidwiki sample)
-    ///   0A..0E: dest   BCD "2125385538" (host/dispatch, from sigidwiki)
-    ///   0F..  : user data
+    /// A full datagram laid out from the header definition: D set, channel
+    /// group 4, P(S) 25, a 10-digit host destination and locomotive source
+    /// with zeros sent as A, no facilities, user data with some text.
     #[test]
-    fn decodes_spec_derived_packet() {
-        let bytes: &[u8] = &[
-            0x24, // control
-            0x00, 0x00, 0x00, // reserved
-            0xAA, // addr lengths: src=10, dst=10
-            0x51, 0x25, 0x01, 0x38, 0x26, // source "5125013826"
-            0x21, 0x25, 0x38, 0x55, 0x38, // dest   "2125385538"
-            0x02, 0x04, 0x05, // user data (opaque codeline payload)
-        ];
-        let p = decode_packet(bytes).unwrap();
-
-        // Control field decode.
-        assert!(!p.service_signal);
-        assert!(!p.confirm_request);
-        assert!(p.control_well_formed);
-        assert_eq!(p.priority, 2);
-        assert!(!p.arq_disabled);
-
-        // Addresses (cross-checked against the address-decode oracle).
-        assert_eq!(p.source.digits, "5125013826");
-        assert_eq!(p.source.addr_type, AddressType::WaysideRf);
-        assert_eq!(p.source.railroad, 125);
-        assert_eq!(p.destination.digits, "2125385538");
-        assert_eq!(p.destination.addr_type, AddressType::Host);
-        assert_eq!(p.destination.railroad, 125);
-
-        // Direction: field MCP -> dispatch office.
-        assert_eq!(p.direction, "field-to-ground");
-
-        // Raw payload preserved, not decoded.
-        assert_eq!(p.user_data, vec![0x02, 0x04, 0x05]);
-    }
-
-    /// Ground-to-field origination with ARQ disabled and priority 7.
-    #[test]
-    fn decodes_ground_to_field_control_bits() {
-        let bytes: &[u8] = &[
-            0x2F, // Q=0 D=0 10 PPP=111(7) A=1
-            0x00, 0x00, 0x00, 0xAA, //
-            0x21, 0x25, 0x38, 0x55, 0x38, // source host "2125385538"
-            0x51, 0x25, 0x01, 0x38, 0x26, // dest MCP "5125013826"
-            0x00,
-        ];
-        let p = decode_packet(bytes).unwrap();
-        assert_eq!(p.priority, 7);
-        assert!(p.arq_disabled);
-        assert!(p.control_well_formed);
-        assert_eq!(p.source.addr_type, AddressType::Host);
-        assert_eq!(p.destination.addr_type, AddressType::WaysideRf);
-        assert_eq!(p.direction, "ground-to-field");
-    }
-
-    /// Service-signal + confirmation-request control bits, and odd-length
-    /// BCD address handling (5-digit short address takes the high nibble of
-    /// its final octet only).
-    #[test]
-    fn service_signal_bits_and_odd_bcd() {
-        let bytes: &[u8] = &[
-            0xE0, // Q=1 D=1 10 PPP=000 A=0
-            0x00, 0x00, 0x00, 0x55, // src=5 digits, dst=5 digits
-            0x21, 0x23, 0x40, // source "21234" (high nibble of 0x40 = 4)
-            0x59, 0x99, 0x90, // dest   "59999" (high nibble of 0x90 = 9)
-            0xAB,
-        ];
-        let p = decode_packet(bytes).unwrap();
-        assert!(p.service_signal);
-        assert!(p.confirm_request);
-        assert_eq!(p.source.digits, "21234");
-        assert_eq!(p.destination.digits, "59999");
-        assert_eq!(p.user_data, vec![0xAB]);
+    fn decodes_full_datagram() {
+        let mut b = vec![0x68, 0x00, 0x32, 0x00, 0xAA];
+        b.extend([0x28, 0xA2, 0xA2, 0x5A, 0xA2]); // 2802025002
+        b.extend([0x18, 0xA2, 0x21, 0x17, 0xA1]); // 1802211701
+        b.push(0x00);
+        b.extend([0x74, 0x02]);
+        b.extend(b"880M-C  Ver 4.0");
+        let d = decode_datagram(&b).unwrap();
+        assert_eq!(d.kind, "data");
+        assert!(d.delivery_confirmation && d.arq);
+        assert_eq!(d.channel_group, 4);
+        assert_eq!(d.send_seq, Some(25));
+        assert_eq!(d.recv_seq, 0);
+        let dst = d.destination.unwrap();
+        assert_eq!(dst.digits, "2802025002");
+        assert_eq!(dst.addr_type, AddressType::Host);
+        assert_eq!(dst.railroad, 802);
+        let src = d.source.unwrap();
+        assert_eq!(src.digits, "1802211701");
+        assert_eq!(src.addr_type, AddressType::Locomotive);
+        assert_eq!(d.direction, "inbound");
+        assert_eq!(d.text, "880M-C Ver 4.0");
     }
 
     #[test]
-    fn rejects_short_and_bad_bcd() {
-        assert!(decode_packet(&[0x24, 0, 0]).is_none()); // too short
-                                                         // addr-len claims 10+10 digits but only 1 address octet present.
-        assert!(decode_packet(&[0x24, 0, 0, 0, 0xAA, 0x51]).is_none());
-        // Non-BCD nibble (0xF) in the source address.
-        assert!(decode_packet(&[0x24, 0, 0, 0, 0x22, 0x2F, 0x21]).is_none());
+    fn decodes_inbound_ack() {
+        // ACK on group 4, P(R) 26, 10-digit wayside source, no destination.
+        let b = [0x38, 0x34, 0xA0, 0x51, 0x25, 0xA1, 0x38, 0x26];
+        let d = decode_datagram(&b).unwrap();
+        assert_eq!(d.kind, "ack");
+        assert_eq!(d.recv_seq, 26);
+        assert!(d.destination.is_none());
+        assert_eq!(d.source.unwrap().digits, "5125013826");
     }
 
-    /// The whole struct must round-trip through serde_json (it is a
-    /// `Serialize` decode result, used by downstream output layers).
     #[test]
-    fn serializes_to_json() {
-        let bytes: &[u8] = &[
-            0x24, 0x00, 0x00, 0x00, 0xAA, 0x51, 0x25, 0x01, 0x38, 0x26, 0x21, 0x25, 0x38, 0x55,
-            0x38, 0x02,
-        ];
-        let p = decode_packet(bytes).unwrap();
-        let j = serde_json::to_value(&p).unwrap();
-        assert_eq!(j["priority"], 2);
-        assert_eq!(j["source"]["addr_type"], "wayside_rf");
-        assert_eq!(j["destination"]["addr_type"], "host");
-        assert_eq!(j["user_data"], "02");
-        assert_eq!(j["direction"], "field-to-ground");
+    fn rejects_bad_format_bits_and_bcd() {
+        assert!(decode_datagram(&[0x68, 0, 0, 0, 0x11, 0x2B]).is_none()); // B digit
+        assert!(decode_datagram(&[0x50, 0, 0, 0, 0x00]).is_none()); // bits 6-5 = 01
+        assert!(decode_datagram(&[]).is_none());
     }
 }

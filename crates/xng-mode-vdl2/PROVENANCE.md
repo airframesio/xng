@@ -1,7 +1,8 @@
 # Provenance — xng-mode-vdl2
 
 Clean-room implementation. Sources used (protocol facts and standards text
-only; **no code or text from dumpvdl2/vdlm2dec (GPL) was used**):
+only; **no code, tables or text from dumpvdl2/vdlm2dec (GPL) were used**;
+dumpvdl2 is only a reference to compare decodes against):
 
 - ICAO Annex 10 Volume III Part I, Chapter 6 (§6.4.2–6.4.3, Tables
   6-1..6-4, Figures 6-1/6-2): D8PSK Gray mapping, burst structure (5-symbol
@@ -348,26 +349,59 @@ formatter text. Tests pin spec-derived Call-Request / Call-Accept SNDCF
 vectors and verify the CUD is no longer offset (no loopback). General X.25
 facility naming remains numeric (out of scope, as before).
 
-## dumpvdl2 JSON feed: XID frames and burst fields (2026-11)
+## ATN application tables (2026-12)
 
-The dumpvdl2 `decoded:json` output (`src/outputs/dumpvdl2_json.rs`) now
-emits XID frames as well as ACARS, and carries `burst_len_octets`, `idx`,
-`hdr_bits_fixed` and an always-present `acars.msg_text`.
+ULCS/ACSE, CPDLC, CM and ADS-C v2 PDUs are decoded by a table-driven
+unaligned PER decoder (`src/asn1per.rs`, written here from ITU-T X.691).
+Its tables, `data/atn_asn1.json`, are compiled by `tools/asn1_tables.py`
+(written here) from the ASN.1 module text in `docs/asn1/`: kind, members,
+PER-visible constraints, extension additions, tags and canonical CHOICE
+order, DEFAULT values and enumeration names. Regenerate with
+`python3 crates/xng-mode-vdl2/tools/asn1_tables.py > crates/xng-mode-vdl2/data/atn_asn1.json`.
 
-- XID objects are re-encoded from xng's own XID parse (see the XID sections
-  above). Their JSON shapes (`type`/`type_descr` from C/R, P/F and the
-  connection-management h/r bits, value formats, and how malformed fields
-  are reported) were pinned by black-box dumpvdl2 2.7.0 output: 69
-  synthetic XID frames built with xng's own modulator, covering every
-  parameter type, every C/R x P/F x connection-management combination and
-  broken group layouts (a group longer than the field, cut-short headers,
-  an empty field), plus 10 off-air XIDs decoded from the same IQ by both decoders. The 79
-  vectors are the golden test file `src/outputs/testdata/dumpvdl2_xid.jsonl`.
-  No dumpvdl2 code was used.
-- `burst_len_octets` is the transmission length from the burst header
-  (already decoded for framing), and `hdr_bits_fixed` counts the header bits
-  the existing header FEC corrected (0 or 1).
-- Which fields are required comes from the public acars_vdlm2_parser structs
-  that acars_router decodes every VDL2 message into: `burst_len_octets`,
-  `idx` and `acars.msg_text` are non-optional there, so a message without
-  them is dropped.
+ICAO publishes no machine-readable ADS-C v2 module that we could vendor, so
+`docs/asn1/atn-adsc.asn` was written here from the structure of the ICAO
+Doc 9880 Part IV ADS-C v2 definitions. Where the text was unclear (mostly
+the placement of extension markers), dumpvdl2's decoded output was used as a
+reference to check our reading; nothing was copied from it.
+
+Decoded values are turned into text by `src/cpdlc_text.rs` (CPDLC element
+phrases from the Doc 9880 phraseology, levels, times, positions, speeds and
+so on) and `src/ulcs.rs` (CM and ADS-C summaries). The output does not try to
+match dumpvdl2's JSON; the Airframes feed keeps dumpvdl2's envelope keys
+(avlc, x25, clnp, cotp) and puts xng's own decode under `cotp.atn`.
+
+Where our tables follow the ICAO text and dumpvdl2 does not:
+Fully-encoded-data and Association-information are SEQUENCE OF, as in the
+standard; uM237 is an extension addition; LevelSpeed uses SpeedSpeed;
+ErrorInformation spells `logicalAcknowledgmentNotAccepted`.
+
+Verification, with dumpvdl2 2.6.0 built locally as a reference: 146 ATN
+frames (random valid encodings, full and compressed CLNP, both directions)
+and dumpvdl2's output for them are vendored in tests/data as reference test
+data. The feed test compares the envelope exactly and the upper layers by
+meaning (ACSE PDU, CPDLC message id and elements, CM, ADS-C positions within
+1e-4 degrees). On 60 real vdlm2dec ATN packets from production, xng and
+dumpvdl2 decode the same 14 CPDLC downlinks and the same ADS-C
+acknowledgment.
+
+The feed also carries CLNP options, COTP variable-part parameters, ACARS
+reassembly status and the ACARS application decodes (ARINC 622 CPDLC/ADS-C,
+media advisory, MIAM, OHMA), each written from the standards.
+
+Behaviors that match the standards and dumpvdl2 alike, checked by that
+comparison: a COTP DT with EOT set is a whole TSDU unless earlier segments
+are pending (sequence numbers run on across TSDUs); applications are tried
+in the frame's direction only (CPDLC, CM, then ADS-C), gated by the AARQ
+AE-qualifier; ADS-C reports, acknowledgements and contract requests carry
+the ADS message as a BIT STRING decoded in a second pass.
+
+## dumpvdl2 JSON feed: burst fields (2026-11)
+
+The dumpvdl2 `decoded:json` output (`src/outputs/dumpvdl2_json.rs`) carries
+`burst_len_octets`, `idx` and `hdr_bits_fixed`. `burst_len_octets` is the
+transmission length from the burst header (already decoded for framing), and
+`hdr_bits_fixed` counts the header bits the existing header FEC corrected (0
+or 1). Which fields are required comes from the public acars_vdlm2_parser
+structs that acars_router decodes every VDL2 message into: `burst_len_octets`
+and `idx` are non-optional there, so a message without them is dropped.

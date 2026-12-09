@@ -1,0 +1,135 @@
+{
+ "rate": 20000000.0,
+ "seconds": 0.5,
+ "seeds": 5,
+ "sensitivity": [
+  {
+   "cnr_db": -9,
+   "xng": 0,
+   "channel_power": 0,
+   "band_level": 0,
+   "n": 10
+  },
+  {
+   "cnr_db": -6,
+   "xng": 0,
+   "channel_power": 0,
+   "band_level": 0,
+   "n": 10
+  },
+  {
+   "cnr_db": -3,
+   "xng": 10,
+   "channel_power": 0,
+   "band_level": 0,
+   "n": 10
+  },
+  {
+   "cnr_db": 0,
+   "xng": 10,
+   "channel_power": 10,
+   "band_level": 0,
+   "n": 10
+  },
+  {
+   "cnr_db": 3,
+   "xng": 10,
+   "channel_power": 10,
+   "band_level": 0,
+   "n": 10
+  },
+  {
+   "cnr_db": 6,
+   "xng": 10,
+   "channel_power": 10,
+   "band_level": 0,
+   "n": 10
+  },
+  {
+   "cnr_db": 9,
+   "xng": 10,
+   "channel_power": 10,
+   "band_level": 10,
+   "n": 10
+  },
+  {
+   "cnr_db": 12,
+   "xng": 10,
+   "channel_power": 10,
+   "band_level": 10,
+   "n": 10
+  },
+  {
+   "cnr_db": 15,
+   "xng": 10,
+   "channel_power": 10,
+   "band_level": 10,
+   "n": 10
+  }
+ ],
+ "rejection": [
+  {
+   "scene": "noise only",
+   "xng_video": 0,
+   "xng_any": 0,
+   "channel_power": 0,
+   "band_level": 0,
+   "n": 5
+  },
+  {
+   "scene": "Wi-Fi-like bursts (8 MHz, 40% duty)",
+   "xng_video": 0,
+   "xng_any": 0,
+   "channel_power": 5,
+   "band_level": 5,
+   "n": 5
+  },
+  {
+   "scene": "continuous OFDM video link (10 MHz)",
+   "xng_video": 0,
+   "xng_any": 0,
+   "channel_power": 5,
+   "band_level": 5,
+   "n": 5
+  },
+  {
+   "scene": "bare carrier",
+   "xng_video": 0,
+   "xng_any": 0,
+   "channel_power": 5,
+   "band_level": 5,
+   "n": 5
+  },
+  {
+   "scene": "frequency hopper (5 MHz span)",
+   "xng_video": 0,
+   "xng_any": 5,
+   "channel_power": 5,
+   "band_level": 5,
+   "n": 5
+  }
+ ],
+ "identify": {
+  "standard_correct": [
+   70,
+   70
+  ]
+ },
+ "realtime_x": 4.010980041820563,
+ "mixed": {
+  "scene": "PAL VTX 12 dB with Wi-Fi bursts 7 MHz below",
+  "xng": 5,
+  "n": 5
+ },
+ "offair": [
+  {
+   "channel_label": "E7",
+   "standard": "ntsc",
+   "video": true,
+   "confidence": 0.99,
+   "line_corr": 0.956,
+   "snr_db": 27.1,
+   "bandwidth_hz": 6318359
+  }
+ ]
+}

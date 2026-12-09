@@ -5,8 +5,8 @@
 //! locomotive (HOT, Head-of-Train) and the rear-car device (EOT,
 //! End-of-Train): the EOT periodically reports brake-pipe pressure, motion,
 //! marker-light and battery status to the head end, and the head end can
-//! command the EOT (e.g. emergency brake). On air it is narrowband 1200-baud
-//! binary FSK with Manchester line coding:
+//! command the EOT (e.g. emergency brake). On air it is narrowband FM carrying
+//! 1200 bit/s audio FSK (1200 Hz mark, 1800 Hz space, NRZ):
 //!
 //! - EOT -> HOT (rear-to-front telemetry): 457.9375 MHz
 //! - HOT -> EOT (front-to-rear command):   452.9375 MHz
@@ -15,9 +15,9 @@
 //!
 //! This crate implements both layers, bottom-up:
 //!
-//! - [`demod`] — narrow-shift FSK discriminator + chip-clock recovery,
-//!   producing a Manchester chip stream.
-//! - [`frame`] — Manchester decode, frame-sync hunt, and the AAR S-9152
+//! - [`demod`] — AFSK tone correlators, several slicers and bit-clock
+//!   phases, frame-sync hunt and BCH repair, on receiver audio.
+//! - [`frame`] — the AAR S-9152
 //!   reverse-engineered field map (anchored to the cited PyEOT / EOTDecode
 //!   decoders, see `frame.rs`).
 //! - [`bch`] — the 18-bit ciphered BCH(63,45) data-block check.
@@ -25,36 +25,37 @@
 //!
 //! VERIFICATION POSTURE: the DECODE/framing layer is verified against the
 //! documented field map (a hand-built spec packet whose fields the decoder
-//! recovers AND whose BCH check verifies). The DEMOD layer is validated by a
-//! synthetic `modulate -> AWGN -> demod` frame-recovery / BER measurement
-//! (see the `*_synth_iq` tests). No off-air IQ is available, so no real-RF
-//! claim is made. This link is reverse-engineered with no public formal AAR
-//! standard; see the notes in `frame.rs` for fields that could not be pinned.
+//! recovers AND whose BCH check verifies). The DEMOD layer is checked on the
+//! PyEOT sample recording (`tests/offair.rs` when xng-corpus `iq/eot/` is
+//! present, `examples/eot_wav.rs`) and by synthetic `modulate -> AWGN ->
+//! demod` runs (the `*_synth_iq` tests). The layouts agree with AAR S-5701
+//! (checked against a licensed copy, docs/notes/EOT.md). [`hot`] decodes the
+//! head end's commands (S-5701 layout, synthetic IQ only so far).
 
 pub mod bch;
 pub mod demod;
 pub mod frame;
+pub mod hot;
 pub mod modulate;
 
 pub use frame::EotFrame;
+pub use hot::HotCommand;
 
 use chrono::Utc;
 use num_complex::Complex;
 use xng_dsp::Ddc;
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
-/// Internal demod sample rate: 10 samples per Manchester chip at the 2400-chip
-/// rate (1200 baud x 2 chips). A clean integer multiple of the chip rate that
-/// resolves the FSK swing with margin for the timing loop.
+/// Internal channel rate: 20 samples per 1200 bit/s bit, comfortably above
+/// the 1800 Hz space tone and the FM signal's ~9 kHz width.
 pub const CHANNEL_RATE: f64 = 24_000.0;
-/// One-sided DDC passband. Comfortably passes the ±FSK tones plus the
-/// Manchester chip-rate sidebands and a realistic tuning offset, while staying
-/// inside the ~8 kHz EOT channel.
-pub const CHANNEL_PASSBAND_HZ: f64 = 4_000.0;
+/// One-sided DDC passband: the FM signal (about ±3 kHz deviation plus the
+/// 1800 Hz tone) and a realistic tuning offset.
+pub const CHANNEL_PASSBAND_HZ: f64 = 6_000.0;
 
 /// On-air RF facts (informational; SIGIDWIKI EOTD).
 pub mod params {
-    /// Data baud rate (Manchester line code, 2 chips per bit).
+    /// Data rate, bit/s (NRZ audio FSK).
     pub const BAUD: f64 = 1200.0;
     /// EOT -> HOT (rear-to-front telemetry) center frequency, Hz.
     pub const FREQ_EOT_TO_HOT: u64 = 457_937_500;
@@ -106,24 +107,64 @@ pub fn scan_bits(bits: &[u8]) -> Vec<EotFrame> {
 pub struct EotDecodedFrame {
     /// Parsed telemetry fields.
     pub frame: EotFrame,
-    /// The 74 raw packet bits (sync + data + check), one byte per bit.
+    /// The 74 raw packet bits (sync + data + check), one byte per bit, after
+    /// any BCH repair.
     pub packet_bits: Vec<u8>,
+    /// Bits the BCH repair flipped.
+    pub corrected: u32,
+}
+
+/// Decodes EOT/HOT packets from receiver audio (FM-discriminator output, such
+/// as a WAV recording or the audio out of a scanner) at any rate >= 8 kS/s.
+pub struct EotAudioDecoder {
+    demod: demod::AfskDemod,
+    packets: Vec<demod::DemodPacket>,
+}
+
+impl EotAudioDecoder {
+    /// Decoder for audio at `rate` samples/s.
+    pub fn new(rate: f64) -> Self {
+        Self {
+            demod: demod::AfskDemod::new(rate),
+            packets: Vec::new(),
+        }
+    }
+
+    /// Feed audio; returns newly completed frames.
+    pub fn process(&mut self, audio: &[f32]) -> Vec<EotDecodedFrame> {
+        self.packets.clear();
+        self.demod.process(audio, &mut self.packets);
+        self.packets
+            .drain(..)
+            .filter_map(|p| {
+                frame::parse_packet(&p.bits).map(|frame| EotDecodedFrame {
+                    frame,
+                    packet_bits: p.bits,
+                    corrected: p.corrected,
+                })
+            })
+            .collect()
+    }
+
+    /// HOT -> EOT commands decoded since the last call.
+    pub fn take_commands(&mut self) -> Vec<HotCommand> {
+        self.demod.take_commands().into_iter().map(|c| c.command).collect()
+    }
 }
 
 /// Decodes one EOT/HOT channel out of a wideband (or channel-rate) capture.
 ///
 /// Mirrors the NAVTEX [`crate`]-template contract: owns an internal [`Ddc`]
 /// that mixes by `freq_offset_hz` and decimates the capture to
-/// [`CHANNEL_RATE`], runs the Manchester-FSK demod, and emits an
-/// [`EotDecodedFrame`] per recovered packet.
+/// [`CHANNEL_RATE`], FM-demodulates the channel to audio and runs the AFSK
+/// demod ([`EotAudioDecoder`]) on it.
 pub struct EotChannelDecoder {
     ddc: Option<Ddc>,
-    demod: demod::FskDemod,
-    /// Manchester chip history (EOT bursts are short; we buffer and re-scan).
-    chips: Vec<u8>,
+    audio: EotAudioDecoder,
+    prev: Complex<f32>,
+    level: f32,
     channel_buf: Vec<Complex<f32>>,
-    /// Packets already reported (raw-bit identity), to avoid re-emitting.
-    seen: Vec<Vec<u8>>,
+    audio_buf: Vec<f32>,
 }
 
 impl EotChannelDecoder {
@@ -144,10 +185,11 @@ impl EotChannelDecoder {
         };
         Ok(Self {
             ddc,
-            demod: demod::FskDemod::new(),
-            chips: Vec::new(),
+            audio: EotAudioDecoder::new(CHANNEL_RATE),
+            prev: Complex::new(0.0, 0.0),
+            level: 0.0,
             channel_buf: Vec::new(),
-            seen: Vec::new(),
+            audio_buf: Vec::new(),
         })
     }
 
@@ -161,71 +203,59 @@ impl EotChannelDecoder {
             }
             None => input,
         };
-        self.demod.process(channel, &mut self.chips);
-
-        // Try both Manchester pairing phases; the frame-sync hunt rejects the
-        // wrong one (its 17-bit pattern won't appear under bad pairing).
-        let mut out = Vec::new();
-        for phase in 0..2usize {
-            let bits = demod::manchester_decode(&self.chips, phase);
-            for frame in scan_bits(&bits) {
-                // Rebuild the raw packet bits for dedup + the `raw` field.
-                let packet_bits = packet_bits_of(&frame);
-                if !self.seen.contains(&packet_bits) {
-                    self.seen.push(packet_bits.clone());
-                    out.push(EotDecodedFrame { frame, packet_bits });
-                }
-            }
+        // FM discriminator: instantaneous frequency, which is the receiver
+        // audio the AFSK tones ride on.
+        self.audio_buf.clear();
+        for &x in channel {
+            self.level += 0.002 * (x.norm_sqr() - self.level);
+            self.audio_buf.push((x * self.prev.conj()).arg());
+            self.prev = x;
         }
-        out
+        self.audio.process(&self.audio_buf)
+    }
+
+    /// HOT -> EOT commands decoded since the last call.
+    pub fn take_commands(&mut self) -> Vec<HotCommand> {
+        self.audio.take_commands()
     }
 
     /// Smoothed channel power level in dBFS.
     pub fn level_dbfs(&self) -> f32 {
-        self.demod.level_dbfs()
+        10.0 * self.level.max(1e-12).log10()
     }
 }
 
-/// Reconstruct the 74 on-air packet bits from a parsed frame, for the `raw`
-/// field and dedup. (The frame already fully determines them.)
-fn packet_bits_of(f: &EotFrame) -> Vec<u8> {
-    let mut p = vec![0u8; frame::PACKET_BITS];
-    p[0..11].copy_from_slice(&frame::FRAME_SYNC);
-    // chaining (MSB-first as parsed)
-    p[11] = (f.chaining >> 1) & 1;
-    p[12] = f.chaining & 1;
-    set_rev(&mut p, 13, 15, f.battery_condition as u32);
-    set_rev(&mut p, 15, 18, f.message_type as u32);
-    set_rev(&mut p, 18, 35, f.unit_addr);
-    set_rev(&mut p, 35, 42, f.pressure_psi as u32);
-    // battery charge raw isn't stored; reconstruct nearest raw from pct.
-    let charge_raw = ((f.battery_charge_pct as f32 / 100.0) * 127.0).round() as u32;
-    set_rev(&mut p, 42, 49, charge_raw);
-    p[49] = f.spare;
-    p[50] = f.valve_circuit;
-    p[51] = f.conf_indicator;
-    p[52] = f.turbine;
-    p[53] = f.motion;
-    p[54] = f.marker_light_batt;
-    p[55] = f.marker_light;
-    // Recompute the ciphered check so raw round-trips through the BCH verify.
-    let check = bch::ciphered_check(&p[frame::DATA_START..frame::DATA_END]);
-    p[frame::DATA_END..frame::PACKET_BITS].copy_from_slice(&check);
-    p
-}
-
-/// Write `value` into `bits[start..end]` LSB-first (inverse of the field_rev
-/// read in `frame.rs`).
-fn set_rev(bits: &mut [u8], start: usize, end: usize, value: u32) {
-    for i in 0..(end - start) {
-        bits[start + i] = ((value >> i) & 1) as u8;
+/// Convert a decoded HOT -> EOT command into the normalized bus message
+/// (`kind` "hot"; `crc_ok` means a copy passed BCH(63,30)).
+pub fn command_to_message(c: &HotCommand, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
+    let details = serde_json::to_value(c).unwrap_or(serde_json::Value::Null);
+    Message {
+        mode: Mode::Eot,
+        timestamp: Utc::now(),
+        frequency_hz,
+        signal: SignalQuality {
+            rssi_db: Some(level_dbfs),
+            ..Default::default()
+        },
+        decode: DecodeQuality {
+            crc_ok: true,
+            fec_corrected: Some(c.corrected),
+            errors: None,
+        },
+        body: MessageBody::Eot {
+            kind: "hot".to_string(),
+            details,
+        },
+        raw: Some(hot::info_bits(c.unit_addr, c.command)),
+        source,
     }
 }
 
 /// Convert a decoded EOT/HOT frame into the normalized bus message.
 ///
-/// `kind` is `"eot"` (rear-to-front telemetry) or `"hot"` (front-to-rear
-/// command), selected by `is_hot`. `details` is the [`EotFrame`] JSON.
+/// `kind` is `"eot"` for rear-to-front telemetry; `is_hot` forces `"hot"`.
+/// The HOT -> EOT commands have their own layout and go through
+/// [`command_to_message`]. `details` is the [`EotFrame`] JSON.
 /// `decode.crc_ok` is set from the BCH check. `raw` carries the packed packet
 /// bits (one byte per bit).
 pub fn to_message(
@@ -247,7 +277,7 @@ pub fn to_message(
         },
         decode: DecodeQuality {
             crc_ok: f.frame.bch_ok,
-            fec_corrected: None,
+            fec_corrected: Some(f.corrected),
             errors: None,
         },
         body: MessageBody::Eot { kind, details },
@@ -268,12 +298,12 @@ mod tests {
     }
 
     #[test]
-    fn channel_rate_is_integer_chip_multiple() {
-        let samples_per_chip = CHANNEL_RATE / demod::CHIP_RATE;
+    fn channel_rate_is_integer_bit_multiple() {
+        let samples_per_bit = CHANNEL_RATE / demod::BAUD;
         assert_eq!(
-            samples_per_chip.fract(),
+            samples_per_bit.fract(),
             0.0,
-            "{samples_per_chip} samples/chip"
+            "{samples_per_bit} samples/bit"
         );
         let min_rate = 2.0 * CHANNEL_PASSBAND_HZ;
         assert!(CHANNEL_RATE >= min_rate, "{CHANNEL_RATE} < {min_rate}");

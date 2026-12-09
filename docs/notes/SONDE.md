@@ -1,5 +1,375 @@
 # Radiosondes — implementation notes
 
+**Types:** RS41 (below) and, since the multi-type work, Vaisala RS92, Graw DFM-06/09/17, Meteomodem M10/M20, InterMet iMet-4 and iMet-54/iMet-50, Lockheed Martin LMS6-403 and LMS6-1680, Vaisala RS92-NGP (1680 MHz), Meteo-Radiy MRZ-H1, Meteosis MTS01, Meisei iMS-100/RS-11G, Meteolabor SRS-C50/C34, Weathex WxR-301D (and its PN9 variant), Changfeng CF-06 and the Chinese 2400 bit/s family (CF-06AH, HT03G-1U/GTH3).
+Every type emits `MessageBody::Sonde` in one shape (`report.rs`; keys
+`serial`, `subtype`, `frame_num`, `gps_pos {lat, lon, alt_m, speed_ms,
+course_deg, climb_ms, num_sv, alt_ref}`, `gps_time` or `datetime`,
+`battery_v`, `temp_c`/`humidity_pct`/`pressure_hpa`/`dewpoint_c`,
+`encrypted`, plus type-specific fields under `<kind>`).
+`SondeChannelDecoder::process_frames` runs every type on the channel at once,
+so a `sonde` channel needs no type setting. M10/M20 use one FM
+discriminator and per-rate symbol slicers (`fsk.rs`); the other non-RS41
+types get narrow filters and tone detectors (`narrow.rs`, see "Weak
+signals" below). Each type lives in its own module (`dfm/`, ...). `types::SONDE_TYPES` lists each type's symbol rate,
+line coding and sync pattern for detectors. Provenance and test evidence per
+type: `crates/xng-mode-sonde/PROVENANCE.md`.
+
+| Type | Module | Line coding | FEC | Real recording |
+|---|---|---|---|---|
+| RS41 | `frame.rs`, `rs.rs`, ... | 4800 bd NRZ GFSK | RS(255,231) | 120 frames (auto_rx 118) |
+| DFM-06/09/17 | `dfm/` | 2500 bd Manchester | Hamming [8,4] | DFM-09: 96 frames, serial 637797 (auto_rx 95, all among xng's) |
+| M10 / M20 | `m10/` | 9615 / 9600 bd Manchester + differential | 16-bit checksum | M10 120/120, M20 120/120 frames |
+| iMet-1-RS / iMet-4 | `imet/` | Bell 202 AFSK 1200 bd, UART 8N1 | CRC-16 (0x1021, init 0x1D0F) | 119/119 GPS + 119 PTU packets |
+| LMS6-403 | `lms6/` | 4800 bd NRZ, convolutional K=7 r=1/2 | Viterbi + RS(255,223) (CCSDS, conventional basis) + CRC-16 | 120/120 frames, serial 8097164 |
+| MRZ-H1 (MP3-H1) | `mrz/` | 2399 bd Manchester (1200 bit/s) | CRC-16/MODBUS; repeated copies soft-combined | 30/30 frames, serial 5667-39155 |
+| MTS01 | `mts01/` | 1200 bd NRZ, ASCII text | CRC-16 (0x8005, reflected out) | 54 frames (auto_rx 54), serial 10010365 |
+| iMet-54 / iMet-50 | `imet54/` | 4800 bd NRZ GFSK, UART 8N1 | 8x8 interleaved Hamming [8,4] + CRC-32 | 242/242 frames, serial 55064062 |
+| Meisei iMS-100 / RS-11G | `meisei/` | 2400 chip/s biphase-S (1200 bit/s) | BCH (46,34), 2 errors + Chase | RS-11G 1097 positions (auto_rx 585); iMS-100 1293 (auto_rx 1079) |
+| LMS6-1680 | `lms6/l1680.rs` | 9616 bit/s wide FSK (±50 kHz), UART 8N1 | CRC-16 (0x1021, init 0) | 122/122 GPS subframes, serial 7336976 |
+| RS92-SGP | `rs92/` | 4800 bd Manchester (2400 bit/s), UART 8N1 | RS(255,231) + block CRC-16 | 120 frames (auto_rx 120), PTU from frame 40 |
+| RS92-NGP (1680 MHz) | `rs92/` (`Rs92Decoder::new_ngp`) | as RS92-SGP, wider deviation | as RS92-SGP | none public: the RS92-SGP recording sent again as NGP, 120/120 frames |
+| SRS-C50 / SRS-C34 | `srs/` | AFSK 2400 bd on FM, UART | Fletcher-16 per packet | SRS-C50: 64 positions from an FM-audio capture |
+| WxR-301D (+ PN9) | `wxr/` | 4800 bd NRZ (PN9: 5000 bd, whitened) | 16-bit checksum | 189 of 193 s (FM audio); PN9: synthetic only |
+| CF-06 (600 bit/s pilot) | `cf06/` | 599 bd NRZ | CRC-16/XMODEM, 2-bit repair | 87 frames (reference log 58) |
+| CF-06AH / HT03G-1U | `cf06/cn2400.rs` | 2400 bd NRZ, bytes LSB first | RS(255,249) / CRC-16 | none public: synthetic frames only |
+
+iMet-4 sends calibrated temperature, humidity and pressure in its PTU
+packets, so its reports carry `temp_c`, `humidity_pct` and `pressure_hpa`
+directly. It sends no serial and its GPS time has no date (completed with
+the day nearest the receive time).
+
+iMet-54 sends its serial, GPS (time of day, position, altitude above mean
+sea level; no velocity or satellite count) and temperature plus humidity
+measured at the humidity sensor's own temperature. `humidity_pct` is scaled
+to air temperature (saturation vapor pressure ratio, Hyland and Wexler) and
+left out when the raw reading is pinned at 0 or 100 % (the heated sensor on
+the ground). The iMet-50 sends the same frame with no PTU and is reported as
+subtype `iMet-50`.
+
+LMS6 sends GPS time of week without the week number (placed in the week
+nearest the receive time, then GPS minus 18 s to UTC), position, ellipsoid
+altitude and east/north/up velocity. Its PTU is not decoded yet.
+
+MRZ-H1 sends each 2-second frame six times; copies that fail the CRC are
+summed (soft bits) with the earlier failed copies of the same frame, which
+recovers frames no single copy carries. The serial (`<sonde>-<sensor>`) and
+date come from rotating configuration slots, so the first frames of a
+reception have no serial and use the receive date. Temperature and humidity
+are sent calibrated.
+
+MTS01 frames are comma-separated text padded with about 300 bits of NULs
+before the CRC. That run of one tone lets a tracking symbol clock slip (and
+pulled a running DC removal toward the low tone), so the MTS01 decoder
+slices each frame again from its tone samples: the center level from the
+frame's levels, the symbol period and phase from a fit to all of its
+transitions.
+Its thermistor reading is the resistance in kΩ. xng turns it into
+`temp_c` with the beta equation auto_rx uses (R0 = 15 kΩ at 0 °C,
+B = 3000 K): 19.4 °C on the auto_rx sample, the same as auto_rx. No
+calibration is published, so this is an estimate. Humidity has no known
+conversion and stays raw under `details.mts01`, with both raw temperatures.
+
+Meisei sondes send their serial in rotating configuration slots (one slot
+every half second, the serial slot every 8 s), so the first reports of a
+reception have no serial. The iMS-100 sends no climb rate: it is taken from
+the previous position when one is at most 5 s old. Values from BCH blocks
+that needed corrections are used only when they follow on from the previous
+fix. The two models' tones differ (about 3.6 and 2.4 kHz from the carrier),
+so the decoder runs at both and keeps the copy that needed fewer
+corrections. Temperature and humidity come from sensor counts over a
+reference count and the calibration in the configuration slots (resistance
+table interpolated in log R; humidity a cubic), so they start once the
+slots have come round (about 32 s). On the two reference flights they
+match auto_rx's logs to 0.05 °C and 0.08 %.
+
+RS92 sends raw GPS (a code-phase counter and Doppler per satellite), not a
+position. `rs92::gps` turns them into a position with broadcast ephemerides
+or a SEM almanac (IS-GPS-200 orbits, least squares with the Earth's
+rotation, the worst satellite dropped while the fit is poor). The app keeps
+the orbits fresh (`[outputs.sonde] gps-orbits`, default `"auto"`: BKG
+daily RINEX 3, else the USCG almanac; `"off"`; or a file or URL;
+`XNG_GPS_NAV=<file>` for the library alone). The solver is checked on the
+rs1729 example frame (2015-10-03, all ten satellites fit at 24 km off
+Ireland with an almanac moved back two weeks); the auto_rx sample has the
+sonde on the ground with no satellites locked. Temperature, humidity and
+pressure use the 32 calibration fragments (66 coefficients; Haeberli 2001),
+so they start after 32 frames. The transmit frequency comes from fragment
+0.
+
+SRS-C50 and SRS-C34 send 8-byte packets as AFSK on an FM carrier; the
+decoder runs on the whole channel's FM discriminator. WxR-301D frames are
+mostly zero bytes, which drags a DC-tracking discriminator off center, so
+it has its own wide channel (192 kS/s, ±80 kHz; ±40 kHz at 96 kS/s), a raw
+discriminator and a slicer centered between the two tone peaks. The CF-06
+pilot sonde (600 bit/s) is centered with a coarse discriminator first, then
+filtered to ±5 kHz. CF-06AH and HT03G-1U/GTH3 share a 2400 bit/s frame
+(sync `2D D4 63`); no public recording exists, so they are tested on frames
+built from the protocol notes.
+
+
+LMS6-1680 channels (1680 MHz) use their own path: the runtime opens a
+channel above 1 GHz with `SondeChannelDecoder::new_l_band`, which needs a
+capture of at least 192 kS/s (the tones sit about ±50 kHz from the carrier)
+and runs only the 1680 MHz types. Its GPS fields sit where the LMS6-403
+frame has them; the full serial comes from the status subframe, so the
+first report of a reception may have none.
+
+The discriminator sees the noise of the whole ±90 kHz channel, so
+LMS6-1680 also runs through a tone bank (`narrow::ToneBank`) on the
+tracked carrier (`CarrierTracker::with_search`, ±75 kHz, tones at least
+40 kHz apart): each side correlates one symbol with nine frequencies from
+39 to 63 kHz off the carrier and keeps the strongest, because the tones
+wander (each sags from about 63 to 42 kHz during a run of one bit), far
+more than one 9616 bit/s symbol's correlator tolerates. The correlations
+are sliding sums, so the bank costs about 1% of a core. Frames both paths
+read are reported once (by frame number). On the auto_rx-method sweep (the
+500 kS/s sample, 2 seeds, Eb/N0 at 9616 bit/s), half the subframes decode
+at 13.3 dB, against 16.3 dB with the discriminator alone; no wrong frame.
+
+RS92-NGP runs on the same 1680 MHz channel. It sends the RS92-SGP frame
+with a wider deviation (auto_rx gives it a 28 kHz FM bandwidth against
+12 kHz for the SGP) and drifts more, so its path follows the carrier up to
+±60 kHz from the channel center (`CarrierTracker::with_search`, tones at
+least 6 kHz apart), mixes it to 0 Hz, filters to ±18 kHz and reads it with
+a discriminator, which works whatever the exact deviation. Its calibration
+is scrambled, so its reports (subtype `RS92-NGP`) carry serial, frame
+number, GPS and auxiliary data but no weather and no calibrated frequency.
+No RS92-NGP recording is public: `tests/rs92_ngp.rs` sends the real
+RS92-SGP frames as NGP (±6 to ±14 kHz, 0 to 40 kHz off center, weak), and
+`examples/rs92_ngp_resend.rs` sends the RS92-SGP recording again (its
+frequency widened, noise included). That decodes all 120 frames at
+deviations 3 to 5 times the SGP's and 45 kHz off center, down to 3 dB
+under the noise in the 192 kHz channel (120 frames at -3 dB, 21 at -5 dB,
+none at -6 dB: the discriminator's threshold).
+
+The non-RS41 types run at 96 kS/s with a 12 kHz one-sided passband (their
+own DDC, `OTHER_RATE` / `OTHER_PASSBAND_HZ`) when the capture is at least
+that wide: M10/M20 need the room (31 of 120 M10 frames at RS41's 48 kS/s /
+7 kHz).
+
+### Weak signals (`narrow.rs`, `softfec.rs`)
+
+A frequency discriminator fails once the noise in its input bandwidth
+nears the signal (the FM threshold). In the 24 kHz shared channel that hit
+DFM, LMS6, MRZ, MTS01 and iMet-54 15 to 25 dB before their bits ran out.
+Now:
+
+1. `CarrierTracker` finds the sonde's carrier every 100 ms in a spectrum
+   averaged over about a second: midway between the two strongest tone
+   peaks at least 700 Hz apart (not the centroid: MTS01's NUL padding
+   weights one tone). The channel is mixed down by it once.
+2. One filter takes the channel to 48 kS/s; then the 4800 Bd types share a
+   5.2 kHz filter, DFM has 4.0 kHz at 24 kS/s, MTS01 1.7 kHz at 12 kS/s
+   and iMet-4 4.2 kHz at 24 kS/s (cutoffs one-sided).
+3. `ToneDetector` correlates each symbol with both tones (deviations
+   measured on the samples: iMet-54 2.35 kHz, LMS6 2.5, MRZ 2.0, MTS01
+   0.55; DFM correlates at 2.2 kHz although its tones peak at 2.85, because
+   its shaped transitions pull a symbol's mean frequency in) and outputs the magnitude difference, so a symbol's energy
+   is collected before any decision. iMet-4 (audio tones on FM) keeps a
+   discriminator, now behind its narrow filter, and one-bit matched tone
+   filters on the audio.
+4. Soft decisions: iMet-54 decodes each Hamming [8,4] codeword to the
+   nearest of the 16 by the soft values (its CRC-32 catches a wrong pick);
+   DFM resolves a two-bit error the same way only when the best codeword
+   wins by 1.5 average bit confidences (DFM has no frame checksum), and
+   takes each data block on its own instead of dropping a frame for one bad
+   block. The symbol slicers' timing loop is slower (gain 0.02, was 0.08).
+
+Measured with `examples/types_sweep.rs` (radiosonde_auto_rx's noise method:
+noise variance = signal variance x fs / (baud x Eb/N0); 60 s of each auto_rx
+sample, 3 seeds; Eb/N0 per symbol at the rate shown). Eb/N0 where half the
+frames decode:
+
+| Type (baud) | Before | Now |
+|---|---|---|
+| LMS6 (4800) | 22.7 dB | 5.8 dB (4.5 dB, see below) |
+| iMet-54 (4800) | 31.6 dB | 6.4 dB |
+| MRZ (2400) | 27.3 dB | 7.8 dB |
+| DFM-09 (2500) | 24.9 dB | 8.9 dB (6.2 dB, see below) |
+| MTS01 (1200) | over 34 dB | 11.5 dB (10.1 dB, see below) |
+| iMet-4 (1200) | 21.2 dB | 16.8 dB (14.3 dB, see below) |
+| M10 (9600) | 6.5 dB | 12.6 dB at auto_rx's -10 dB threshold (7.6 dB, see below) |
+| M20 (9600) | 12.2 dB | 12.1 dB (7.3 dB, see below) |
+
+```text
+cargo run --release -p xng-mode-sonde --example types_sweep -- \
+    --input dfm09_96k_float.bin --kind dfm --from 4 --to 14 --step 0.5 --seeds 3 --seconds 60
+```
+
+iMet-4 (whole sample, 2 seeds), the type that needed the most signal:
+
+- iMet-4, 16.8 to 14.3 dB (auto_rx 18.9 dB on the same sweep). Bell 202 audio on FM stops decoding near the
+  discriminator's FM threshold, so the tones are now detected on the
+  complex channel: each bit is matched against both tones' FM waveforms
+  `exp(j β sin(2π f t + φ))` (deviation 3.2 kHz, 16 audio phases, at
+  12 kS/s, carrier centered from the mean phase step), sampled 0.4 of a
+  bit after the zero crossing. The sonde sends each burst of packets as
+  back-to-back bytes, so a 10-bit byte clock carries through a burst
+  when a start edge is lost in noise. A packet whose CRC fails is
+  repaired by flipping up to 2 of its 12 least certain bits; a repaired
+  packet must continue the last PTU number or follow the last GPS time
+  (and position, when both have a fix), else it waits for the next.
+
+M10/M20 checksum repair: the 16-bit checksum is linear, so when it fails
+the decoder flips up to two of the 16 least reliable Manchester bits whose
+combined effect on the checksum matches (each Manchester bit feeds two data
+bits through the differential step). Only frames whose length and type bytes
+already read as M10 or M20 are repaired; random frames pass about 1 in 500
+times. auto_rx's M10/M20 decoder has no error correction.
+
+Cost: about 2.8 s of one core per 120 s of 96 kS/s signal with every type
+running (was 1.6 s).
+
+The M10 "Before" figure used the sweep's default -20 dB signal threshold;
+auto_rx's `generate_lowsnr.py` uses -10 dB for M10 (-15 dB for M20, -100
+for DFM and LMS6), and at -10 dB the old path needed 12.6 dB. Pass
+`--threshold-db` to match auto_rx.
+
+### Ahead of auto_rx on M10/M20, DFM and LMS6 (December 2026)
+
+These four were the types where radiosonde_auto_rx (master 99a617a,
+`decode.py`'s chains) still beat xng on weak signals. Changes:
+
+- **M10/M20**: a tone-detector path per rate alongside the discriminator
+  (`OtherTypes::m10_tones`), and a soft repair in `m10/mod.rs`: when the
+  16-bit checksum fails, the 16 weakest Manchester pairs are candidates;
+  flipping one flips two data bits, and since the checksum is linear over
+  GF(2) every single flip or pair whose effect equals the residual is tried.
+  A repaired frame is held 0.5 s, dropped if any path decodes that frame
+  cleanly, and sent only if it fits the last report (same serial, clock
+  moved by the elapsed time within 3 s, position within 200 m + 150 m/s and
+  altitude within 100 m + 60 m/s of it). Repaired frames with no earlier report are dropped.
+- **DFM**: the slicer samples the tone correlator half a symbol after a
+  zero crossing, where its window covers exactly one symbol
+  (`SymbolSlicer::process_peak`), instead of averaging it over a symbol
+  (which spread each value over the neighbours); correlation at 2.2 kHz;
+  and a frame clock: where the next frame is due (each 560 symbols, for up
+  to 8 frames after the last frame with a good data block) a capture opens
+  without looking at the header, and the Hamming checks, the plausibility
+  limits and the position continuity check decide. Header search elsewhere
+  still allows 3 of 32 half-bits wrong.
+- **LMS6**: the same clock on its 4160-symbol coded blocks (up to 8 blocks,
+  no header check); Reed-Solomon decides. Header search elsewhere allows 4
+  of 64, which alone lost most blocks below 6 dB.
+
+Tried and dropped: peak sampling for LMS6 (0.2 dB worse: its Viterbi
+decoder likes the averaged values), a two-symbol Manchester correlator for
+DFM (much worse: the real signal is not phase-continuous at any single
+deviation), squared magnitudes for DFM soft values (no change).
+
+Head-to-head with `xng decode` and auto_rx on the same noisy IQ (auto_rx's
+noise method and thresholds, 120 s of each auto_rx sample, 2 seeds per
+point; Eb/N0 where half of the clean capture's frames decode):
+
+| Type | xng before | xng now | auto_rx |
+|---|---|---|---|
+| M10 | 12.4 dB | **7.5 dB** | 8.9 dB |
+| M20 | 12.2 dB | **7.3 dB** | 8.6 dB |
+| DFM-09 | 8.8 dB | **6.2 dB** | 6.8 dB |
+| LMS6-403 | 5.9 dB | **4.5 dB** | 4.85 dB |
+
+`types_sweep` now counts only frames the clean capture also gave and
+prints any others as `wrong` (for DFM, reports built partly from packets a
+few frames old show up there; they are not decoding errors). At the
+threshold M10/M20 average 0.25 wrong frames per 120 s. Extra cost: about
+10% more CPU with M10/M20's tone paths.
+
+Combined with the v0.35.6 DFM frame clock and position checks, the DFM
+data blocks trust at most 4 corrected codewords: 8 gave 5.8 dB but about
+one position in a hundred off by a few hundred meters near the threshold;
+4 gives 6.2 dB and none in 4 seeds.
+
+### Frame counts at or above auto_rx on every sample (December 2026)
+
+Per-frame comparison on the clean samples (frame numbers, not report
+counts; auto_rx through `decode.py`'s fsk_demod chains, master 99a617a):
+
+| Type | xng | auto_rx | Notes |
+|---|---|---|---|
+| RS41 | 120 | 118 | frames 110 to 229, none missing |
+| RS92-SGP | 120 | 120 | the last frame is cut by the end of the file (below) |
+| DFM-09 | 96 | 95 | every auto_rx frame is among xng's; two pairs share a time (stale date packet), as in auto_rx |
+| iMS-100 | 1293 | 1079 | 4 auto_rx-only frames, 218 xng-only; positions agree on all 1075 shared |
+| RS-11G | 1097 | 585 | 1 auto_rx-only frame; positions agree on all shared |
+
+Earlier counts of 119/94 for RS41/DFM counted distinct reports, not frames.
+
+- **Carrier tracker (all narrowband types)**: the mixer follows each new
+  estimate at once (every 100 ms) instead of once per input chunk; the
+  first lock waits for a second tone at least 2x the noise floor (noise
+  alone stays under 1, a sonde at its decoding threshold is 2.5 or more);
+  and a strong signal (10x) more than 300 Hz from the estimate is taken at
+  once. Before, the tracker locked on a noise peak 2 kHz off before the
+  first MTS01 burst and was still settling when the burst's 27 ms header
+  went by, losing the first frame (53 of auto_rx's 54, now 54). Weak-signal
+  thresholds unchanged: DFM 6.2, LMS6 4.45, M10 7.6, M20 7.3, MTS01 11.4 dB.
+- **iMet-4 positions**: auto_rx's 118 positions on its sample include 110
+  with no satellites (lat -44, lon 124, 10 km up, for a sonde on the ground
+  in Adelaide); xng reports a position only with satellites (9), which is
+  correct.
+
+- **RS92**: a frame Reed-Solomon cannot rebuild (a long fade, or one cut
+  short) is still reported when its configuration block's CRC holds; each
+  other block is read only if its own CRC holds, as auto_rx does. At the
+  end of the stream the decoder's `finish` erases what never arrived and
+  reports such a frame (`SondeChannelDecoder::finish`, called from the
+  runtime's end-of-stream flush).
+- **Meisei**: the slicer samples the tone correlator at its peak
+  (`symbols_peak`, as for DFM): biphase-S changes tone in most chips, and
+  the averaged sample blurred each chip with its neighbours. That alone
+  took the iMS-100 sample from 1019 to 1294 frames (1293 after the tracker change below) and RS-11G from 981 to
+  1097. The sonde drifts about 2 kHz over this flight (+190 Hz to -1.5 kHz,
+  matching auto_rx's f_error); the carrier tracker follows it.
+- **Meisei first fix**: a fix with no recent fix to compare with needed
+  every block uncorrected. It now takes blocks with at most one correction
+  each (a hard-decision BCH fix one bit away whose two parity bits hold;
+  a Chase result always differs in three or more bits). Added noise on 300
+  s of the iMS-100 sample, frames that match the clean decode, 2 seeds:
+  11 dB 5/0 to 30/23, 12 dB 6/27 to 41/40, 13 dB 49/45 to 54/51 (40/40
+  and 54/52 after the tracker change below); one wrong position at 13 dB
+  seed 0, there before the change too (auto_rx: 12 dB 17/18, 14 dB 45).
+  Allowing two corrections added one frame and one more wrong position.
+
+### MTS01 temperature and weak signal (December 2026)
+
+- **Temperature**: the thermistor reading becomes `temp_c` with the beta
+  equation auto_rx uses (19.4 C on the sample, as auto_rx).
+- **CRC repair** (`mts01::repair`): MTS01 has only a CRC-16, no FEC. A
+  frame that fails it gets the bits that are known set: the first byte
+  (0x80), the top bit of every text byte (ASCII), and past the text's end
+  each byte that reads as a NUL with weak one bits (the sample pads with
+  NULs and one stray `0`). Then the 10 weakest remaining bits are flipped
+  one and two at a time, and a candidate is kept only if the CRC checks
+  and the text is printable. Near the threshold most failed frames had one
+  to three wrong bits, half of them in those known bits.
+- **Header from the waveform**: the symbol slicer drifts over the gap
+  between bursts and sometimes missed a header outright at 12 to 14 dB.
+  The decoder now also correlates the samples with the header's waveform
+  and starts a capture a header length after the correlation's peak (the
+  preamble's alternation matches it too, less well, a few symbols early).
+  A capture within a header of another is not repeated.
+- **Carrier tracker first lock**: the first lock now needs two searches in
+  a row within 150 Hz of each other (both with the second tone 2x the
+  floor). The first search after a burst starts still averages the noise
+  before it; on the MTS01 sample it landed 300 Hz off, and with noise the
+  first frame was lost before the estimate settled. Unlocked, the channel
+  stays at 0 Hz.
+
+Head to head, the same noise for both, 2 seeds, frames out of 54:
+
+| Eb/N0 | 9 | 10 | 10.5 | 11 | 11.5 | 12 | 13 | 14 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| xng before | 0 | 2 | 7.5 | 18.5 | 29.5 | 44 | 52.5 | 52 | 53 |
+| xng now | 2.5 | 30.5 | 43.5 | 52 | 53 | 54 | 54 | 54 | 54 |
+| auto_rx | 0 | 2 | 11 | 26.5 | 38.5 | 45.5 | 51.5 | 54 | 54 |
+
+Half the frames: xng 10.1 dB (types_sweep), auto_rx about 11.0 dB. Every
+frame xng reported at every point matched the clean decode. The other
+types are unchanged: clean counts as before on all samples; DFM 6.2,
+LMS6 4.45, M10 7.6, M20 7.3 dB. Head to head on the same noise: iMet-4
+16.8 dB vs auto_rx 18.9, iMet-54 6.4 vs 8.7, MRZ 7.9 vs 10.6 (half of
+each one's clean count).
+
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →
 interleaved Reed-Solomon RS(255,231) FEC → `ID | LEN | DATA | CRC16`
@@ -29,13 +399,14 @@ Source: `crates/xng-mode-sonde/src/`.
 ## Pipeline
 
 wideband (or already channel-rate) IQ → `Ddc` (mix by `freq_offset_hz`,
-decimate to `CHANNEL_RATE` = 48 kHz, 10 samples/symbol) → `demod::GfskDemod`
-(frequency discriminator + slow DC/offset tracker + integrate-and-dump with
-zero-crossing timing → hard NRZ bits) → `framer::Framer` (64-bit sync
-correlation, polarity-agnostic, LSB-first byte packing → on-air whitened
-frame) → `decode_on_air` (de-whiten + RS(255,231) + sub-block parse). Driven
-by `SondeChannelDecoder::process` in `lib.rs`; `to_message` maps a
-`Decoded` to `MessageBody::Sonde`.
+decimate to `CHANNEL_RATE` = 48 kHz, 10 samples/symbol) → `soft::Rs41SoftDemod`
+(carrier estimate, soft sync correlation, per-bit pattern detection with
+symbol timing tracking → soft bits per frame) → `softdec::SoftDecoder`
+(de-whiten, RS(255,231) with erasure retries and hints from earlier frames,
+sub-block parse). Driven by `SondeChannelDecoder::process` in `lib.rs`;
+`to_message` maps a `Decoded` to `MessageBody::Sonde`. See "Weak-signal
+decoding" below. The older hard-decision front end (`demod.rs` +
+`framer.rs`) is kept in the crate but no longer on the live path.
 
 The byte-domain decode core has two direct entry points in `lib.rs`:
 
@@ -49,7 +420,45 @@ Both return `Decoded { rs: RsResult, frame: Rs41Frame, wire_bytes: Vec<u8> }`
 (standard) or up to 518 (extended / aux-xdata); a frame below 320 bytes is
 rejected (`DecodeError::TooShort`).
 
-## GFSK demodulator front-end (`demod.rs`, `framer.rs`)
+## Weak-signal decoding (`soft.rs`, `softdec.rs`)
+
+The live path decodes RS41 frames down to **6.5 dB Eb/N0** at 50% frame
+loss, against **9.1 dB for radiosonde_auto_rx** (fsk_demod + `rs41mod
+--softin`) and 13.0 dB for the old hard-decision path, on the same noisy
+copies of the bench capture (table and method in
+[BENCHMARKS.md](BENCHMARKS.md#weak-signal-rs41)). Stages and what each was
+worth on that benchmark:
+
+- **Demodulator** (`soft.rs`, 13.0 → 6.9 dB). A spectrum-averaged carrier
+  estimate (both tones at carrier ± 2.4 kHz must be strong; once locked it
+  tracks within ± 500 Hz, so the alternating preamble's lines cannot pull it
+  2.4 kHz off) mixes the channel to 0 Hz. One-symbol tone correlators feed a
+  soft 64-bit sync correlation (cosine similarity, threshold 0.55; noise
+  alone gives a capture or two a minute), whose parabolic peak gives frame
+  start, polarity and fractional timing. Each bit is then detected over the
+  three symbols around it against the waveforms of all eight patterns of the
+  bit and its neighbors (the Gaussian BT 0.5 filter spills each tone into
+  the next symbol), giving a soft value. An early-late loop on the tone
+  correlator follows the symbol clock (sonde and receiver clocks differ by
+  tens of ppm; without it most errors piled up at the end of the frame).
+  Frame length (320 or 518) comes from the type byte at 0x38.
+- **Erasures** (`softdec.rs`, `rs::decode_errata` on xng-dsp's errata
+  decoder, ~0.05 dB). A failing
+  codeword is decoded again with its 2, 4, … 24 least confident bytes erased
+  (`2v + e ≤ 24`). Candidates are ranked by sub-block CRCs.
+- **Hints from earlier frames** (`softdec.rs`, ~0.4 dB). Bytes that held the
+  same value in the last two good frames (block headers, serial, padding,
+  GPS week), the predicted frame number, GPS time of week and calibration
+  sub-frame are filled in for a second round when the first fails. A
+  different serial resets them, and RS plus the CRCs still decide, so hints
+  never force wrong data (`tests/soft_decode.rs`).
+
+The demod costs about 230× realtime per channel on one x86 core (the old
+path ran about 1000×). `examples/ebno_sweep.rs` and `bench/sonde-weak.sh`
+reproduce the curve; `bench/run.sh` gates 7.0 dB (113 of 119 frames, floor
+105; auto_rx decodes none there).
+
+## Hard-decision GFSK front end (`demod.rs`, `framer.rs`; no longer on the live path)
 
 The RS41 air interface is GFSK at 4800 baud (modulation index ≈ 1,
 Gaussian-shaped, BT ≈ 0.5), NRZ data (the bit value maps straight to the FSK
@@ -157,17 +566,20 @@ Note the standard frame also carries a **GPS2 sub-block (pkt 0x7D @0x0B5)**
 between GPS-INFO and GPS-POS — its CRC is asserted in the FEC oracle test
 but the crate does not yet break out its fields.
 
-## Calibrated PTU — documented scope boundary
+## Calibrated PTU, identity and flight values
 
-The RS41 transmits its temperature/humidity/pressure **calibration table**
-spread across 51 sub-frames (calibration counter 0x00..0x32), one 16-byte
-sub-frame per radio frame. Producing calibrated °C / %RH / hPa therefore
-requires reassembling ~51 consecutive frames before the coefficients are
-complete — impossible from a single frame. This crate emits the **raw
-24-bit PTU channels** plus the **one calibration sub-frame** carried in each
-frame; calibrated-value reconstruction (the `get_T` / `get_RH` / `get_P`
-polynomials in `rs41mod.c`, which consume the assembled table) is a
-documented follow-up, **not silently faked**.
+`session::Rs41Session` (one per channel decoder) collects each sonde's
+51-fragment calibration table, checks its CRC and fills calibrated
+temperature, humidity (with the low-pressure correction) and pressure
+(measured on RS41-SGP, else computed from GPS altitude), dew and frost
+point, the sonde's variant, firmware, mainboard, transmit frequency and burst
+timer, and a smoothed ascent rate, flight phase and burst detection. Extended
+frames (518 bytes) are captured on the live path when byte 0x038 says so,
+and the decoder walks every sub-block: GPS raw (0x7D), XDATA (0x7E), the
+short metrology block (0x7F) and the RS41-SGM encrypted blocks (0x78, 0x80,
+reported once a minute with `encrypted: true`). Sources (ra-firmware
+BSD-3-Clause, sondedump MIT; no GPL code) and validation on a real capture:
+[crates/xng-mode-sonde/PROVENANCE.md](../../crates/xng-mode-sonde/PROVENANCE.md).
 
 ## Validation / oracles
 
@@ -224,21 +636,86 @@ These are external published vectors, never an encode→decode loopback.
   asset (`bench-fixtures-v1`), not vendored. Summarized in
   [docs/notes/BENCHMARKS.md](BENCHMARKS.md).
 
+## Band scanning (`scanner.rs`, `src/sonde_scan.rs`)
+
+A sonde session scans by default: the detector watches the part of the
+400–406 MHz band the capture holds and opens a decoder on every sonde it
+finds, without retuning the radio, so it shares the radio with other modes
+and needs no separate scan radio.
+
+- Every 0.5 s it averages the power spectra of 24 FFT frames (Hann window,
+  bins about 1.2 kHz). The noise floor is the median bin inside the band and
+  the usable 80% of the capture.
+- A signal is a run of bins 8 dB (`threshold-db`) over the floor. It counts
+  as a sonde when its bins within 6 dB of its top span at least 3 kHz
+  (carriers and spurs stay about two bins wide however strong they are) and
+  the run spans at most 40 kHz.
+- A signal seen in two spectra opens a decoder at its center (snapped to the
+  10 kHz step it sits next to), strongest first, up to `max-channels` (6).
+  A sonde therefore gets a decoder about a second after it is first heard.
+- A decoder that decodes nothing in 30 s is closed and its frequency skipped
+  for 10 minutes. One that has decoded closes when it has had no frame for
+  60 s and no signal for 10 s, or no frame for 5 minutes. An encrypted sonde
+  (`details.encrypted`, RS41-SGM) is closed and skipped for 3 hours.
+- `lockout` frequencies or ranges are never opened; channels listed for the
+  session keep their own always-on decoders and the scanner leaves them
+  alone. Channels that came only from the built-in plan are dropped when
+  scanning.
+- Status (watched range, floor, signals, open decoders, lockouts) is at
+  `GET /api/sonde/scan` and in the dashboard's SDR status panel.
+- With nothing tuned by hand, a sonde session on a fast radio (anything but
+  an RTL-SDR) asks for 6 MS/s centered on 403 MHz: an Airspy Mini watches
+  400.6–405.4 MHz, an Airspy R2 (10 MS/s) the whole band. An RTL-SDR keeps
+  the plan's 2.4 MS/s.
+
+Station file:
+
+```toml
+[[session]]
+sdr = "driver=airspy"
+mode = "sonde"
+
+[session.sonde]
+scan = true                                 # default
+lockout = ["403.500", "401.100-401.200"]    # MHz; one frequency covers ±5 kHz
+threshold-db = 8
+max-channels = 6
+band = "400-406"
+```
+
+Command line: `--sonde-scan false`, `--sonde-lockout 403.5,401.1-401.2`,
+`--sonde-threshold`, `--sonde-max-channels`, `--sonde-band`.
+
+Tests: `crates/xng-mode-sonde/tests/scanner_synth.rs` runs the detector on
+self-generated captures (an RS41 burst once a second plus noise and a
+carrier, a random-data FSK signal that never decodes, an encrypted sonde).
+
 ## Known limitations / intentional gaps
 
-- **Calibrated PTU deferred** — raw 24-bit channels + per-frame calibration
-  sub-frame only; physical °C/%RH/hPa needs the 51-sub-frame table assembled
-  across frames (see above).
-- **RS41 only.** Other operational sonde types — **RS92, DFM (Graw),
-  M10/M20 (Meteomodem), iMet, MRZ, …** — are not implemented. Each has its
-  own modulation, framing and FEC; a follow-up.
-- **Standard frame only on the live path.** The framer captures the 320-byte
-  standard frame; the extended (518-byte aux-xdata) frame's trailing bytes
-  are not captured live and not parsed beyond the standard sub-blocks (the
-  byte-level oracle test still decodes the 518-byte sample after RS
-  correction).
-- **GPS2 sub-block (0x7D) not decoded** — CRC-verified in tests, fields not
-  yet broken out.
+- **No public recordings** for RS92-NGP (1680 MHz), CF-06AH, HT03G/GTH,
+  the WxR-301D PN9 variant, SRS-C34, Windsond, PilotSonde and M2K2. The
+  ones xng decodes (CF-06AH, HT03G, PN9, SRS-C34) are tested on frames
+  built from the protocol notes only. RS92-NGP is tested on the RS92-SGP
+  recording sent again as NGP; its calibration is scrambled and is not
+  decoded (no weather).
+- **RS92 positions need GPS orbits** from the network (or a file); with
+  none the frames carry serial, frame number, frequency and PTU only.
+- **Not decoded yet:** LMS6 PTU, MTS01 humidity (its temperature is the
+  same thermistor estimate auto_rx makes), iMet-54 and
+  RS92 auxiliary (ozone) payloads beyond their raw bytes.
+- **M10 humidity** uses the U.P.S.I. sensor's published transfer function
+  and moves the reading from the sensor's temperature to the air's; auto_rx
+  adds an empirical cold correction below 0 C that xng does not have, so
+  the two differ in the cold upper air.
+- **XDATA:** OIF411 measurement and ID packets, the V7 ECC ozone interface
+  (RS41 type 0x01 and iMet-4 extra-data packets) and CFH's raw fields are
+  decoded; the ozone partial pressure assumes a 28.5 s/100 ml pump flow time
+  and no background current. COBALD and other instruments are named and
+  passed on as their raw text; SondeHub gets every packet (`xdata`) and
+  decodes them itself, as with auto_rx.
+- **Calibrated values checked on one ground capture.** The flight-level
+  humidity pressure correction and the RS41-SGP pressure polynomial follow
+  the published method but have no in-flight recording in the repo yet.
 - **No carrier/AGC sophistication.** The demod relies on a slow DC tracker
   for residual carrier offset and a smoothed level estimate; there is no
   AFC search or per-burst gain control beyond that. Validated at the
@@ -265,6 +742,30 @@ These are external published vectors, never an encode→decode loopback.
   `demod/mod/rs41mod.c` + `rs41/rs41.c` (offsets, packet IDs, whitening
   `mask[]`, `crc16()`, `ecef2elli()`), `demod/mod/bch_ecc_mod.c`
   (`GF256RS = { f: 0x11D, alpha: 0x02 }`).
+- **ra-firmware** (einergehtnochrein, BSD-3-Clause) and **sondedump**
+  (dbdexter-dev, MIT): calibration table layout and the PTU conversion.
 - Vaisala RS41-SG / RS41-SGP radiosonde.
 - `crates/xng-mode-sonde/PROVENANCE.md` — sourcing policy and per-component
   oracle notes.
+
+## Chase tools, rotator and alerts
+
+`[outputs.sonde.udp]` sends the payload summary to any hosts (default the
+local broadcast on 55673, like auto_rx) for Chasemapper and OziMux.
+`[outputs.sonde.rotator]` points an antenna through hamlib's `rotctld`
+(`P az el`) at the sonde heard most recently, moves past a threshold, and
+parks after a quiet spell. `[outputs.sonde.email]` sends alerts over SMTP
+(TLS, STARTTLS or plain): new sonde, encrypted sonde, launch, burst,
+landing, signal lost, and a sonde coming down near the station (its
+predicted or actual landing within `nearby-km`). Settings are in the
+module docs of `src/outputs/sonde/{udp,rotator,email}.rs`.
+
+## Payload summary extras
+
+The UDP payload summary xng feeds to Airframes (port 5573, auto_rx's layout) also carries,
+when known: `dewpoint`, `firmware`, `mainboard`, `pressure_source`,
+`frostpoint`, `humidity_sensor_temp`, `ascent_rate`, `flight_phase`, `burst`
+(true once the burst is seen), `xdata` (each packet as type, chain and
+fields, `#` between, as auto_rx sends it) and `ozone_ppbv`. Airframes'
+sonde importer stores them with the frame (`sonde_messages.details`),
+the firmware with the sonde and the burst point with the flight.

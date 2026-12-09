@@ -1,6 +1,6 @@
 [package]
 name = "xng-mode-time"
-description = "Native multi-band radio time-signal decode core for xng: station catalog + capability auto-scan (WWV/WWVH/CHU/WWVB/DCF77/MSF/JJY/BPM/RWM/TDF/RBU/YVTO), CHU AFSK (Bell-103) and WWV/WWVH 100 Hz BCD time-code decoders"
+description = "Radio time station decoding for xng: WWV/WWVH, CHU, BPM, RWM, WWVB, DCF77, MSF and JJY, with reception quality and a receiver clock check"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
