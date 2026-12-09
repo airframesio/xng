@@ -24,11 +24,15 @@ impl Noise {
 #[test]
 fn decodes_two_published_frames_at_2msps() {
     let spu = 2;
+    // Each aircraft is heard twice: a new address needs a second
+    // sighting before its frames are emitted.
     let mut iq = vec![Complex::new(0.0f32, 0.0f32); 1000];
-    iq.extend(frame_iq(&ID_FRAME, spu, 0.6));
-    iq.extend(vec![Complex::new(0.0, 0.0); 2000]);
-    iq.extend(frame_iq(&POS_FRAME, spu, 0.4));
-    iq.extend(vec![Complex::new(0.0, 0.0); 1000]);
+    for _ in 0..2 {
+        iq.extend(frame_iq(&ID_FRAME, spu, 0.6));
+        iq.extend(vec![Complex::new(0.0, 0.0); 2000]);
+        iq.extend(frame_iq(&POS_FRAME, spu, 0.4));
+        iq.extend(vec![Complex::new(0.0, 0.0); 1000]);
+    }
     let mut noise = Noise(0xdead_beef_0bad_cafe);
     for s in &mut iq {
         *s += Complex::new(noise.next() * 0.02, noise.next() * 0.02);
@@ -40,11 +44,17 @@ fn decodes_two_published_frames_at_2msps() {
         frames.extend(dec.process(chunk));
     }
 
-    assert_eq!(frames.len(), 2, "expected both frames: {frames:?}");
-    assert_eq!(frames[0].icao, 0x4840D6);
-    assert_eq!(frames[0].callsign.as_deref(), Some("KLM1023"));
-    assert_eq!(frames[1].icao, 0x40621D);
-    assert_eq!(frames[1].altitude_ft, Some(38_000));
+    assert_eq!(frames.len(), 4, "expected both frames twice: {frames:?}");
+    let id = frames
+        .iter()
+        .find(|f| f.icao == 0x4840D6)
+        .expect("ident frame");
+    assert_eq!(id.callsign.as_deref(), Some("KLM1023"));
+    let pos = frames
+        .iter()
+        .find(|f| f.icao == 0x40621D)
+        .expect("position frame");
+    assert_eq!(pos.altitude_ft, Some(38_000));
 }
 
 // XM-1: every decoded frame carries a finite noise floor + SNR, and the SNR
@@ -55,8 +65,10 @@ fn decodes_two_published_frames_at_2msps() {
 fn frame_snr_is_finite_and_drops_with_more_noise() {
     let build = |noise_amp: f32| -> Vec<Complex<f32>> {
         let mut iq = vec![Complex::new(0.0f32, 0.0f32); 1000];
-        iq.extend(frame_iq(&POS_FRAME, 2, 0.6));
-        iq.extend(vec![Complex::new(0.0, 0.0); 2000]);
+        for _ in 0..2 {
+            iq.extend(frame_iq(&POS_FRAME, 2, 0.6));
+            iq.extend(vec![Complex::new(0.0, 0.0); 2000]);
+        }
         let mut noise = Noise(0x1234_5678_9abc_def0);
         for s in &mut iq {
             *s += Complex::new(noise.next() * noise_amp, noise.next() * noise_amp);
@@ -88,12 +100,18 @@ fn frame_snr_is_finite_and_drops_with_more_noise() {
 #[test]
 fn works_at_higher_sample_rates() {
     let mut iq = vec![Complex::new(0.0f32, 0.0f32); 500];
-    iq.extend(frame_iq(&ID_FRAME, 8, 0.5)); // 8 MS/s
-    iq.extend(vec![Complex::new(0.0, 0.0); 500]);
+    for _ in 0..2 {
+        iq.extend(frame_iq(&ID_FRAME, 8, 0.5)); // 8 MS/s
+        iq.extend(vec![Complex::new(0.0, 0.0); 4000]);
+    }
+    let mut noise = Noise(0x5555_aaaa_1234_9876);
+    for s in &mut iq {
+        *s += Complex::new(noise.next() * 0.01, noise.next() * 0.01);
+    }
 
     let mut dec = AdsbDecoder::new(8_000_000.0).unwrap();
     let frames = dec.process(&iq);
-    assert_eq!(frames.len(), 1);
+    assert_eq!(frames.len(), 2);
     assert_eq!(frames[0].callsign.as_deref(), Some("KLM1023"));
 }
 
@@ -109,10 +127,12 @@ fn rejects_unsupported_rates() {
 #[test]
 fn decodes_at_2400ksps_fractional_path() {
     let mut hi = vec![Complex::new(0.0f32, 0.0f32); 6000];
-    hi.extend(frame_iq(&ID_FRAME, 12, 0.6));
-    hi.extend(vec![Complex::new(0.0, 0.0); 12000]);
-    hi.extend(frame_iq(&POS_FRAME, 12, 0.4));
-    hi.extend(vec![Complex::new(0.0, 0.0); 6000]);
+    for _ in 0..2 {
+        hi.extend(frame_iq(&ID_FRAME, 12, 0.6));
+        hi.extend(vec![Complex::new(0.0, 0.0); 12000]);
+        hi.extend(frame_iq(&POS_FRAME, 12, 0.4));
+        hi.extend(vec![Complex::new(0.0, 0.0); 6000]);
+    }
     let mut iq: Vec<Complex<f32>> = hi.into_iter().step_by(5).collect();
     let mut noise = Noise(0x0123_4567_89ab_cdef);
     for s in &mut iq {
@@ -124,7 +144,9 @@ fn decodes_at_2400ksps_fractional_path() {
     for chunk in iq.chunks(777) {
         frames.extend(dec.process(chunk));
     }
-    assert_eq!(frames.len(), 2, "expected both frames: {frames:?}");
-    assert_eq!(frames[0].callsign.as_deref(), Some("KLM1023"));
-    assert_eq!(frames[1].altitude_ft, Some(38_000));
+    assert_eq!(frames.len(), 4, "expected both frames twice: {frames:?}");
+    assert!(frames
+        .iter()
+        .any(|f| f.callsign.as_deref() == Some("KLM1023")));
+    assert!(frames.iter().any(|f| f.altitude_ft == Some(38_000)));
 }
