@@ -304,6 +304,16 @@ channels (118.400, 119.100, 120.200, 120.700) count every open as false.
 | RTLSDR-Airband 7.0.1 (file input) | 11 / 23 | 11 / 13 | 54% | 0 |
 | xng with the carrier squelch | **23 / 23** | **13 / 13** | **98%** | 0 |
 
+Weaker signals: the same cu8 file with white noise added (fixed seed,
+iq/airband/tools/add_noise.py in xng-corpus) so the noise floor rises 6 and
+12 dB:
+
+| noise floor | xng calls (strong) | xng airtime | xng without carrier squelch | RTLSDR-Airband calls (strong) | RTLSDR-Airband airtime |
+|---|---|---|---|---|---|
+| as recorded | 23 (13) | 98% | 8 (8) | 11 (11) | 54% |
+| +6 dB | 19 (13) | 91% | 7 (7) | 8 (7) | 24% |
+| +12 dB | 14 (13) | 72% | 7 (7) | 7 (7) | 26% |
+
 RTLSDR-Airband was run on the MacBook Pro (`type = "file"`, which reads cu8
 only, `speedup_factor = 1`); its timing comes from its file names (1 s
 resolution, fitted to the strong calls), so only detection and coverage are
