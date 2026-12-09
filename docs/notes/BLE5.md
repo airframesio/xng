@@ -129,6 +129,13 @@ at -6 dB signal-to-noise in the 4 MHz channel bandwidth.
   4.2.2's (`ext_adv_corpus.tshark.tsv`): CRC verdict, header, addresses,
   set and data ids, auxiliary pointer, sync info, transmit power and data
   lengths all agree.
+- **The full corpus is in airframesio/xng-corpus** under `iq/ble5/`
+  (20,000 packets with tshark's reading, and a synthetic IQ capture). The
+  crate keeps only the 400-packet slice above so CI can check without the
+  corpus repo. With `XNG_CORPUS=/path/to/xng-corpus`,
+  `cargo test -p xng-mode-ble5 --test corpus` also checks every
+  `iq/ble5/*.pcap` that has a `.tshark.tsv` beside it; without it that
+  test is skipped. New captures go to the corpus repo, not this one.
 - `bench/ble5/compare.sh CAPTURE.pcap` runs the same comparison on any
   link-type-256 capture, for example one from Sniffle or the nRF Sniffer.
 - The whitening sequence was checked against an independently written

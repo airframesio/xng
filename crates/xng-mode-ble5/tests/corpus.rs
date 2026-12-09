@@ -71,3 +71,48 @@ fn corpus_covers_the_format() {
         assert!(r.details().is_object());
     }
 }
+
+/// The full corpus lives in airframesio/xng-corpus under `iq/ble5/`: every
+/// `NAME.pcap` there with a `NAME.tshark.tsv` beside it must read the same
+/// way. Skipped unless `XNG_CORPUS` points at a clone of that repo.
+#[test]
+fn xng_corpus_pcaps_match_tshark() {
+    let Some(root) = std::env::var_os("XNG_CORPUS") else {
+        eprintln!("XNG_CORPUS not set: skipping the full corpus");
+        return;
+    };
+    let dir = std::path::Path::new(&root).join("iq/ble5");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        eprintln!("{} not found: skipping", dir.display());
+        return;
+    };
+    let mut checked = 0;
+    for path in entries.flatten().map(|e| e.path()) {
+        if path.extension().and_then(|e| e.to_str()) != Some("pcap") {
+            continue;
+        }
+        let Ok(want) = std::fs::read_to_string(path.with_extension("tshark.tsv")) else {
+            continue;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(
+            !bytes.starts_with(b"version https://git-lfs"),
+            "{} is an LFS pointer (run git lfs pull)",
+            path.display()
+        );
+        let packets = pcap::read(&bytes).unwrap();
+        let want: Vec<&str> = want.lines().collect();
+        assert_eq!(packets.len(), want.len(), "{}", path.display());
+        for (i, (p, w)) in packets.iter().zip(&want).enumerate() {
+            assert_eq!(
+                pcap::summary_row(i + 1, p),
+                *w,
+                "{} packet {}",
+                path.display(),
+                i + 1
+            );
+        }
+        checked += packets.len();
+    }
+    eprintln!("checked {checked} corpus packets against tshark");
+}
