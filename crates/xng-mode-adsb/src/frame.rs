@@ -40,12 +40,74 @@ fn single_bit_fix(syndrome: u32, nbytes: usize) -> Option<usize> {
     }
 }
 
+/// Syndrome contribution of each bit of a 112-bit frame (the CRC is
+/// linear: flipping bit k XORs the syndrome with this value).
+fn bit_syndromes() -> &'static [u32; 112] {
+    static TABLE: OnceLock<[u32; 112]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = [0u32; 112];
+        for (bit, e) in t.iter_mut().enumerate() {
+            let mut msg = [0u8; 14];
+            msg[bit / 8] = 0x80 >> (bit % 8);
+            *e = mode_s_crc(&msg[..11]) ^ u32::from_be_bytes([0, msg[11], msg[12], msg[13]]);
+        }
+        t
+    })
+}
+
+/// Soft-decision repair of an extended squitter (DF17/18) whose parity
+/// fails: flip two of the `weak` least certain bits (smallest
+/// `margin`, the demodulator's per-bit confidence) when that clears the
+/// syndrome. Single-bit errors are already repaired anywhere in the
+/// frame by [`FrameValidator::validate`]; pairs are only tried among
+/// the weak bits, so the false-repair odds stay at C(weak, 2) / 2^24
+/// per candidate (and an unknown address still needs its two-sighting
+/// confirmation). Returns true when `bytes` was changed to a
+/// clean-parity DF17/18 frame.
+pub(crate) fn soft_repair_es(bytes: &mut [u8; 14], margin: &[f32; 112], weak: usize) -> bool {
+    let df = bytes[0] >> 3;
+    if df != 17 && df != 18 {
+        return false;
+    }
+    let syndrome =
+        mode_s_crc(&bytes[..11]) ^ u32::from_be_bytes([0, bytes[11], bytes[12], bytes[13]]);
+    if syndrome == 0 || single_bit_fix(syndrome, 14).is_some() {
+        return false;
+    }
+    let mut order: [u8; 112] = std::array::from_fn(|k| k as u8);
+    order.select_nth_unstable_by(weak, |&a, &b| {
+        margin[a as usize].total_cmp(&margin[b as usize])
+    });
+    let weak = &order[..weak];
+    let e = bit_syndromes();
+    for (n, &a) in weak.iter().enumerate() {
+        for &b in &weak[n + 1..] {
+            let (a, b) = (a as usize, b as usize);
+            if syndrome ^ e[a] ^ e[b] == 0 {
+                let mut fixed = *bytes;
+                fixed[a / 8] ^= 0x80 >> (a % 8);
+                fixed[b / 8] ^= 0x80 >> (b % 8);
+                if fixed[0] >> 3 != df {
+                    return false;
+                }
+                *bytes = fixed;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Identification charset (TC 1–4): index 1–26 = A–Z, 32 = space,
 /// 48–57 = digits.
 pub(crate) const IDENT_CHARSET: &[u8; 64] =
     b"#ABCDEFGHIJKLMNOPQRSTUVWXYZ##### ###############0123456789######";
 
 const ICAO_CACHE_MAX: usize = 8192;
+/// Samples two sightings of a new address must be apart: the same
+/// reply decoded again on a neighbouring timing pass starts within a
+/// sample or two of the first decode.
+const MIN_SIGHTING_GAP: usize = 16;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdsbFrame {
@@ -111,6 +173,17 @@ impl FrameValidator {
             counter: 0,
             pending: HashMap::new(),
             released: Vec::new(),
+        }
+    }
+
+    /// Whether a candidate with downlink format `df` could validate at
+    /// all: lets the demod skip decoding the rest of a frame the CRC
+    /// layer would drop anyway.
+    pub fn could_accept(&self, df: u8) -> bool {
+        match df {
+            11 | 17 | 18 | 19 => true,
+            0 | 4 | 5 | 16 | 20 | 21 | 24..=27 => !self.icao_cache.is_empty(),
+            _ => false,
         }
     }
 
@@ -268,6 +341,13 @@ impl FrameValidator {
         if self.icao_cache.contains_key(&icao) {
             self.learn(icao);
             return true;
+        }
+        // The same reply decoded again on another timing pass is not a
+        // second sighting: it must come from a separate transmission.
+        if let Some(&(_, _, held_pos, _)) = self.pending.get(&icao) {
+            if pos.abs_diff(held_pos) < MIN_SIGHTING_GAP {
+                return false;
+            }
         }
         if let Some((held, held_level, held_pos, _)) = self.pending.remove(&icao) {
             self.learn(icao);
@@ -575,7 +655,7 @@ mod tests {
         let mut v = FrameValidator::new();
         let frame = hex_frame("98ABCDEF202CC371C32CE0FC7172");
         assert!(v.validate(&frame, -20.0, 0).is_none(), "first held");
-        let f = v.validate(&frame, -20.0, 1).expect("confirmed");
+        let f = v.validate(&frame, -20.0, 100).expect("confirmed");
         assert_eq!(f.df, 19);
         assert_eq!(f.icao, 0xABCDEF);
         let st = f.adsb_status.expect("military tag present");
@@ -665,7 +745,7 @@ mod tests {
         let me = [0x99, 0x09, 0x94, 0x09, 0x94, 0x08, 0x38];
         let frame = df18_frame(6, 0xABCDEF, me);
         assert!(v.validate(&frame, -20.0, 0).is_none(), "first held");
-        let f = v.validate(&frame, -20.0, 1).expect("confirmed");
+        let f = v.validate(&frame, -20.0, 100).expect("confirmed");
         assert_eq!(f.df, 18);
         let st = f.adsb_status.expect("source tag present");
         assert_eq!(st["cf"], 6);
@@ -674,8 +754,8 @@ mod tests {
 
         // CF=2 (fine TIS-B) on a different aircraft.
         let frame2 = df18_frame(2, 0x112233, me);
-        assert!(v.validate(&frame2, -20.0, 2).is_none());
-        let f2 = v.validate(&frame2, -20.0, 3).expect("confirmed");
+        assert!(v.validate(&frame2, -20.0, 200).is_none());
+        let f2 = v.validate(&frame2, -20.0, 300).expect("confirmed");
         let st2 = f2.adsb_status.expect("source tag present");
         assert_eq!(st2["cf"], 2);
         assert_eq!(st2["source"], "TIS-B");
@@ -691,7 +771,7 @@ mod tests {
         let me = [0xE0 | 1, 0xA0, 0x00, 0x00, 0x00, 0x00, 0x00];
         let frame = df18_frame(0, 0x445566, me);
         assert!(v.validate(&frame, -20.0, 0).is_none());
-        let f = v.validate(&frame, -20.0, 1).expect("confirmed");
+        let f = v.validate(&frame, -20.0, 100).expect("confirmed");
         let st = f.adsb_status.expect("status present");
         // CF=0 source tag.
         assert_eq!(st["source"], "ADS-B");

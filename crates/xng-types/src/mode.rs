@@ -76,6 +76,12 @@ pub enum Mode {
     /// frames and the French beacon format, from a Wi-Fi adapter, a pcap or
     /// SDR IQ (802.11b DSSS).
     RidWifi,
+    /// Bluetooth Low Energy advertising (LE 1M GFSK on 2402/2426/2480 MHz):
+    /// device sightings with decoded advertising data.
+    Ble,
+    /// Bluetooth Classic (BR/EDR) baseband: piconet access codes (LAP),
+    /// packet headers, UAP recovery and inquiry-response FHS packets.
+    BtClassic,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -113,6 +119,8 @@ impl Mode {
             Mode::Ils => "ils",
             Mode::DjiDroneid => "dji-droneid",
             Mode::RidWifi => "rid-wifi",
+            Mode::Ble => "ble",
+            Mode::BtClassic => "bt-classic",
             Mode::Extern => "extern",
         }
     }
@@ -150,6 +158,8 @@ impl Mode {
             Mode::Ils,
             Mode::DjiDroneid,
             Mode::RidWifi,
+            Mode::Ble,
+            Mode::BtClassic,
         ]
     }
 }
@@ -196,6 +206,10 @@ impl std::str::FromStr for Mode {
             "dji-droneid" | "dji_droneid" | "djidroneid" | "droneid" | "dji" | "ocusync" => Ok(Mode::DjiDroneid),
             "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {
                 Ok(Mode::RidWifi)
+            }
+            "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
+            "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
+                Ok(Mode::BtClassic)
             }
             other => Err(format!("unknown mode: {other}")),
         }
