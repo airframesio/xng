@@ -68,7 +68,7 @@ exceeds gr-iridium (+32%).
 | VDL2 | 44 | dumpvdl2 41 | sigidwiki | floor 42 |
 | VDL2 (2nd path) | 13 | dumpvdl2 2.6.0 12 | Opflasher 2.5 MS/s (105k slice) | floor 10 |
 | HFDL | 36 | dumphfdl 37 (97%) | 21931 kHz sigidwiki | floor 31 |
-| HFDL (2nd path) | 19 LPDUs | dumphfdl 1.7.0 18 | 6661 kHz, KuupaOrk, 24 kS/s, 15 min | floor 24 session frames (private fixture) |
+| HFDL (2nd path) | 19 LPDUs | dumphfdl 1.7.0 18 | 6661 kHz, KuupaOrk, 24 kS/s, 15 min | floor 24 session frames |
 | AIS | 87 (53 unique) | AIS-catcher v0.71 80 default (m12), 87 model 2 | 5 min, Sacramento, 96 kS/s | floor 85 |
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
