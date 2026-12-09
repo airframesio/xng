@@ -65,6 +65,8 @@ xng-mode-navaid = { path = "crates/xng-mode-navaid" }
 xng-mode-dronelink = { path = "crates/xng-mode-dronelink" }
 xng-wifi = { path = "crates/xng-wifi" }
 xng-mode-rid-wifi = { path = "crates/xng-mode-rid-wifi" }
+xng-mode-rid-nan = { path = "crates/xng-mode-rid-nan" }
+xng-wifi-ofdm = { path = "crates/xng-wifi-ofdm" }
 xng-mode-fpv = { path = "crates/xng-mode-fpv" }
 xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
 xng-mode-atv = { path = "crates/xng-mode-atv" }
