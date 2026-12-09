@@ -793,7 +793,9 @@ impl IridiumDemod {
         // strict `>`, so ties go to the same candidate.
         let mut best: Option<SyncPeak> = None;
         for j in 0..n_ok {
-            if mag[j] <= 1e-12 {
+            // Kept only when `mag > 1e-12`, as the direct loop tests it, so a
+            // NaN amplitude is skipped too.
+            if mag[j].partial_cmp(&1e-12) != Some(std::cmp::Ordering::Greater) {
                 continue;
             }
             for (si, (sync, access)) in syncs.iter().enumerate() {

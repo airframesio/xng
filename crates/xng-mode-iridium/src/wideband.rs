@@ -255,8 +255,10 @@ impl IridiumWideband {
     /// time, drop the residual-CFO search grid (about a third of the work)
     /// until it is back under 60%. A decoder that can't keep up makes the
     /// radio drop whole USB transfers, which loses every burst in them; this
-    /// loses only the few frames the grid would have rescued. Off for file
-    /// decoding, whose results must not depend on the machine's speed.
+    /// loses only the few frames the grid would have rescued. The runtime turns
+    /// it on for demod effort Live (live sessions, and the TUI, which plays
+    /// files in real time); `xng decode` uses Max and never sheds, so its
+    /// results don't depend on the machine's speed.
     pub fn set_shed_load(&mut self, on: bool) {
         self.shed_load = on;
         if !on {
