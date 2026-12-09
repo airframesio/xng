@@ -428,6 +428,7 @@ pub(crate) enum ModeChannel {
     SondeScan(Box<xng_mode_sonde::scanner::SondeScanner>),
     /// ADS-L FSK, plus FANET (LoRa) on a channel that carries both.
     Adsl(AdslChannelDecoder, Option<Box<LoraChannelDecoder>>),
+    RidBt(Box<xng_mode_rid_bt::RidBtChannelDecoder>),
     Atcs(AtcsChannelDecoder),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
@@ -444,6 +445,9 @@ pub(crate) enum ModeChannel {
     Navaid(Box<NavaidChannelDecoder>),
     /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
     DjiDroneid(Box<DroneIdDecoder>),
+    /// Analog video on the whole capture: reports as messages, pictures to
+    /// the video hub.
+    AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
     /// Drone Remote ID from 802.11b DSSS beacons (wideband: the capture is
     /// the Wi-Fi channel).
     RidWifi(Box<RidWifiSdrDecoder>),
@@ -559,6 +563,7 @@ impl ModeChannel {
                 };
                 Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?, fanet))
             }
+            Mode::RidBt => Ok(Self::RidBt(Box::new(xng_mode_rid_bt::RidBtChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG: all three rates (512/1200/2400) at once; networks often
@@ -607,6 +612,14 @@ impl ModeChannel {
                 Ok(Self::Navaid(Box::new(d)))
             }
             Mode::DjiDroneid => Ok(Self::DjiDroneid(Box::new(DroneIdDecoder::new(sample_rate, offset)?))),
+            // Analog video is as wide as the capture: tuned to the carrier.
+            Mode::AnalogVideo => {
+                if offset.abs() > 1e-6 {
+                    return Err("analog video uses the whole capture: tune -c to the video carrier and pass it as the one channel".into());
+                }
+                crate::video::hub().register(freq);
+                Ok(Self::AnalogVideo(Box::new(xng_mode_atv::AtvDecoder::new(sample_rate)?)))
+            }
             // The detector watches the whole capture, wherever it is tuned
             // (`add_fpv_detector` applies the session's settings).
             Mode::Fpv => {
@@ -645,12 +658,13 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
             Mode::Sonde => xng_mode_sonde::CHANNEL_PASSBAND_HZ,
             Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
+            Mode::RidBt => xng_mode_rid_bt::sdr::CHANNEL_PASSBAND_HZ,
             Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
             Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
             Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
@@ -688,6 +702,7 @@ impl ModeChannel {
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
             Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
             Self::Adsl(..) => xng_mode_adsl::CHANNEL_RATE,
+            Self::RidBt(d) => d.channel_rate(),
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
@@ -702,6 +717,7 @@ impl ModeChannel {
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
+            Self::AnalogVideo(d) => d.work_rate(),
             Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
@@ -736,6 +752,7 @@ impl ModeChannel {
             Self::Sonde(d) => d.level_dbfs(),
             Self::SondeScan(s) => s.level_dbfs(),
             Self::Adsl(d, _) => d.level_dbfs(),
+            Self::RidBt(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
@@ -750,6 +767,7 @@ impl ModeChannel {
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::DjiDroneid(d) => d.level_dbfs(),
+            Self::AnalogVideo(d) => d.level_dbfs(),
             Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
@@ -889,6 +907,18 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, ok)
             }
+            Self::AnalogVideo(dec) => {
+                // Pictures go to the live view; reports become messages.
+                let mut msgs = Vec::new();
+                for ev in dec.process(iq) {
+                    crate::video::hub().publish(freq, &ev);
+                    if let Some(m) = xng_mode_atv::to_message(&ev, freq, prov.clone()) {
+                        msgs.push(m);
+                    }
+                }
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
+            }
             Self::Adsb(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -964,6 +994,14 @@ impl ModeChannel {
                     .map(|b| xng_mode_droneid::to_message(b, freq, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
+            }
+            Self::RidBt(dec) => {
+                // Every advertising packet on the channel counts as seen;
+                // the ones that are Remote ID and decode are the good ones.
+                let before = dec.packets_seen();
+                let msgs = dec.process(iq, prov);
+                let ok = msgs.len() as u64;
+                (msgs, (dec.packets_seen() - before).max(ok), ok)
             }
             Self::Adsl(dec, fanet) => {
                 let frames = dec.process(iq);
