@@ -46,4 +46,11 @@ pub trait IqSource: Send {
     /// Read up to `buf.len()` samples. Returns the number of samples read;
     /// `Err(SdrError::EndOfStream)` when the source is exhausted.
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError>;
+    /// Move the capture to a new centre frequency while streaming, for
+    /// modes that scan a band from one radio. Samples already in flight
+    /// still belong to the old frequency; the caller drops a settling
+    /// period. Sources that cannot retune (files, shared captures) refuse.
+    fn retune(&mut self, _center_hz: u64) -> Result<(), SdrError> {
+        Err(SdrError::Config("this source cannot retune".into()))
+    }
 }

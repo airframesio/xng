@@ -16,6 +16,7 @@ pub mod radio_stats;
 pub mod runtime;
 pub mod satmap;
 pub mod shared_capture;
+pub mod fpv_scan;
 pub mod sonde_scan;
 pub mod sdr_args;
 pub mod sdr_open;
