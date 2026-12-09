@@ -77,11 +77,12 @@ advertising as the `ble` mode would; `--bt5-only` leaves that out).
 | Wireshark, SDR sniffers, xng itself | any | link types 251 and 256 |
 
 ```bash
-# A saved capture (pcap or pcapng), onto the dashboard.
-xng ble-sniff --pcap capture.pcapng --http 0.0.0.0:8080
+# A saved capture (pcap or pcapng).
+xng ble-sniff --pcap capture.pcapng
 
-# Live, from a sniffer command that writes a capture to its stdout.
-xng ble-sniff -- tshark -i <nRF Sniffer interface> -w -
+# Live, from a sniffer command that writes a capture to its stdout, with
+# the dashboard.
+xng ble-sniff --http 0.0.0.0:8080 -- tshark -i <nRF Sniffer interface> -w -
 
 # Live, through a FIFO a sniffer is writing (Sniffle: extended
 # advertising, long-range primary PHY).
