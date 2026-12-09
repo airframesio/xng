@@ -105,6 +105,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Meshtastic => (2_000_000.0, k(&[906_875])),
         // MeshCore's suggested USA setting, 910.525 MHz / 62.5 kHz.
         Mode::MeshCore => (2_000_000.0, k(&[910_525])),
+        // FANET: 868.2 MHz (Europe, 250 kHz) and 920.8 MHz (Americas,
+        // Australia and New Zealand, 500 kHz).
+        Mode::Fanet => (2_000_000.0, k(&[868_200, 920_800])),
         // BLE primary advertising channels 37/38/39. They span 78 MHz, so
         // one capture holds one of them (auto-tune picks the first).
         Mode::Ble => (4_000_000.0, k(&[2_402_000, 2_426_000, 2_480_000])),
@@ -146,6 +149,7 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Time => k(&[7_850, 10_000]),
         Mode::Meshtastic => k(&[906_875]),
         Mode::MeshCore => k(&[910_525]),
+        Mode::Fanet => k(&[868_200, 920_800]),
         Mode::Ble => k(&[2_402_000]),
         Mode::BtClassic => k(&[2_425_000]),
         _ => Vec::new(),
@@ -173,7 +177,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
         Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
         Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-        Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
         Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
         Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
@@ -204,7 +208,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::Flex => xng_mode_flex::CHANNEL_RATE,
         Mode::Vdes => xng_mode_vdes::CHANNEL_RATE,
         Mode::Time => xng_mode_time::CHANNEL_RATE,
-        Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_RATE,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_RATE,
         Mode::Dme => xng_mode_dme::CHANNEL_RATE,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_RATE,
         Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_RATE,

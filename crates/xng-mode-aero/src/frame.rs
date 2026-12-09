@@ -7,6 +7,14 @@ use xng_dsp::viterbi::Viterbi;
 
 /// 32-bit unique word, transmitted MSB-first.
 pub const UW: u32 = 0xE15A_E893;
+
+/// The Aero K=7 rate-1/2 code with the coded pair order used on air: the
+/// 0o133 output first (libcorrect polynomial order 109/79 in JAERO).
+/// `Viterbi::k7()` sends 0o171 first, which a matched loopback cannot tell
+/// apart but real signals can: off-air frames decode only with this order.
+pub fn aero_viterbi() -> Viterbi {
+    Viterbi::new(7, 0o133, 0o171)
+}
 pub const HEADER_BITS: usize = 16;
 pub const CODED_BITS: usize = 1152;
 

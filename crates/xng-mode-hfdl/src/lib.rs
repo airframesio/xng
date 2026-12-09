@@ -17,17 +17,20 @@ pub const CHANNEL_RATE: f64 = 12_000.0;
 /// One-sided passband (2.8 kHz USB channel; signal ±~1.3 kHz around the
 /// subcarrier after DDC).
 pub const CHANNEL_PASSBAND_HZ: f64 = 1_500.0;
+/// Channel-selectivity lowpass applied after the DDC (and on the direct
+/// 12 kS/s path).
+pub const SELECT_CUTOFF_HZ: f64 = 1_700.0;
+pub const SELECT_TAPS: usize = 51;
 /// Audio subcarrier offset from the SSB carrier (channel) frequency.
 pub const SUBCARRIER_OFFSET_HZ: f64 = 1_440.0;
 
 pub struct HfdlChannelDecoder {
     ddc: Option<Ddc>,
-    /// Channel-selectivity lowpass for the no-DDC path: the same
-    /// ±1.5 kHz passband the DDC's decimation filter applies (off-air
-    /// validated through that path). Without it a 12 kS/s direct input
-    /// feeds the demod the full ±6 kHz of noise. The LMS equalizer
-    /// downstream absorbs the filter's static in-band ISI, as it does
-    /// on the DDC path.
+    /// Channel-selectivity lowpass (both paths). Without it a 12 kS/s
+    /// input, direct or from the DDC (whose decimation filter only
+    /// guards against aliasing), feeds the demod up to +-6 kHz of noise
+    /// and neighbouring channels. The LMS equalizer downstream absorbs
+    /// the filter's static in-band ISI.
     selectivity: Option<xng_dsp::Fir>,
     select_buf: Vec<Complex<f32>>,
     demod: demod::HfdlDemod,
@@ -46,13 +49,19 @@ impl HfdlChannelDecoder {
         } else {
             Some(Ddc::new(input_rate, CHANNEL_RATE, sub, CHANNEL_PASSBAND_HZ)?)
         };
-        let selectivity = if ddc.is_none() {
-            let taps =
-                xng_dsp::lowpass_taps(CHANNEL_PASSBAND_HZ / CHANNEL_RATE, 101);
-            Some(xng_dsp::Fir::new(taps))
-        } else {
-            None
-        };
+        // Channel selectivity on both paths. The DDC's decimation filter
+        // only guards against aliasing at 12 kS/s (stopband from ~10.5 kHz
+        // at the input rate), so without this the demod sees noise and the
+        // neighbouring HFDL channels out to +-6 kHz: on the 21931 kHz
+        // capture that cost the preamble correlator half its peak and
+        // lost an 11 dB logon request dumphfdl decodes.
+        // 51 Blackman-Harris taps cut at 1.7 kHz: flat over the signal,
+        // down well before the 21934 kHz neighbour (swept 31-101 taps,
+        // 1.5-2.8 kHz on the off-air capture with added noise).
+        let selectivity = Some(xng_dsp::Fir::new(xng_dsp::lowpass_taps(
+            SELECT_CUTOFF_HZ / CHANNEL_RATE,
+            SELECT_TAPS,
+        )));
         Ok(Self {
             ddc,
             selectivity,
@@ -70,14 +79,15 @@ impl HfdlChannelDecoder {
                 ddc.process(input, &mut self.channel_buf);
                 &self.channel_buf
             }
-            None => match &mut self.selectivity {
-                Some(fir) => {
-                    self.select_buf.clear();
-                    fir.process(input, &mut self.select_buf);
-                    &self.select_buf
-                }
-                None => input,
-            },
+            None => input,
+        };
+        let channel: &[Complex<f32>] = match &mut self.selectivity {
+            Some(fir) => {
+                self.select_buf.clear();
+                fir.process(channel, &mut self.select_buf);
+                &self.select_buf
+            }
+            None => channel,
         };
         let mut out = Vec::new();
         for burst in self.demod.process(channel) {

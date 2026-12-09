@@ -1,20 +1,23 @@
-//! Native LoRa receiver with Meshtastic and MeshCore packet decoding.
+//! Native LoRa receiver with Meshtastic, MeshCore and FANET packet decoding.
 //!
 //! ```text
 //! capture IQ → [Ddc] (mix + decimate to 2 × BW)
 //!            → [demod::Demodulator] per spreading factor (preamble, sync
 //!               word, carrier/timing estimate, FFT dechirp)
 //!            → [coding] (Gray, deinterleave, Hamming, dewhiten, CRC)
-//!            → LoRa payload → [meshtastic] / [meshcore] by sync word
+//!            → LoRa payload → [meshtastic] / [meshcore] / [fanet] by sync word
 //!            → xng_types::Message
 //! ```
 //!
 //! LoRa itself is a Semtech physical layer; the coding steps follow the
 //! published reverse engineering (see PROVENANCE.md). Meshtastic uses sync
-//! word 0x2B, MeshCore the "private" 0x12; that picks the packet parser.
+//! word 0x2B, MeshCore the "private" 0x12 and FANET 0xF1; that picks the
+//! packet parser.
 
 pub mod coding;
 pub mod demod;
+pub mod fanet;
+pub mod fanet_adsl;
 pub mod meshcore;
 pub mod meshtastic;
 mod meshtastic_tables;
@@ -120,8 +123,50 @@ pub fn named_preset(name: &str) -> Option<Preset> {
         "meshcore-us" | "meshcore-usa" => mc("meshcore-us", &[7]),
         "meshcore-eu" | "meshcore-uk" => mc("meshcore-eu", &[7, 8]),
         "meshcore-anz" | "meshcore-au" | "meshcore-nz" => mc("meshcore-anz", &[7]),
+        // FANET zones: always SF7; the bandwidth follows the region.
+        "fanet" | "fanet-eu" | "fanet-eu868" | "fanet-in866" => fanet_preset("fanet-eu", 250_000.0),
+        "fanet-us" | "fanet-us920" | "fanet-au" | "fanet-au920" => {
+            fanet_preset("fanet-us", 500_000.0)
+        }
+        "fanet-as" | "fanet-as920" | "fanet-kr" | "fanet-kr923" | "fanet-il" | "fanet-il918" => {
+            fanet_preset("fanet-as", 125_000.0)
+        }
         _ => None,
     }
+}
+
+fn fanet_preset(name: &str, bw_hz: f64) -> Option<Preset> {
+    Some(Preset {
+        name: name.into(),
+        sfs: vec![7],
+        bw_hz,
+    })
+}
+
+/// FANET frequencies by zone, Hz: Europe (default), India, the Americas /
+/// Australia / New Zealand, Korea / Asia, Israel.
+pub const FANET_EU_HZ: f64 = 868_200_000.0;
+pub const FANET_IN_HZ: f64 = 866_200_000.0;
+pub const FANET_US_HZ: f64 = 920_800_000.0;
+pub const FANET_AS_HZ: f64 = 923_200_000.0;
+pub const FANET_IL_HZ: f64 = 918_500_000.0;
+
+/// FANET preset for a carrier: the zone whose frequency is nearest
+/// (250 kHz in the 863 to 870 MHz band, 500 kHz at 920.8 MHz, 125 kHz at
+/// 923.2 and 918.5 MHz).
+pub fn fanet_preset_for(carrier_hz: f64) -> Preset {
+    let zones = [
+        (FANET_EU_HZ, "fanet-eu"),
+        (FANET_IN_HZ, "fanet-eu"),
+        (FANET_US_HZ, "fanet-us"),
+        (FANET_AS_HZ, "fanet-as"),
+        (FANET_IL_HZ, "fanet-as"),
+    ];
+    let (_, name) = zones
+        .iter()
+        .min_by(|a, b| (a.0 - carrier_hz).abs().total_cmp(&(b.0 - carrier_hz).abs()))
+        .unwrap();
+    named_preset(name).unwrap()
 }
 
 /// Preset for a channel: the configured one, else the mode's default
@@ -140,6 +185,7 @@ pub fn preset_for(mode: Mode, carrier_hz: f64, cfg: &LoraConfig) -> Preset {
                     named_preset("meshcore-us").unwrap()
                 }
             }
+            Mode::Fanet => fanet_preset_for(carrier_hz),
             _ => named_preset("LongFast").unwrap(),
         });
     if !cfg.sfs.is_empty() {
@@ -158,6 +204,30 @@ pub fn capture_passband_hz(mode: Mode, carrier_hz: f64) -> f64 {
     preset_for(mode, carrier_hz, &config()).bw_hz / 2.0
 }
 
+/// FANET decoder for an ADS-L channel that is also a FANET channel (868.2 MHz
+/// in Europe, 920.8 MHz in the Americas and Australia): SF7 at 250 or 500 kHz.
+/// `None` when `carrier_hz` is not a FANET frequency.
+pub fn fanet_decoder(
+    input_rate: f64,
+    freq_offset_hz: f64,
+    carrier_hz: f64,
+) -> Option<Result<LoraChannelDecoder, String>> {
+    let bw_hz = fanet::channel_for(carrier_hz)?;
+    let preset = Preset {
+        name: if bw_hz > 300e3 { "fanet-us" } else { "fanet-eu" }.into(),
+        sfs: vec![fanet::SF],
+        bw_hz,
+    };
+    Some(LoraChannelDecoder::with_preset(
+        Mode::AdsL,
+        input_rate,
+        freq_offset_hz,
+        carrier_hz,
+        preset,
+        &config(),
+    ))
+}
+
 /// A frame with its decoded packet.
 #[derive(Debug, Clone)]
 pub struct MeshFrame {
@@ -165,6 +235,9 @@ pub struct MeshFrame {
     pub mode: Mode,
     pub kind: String,
     pub details: serde_json::Value,
+    /// For a FANET frame from a device that flies as a UAV: the detection
+    /// in the common drone schema (`xng_types::drone`), as `(kind, details)`.
+    pub drone: Option<(String, serde_json::Value)>,
 }
 
 /// Decodes one LoRa channel out of a wideband capture.
@@ -178,7 +251,15 @@ pub struct LoraChannelDecoder {
     mc_channels: Vec<meshcore::Channel>,
     /// Frames whose payload CRC failed (counted, not emitted).
     pub crc_failures: u64,
+    /// FANET names heard, by address, to label a UAV whose name frame
+    /// came before or after its position.
+    fanet_names: std::collections::HashMap<String, String>,
+    /// FANET addresses that have reported aircraft type UAV.
+    fanet_uavs: std::collections::HashSet<String>,
 }
+
+/// Most FANET devices to remember per channel.
+const FANET_MEMORY: usize = 4096;
 
 impl LoraChannelDecoder {
     pub fn new(
@@ -201,17 +282,16 @@ impl LoraChannelDecoder {
         cfg: &LoraConfig,
     ) -> Result<Self, String> {
         let rate = preset.bw_hz * demod::OVERSAMPLE as f64;
-        let ddc = if (input_rate - rate).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
-            None
-        } else {
-            // Pass the chirp band plus a small margin for carrier offset.
-            Some(Ddc::new(
-                input_rate,
-                rate,
-                freq_offset_hz,
-                preset.bw_hz * 0.55,
-            )?)
-        };
+        // Pass the chirp band plus a small margin for carrier offset. A
+        // capture already at 2 x BW goes through the filter too: the
+        // demodulator works at one sample per chip, and noise from the outer
+        // half of the capture would fold onto the chirps (3 dB).
+        let ddc = Some(Ddc::new(
+            input_rate,
+            rate,
+            freq_offset_hz,
+            preset.bw_hz * 0.55,
+        )?);
         let demods = preset
             .sfs
             .iter()
@@ -244,6 +324,8 @@ impl LoraChannelDecoder {
             mt_channels,
             mc_channels,
             crc_failures: 0,
+            fanet_names: Default::default(),
+            fanet_uavs: Default::default(),
         })
     }
 
@@ -267,18 +349,35 @@ impl LoraChannelDecoder {
             .unwrap_or(-100.0)
     }
 
-    /// Decode a LoRa payload by its sync word. Either network is decoded
+    /// Decode a LoRa payload by its sync word. Every network is decoded
     /// whatever the session's mode; other sync words (LoRaWAN, private
-    /// networks) are not mesh traffic and are dropped.
+    /// networks) are dropped.
     pub fn decode_payload(&self, f: demod::LoraFrame) -> Option<MeshFrame> {
         let mode = match f.sync_word {
             meshtastic::SYNC_WORD => Mode::Meshtastic,
             meshcore::SYNC_WORD => Mode::MeshCore,
+            // An ADS-L channel on a FANET frequency reports FANET as ADS-L
+            // traffic; everywhere else it is its own mode.
+            fanet::SYNC_WORD if self.mode == Mode::AdsL => Mode::AdsL,
+            fanet::SYNC_WORD => Mode::Fanet,
             _ => return None,
         };
         let (kind, mut details) = match mode {
+            Mode::AdsL => {
+                let d = fanet_adsl::decode(&f.payload)?;
+                (d.kind, d.details)
+            }
             Mode::MeshCore => {
                 let d = meshcore::decode(&f.payload, &self.mc_channels)?;
+                (d.kind, d.details)
+            }
+            Mode::Fanet => {
+                // FANET always sends a payload CRC; a frame without one is
+                // another network on the same sync word.
+                if f.crc_ok != Some(true) {
+                    return None;
+                }
+                let d = fanet::decode(&f.payload)?;
                 (d.kind, d.details)
             }
             _ => {
@@ -305,7 +404,92 @@ impl LoraChannelDecoder {
             mode,
             kind,
             details,
+            drone: None,
         })
+    }
+
+    /// Drone detection for a FANET frame: tracking with aircraft type UAV,
+    /// or the name or ground state of a device already seen flying as one.
+    fn fanet_drone(&mut self, kind: &str, d: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+        use xng_types::drone as key;
+        let addr = d.get("address")?.as_str()?.to_string();
+        if kind == "name" {
+            let name = d.get("name")?.as_str()?.to_string();
+            if !name.is_empty() && (self.fanet_names.len() < FANET_MEMORY || self.fanet_names.contains_key(&addr)) {
+                self.fanet_names.insert(addr.clone(), name);
+            }
+        }
+        let is_uav = kind == "tracking" && d.get("aircraft_type_id").and_then(|v| v.as_u64()) == Some(7);
+        if is_uav && self.fanet_uavs.len() < FANET_MEMORY {
+            self.fanet_uavs.insert(addr.clone());
+        }
+        if !self.fanet_uavs.contains(&addr) || d.get("error").is_some() {
+            return None;
+        }
+        let mut o = serde_json::Map::new();
+        o.insert(key::ID.into(), json!(addr));
+        o.insert(key::TRANSPORT.into(), json!("lora"));
+        o.insert(key::UA_TYPE.into(), json!("uav"));
+        if let Some(n) = self.fanet_names.get(&addr) {
+            o.insert(key::DESCRIPTION.into(), json!(n));
+        }
+        if let Some(m) = d.get("manufacturer") {
+            o.insert("manufacturer".into(), m.clone());
+        }
+        let num = |k: &str| d.get(k).and_then(|v| v.as_f64());
+        let placed = d.get("position_valid").is_none();
+        match kind {
+            // The type changed: the device no longer flies as a UAV.
+            "tracking" if !is_uav => {
+                self.fanet_uavs.remove(&addr);
+                return None;
+            }
+            "tracking" => {
+                o.insert(key::STATUS.into(), json!("airborne"));
+                if let (true, Some(lat), Some(lon)) = (placed, num("lat"), num("lon")) {
+                    o.insert(key::LAT.into(), json!(lat));
+                    o.insert(key::LON.into(), json!(lon));
+                }
+                // FANET altitude is GPS height above mean sea level; 0 is
+                // what a device without one sends.
+                if let Some(a) = num("alt_m").filter(|a| *a > 0.0) {
+                    o.insert("alt_msl_m".into(), json!(a));
+                }
+                if let Some(a) = num("alt_qne_m") {
+                    o.insert(key::ALT_BARO_M.into(), json!(a));
+                }
+                if let Some(v) = num("speed_kmh") {
+                    o.insert(key::SPEED_MPS.into(), json!((v / 3.6 * 10.0).round() / 10.0));
+                }
+                if let Some(v) = num("climb_ms") {
+                    o.insert(key::VSPEED_MPS.into(), json!(v));
+                }
+                if let Some(v) = num("heading_deg") {
+                    o.insert(key::TRACK_DEG.into(), json!(v));
+                }
+                if let Some(v) = d.get("online_tracking") {
+                    o.insert("online_tracking".into(), v.clone());
+                }
+            }
+            "ground_tracking" => {
+                o.insert(key::STATUS.into(), json!("ground"));
+                if let (true, Some(lat), Some(lon)) = (placed, num("lat"), num("lon")) {
+                    o.insert(key::LAT.into(), json!(lat));
+                    o.insert(key::LON.into(), json!(lon));
+                }
+                o.insert(key::EMERGENCY.into(), json!(d.get("distress").is_some()));
+            }
+            "name" => {}
+            "hw_info" => {
+                for k in ["device_type", "firmware_build", "icao"] {
+                    if let Some(v) = d.get(k) {
+                        o.insert(k.into(), v.clone());
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some((kind.to_string(), serde_json::Value::Object(o)))
     }
 
     /// Feed capture IQ; returns every frame whose CRC verifies.
@@ -328,12 +512,34 @@ impl LoraChannelDecoder {
                 self.crc_failures += 1;
                 continue;
             }
-            if let Some(m) = self.decode_payload(f) {
+            if let Some(mut m) = self.decode_payload(f) {
+                if m.mode == Mode::Fanet {
+                    m.drone = self.fanet_drone(&m.kind, &m.details);
+                }
                 out.push(m);
             }
         }
         out
     }
+}
+
+/// The drone detection a frame carries, if any, as its own message in the
+/// common drone schema (FANET UAV trackers today).
+pub fn to_drone_message(
+    f: &MeshFrame,
+    frequency_hz: u64,
+    level_dbfs: f32,
+    source: Provenance,
+) -> Option<Message> {
+    let (kind, details) = f.drone.clone()?;
+    let mut m = to_message(f, frequency_hz, level_dbfs, source);
+    m.body = MessageBody::Drone {
+        protocol: "fanet".into(),
+        kind,
+        details,
+    };
+    m.raw = None;
+    Some(m)
 }
 
 /// Convert a decoded frame into the normalized message model.
@@ -344,7 +550,15 @@ pub fn to_message(
     source: Provenance,
 ) -> Message {
     let body = match f.mode {
+        Mode::AdsL => MessageBody::AdsL {
+            kind: f.kind.clone(),
+            details: f.details.clone(),
+        },
         Mode::MeshCore => MessageBody::MeshCore {
+            kind: f.kind.clone(),
+            details: f.details.clone(),
+        },
+        Mode::Fanet => MessageBody::Fanet {
             kind: f.kind.clone(),
             details: f.details.clone(),
         },

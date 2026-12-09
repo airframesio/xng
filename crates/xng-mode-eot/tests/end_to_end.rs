@@ -197,10 +197,10 @@ fn scan_finds_packet_after_bit_sync_preamble() {
 // ---------------------------------------------------------------------------
 // Synthetic IQ demod validation (modulate -> AWGN -> demod).
 //
-// These build the on-air Manchester-FSK waveform for a KNOWN spec-built EOT
-// packet and run it through the real EotChannelDecoder (DDC + FSK
-// discriminator + chip timing + Manchester decode + sync hunt + the verified
-// framing core), asserting the recovered fields. The modulate->demod path is
+// These build the on-air waveform (1200 bit/s AFSK over narrowband FM) for a
+// KNOWN spec-built EOT packet and run it through the real EotChannelDecoder
+// (DDC + FM discriminator + AFSK demod + sync hunt + the verified framing
+// core), asserting the recovered fields. The modulate->demod path is
 // SELF-GENERATED (see modulate.rs): the field map / BCH stay anchored to the
 // cited decoders by the framing tests above. Reported as SYNTHETIC.
 // ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ fn channel_decoder_recovers_clean_synth_iq() {
 #[test]
 fn channel_decoder_recovers_with_carrier_offset_via_ddc_synth_iq() {
     // Off-center carrier in a wider capture: the DDC mixes it down and the
-    // discriminator DC tracker absorbs the residual tuning error.
+    // tone correlators ignore the discriminator DC from residual tuning error.
     let unit = 0x0_3C3C & 0x1_FFFF;
     let packet = build_spec_packet(0, 0b10, 0, unit, 64, 80, 0, 0, 0, 1, 1, 1, 0);
 
@@ -316,7 +316,7 @@ fn synthetic_awgn_ber_frame_recovery() {
         }
     }
 
-    // At ~10 dB SNR the integrate-and-dump FSK + Manchester chain should
+    // At ~10 dB SNR the FM discriminator + AFSK chain should
     // recover the BCH-clean frame on the large majority of trials.
     assert!(
         recovered as f64 / trials as f64 >= 0.75,
