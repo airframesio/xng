@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4DB4838C9A69A68F3739A200000000",
+"hexId":"9B69071934D34D1",
+"countryCode":219,
+"userProtocolType":"Maritime",
+"shipMmsiLast6Digits":"372000",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"111001101110011100110",
+"emergencyCodePresent":true,
+"activationType":"Manual Activation Only",
+"natureOfDistress":"Maritime Emergency Codes(Flooding) 0010"}
