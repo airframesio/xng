@@ -73,7 +73,7 @@ fn corpus_covers_the_format() {
 }
 
 /// The full corpus lives in airframesio/xng-corpus under `iq/ble5/`: every
-/// `NAME.pcap` there with a `NAME.tshark.tsv` beside it must read the same
+/// `NAME.pcap` or `NAME.pcapng` there with a `NAME.tshark.tsv` beside it must read the same
 /// way. Skipped unless `XNG_CORPUS` points at a clone of that repo.
 #[test]
 fn xng_corpus_pcaps_match_tshark() {
@@ -87,8 +87,10 @@ fn xng_corpus_pcaps_match_tshark() {
         return;
     };
     let mut checked = 0;
+    let mut damaged = 0;
     for path in entries.flatten().map(|e| e.path()) {
-        if path.extension().and_then(|e| e.to_str()) != Some("pcap") {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if !matches!(ext, Some("pcap" | "pcapng")) {
             continue;
         }
         let Ok(want) = std::fs::read_to_string(path.with_extension("tshark.tsv")) else {
@@ -104,15 +106,19 @@ fn xng_corpus_pcaps_match_tshark() {
         let want: Vec<&str> = want.lines().collect();
         assert_eq!(packets.len(), want.len(), "{}", path.display());
         for (i, (p, w)) in packets.iter().zip(&want).enumerate() {
-            assert_eq!(
-                pcap::summary_row(i + 1, p),
-                *w,
-                "{} packet {}",
-                path.display(),
-                i + 1
-            );
+            let got = pcap::summary_row(i + 1, p);
+            // A packet whose CRC fails here has no right reading: tshark
+            // trusts an nRF Sniffer's own verdict instead of recomputing,
+            // and dissects the damaged bytes anyway.
+            if got != *w && !p.crc_ok {
+                damaged += 1;
+                continue;
+            }
+            assert_eq!(got, *w, "{} packet {}", path.display(), i + 1);
         }
         checked += packets.len();
     }
-    eprintln!("checked {checked} corpus packets against tshark");
+    eprintln!(
+        "checked {checked} corpus packets against tshark ({damaged} damaged ones read differently)"
+    );
 }

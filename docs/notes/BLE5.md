@@ -61,6 +61,48 @@ signal at the 4 MS/s channel rate (`cargo run --release -p xng-mode-ble5
 --example cpu`), so a full-band capture needs a many-core machine or
 `--channels` to pick a subset.
 
+## From a Bluetooth sniffer instead of an SDR
+
+A sniffer built on a Bluetooth 5 radio demodulates LE Coded itself and
+retunes to follow each auxiliary pointer, so it gets the payload of every
+extended advertisement, long-range Remote ID included, from a dongle that
+costs a few dollars. `xng ble-sniff` reads what such a sniffer captures
+and reports it exactly as the `ble5` mode would (and Bluetooth 4
+advertising as the `ble` mode would; `--bt5-only` leaves that out).
+
+| Sniffer | Hardware | Capture format |
+|---|---|---|
+| [nRF Sniffer for Bluetooth LE](https://www.nordicsemi.com/Products/Development-tools/nRF-Sniffer-for-Bluetooth-LE) | nRF52840 dongle or DK | pcapng, link type 272 |
+| [Sniffle](https://github.com/nccgroup/Sniffle) | TI CC1352 / CC26x2 LaunchPad, SONOFF CC2652P dongle | pcap, link type 256 |
+| Wireshark, SDR sniffers, xng itself | any | link types 251 and 256 |
+
+```bash
+# A saved capture (pcap or pcapng), onto the dashboard.
+xng ble-sniff --pcap capture.pcapng --http 0.0.0.0:8080
+
+# Live, from a sniffer command that writes a capture to its stdout.
+xng ble-sniff -- tshark -i <nRF Sniffer interface> -w -
+
+# Live, through a FIFO a sniffer is writing (Sniffle: extended
+# advertising, long-range primary PHY).
+mkfifo /tmp/ble.pcap
+sniff_receiver.py -e -l -o /tmp/ble.pcap &
+xng ble-sniff --pcap /tmp/ble.pcap
+```
+
+With neither `--pcap` nor a command it reads stdin. Messages carry the
+capture's own timestamps and the sniffer's signal level in dBm. The CRC of
+every advertising packet is recomputed, not taken from the capture.
+
+A plain Bluetooth adapter (an HCI dongle, a laptop's radio, `btmon`) is not
+a sniffer: it delivers scan results, not link-layer packets, and
+`ble-sniff` says so if given such a capture.
+
+What has and has not been tried: a real nRF Sniffer capture of long-range
+Remote ID decodes (see below). The two live recipes above have not been
+run against hardware, and no Sniffle capture has been tried; its format is
+exercised only by captures xng wrote itself.
+
 ## Output
 
 Remote ID carried in a long-range advertisement (service data, UUID 0xFFFA,
@@ -130,12 +172,23 @@ at -6 dB signal-to-noise in the 4 MHz channel bandwidth.
   set and data ids, auxiliary pointer, sync info, transmit power and data
   lengths all agree.
 - **The full corpus is in airframesio/xng-corpus** under `iq/ble5/`
-  (20,000 packets with tshark's reading, and a synthetic IQ capture). The
+  (the whole real sniffer capture, 20,000 generated packets with
+  tshark's reading, and a synthetic IQ capture). The
   crate keeps only the 400-packet slice above so CI can check without the
   corpus repo. With `XNG_CORPUS=/path/to/xng-corpus`,
   `cargo test -p xng-mode-ble5 --test corpus` also checks every
-  `iq/ble5/*.pcap` that has a `.tshark.tsv` beside it; without it that
+  `iq/ble5/*.pcap` or `.pcapng` that has a `.tshark.tsv` beside it; without it that
   test is skipped. New captures go to the corpus repo, not this one.
+- **A real long-range capture.** `tests/fixtures/odid_bt5_lr_slice.pcapng`
+  is the first 40 packets of the Open Drone ID project's nRF Sniffer
+  sample (Apache-2.0): a Remote ID transmitter on LE Coded S=8. On the
+  whole 274-packet capture xng's recomputed CRC passes the same 244
+  packets the sniffer passed, reads 273 the way tshark does (the other is
+  one the sniffer marked damaged, which tshark dissects anyway), and
+  turns 225 into drone messages; the remaining 19 good packets are message
+  packs the transmitter sent empty at start-up. This checks the extended
+  header, CRC and Remote ID path on packets from a real radio. It does not
+  check xng's demodulator, which the sniffer replaces.
 - `bench/ble5/compare.sh CAPTURE.pcap` runs the same comparison on any
   link-type-256 capture, for example one from Sniffle or the nRF Sniffer.
 - The whitening sequence was checked against an independently written
@@ -143,8 +196,9 @@ at -6 dB signal-to-noise in the 4 MHz channel bandwidth.
 
 ### Not yet verified
 
-- **No real radio capture has been decoded.** Every IQ test uses this
-  crate's own modulator. The Coded PHY convolutional code and pattern
+- **No real IQ has been demodulated.** Real packets have been decoded
+  from a sniffer capture, but every IQ test uses this crate's own
+  modulator. The Coded PHY convolutional code and pattern
   mapping in particular are checked only against themselves: an error made
   the same way in the encoder and decoder would pass every test here.
 - No head-to-head against an SDR reference (Blue Dragon,

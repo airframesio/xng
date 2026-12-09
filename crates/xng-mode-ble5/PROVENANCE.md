@@ -30,6 +30,24 @@ decoder code was copied or ported into this crate.
   crate (`examples/ble5_corpus.rs gen`); the TSV is tshark's field output
   and contains no Wireshark code.
 
+## Third-party test data
+
+- `tests/fixtures/odid_bt5_lr_slice.pcapng`: the first 40 packets
+  (`editcap -r ... 1-40`) of `odid_bt5_lr_sample.pcapng` from
+  **opendroneid/wireshark-dissector** (Apache-2.0),
+  <https://github.com/opendroneid/wireshark-dissector>. An nRF Sniffer
+  capture of a Remote ID transmitter on LE Coded PHY. Data only; the
+  dissector's Lua code was not read for this crate.
+
+## Capture formats
+
+`src/capture.rs` reads pcap and pcapng (pcapng specification, IETF
+draft-ietf-opsawg-pcapng) and link types 251, 256 and 272 (tcpdump.org
+link-type registry; nRF Sniffer for Bluetooth LE user guide for the radio
+metadata before the access address). Layout differences between sniffer
+firmware versions are settled by which reading's CRC verifies, not by
+version tables taken from another implementation.
+
 ## Projects read for behaviour only
 
 Sniffle (GPL-3.0), nRF Sniffer documentation, Blue Dragon (GPL-2.0, README
@@ -52,4 +70,6 @@ Drone ID Android receiver, MathWorks Bluetooth Toolbox documentation. See
 Packet parsing and CRC agree with tshark on 400 packets. The whitening
 sequence matches an independently written register form. The Coded PHY
 FEC and pattern mapping are verified only by loopback against this crate's
-own encoder; no off-air capture has been decoded yet.
+own encoder; no off-air IQ has been demodulated yet. Packets from a real
+long-range transmitter, captured by an nRF Sniffer, do decode through the
+PDU, CRC and Remote ID path.

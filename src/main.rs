@@ -512,6 +512,27 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Decode Bluetooth LE advertising from a hardware sniffer's packet
+    /// capture instead of an SDR: extended advertising and long range
+    /// (including drone Remote ID) as `ble5`, Bluetooth 4 advertising as
+    /// `ble`. Reads pcap or pcapng from the nRF Sniffer, Sniffle or
+    /// Wireshark (link types 251, 256, 272)
+    BleSniff {
+        /// Capture to read: a file, a FIFO a sniffer is writing, or "-"
+        /// for stdin (the default when no sniffer command is given)
+        #[arg(long)]
+        pcap: Option<PathBuf>,
+        /// Report only Bluetooth 5 traffic (extended advertising, LE
+        /// Coded); leave out Bluetooth 4 advertising
+        #[arg(long)]
+        bt5_only: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+        /// Sniffer command that writes pcap to its stdout (after --), e.g.
+        /// `-- tshark -i COM5-4.4 -w -`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Soak-test one mode: monitor all channels that fit the SDR bandwidth
     /// for a sustained period, then report per-channel statistics and
     /// reception advice
@@ -747,6 +768,14 @@ fn main() -> anyhow::Result<()> {
             }
             outputs.airframes = Some(router);
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
+        }
+        Command::BleSniff { pcap, bt5_only, output, command } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::ble_sniff::run(
+                commands::ble_sniff::BleSniffOpts { pcap, command, bt5_only },
+                station_ident,
+                outputs,
+            )
         }
         Command::Survey {
             sdr,

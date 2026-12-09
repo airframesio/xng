@@ -22,6 +22,7 @@
 //! AUX_ADV_IND on LE Coded S=8 with a message pack in service data; those
 //! reports become drone messages through `xng-odid`.
 
+pub mod capture;
 pub mod chain;
 pub mod coded;
 pub mod ll;
@@ -409,7 +410,7 @@ impl Ble5ChannelDecoder {
 }
 
 /// AdvA of an AUX_SCAN_REQ / AUX_CONNECT_REQ (ScanA or InitA, then AdvA).
-fn scan_target(pdu: &[u8]) -> Option<[u8; 6]> {
+pub(crate) fn scan_target(pdu: &[u8]) -> Option<[u8; 6]> {
     let s = pdu.get(8..14)?;
     let mut a = [0u8; 6];
     for (i, b) in s.iter().rev().enumerate() {

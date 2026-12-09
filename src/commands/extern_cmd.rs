@@ -176,11 +176,11 @@ pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -
     })
 }
 
-type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
+pub(crate) type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 
 /// Start the outputs a wrapped decoder supports: console, JSONL, UDP, the
 /// per-mode Airframes feeds, the asf-2.0 feeds and the web dashboard.
-fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
+pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
     let mut tasks = Vec::new();
     if outputs.console != console::ConsoleFormat::Off {
         tasks.push(tokio::spawn({
@@ -229,7 +229,7 @@ fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIden
 }
 
 /// Close the bus and let every output drain.
-async fn finish_outputs(bus: MessageBus, tasks: Vec<OutputTask>) {
+pub(crate) async fn finish_outputs(bus: MessageBus, tasks: Vec<OutputTask>) {
     drop(bus);
     for t in tasks {
         match t.await {
