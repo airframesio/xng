@@ -427,6 +427,7 @@ pub(crate) enum ModeChannel {
     SondeScan(Box<xng_mode_sonde::scanner::SondeScanner>),
     /// ADS-L FSK, plus FANET (LoRa) on a channel that carries both.
     Adsl(AdslChannelDecoder, Option<Box<LoraChannelDecoder>>),
+    RidBt(Box<xng_mode_rid_bt::RidBtChannelDecoder>),
     Atcs(AtcsChannelDecoder),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
@@ -559,6 +560,7 @@ impl ModeChannel {
                 };
                 Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?, fanet))
             }
+            Mode::RidBt => Ok(Self::RidBt(Box::new(xng_mode_rid_bt::RidBtChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG: all three rates (512/1200/2400) at once; networks often
@@ -658,6 +660,7 @@ impl ModeChannel {
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
             Mode::Sonde => xng_mode_sonde::CHANNEL_PASSBAND_HZ,
             Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
+            Mode::RidBt => xng_mode_rid_bt::sdr::CHANNEL_PASSBAND_HZ,
             Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
             Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
             Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
@@ -694,6 +697,7 @@ impl ModeChannel {
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
             Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
             Self::Adsl(..) => xng_mode_adsl::CHANNEL_RATE,
+            Self::RidBt(d) => d.channel_rate(),
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
@@ -742,6 +746,7 @@ impl ModeChannel {
             Self::Sonde(d) => d.level_dbfs(),
             Self::SondeScan(s) => s.level_dbfs(),
             Self::Adsl(d, _) => d.level_dbfs(),
+            Self::RidBt(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
@@ -972,6 +977,14 @@ impl ModeChannel {
                     .collect();
                 let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
                 (msgs, seen, ok)
+            }
+            Self::RidBt(dec) => {
+                // Every advertising packet on the channel counts as seen;
+                // the ones that are Remote ID and decode are the good ones.
+                let before = dec.packets_seen();
+                let msgs = dec.process(iq, prov);
+                let ok = msgs.len() as u64;
+                (msgs, (dec.packets_seen() - before).max(ok), ok)
             }
             Self::Adsl(dec, fanet) => {
                 let frames = dec.process(iq);
