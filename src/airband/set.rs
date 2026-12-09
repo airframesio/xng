@@ -134,6 +134,17 @@ impl AirbandSet {
     /// channel `i`.
     pub fn process(&mut self, iq: &[Complex<f32>], prov: impl Fn(usize, u64) -> Provenance) -> Vec<ChannelResult> {
         let per = self.dec.process(iq);
+        self.handle(per, prov)
+    }
+
+    /// End of input: close the transmissions still open (they ran to the
+    /// end of a recording) so they are reported and their recordings end.
+    pub fn finish(&mut self, prov: impl Fn(usize, u64) -> Provenance) -> Vec<ChannelResult> {
+        let per = self.dec.finish();
+        self.handle(per, prov)
+    }
+
+    fn handle(&mut self, per: Vec<Vec<AirbandEvent>>, prov: impl Fn(usize, u64) -> Provenance) -> Vec<ChannelResult> {
         let end_pos = self.dec.channel(0).position();
         self.clock.tick(end_pos);
         let h = hub();
