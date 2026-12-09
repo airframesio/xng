@@ -239,8 +239,11 @@ HOT -> EOT (new, `hot.rs`): 456 bits of bit sync, a 24-bit frame sync
 is BCH(63,30) (generator 0x37CD0EB67, no mask) plus an odd parity bit. The
 30 information bits are chaining (11), message type (000), the 17-bit unit
 ID of the target EOT and an 8-bit command (0x55 status request, 0xAA
-emergency), both LSB first. xng checks each copy (repairing up to two bit
-errors), then a bitwise majority.
+emergency), both LSB first. xng decodes each copy as an extended (64,30)
+code (BCH repair plus the parity bit, at most two bits fixed in all), takes
+the information word most good copies agree on, and falls back to a bitwise
+majority of the three. A constant information word (all 0 or all 1, which
+is what a frame sync followed by dead air repairs to) is rejected.
 
 ## Gotchas
 
