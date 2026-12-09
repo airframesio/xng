@@ -2,11 +2,15 @@
 //! `tests/corpus.tsv` that is present and require at least the listed
 //! number of checked records.
 //!
-//! The recordings are not in the repository. `bench/fetch-droneid.sh`
-//! downloads the public ones into `bench/data/droneid/`; set
-//! `XNG_DRONEID_CORPUS` to use another folder. Recordings that are absent
-//! are skipped, so this passes (vacuously) on a fresh checkout; set
-//! `XNG_DRONEID_CORPUS_REQUIRED=1` to fail instead.
+//! The recordings are not in the repository. They live in the corpus
+//! repo (airframesio/xng-corpus, `iq/dji-droneid/`): set `XNG_CORPUS` to
+//! a clone of it and they are read from there. Without it,
+//! `bench/fetch-droneid.sh` downloads the public ones into
+//! `bench/data/droneid/`. `XNG_DRONEID_CORPUS` names any other folder.
+//! Recordings that are absent are skipped, so this passes (vacuously) on
+//! a fresh checkout; set `XNG_DRONEID_CORPUS_REQUIRED=1` to fail instead.
+//! The checks that always run in CI are the off-air frames in
+//! `tests/vectors.rs` and the modem loopback in `tests/loopback.rs`.
 
 use num_complex::Complex;
 use std::path::PathBuf;
@@ -42,10 +46,13 @@ fn manifest() -> Vec<Entry> {
 }
 
 fn corpus_dir() -> PathBuf {
-    match std::env::var_os("XNG_DRONEID_CORPUS") {
-        Some(d) => PathBuf::from(d),
-        None => PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/data/droneid"),
+    if let Some(d) = std::env::var_os("XNG_DRONEID_CORPUS") {
+        return PathBuf::from(d);
     }
+    if let Some(d) = std::env::var_os("XNG_CORPUS") {
+        return PathBuf::from(d).join("iq/dji-droneid");
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/data/droneid")
 }
 
 fn load_cf32(path: &std::path::Path) -> Vec<C32> {

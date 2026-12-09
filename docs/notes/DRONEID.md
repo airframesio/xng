@@ -130,8 +130,9 @@ Loopback (`cargo test -p xng-mode-droneid --test loopback -- --ignored
 | −6 dB | 1/40 (all 40 still reported as sightings) |
 | −5 dB and up | 40/40 |
 
-Off-air corpus (`bench/fetch-droneid.sh`, then `cargo test -p
-xng-mode-droneid --test corpus`):
+Off-air corpus (airframesio/xng-corpus `iq/dji-droneid/`, read through
+`XNG_CORPUS`; or `bench/fetch-droneid.sh` for the public upstream copies;
+then `cargo test -p xng-mode-droneid --test corpus`):
 
 | Recording | Bursts present | xng |
 |---|---|---|

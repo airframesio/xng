@@ -49,9 +49,10 @@ fixture with calibrated noise (radiosonde_auto_rx's method), and with
 `FSK_DEMOD`/`RS41MOD` pointing at auto_rx's binaries runs auto_rx on the
 same noisy files; `run.sh` gates the 7.0 dB point (`sonde_weak_7db`).
 
-`fetch-droneid.sh` fetches the public DJI DroneID recordings (not
-redistributed here) for the corpus gate in
-`cargo test -p xng-mode-droneid --test corpus`; see
+The DJI DroneID recordings are kept in the corpus repo under
+`iq/dji-droneid/` (not redistributed here). With `XNG_CORPUS` set,
+`cargo test -p xng-mode-droneid --test corpus` reads them from there;
+without it, `fetch-droneid.sh` fetches the public ones from upstream; see
 [docs/notes/DRONEID.md](../docs/notes/DRONEID.md).
 
 `cpu.sh` measures decode speed (×-realtime) per mode on the same
