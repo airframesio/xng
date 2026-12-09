@@ -19,6 +19,11 @@ count() { # file fmt mode rate center channels
     grep "session complete" | grep -o '[0-9]* frame' | grep -o '[0-9]*'
 }
 
+count_tx() { # file fmt rate center channels — airband transmissions (squelch opens)
+  "$XNG" decode "$1" -f "$2" -m airband -r "$3" -c "$4" --channels "$5" 2>&1 |
+    grep "session complete" | grep -o '[0-9]* transmission' | grep -o '[0-9]*'
+}
+
 count_crc() { # file fmt mode rate center channels — sums CRC-OK frames across channels
   # ACARS emits bad-CRC frames too (noise-dependent), so its gate counts only
   # frames with valid CRC, summed over the per-channel "N with valid CRC" lines.
@@ -159,6 +164,25 @@ check sarsat_sgb "$sgb"
 dsc_vhf=$(count bench/data/dsc_vhf_24000.cs8 cs8 dsc 24000 156525000 156525000)
 check dsc_vhf "$dsc_vhf"
 check_max dsc_vhf_max "$dsc_vhf"
+
+# Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
+# sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at
+# 118.75 MHz (release asset). Four active channels hold 15 calls by a
+# carrier-level reference: strong and weak ones, calls already on the air
+# when the file starts and still on it when it ends, an offset carrier
+# (118.955) and a reply inside the hang time. RTLSDR-Airband 7.0.1 caught 6
+# of them on the full-rate file, xng without the carrier squelch 6; xng now
+# opens on all 15 (16 transmissions: one weak call is heard in two parts).
+# Four empty channels of the same capture must open nothing.
+if [ -f bench/data/airband_1m_118750.cu8 ]; then
+  ab=$(count_tx bench/data/airband_1m_118750.cu8 cu8 1000000 118750000 118.5,118.7,118.825,118.955)
+  check airband_offair "$ab"
+  check_max airband_offair_max "$ab"
+  abq=$(count_tx bench/data/airband_1m_118750.cu8 cu8 1000000 118750000 118.4,118.6,119.05,119.15)
+  check_max airband_quiet_max "$abq"
+else
+  echo "skip: bench/data/airband_1m_118750.cu8 not present (release asset)"
+fi
 
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,
 # center 516 kHz, NAVTEX channel at 518 kHz — exercises the narrow-passband DDC.
