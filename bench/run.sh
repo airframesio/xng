@@ -313,7 +313,7 @@ check ble_offair "$ble"
 # (dump978's sample data) are re-modulated eight times over by
 # examples/uat_synth.rs (random modulation index, carrier offset and timing
 # per burst, 8-bit samples) at 5 dB burst-to-noise in the 2.083 MHz sample
-# band, 408 bursts. dump978-fa decodes 3 of them at this level
+# band, 408 bursts. dump978-fa decodes 1 of them at this level
 # (bench/uat-compare.sh). The second file is the same run with the bursts
 # 40 dB under the noise: nothing may decode.
 uat_tmp=$(mktemp -d)

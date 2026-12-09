@@ -395,7 +395,7 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
   `rtl_sdr -f 978000000 -s 2083334`).
 - **CI gate** — `bench/run.sh` generates 408 bursts from the 51 frames in
   `tests/data/uat_frames.txt` at 5 dB and requires ≥ 350 frames
-  (`uat_synth_5db`; xng decodes 379, dump978-fa 3), and requires zero
+  (`uat_synth_5db`; xng decodes 379, dump978-fa 1), and requires zero
   frames from the same run 40 dB under the noise (`uat_noise_max`).
 - **Front-end tests** — `tests/soft.rs`: all 51 fixture frames back to back
   without a lead-in, each at its own carrier offset and level, in noise,
