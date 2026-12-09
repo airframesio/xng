@@ -35,6 +35,7 @@ use xng_mode_ble5::Ble5ChannelDecoder;
 use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
+use xng_mode_rid_wifi::RidWifiSdrDecoder;
 use xng_mode_uat::UatChannelDecoder;
 use xng_sdr::{IqSource, SdrError};
 use xng_types::{AppInfo, ChannelInfo, Message, MessageBody, Mode, Provenance, SdrInfo, StationIdentity};
@@ -443,6 +444,9 @@ pub(crate) enum ModeChannel {
     /// Analog video on the whole capture: reports as messages, pictures to
     /// the video hub.
     AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
+    /// Drone Remote ID from 802.11b DSSS beacons (wideband: the capture is
+    /// the Wi-Fi channel).
+    RidWifi(Box<RidWifiSdrDecoder>),
     /// Analog FPV video transmitter detector: takes the whole capture and
     /// may ask the radio to retune (band scanning). Serves one stats row;
     /// the messages carry the channel each transmitter is on.
@@ -519,6 +523,12 @@ impl ModeChannel {
                     return Err("UAT uses the whole capture: tune -c to 978.000M and pass --channels 978".into());
                 }
                 Ok(Self::Uat(UatChannelDecoder::new(sample_rate)?))
+            }
+            Mode::RidWifi => {
+                if offset.abs() > 1e-6 {
+                    return Err("rid-wifi uses the whole capture: tune -c to the Wi-Fi channel centre (2437M for channel 6) and pass the same frequency to --channels".into());
+                }
+                Ok(Self::RidWifi(Box::new(RidWifiSdrDecoder::new(sample_rate)?)))
             }
             Mode::Sarsat => {
                 let mut d = SarsatChannelDecoder::new(sample_rate, offset)?;
@@ -642,7 +652,7 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -678,6 +688,7 @@ impl ModeChannel {
             Self::IridiumWide(_) => xng_mode_iridium::CHANNEL_RATE,
             Self::Adsb(_) => 2_000_000.0,
             Self::Uat(_) => xng_mode_uat::CHANNEL_RATE,
+            Self::RidWifi(_) => xng_mode_rid_wifi::SDR_SAMPLE_RATE,
             Self::Sarsat(_) => xng_mode_sarsat::CHANNEL_RATE,
             Self::Dsc(d) => d.channel_rate(),
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
@@ -724,6 +735,7 @@ impl ModeChannel {
             Self::Iridium(d) => d.level_dbfs(),
             Self::IridiumWide(d) => d.level_dbfs(),
             Self::Uat(d) => d.level_dbfs(),
+            Self::RidWifi(d) => d.level_dbfs(),
             Self::Sarsat(d) => d.level_dbfs(),
             Self::Dsc(d) => d.level_dbfs(),
             Self::Navtex(d) => d.level_dbfs(),
@@ -916,6 +928,9 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, seen)
             }
+            // Wideband like ADS-B: the capture is the 802.11 channel. Frames
+            // seen are DSSS PSDUs; ok counts those whose FCS matched.
+            Self::RidWifi(dec) => dec.process(iq, freq, prov),
             Self::Sarsat(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;

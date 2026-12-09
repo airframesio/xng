@@ -75,6 +75,10 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// Drone Remote ID over Wi-Fi: ASTM F3411 / EN 4709-002 beacon and NAN
+    /// frames and the French beacon format, from a Wi-Fi adapter, a pcap or
+    /// SDR IQ (802.11b DSSS).
+    RidWifi,
     /// Analog FPV video transmitter detection (wideband FM PAL/NTSC video
     /// on the 5.8 GHz and 1.2/1.3 GHz channel plans). Detection only: no
     /// picture.
@@ -126,6 +130,7 @@ impl Mode {
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::RidWifi => "rid-wifi",
             Mode::Fpv => "fpv",
             Mode::Ble => "ble",
             Mode::BtClassic => "bt-classic",
@@ -167,6 +172,7 @@ impl Mode {
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
+            Mode::RidWifi,
             Mode::Fpv,
             Mode::Ble,
             Mode::BtClassic,
@@ -216,6 +222,9 @@ impl std::str::FromStr for Mode {
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {
+                Ok(Mode::RidWifi)
+            }
             "fpv" | "fpv-detect" | "analog-fpv" | "vtx" => Ok(Mode::Fpv),
             "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
             "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
