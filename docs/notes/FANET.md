@@ -31,7 +31,12 @@ xng listen --sdr driver=rtlsdr --mode fanet -r 1000000 -c 920.8M \
 The preset follows the channel frequency. `--lora-preset fanet-eu|fanet-us|fanet-as`
 and `--lora-bw` override it. `xng scan --mode fanet` surveys 868.2 and
 920.8 MHz. FANET shares 868.2 MHz with ADS-L, so one capture can feed a
-`fanet` and an `ads-l` session together.
+`fanet` and an `ads-l` session together. An `ads-l` session on 868.2
+or 920.8 MHz also decodes FANET by itself and reports it as ADS-L
+messages with `protocol: "fanet"` (see [ADSL.md](ADSL.md)); that path has
+its own, smaller parser (`fanet_adsl.rs`) and field names. The `fanet`
+mode described here is the full one: every frame type, the FANET tab, and
+UAVs in the Drones layer.
 
 Without a radio:
 
@@ -143,14 +148,19 @@ names.
 
   | In-band SNR | 0 dB | -5 dB | -7.5 dB | -9 dB |
   | --- | --- | --- | --- | --- |
-  | Frames decoded | 100 % | 100 % | 88 % | 30 % |
+  | Frames decoded | 100 % | 100 % | 94 % | 49 % |
 
   These are for the whole corpus. On the 54-frame fixture alone the
-  -7.5 dB figure is 93 %.
+  figures are 96 % at -7.5 dB and 46 % at -9 dB.
 
   -7.5 dB is the SX1276's stated limit at SF7. A rough calculation for an
-  ideal receiver gives about 97 % there and 45 % at -9 dB, which puts xng
-  within about 1 dB of ideal.
+  ideal receiver gives about 97 % there and 45 % at -9 dB, so xng is at
+  about the ideal figure. The timing estimate is the shared LoRa
+  receiver's (peak positions for timing, phase advance for the carrier
+  fraction, with the whole-chip grid as a second guess); FANET added the
+  detection thresholds for weak SF7 chirps, the filter ahead of the
+  demodulator at every capture rate and the payload retry at neighboring
+  bin offsets.
 - `examples/fanet_decode.rs` replays a frame log to JSON lines, for
   comparing with another decoder frame by frame. It reads hex frames and
   the `#FNF` reports that FANET serial modules and GXAirCom print:

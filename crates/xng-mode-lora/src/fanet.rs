@@ -13,6 +13,9 @@ use serde_json::{json, Map, Value};
 /// LoRa sync word FANET uses (SX127x register value; 0xF4 0x14 on SX126x).
 pub const SYNC_WORD: u8 = 0xF1;
 
+// Channel plan and the tracking encoder shared with the ADS-L path.
+pub use crate::fanet_adsl::{channel_for, encode_tracking, EU_BW_HZ, EU_FREQ_HZ, SF, US_BW_HZ, US_FREQ_HZ};
+
 /// Frame type numbers.
 pub mod frame_type {
     pub const ACK: u8 = 0;

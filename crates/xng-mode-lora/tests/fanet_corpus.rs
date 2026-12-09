@@ -234,7 +234,8 @@ fn sensitivity_near_the_sx1276_limit() {
     );
     assert!(r0 >= 0.99, "{r0}");
     assert!(r5 >= 0.97, "{r5}");
-    assert!(r75 >= 0.80, "{r75}");
+    assert!(r75 >= 0.88, "{r75}");
+    assert!(r9 >= 0.35, "{r9}");
 }
 
 /// A Meshtastic or MeshCore session on the same radio settings still

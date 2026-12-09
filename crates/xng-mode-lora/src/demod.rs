@@ -84,6 +84,9 @@ struct FrameState {
     /// each chirp counts once in the SNR.
     bins: Vec<u32>,
     snr_acc: (f64, usize),
+    /// Second timing guess (first header symbol, 2x samples), tried when the
+    /// header or payload CRC fails at `data_start`.
+    alt_start: Option<f64>,
 }
 
 pub struct Demodulator {
@@ -245,17 +248,20 @@ impl Demodulator {
                     };
                     let here = self.pos;
                     self.pos += sym;
-                    if !self.strong(&pk) {
-                        self.history.clear();
-                        continue;
-                    }
                     let near = |a: usize, b: usize, n: usize| {
                         let d = (a + n - b) % n;
                         d <= 1 || d >= n - 1
                     };
-                    if let Some(last) = self.history.last() {
-                        if !near(last.bin, pk.bin, self.n) {
-                            self.history.clear();
+                    // A run starts on a strong peak; the next chirps of a
+                    // preamble only need to show up on the same bin.
+                    let continues = self
+                        .history
+                        .last()
+                        .is_some_and(|last| near(last.bin, pk.bin, self.n) && self.present(&pk));
+                    if !continues {
+                        self.history.clear();
+                        if !self.strong(&pk) {
+                            continue;
                         }
                     }
                     self.history.push(pk);
@@ -314,7 +320,12 @@ impl Demodulator {
             match &mut self.state {
                 State::Search => {}
                 State::Align { start } => *start -= keep_from,
-                State::Frame(fs) => fs.data_start -= keep_from as f64,
+                State::Frame(fs) => {
+                    fs.data_start -= keep_from as f64;
+                    if let Some(alt) = &mut fs.alt_start {
+                        *alt -= keep_from as f64;
+                    }
+                }
             }
         }
     }
@@ -369,11 +380,28 @@ impl Demodulator {
         if !self.present(&down) || down.pow < down_as_up.pow {
             return Err(resume);
         }
-        // Up-peak offset u = d + f, down-peak v = f - d (bins).
-        // Up-peak u and down-peak v, refined by the phase advance between
-        // consecutive identical chirps (a dechirped chirp train is one
-        // continuous tone, so the advance is 2*pi*frac(peak)).
-        let refine = |coarse: f64, pks: &[Peak]| -> f64 {
+        // Up-peak offset u = d + f, down-peak v = f - d (bins), where d is
+        // the window start minus the true boundary (chips) and f the carrier
+        // offset (bins). Timing comes from the peak positions: a chirp train
+        // is periodic, so the phase advance between consecutive identical
+        // chirps measures the carrier offset alone (2*pi*frac(f)), never the
+        // timing. The carrier offset takes its fraction from that advance and
+        // its integer part from the peaks.
+        let n_bins = self.n as f64;
+        let mean_fine = move |pks: &[Peak]| -> f64 {
+            pks.iter()
+                .map(|p| {
+                    let b = p.fine.rem_euclid(n_bins);
+                    if b > n_bins / 2.0 {
+                        b - n_bins
+                    } else {
+                        b
+                    }
+                })
+                .sum::<f64>()
+                / pks.len() as f64
+        };
+        let advance = |pks: &[Peak]| -> Complex<f64> {
             let mut acc = Complex::new(0.0f64, 0.0);
             for w in pks.windows(2) {
                 if w[0].bin == w[1].bin {
@@ -381,24 +409,30 @@ impl Demodulator {
                     acc += Complex::new(z.re as f64, z.im as f64);
                 }
             }
+            acc
+        };
+        // Both directions are dechirped and carrier-corrected the same way
+        // in `window`, so a carrier residual advances both alike.
+        let carrier = |coarse: f64, ups: &[Peak], dns: &[Peak]| -> f64 {
+            let acc = advance(ups) + advance(dns);
             if acc.norm() == 0.0 {
                 return coarse;
             }
             let frac = acc.arg() / (2.0 * PI);
             frac + (coarse - frac).round()
         };
-        let u0 = pre.iter().map(|p| self.signed(p.fine)).sum::<f64>() / pre.len() as f64;
-        let u = refine(u0, &pre);
         let mut downs = vec![down];
         if let Some(d2) = self.window(s1_at + 3.0 * sym as f64, 0.0, false) {
             downs.push(d2);
         }
-        let v = refine(self.signed(down.fine), &downs);
-        let mut cfo = (u + v) / 2.0;
-        let mut d = (u - v) / 2.0; // window start minus true boundary, chips
-                                   // Re-measure on the corrected grid: with timing and carrier nearly
-                                   // right the chirps are clean and the residuals are accurate.
-        for _ in 0..2 {
+        let u = mean_fine(&pre);
+        let v = mean_fine(&downs);
+        let mut cfo = carrier((u + v) / 2.0, &pre, &downs);
+        let mut d = (u - v) / 2.0;
+        // Re-measure on the corrected grid: with timing and carrier nearly
+        // right the chirps are clean and the residuals are accurate (the
+        // peak interpolation is unbiased near a whole bin).
+        for _ in 0..3 {
             let shift = OVERSAMPLE as f64 * d;
             let mut ups = Vec::new();
             for k in 1..pre.len() {
@@ -415,43 +449,17 @@ impl Demodulator {
             if ups.is_empty() || dns.is_empty() {
                 break;
             }
-            let ur = refine(
-                ups.iter().map(|p| self.signed(p.fine)).sum::<f64>() / ups.len() as f64,
-                &ups,
-            );
-            let vr = refine(
-                dns.iter().map(|p| self.signed(p.fine)).sum::<f64>() / dns.len() as f64,
-                &dns,
-            );
-            cfo += (ur + vr) / 2.0;
+            let ur = mean_fine(&ups);
+            let vr = mean_fine(&dns);
+            cfo += carrier((ur + vr) / 2.0, &ups, &dns);
             d += (ur - vr) / 2.0;
         }
-        // The phase measurement above cannot see one kind of error: timing
-        // half a chip out. Sampled on the other half-chip phase, a chirp's
-        // tone moves half a bin and flips sign at every wrap, which reads as
-        // a whole turn between symbols. A carrier offset near half a bin
-        // makes that wrong phase look like the right one. So score the
-        // estimate and its half-step neighbors by the power the preamble
-        // and the downchirps put exactly on their bin, and keep the best.
-        let mut best = (0.0f32, 0.0f64, 0.0f64);
-        for df in [0.0, -0.5, 0.5] {
-            for dd in [0.0, -0.5, 0.5] {
-                let shift = OVERSAMPLE as f64 * (d + dd);
-                let mut score = 0.0f32;
-                for k in 1..pre.len() {
-                    score += self.on_bin((start + k * sym) as f64 - shift, cfo + df, true);
-                }
-                for k in 2..4 {
-                    score += self.on_bin(s1_at + (k * sym) as f64 - shift, cfo + df, false);
-                }
-                // The estimate itself wins a tie.
-                if score > best.0 * 1.05 {
-                    best = (score, df, dd);
-                }
-            }
-        }
-        cfo += best.1;
-        d += best.2;
+        // Fallback timing: whole chips from the peaks around the carrier's
+        // fraction. Peak positions are noisy on weak frames; the whole-chip
+        // grid plus the half-chip phase picked above is the safer guess
+        // there.
+        let fr = cfo - cfo.floor();
+        let d_whole = ((u - fr).round() - (v - fr).round()) / 2.0;
         let sync_val = |pk: &Peak| -> Option<u8> {
             let n = self.n as f64;
             let rel = (pk.fine - u).rem_euclid(n).round() % n;
@@ -476,6 +484,7 @@ impl Demodulator {
         let step = sym as f64 * (1.0 - drift);
         let down_start = s1_at + 2.0 * sym as f64 - OVERSAMPLE as f64 * d;
         let data_start = down_start + 2.25 * sym as f64;
+        let alt = data_start + OVERSAMPLE as f64 * (d - d_whole);
         Ok(Some(FrameState {
             data_start,
             step,
@@ -484,15 +493,8 @@ impl Demodulator {
             header: None,
             bins: Vec::new(),
             snr_acc: (0.0, 0),
+            alt_start: ((alt - data_start).abs() > 0.1).then_some(alt),
         }))
-    }
-
-    /// Power a chirp at `at` puts on bin 0 once `cfo` is removed.
-    fn on_bin(&mut self, at: f64, cfo: f64, up: bool) -> f32 {
-        match self.window(at, cfo, up) {
-            Some(_) => self.scratch[0].norm_sqr(),
-            None => 0.0,
-        }
     }
 
     fn demod_symbols(
@@ -513,7 +515,30 @@ impl Demodulator {
         fs.bins.get(first..first + count).map(<[u32]>::to_vec)
     }
 
+    /// Demodulate a frame at the first timing guess; when its header or
+    /// payload CRC fails, once more at the second guess.
     fn frame(&mut self, fs: &mut FrameState) -> Result<Option<(LoraFrame, usize)>, usize> {
+        loop {
+            let r = self.frame_at(fs);
+            let failed = match &r {
+                Ok(Some((f, _))) => f.crc_ok == Some(false),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            match fs.alt_start {
+                Some(alt) if failed => {
+                    fs.data_start = alt;
+                    fs.alt_start = None;
+                    fs.header = None;
+                    fs.bins.clear();
+                    fs.snr_acc = (0.0, 0);
+                }
+                _ => return r,
+            }
+        }
+    }
+
+    fn frame_at(&mut self, fs: &mut FrameState) -> Result<Option<(LoraFrame, usize)>, usize> {
         let sf = self.p.sf;
         let sym = (OVERSAMPLE * self.n) as f64;
         if fs.header.is_none() {

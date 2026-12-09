@@ -9,6 +9,7 @@ bench/data/sonde_96k.cf32
 bench/data/navtex_62500.cs16
 bench/data/acars_100k.cs16
 bench/data/vdl2_opflasher_105k.cs16
+bench/data/airband_1m_118750.cu8
 .gstack/
 
 # Claude Code session worktrees/artifacts
@@ -17,3 +18,6 @@ bench/data/vdl2_opflasher_105k.cs16
 # direnv
 .direnv/
 __pycache__/
+bench/data/pocsag_*.wav
+bench/data/flex_p2000_22050.wav
+bench/data/eot_pyeot_48000.wav

@@ -17,6 +17,7 @@
 pub mod coding;
 pub mod demod;
 pub mod fanet;
+pub mod fanet_adsl;
 pub mod meshcore;
 pub mod meshtastic;
 mod meshtastic_tables;
@@ -203,6 +204,30 @@ pub fn capture_passband_hz(mode: Mode, carrier_hz: f64) -> f64 {
     preset_for(mode, carrier_hz, &config()).bw_hz / 2.0
 }
 
+/// FANET decoder for an ADS-L channel that is also a FANET channel (868.2 MHz
+/// in Europe, 920.8 MHz in the Americas and Australia): SF7 at 250 or 500 kHz.
+/// `None` when `carrier_hz` is not a FANET frequency.
+pub fn fanet_decoder(
+    input_rate: f64,
+    freq_offset_hz: f64,
+    carrier_hz: f64,
+) -> Option<Result<LoraChannelDecoder, String>> {
+    let bw_hz = fanet::channel_for(carrier_hz)?;
+    let preset = Preset {
+        name: if bw_hz > 300e3 { "fanet-us" } else { "fanet-eu" }.into(),
+        sfs: vec![fanet::SF],
+        bw_hz,
+    };
+    Some(LoraChannelDecoder::with_preset(
+        Mode::AdsL,
+        input_rate,
+        freq_offset_hz,
+        carrier_hz,
+        preset,
+        &config(),
+    ))
+}
+
 /// A frame with its decoded packet.
 #[derive(Debug, Clone)]
 pub struct MeshFrame {
@@ -331,10 +356,17 @@ impl LoraChannelDecoder {
         let mode = match f.sync_word {
             meshtastic::SYNC_WORD => Mode::Meshtastic,
             meshcore::SYNC_WORD => Mode::MeshCore,
+            // An ADS-L channel on a FANET frequency reports FANET as ADS-L
+            // traffic; everywhere else it is its own mode.
+            fanet::SYNC_WORD if self.mode == Mode::AdsL => Mode::AdsL,
             fanet::SYNC_WORD => Mode::Fanet,
             _ => return None,
         };
         let (kind, mut details) = match mode {
+            Mode::AdsL => {
+                let d = fanet_adsl::decode(&f.payload)?;
+                (d.kind, d.details)
+            }
             Mode::MeshCore => {
                 let d = meshcore::decode(&f.payload, &self.mc_channels)?;
                 (d.kind, d.details)
@@ -518,6 +550,10 @@ pub fn to_message(
     source: Provenance,
 ) -> Message {
     let body = match f.mode {
+        Mode::AdsL => MessageBody::AdsL {
+            kind: f.kind.clone(),
+            details: f.details.clone(),
+        },
         Mode::MeshCore => MessageBody::MeshCore {
             kind: f.kind.clone(),
             details: f.details.clone(),
