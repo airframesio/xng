@@ -132,9 +132,9 @@ An answer is right when the best-scoring device is the file's own.
 | added noise | strongest emitter SNR (median) | held-out test, 45 files | validation, 45 files |
 |---|---|---|---|
 | none | 40 dB | **42 (93.3 %)**, 44 in best three | **42 (93.3 %)**, 44 in best three |
-| as strong as the recording | 24 dB | 40 (88.9 %), 45 in best three | 40 (88.9 %), 43 in best three |
-| 10 dB stronger | 14 dB | 26 (57.8 %), 38 in best three | 26 (57.8 %), 36 in best three |
-| 20 dB stronger | 7 dB | 15 (33.3 %), 21 in best three | not run |
+| as strong as the recording | 24 dB | 42 (93.3 %), 44 in best three | 40 (88.9 %), 43 in best three |
+| 10 dB stronger | 14 dB | 29 (64.4 %), 38 in best three | 28 (62.2 %), 36 in best three |
+| 20 dB stronger | 8 dB | 14 (31.1 %), 21 in best three | not run |
 
 Chance is 2.7 % (1 in 37). The misses on clean recordings are look-alikes:
 the Autel EVO Nano (its profile is one vague emitter), the DJI Mini 4 Pro
@@ -146,7 +146,8 @@ mean power, so "as strong as the recording" already buries everything but
 the bursts' peaks.
 
 The first version of the detector scored 34, 22 and 4 of 45 at the three
-noise levels. Three changes brought that to 40, 26 and 15: the bandwidth
+noise levels. Three changes brought that to 40, 26 and 15 (42, 29 and 14 after the
+later measurement fixes): the bandwidth
 estimate takes off the known noise floor (it used to count noise in the
 filter skirts as signal), the constant-envelope test compares against what
 a constant signal looks like at that SNR (Rician), and the OFDM
@@ -194,7 +195,8 @@ noise hurts (see the table above).
   floor in single spectrogram cells to be found. Finding wide bursts by
   averaging cells was tried: it found them several dB lower but they could
   not be told apart at that level, and the totals did not improve (43, 37,
-  27 and 14 of 45 against 42, 40, 26 and 15 down the test column), so it is
+  27 and 14 of 45 against 42, 40, 26 and 15 down the test column at the
+  time), so it is
   not in.
 - **Speed.** One thread runs at about half real time on 100 MS/s, and
   faster than real time at 20 MS/s.
