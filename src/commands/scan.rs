@@ -105,6 +105,13 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Meshtastic => (2_000_000.0, k(&[906_875])),
         // MeshCore's suggested USA setting, 910.525 MHz / 62.5 kHz.
         Mode::MeshCore => (2_000_000.0, k(&[910_525])),
+        // BLE primary advertising channels 37/38/39. They span 78 MHz, so
+        // one capture holds one of them (auto-tune picks the first).
+        Mode::Ble => (4_000_000.0, k(&[2_402_000, 2_426_000, 2_480_000])),
+        // Bluetooth Classic hops over 79 channels; any of them sees every
+        // piconet in range a little at a time. These three lie in the gap
+        // between Wi-Fi channels 1 and 6 and fit one 4 MS/s capture.
+        Mode::BtClassic => (4_000_000.0, k(&[2_424_000, 2_425_000, 2_426_000])),
         _ => (2_400_000.0, vec![]),
     }
 }
@@ -139,6 +146,8 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Time => k(&[7_850, 10_000]),
         Mode::Meshtastic => k(&[906_875]),
         Mode::MeshCore => k(&[910_525]),
+        Mode::Ble => k(&[2_402_000]),
+        Mode::BtClassic => k(&[2_425_000]),
         _ => Vec::new(),
     }
 }
@@ -167,6 +176,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
         Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
+        Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
         _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
     }
 }
@@ -197,6 +207,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_RATE,
         Mode::Dme => xng_mode_dme::CHANNEL_RATE,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_RATE,
+        Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_RATE,
         _ => xng_mode_acars::CHANNEL_RATE,
     }
 }
