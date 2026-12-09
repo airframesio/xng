@@ -762,6 +762,19 @@ xng extern --format dumphfdl --feed-airframes --station-id XX-... \
     -- dumphfdl --soapysdr driver=sdrplay ...
 ```
 
+Drone Remote ID (Open Drone ID, ASTM F3411) from an external Bluetooth or
+Wi-Fi receiver goes in the same way, one hex frame per line, and shows up
+on the dashboard's Drones layer (see [docs/notes/DRONES.md](docs/notes/DRONES.md)):
+
+```bash
+my-remote-id-sniffer | xng extern --format odid --http 0.0.0.0:8080
+```
+
+Give each line the transmitter's address (`mac=aa:bb:cc:dd:ee:ff`). Bluetooth
+4 sends a drone's ID and its position in separate frames, and the address is
+what ties them together; without it only message packs that carry an ID can
+be tracked, and other frames are shown on their own.
+
 ## The application layer
 
 ACARS from any carrier flows through one application layer

@@ -721,6 +721,48 @@ pub fn summary(msg: &Message) -> String {
             }
             s
         }
+        MessageBody::Drone { protocol, kind, details } => {
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str()).filter(|t| !t.is_empty());
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
+            let mut s = format!("DRONE {protocol} {kind} {}", text("id").unwrap_or("?"));
+            if let Some(t) = text("ua_type") {
+                s.push_str(&format!(" {t}"));
+            }
+            if let Some(t) = text("status") {
+                s.push_str(&format!(" {t}"));
+            }
+            if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
+                s.push_str(&format!(" pos={lat:.5},{lon:.5}"));
+            }
+            for (key, label, unit) in [
+                ("alt_geo_m", "alt", "m"),
+                ("height_m", "hgt", "m"),
+                ("speed_mps", "spd", "m/s"),
+                ("track_deg", "trk", "°"),
+                ("confidence", "conf", ""),
+            ] {
+                if let Some(v) = num(key) {
+                    s.push_str(&format!(" {label}={v:.1}{unit}"));
+                }
+            }
+            if let Some(op) = details.get("operator") {
+                if let Some(id) = op.get("id").and_then(|v| v.as_str()) {
+                    s.push_str(&format!(" op={id}"));
+                }
+                if let (Some(lat), Some(lon)) =
+                    (op.get("lat").and_then(|v| v.as_f64()), op.get("lon").and_then(|v| v.as_f64()))
+                {
+                    s.push_str(&format!(" op-pos={lat:.5},{lon:.5}"));
+                }
+            }
+            if let Some(t) = text("description") {
+                s.push_str(&format!(" | {t}"));
+            }
+            if details.get("emergency").and_then(|v| v.as_bool()) == Some(true) {
+                s.push_str(" EMERGENCY");
+            }
+            s
+        }
         MessageBody::Eot { kind, details } => {
             let mut s = format!("{} ", kind.to_uppercase());
             for (key, label) in [("unit_addr", "unit"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
