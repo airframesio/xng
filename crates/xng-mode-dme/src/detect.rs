@@ -36,6 +36,26 @@ const BALANCE: f32 = 0.12;
 /// strongest candidate survives: the skirts of a strong pulse plus a noise
 /// bump 12 µs away would otherwise pass as a second, weak pair.
 const PEAK_EXTRA: u64 = 8;
+/// Multipath gate. Off-air, every strong pair is followed by reflections:
+/// 15 to 25 dB down for some 25 µs after each pulse, and a second copy of
+/// the whole pair about 35 dB down some 60 µs later (Colmenar recording,
+/// 2.5 MS/s). Those echoes formed extra pairs, at the station's own spacing
+/// and at the others, and doubled to tripled the pair rate. A transponder
+/// never replies again within its dead time, so a pair that starts within a
+/// window of a stronger pair and is far enough below it is dropped as an
+/// echo: [`ECHO_NEAR_US`] after the stronger pair's second pulse at
+/// [`ECHO_NEAR_RATIO`], [`ECHO_FAR_US`] at [`ECHO_FAR_RATIO`]. Pairs that
+/// overlap the stronger pair's own pulses (from [`ECHO_BEFORE_US`] before its
+/// first) count too: a weak pulse ahead of it plus one of its echoes.
+const ECHO_BEFORE_US: f64 = 8.0;
+const ECHO_NEAR_US: f64 = 40.0;
+const ECHO_NEAR_RATIO: f32 = 0.1;
+const ECHO_FAR_US: f64 = 150.0;
+const ECHO_FAR_RATIO: f32 = 0.01;
+/// Pairs are held this long (µs) before release, so an echo is judged
+/// against every stronger pair around it whatever order the spacings
+/// emitted them in.
+const ECHO_HOLD_US: f64 = 200.0;
 /// Noise-floor block length, samples.
 const NOISE_BLOCK: usize = 4096;
 /// Smoothing of the per-block noise estimate.
@@ -124,6 +144,11 @@ pub struct PairDetector {
     /// Filter group delay, samples.
     delay: f64,
     level: f32,
+    /// Pairs waiting for the multipath gate, oldest first.
+    held: std::collections::VecDeque<PulsePair>,
+    /// Pairs released in the last [`ECHO_FAR_US`] or so, still able to
+    /// shadow later ones.
+    recent: std::collections::VecDeque<PulsePair>,
 }
 
 impl PairDetector {
@@ -168,6 +193,8 @@ impl PairDetector {
             n: 0,
             delay: half as f64,
             level: 0.0,
+            held: std::collections::VecDeque::new(),
+            recent: std::collections::VecDeque::new(),
         }
     }
 
@@ -239,6 +266,7 @@ impl PairDetector {
         let at = |k: usize| ring[(n.wrapping_sub(k as u64) & RING_MASK) as usize];
         let rate = self.rate;
         let delay = self.delay;
+        let held = &mut self.held;
         for sp in self.spacings.iter_mut() {
             let z2 = z;
             let z1 = at(sp.d);
@@ -251,7 +279,7 @@ impl PairDetector {
                 }
                 if n > p.n + sp.d as u64 + PEAK_EXTRA {
                     let p = sp.pending.take().unwrap();
-                    out.push(finish(p, sp.us, sp.d, nz, rate, delay));
+                    held.push_back(finish(p, sp.us, sp.d, nz, rate, delay));
                 }
             }
             if s < th.weak_pair * nz {
@@ -283,6 +311,10 @@ impl PairDetector {
                 _ => sp.pending = Some(cand),
             }
         }
+        if self.held.len() > 1 {
+            let now_us = (n as f64 - delay) / rate * 1e6;
+            release(&mut self.held, &mut self.recent, now_us - ECHO_HOLD_US, out);
+        }
     }
 
     /// Flush pending peaks at end of stream.
@@ -290,8 +322,44 @@ impl PairDetector {
         let nz = self.noise;
         for sp in self.spacings.iter_mut() {
             if let Some(p) = sp.pending.take() {
-                out.push(finish(p, sp.us, sp.d, nz, self.rate, self.delay));
+                self.held
+                    .push_back(finish(p, sp.us, sp.d, nz, self.rate, self.delay));
             }
+        }
+        release(&mut self.held, &mut self.recent, f64::INFINITY, out);
+    }
+}
+
+/// Whether `p` is an echo of the stronger pair `q`.
+fn echo_of(p: &PulsePair, q: &PulsePair) -> bool {
+    let dt = p.t_us - (q.t_us + q.spacing_us as f64);
+    if p.t_us < q.t_us - ECHO_BEFORE_US {
+        return false;
+    }
+    (dt < ECHO_NEAR_US && p.power < ECHO_NEAR_RATIO * q.power)
+        || (dt < ECHO_FAR_US && p.power < ECHO_FAR_RATIO * q.power)
+}
+
+/// Release held pairs that start before `before_us`, dropping echoes.
+fn release(
+    held: &mut std::collections::VecDeque<PulsePair>,
+    recent: &mut std::collections::VecDeque<PulsePair>,
+    before_us: f64,
+    out: &mut Vec<PulsePair>,
+) {
+    held.make_contiguous()
+        .sort_by(|a, b| a.t_us.total_cmp(&b.t_us));
+    while held.front().is_some_and(|p| p.t_us < before_us) {
+        let p = held.pop_front().unwrap();
+        while recent
+            .front()
+            .is_some_and(|q| q.t_us < p.t_us - ECHO_FAR_US - 40.0)
+        {
+            recent.pop_front();
+        }
+        if !recent.iter().chain(held.iter()).any(|q| echo_of(&p, q)) {
+            recent.push_back(p);
+            out.push(p);
         }
     }
 }
@@ -326,6 +394,56 @@ fn finish(p: Peak, us: u32, d: usize, noise: f32, rate: f64, delay: f64) -> Puls
 mod tests {
     use super::*;
     use crate::modulate::{generate, score, SimConfig};
+
+    /// Echoes (a copy 20 dB down 20 µs late, another 30 dB down 62 µs late,
+    /// as off-air) must not form pairs of their own.
+    #[test]
+    fn multipath_echoes_are_not_pairs() {
+        let cfg = SimConfig {
+            sample_rate: 1e6,
+            duration_s: 0.5,
+            snr_db: 45.0,
+            seed: 3,
+            ..Default::default()
+        };
+        let sim = generate(&cfg);
+        let iq: Vec<_> = (0..sim.iq.len())
+            .map(|n| {
+                let mut v = sim.iq[n];
+                if n >= 20 {
+                    v += sim.iq[n - 20] * 0.1;
+                }
+                if n >= 62 {
+                    v += sim.iq[n - 62] * 0.03;
+                }
+                v
+            })
+            .collect();
+        let mut d = PairDetector::new(1e6, &[12, 30, 36], Thresholds::default());
+        let mut out = Vec::new();
+        d.process(&iq, &mut out);
+        d.flush(&mut out);
+        let truth: Vec<_> = sim
+            .pairs
+            .iter()
+            .copied()
+            .filter(|p| p.t_us > 5000.0)
+            .collect();
+        let t: Vec<f64> = out
+            .iter()
+            .filter(|p| !p.weak && p.spacing_us == 12 && p.t_us > 4990.0)
+            .map(|p| p.t_us)
+            .collect();
+        let (tp, fp) = score(&truth, &t, 0.5);
+        assert_eq!(tp, truth.len());
+        assert_eq!(fp, 0);
+        // Nor at the other spacings.
+        let other = out
+            .iter()
+            .filter(|p| !p.weak && p.spacing_us != 12 && p.t_us > 4990.0)
+            .count();
+        assert_eq!(other, 0);
+    }
 
     /// A strong pair must give exactly one detection: the skirts of its
     /// pulses plus noise 12 µs away must not pass as extra pairs.

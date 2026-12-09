@@ -33,6 +33,10 @@ const GLITCH_S: f64 = 0.035;
 const FOLD_GLITCH_S: f64 = 0.4 * STANDARD_DOT_S;
 /// A gap at least this long ends a word (one ident repetition).
 const WORD_GAP_S: f64 = 1.2;
+/// Tone-to-noise span the keying threshold works within (dB).
+const MAX_SLICE_SPAN_DB: f32 = 12.0;
+/// Keyed tone-to-noise ratio above which two matching words decide (dB).
+const STRONG_TONE_SNR_DB: f32 = 15.0;
 /// Votes are kept for this long (s).
 const VOTE_WINDOW_S: f64 = 180.0;
 /// Runs in the longest ident word (TEST, or I and three letters of up to
@@ -156,6 +160,8 @@ pub struct IdentDecoder {
     /// The latest confident fold and how many folds in a row agreed on it.
     fold_candidate: Option<(String, u32)>,
     rule: IdentRule,
+    /// Length of the first batch the levels were set from (0: none).
+    primed_len: usize,
 }
 
 impl Default for IdentDecoder {
@@ -188,11 +194,22 @@ impl IdentDecoder {
             folded: None,
             folded_t: 0,
             fold_candidate: None,
+            primed_len: 0,
         }
     }
 
     fn refresh_levels(&mut self) {
-        let mut v: Vec<f32> = self.hist.iter().copied().collect();
+        // Levels set from a long first batch stand until the running
+        // history is as long: a shorter one may hold no keying at all.
+        if self.hist.len() < self.primed_len {
+            return;
+        }
+        let v: Vec<f32> = self.hist.iter().copied().collect();
+        self.set_levels(v);
+    }
+
+    /// Noise and tone levels from envelope samples (dB); needs 2 s.
+    fn set_levels(&mut self, mut v: Vec<f32>) {
         if v.len() < (2.0 * ENV_RATE) as usize {
             return;
         }
@@ -212,6 +229,13 @@ impl IdentDecoder {
         let refresh_every = (0.5 * ENV_RATE) as u64;
         let max_lin = (FOLD_HIST_S * ENV_RATE) as usize;
         let fold_every = (5.0 * ENV_RATE) as u64;
+        // A first batch long enough for the statistics (the history held
+        // while the tone was searched for) sets the levels before it is
+        // sliced, so an ident keyed in its first seconds is not lost.
+        if self.noise_db.is_nan() && power.len() >= (2.0 * ENV_RATE) as usize {
+            self.primed_len = power.len().min(max_hist);
+            self.set_levels(power.iter().map(|p| 10.0 * p.max(1e-30).log10()).collect());
+        }
         for &p in power {
             self.lin.push_back(p);
             if self.lin.len() > max_lin {
@@ -233,8 +257,13 @@ impl IdentDecoder {
                 self.expire_votes();
             }
             let usable = self.tone_snr_db >= 4.0 && !self.noise_db.is_nan();
-            let mid = 0.5 * (self.noise_db + self.tone_db);
-            let hyst = 0.12 * (self.tone_db - self.noise_db);
+            // Slice at most 6 dB under the tone (half amplitude, where a
+            // symmetric filter's edges cross): halfway in dB on a strong
+            // signal sits so far down the filter tails that the marks run
+            // together (a real 41 dB VOR ident read as one 0.7 s mark).
+            let span = (self.tone_db - self.noise_db).min(MAX_SLICE_SPAN_DB);
+            let mid = self.tone_db - 0.5 * span;
+            let hyst = 0.12 * span;
             let now = if !usable {
                 false
             } else if self.keyed {
@@ -342,8 +371,18 @@ impl IdentDecoder {
         // least half of everything decoded, and beat every other word: noise
         // makes short words (E, T, EE) too often for two matches to mean
         // anything, and a tie says nothing about which is right.
+        // A clean ident (tone well above the noise) keyed twice as the same
+        // three or more letters is already certain: noise that strong makes
+        // no words, and a short recording may hold only two repetitions.
         let total = self.votes.len() as u32;
-        best.filter(|(_, c)| *c >= 3 && 2 * *c >= total && *c > second)
+        let need = |w: &str| {
+            if w.len() >= 3 && self.tone_snr_db >= STRONG_TONE_SNR_DB {
+                2
+            } else {
+                3
+            }
+        };
+        best.filter(|(w, c)| *c >= need(w) && 2 * *c >= total && *c > second)
             .map(|(w, c)| (w.to_string(), c))
     }
 
@@ -683,6 +722,45 @@ mod tests {
         env.extend(std::iter::repeat_n(0.01f32, (3.0 * ENV_RATE) as usize));
         d.push(&env);
         assert_eq!(d.ident().map(|x| x.0).as_deref(), Some("SAC"));
+    }
+
+    /// A strong ident through the ident path's ±5 Hz keying filter: halfway
+    /// between noise and tone in dB is deep in the filter's tails, where the
+    /// elements run together (a real 41 dB VOR ident read as one mark).
+    #[test]
+    fn strong_ident_through_keying_filter() {
+        let taps = xng_dsp::lowpass_taps(5.0 / ENV_RATE, 121);
+        for tone_db in [20.0f32, 40.0, 50.0] {
+            let mut amp = Vec::new();
+            for _ in 0..2 {
+                for (on, s) in key("ARL", 0.13, 4.0) {
+                    let n = (s * ENV_RATE) as usize;
+                    amp.extend(std::iter::repeat_n(if on { 1.0f32 } else { 0.0 }, n));
+                }
+            }
+            amp.extend(std::iter::repeat_n(0.0f32, (3.0 * ENV_RATE) as usize));
+            let noise = 10f32.powf(-tone_db / 20.0);
+            // Deterministic small "noise": a slow ripple at the noise level.
+            let power: Vec<f32> = (0..amp.len())
+                .map(|i| {
+                    let a: f32 = taps
+                        .iter()
+                        .enumerate()
+                        .map(|(k, t)| t * amp.get(i.wrapping_sub(k)).copied().unwrap_or(0.0))
+                        .sum();
+                    let r = noise * (1.0 + 0.5 * ((i as f32) * 0.37).sin());
+                    a * a + r * r
+                })
+                .collect();
+            let mut d = IdentDecoder::with_rule(IdentRule::Vor);
+            d.push(&power);
+            assert_eq!(d.last_word.as_deref(), Some("ARL"), "tone {tone_db} dB");
+            assert_eq!(
+                d.ident().map(|x| x.0).as_deref(),
+                Some("ARL"),
+                "tone {tone_db} dB"
+            );
+        }
     }
 
     #[test]
