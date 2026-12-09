@@ -434,7 +434,9 @@ enum Command {
     Decode {
         /// Path to the IQ file
         file: PathBuf,
-        /// Sample format (cf32, cs16, cs8, cu8); guessed from extension if omitted
+        /// Sample format (cf32, cs16, cs8, cu8, or audio for a receiver-audio WAV
+        /// of an FM mode such as POCSAG, FLEX, EOT or APRS); guessed from the
+        /// file if omitted (a mono WAV is audio)
         #[arg(short, long)]
         format: Option<String>,
         #[command(flatten)]
@@ -695,7 +697,15 @@ fn main() -> anyhow::Result<()> {
         Command::Decode { file, format, tune, output, airband } => {
             // "-" reads IQ from stdin (ECO-15): KiwiSDR/GNU Radio/rx_sdr pipes.
             let is_stdin = file.as_os_str() == "-";
+            // A mono WAV (or --format audio) is receiver audio, not IQ: it is
+            // FM-modulated back into IQ for the narrowband FM modes.
+            let audio = !is_stdin
+                && match format.as_deref() {
+                    Some(f) => f.eq_ignore_ascii_case("audio"),
+                    None => xng_sdr::audio::is_audio_wav(&file),
+                };
             let fmt = match format.as_deref() {
+                _ if audio => IqFormat::Cf32,
                 Some(f) => f.parse().map_err(|e: String| anyhow::anyhow!(e))?,
                 None if is_stdin => anyhow::bail!(
                     "reading IQ from stdin (-) requires an explicit --format (cf32|cs16|cs8|cu8)"
@@ -711,13 +721,15 @@ fn main() -> anyhow::Result<()> {
             outputs.airframes = Some(output.airframes_router(&station_ident, &[mode])?);
             outputs.airband = airband.outputs()?;
             let airband_session = airband.session()?;
-            let source = if is_stdin {
-                FileIqSource::open_stdin(fmt, rate, center_hz)
+            let source: Box<dyn xng_sdr::IqSource> = if audio {
+                Box::new(xng_sdr::AudioWavSource::open(&file, rate, center_hz)?)
+            } else if is_stdin {
+                Box::new(FileIqSource::open_stdin(fmt, rate, center_hz))
             } else {
-                FileIqSource::open(&file, fmt, rate, center_hz)?
+                Box::new(FileIqSource::open(&file, fmt, rate, center_hz)?)
             };
             runtime::run_session(
-                Box::new(source),
+                source,
                 runtime::SessionConfig {
                     mode,
                     center_hz,
