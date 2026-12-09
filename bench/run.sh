@@ -85,6 +85,18 @@ else
   echo "skip: bench/data/hfdl_48k.cs16 not present (release asset)"
 fi
 
+# HFDL (second path): KuupaOrk's 6661 kHz off-air capture, 24 kS/s cs16,
+# 15 min of weak 300 bps downlinks. Head-to-head in LPDUs: xng 19 vs
+# dumphfdl 1.7.0 18. `xng decode` prints 26 frames (a logon resume and its
+# frequency data count as two). Private corpus file until the contributor
+# agrees to publication; copy it in with XNG_CORPUS=... or by hand.
+if [ -f bench/data/hfdl_6661khz_24k.cs16 ]; then
+  hfdl2=$(count bench/data/hfdl_6661khz_24k.cs16 cs16 hfdl 24000 6661000 6661k)
+  check hfdl_offair_6661 "$hfdl2"
+else
+  echo "skip: bench/data/hfdl_6661khz_24k.cs16 not present (private corpus capture)"
+fi
+
 # VDL2: the sigidwiki off-air capture (release asset), 105 kS/s s16.
 if [ -f bench/data/vdl2_105k_conj.s16 ]; then
   vdl2=$(count bench/data/vdl2_105k_conj.s16 cs16 vdl2 105000 136975000 136.975)

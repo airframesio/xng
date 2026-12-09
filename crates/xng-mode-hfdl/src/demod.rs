@@ -38,6 +38,19 @@ const A_DIFF_SIGN: [f32; 127] = {
     }
     out
 };
+/// Burst equalizer and decision-directed carrier loop. Retuned on the
+/// 6661 kHz KuupaOrk capture (weak 300 bps downlinks at 2-3 dB) and
+/// checked on the 21931 kHz sigidwiki capture: the old 7 taps / mu 0.10 /
+/// loop gains 0.08 and 0.002 tracked noise on weak bursts (EVM on the
+/// embedded T segments fell to ~0.5 dB and every CRC failed although the
+/// preamble matched cleanly). A shorter, slower equalizer and a quieter
+/// carrier loop decode 19 bursts there instead of 15 (dumphfdl 18) and
+/// the same 26 on 21931 kHz. Plateau, not a knife edge: loop gains
+/// 0.02-0.04 and 0.0002-0.0005 give the same counts on both.
+const EQ_TAPS: usize = 5;
+const EQ_MU: f32 = 0.06;
+const CARR_KP: f32 = 0.04;
+const CARR_KF: f32 = 0.0005;
 const PREAMBLE_SYMS: usize = 127 + 127 + 127 + 15 + 135;
 
 pub struct Burst {
@@ -64,7 +77,7 @@ enum State {
 }
 
 /// Symbol-spaced LMS feed-forward equalizer (VERIFY-5: as-built this crate
-/// runs 7 SYMBOL-spaced taps — `Lms::new(7, …)` below, with the delay line
+/// runs `EQ_TAPS` (5) SYMBOL-spaced taps, with the delay line
 /// advanced one sample per symbol. dumphfdl instead runs liquid's eqlms_cccf
 /// with 15 T/2-spaced taps because its input is matched-filtered at 2
 /// samples/symbol; ours is not, so the two tap counts are not comparable —
@@ -643,8 +656,8 @@ impl HfdlDemod {
             return None;
         }
 
-        // Walk the burst with a symbol-spaced 7-tap LMS equalizer (VERIFY-5:
-        // 7 SYMBOL-spaced taps — not dumphfdl's 15 T/2-spaced taps, which
+        // Walk the burst with a symbol-spaced LMS equalizer (VERIFY-5:
+        // EQ_TAPS SYMBOL-spaced taps — not dumphfdl's 15 T/2-spaced taps, which
         // assume a 2-sample/symbol matched-filtered input we do not run):
         // CFO is removed by derotating with theta relative to
         // a1_pos; the equalizer absorbs the constant phase, the global pi
@@ -664,17 +677,17 @@ impl HfdlDemod {
             let rel = ((p - a1_pos) / this.sps) as f32;
             Some(y * Complex::from_polar(flip / amp, -theta * rel - phase - extra))
         };
-        let mut eq = Lms::new(7, 0.10);
+        let mut eq = Lms::new(EQ_TAPS, EQ_MU);
         // Decision-directed 2nd-order carrier loop (per symbol), applied
         // to the equalizer input.
         let mut carr_ph = 0.0f32;
         let mut carr_fr = 0.0f32;
         // Symbol-spaced (T-spaced) taps with the decision at the window
-        // center: the delay line runs 3 symbols ahead of the symbol being
-        // decided.
+        // center: the delay line runs EQ_TAPS/2 symbols ahead of the symbol
+        // being decided.
         let seg0 = a1_pos + (127.0 * 2.0 + 127.0 + 15.0) * self.sps;
-        let mut tap_pos = seg0 - 3.0 * self.sps;
-        for _ in 0..7 {
+        let mut tap_pos = seg0 - (EQ_TAPS / 2) as f64 * self.sps;
+        for _ in 0..EQ_TAPS {
             eq.push(derot_at(self, tap_pos, carr_ph)?);
             tap_pos += self.sps;
         }
@@ -714,8 +727,8 @@ impl HfdlDemod {
                     ang - (ang / step).round() * step
                 }
             };
-            carr_fr += 0.002 * perr;
-            carr_ph += carr_fr + 0.08 * perr;
+            carr_fr += CARR_KF * perr;
+            carr_ph += carr_fr + CARR_KP * perr;
             eq.push(derot_at(this, *tap_pos, carr_ph)?);
             *tap_pos += this.sps;
             Some(y)
@@ -919,6 +932,14 @@ impl HfdlDemod {
                     #[cfg(feature = "demod-debug")]
                     eprintln!("DBG finish: ok={} ", fin.is_some());
                     let decoded = fin.as_ref().map(clean).unwrap_or(false);
+                    #[cfg(feature = "demod-debug")]
+                    eprintln!(
+                        "DBG result: t={:.2}s bps={} decoded={} snr={:?}",
+                        a1_pos / self.sps / SYMBOL_RATE,
+                        s.bps,
+                        decoded,
+                        fin.as_ref().and_then(|b| b.snr_db)
+                    );
                     if let Some(b) = fin {
                         #[cfg(feature = "demod-debug")]
                         eprintln!("DBG payload head: {:02X?}", &b.payload[..16.min(b.payload.len())]);

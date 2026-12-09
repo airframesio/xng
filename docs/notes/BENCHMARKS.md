@@ -55,7 +55,7 @@ Per-mode coverage matrix (✓ = present):
 | DSC/ADS-L/ATCS/VDES | — | ✓ | ✓ | spec (facts) |
 
 Sensitivity targets, where measured: ADS-B ahead of readsb (185 vs 171 unique, at equal quiet-RF CPU); AIS ≥
-AIS-catcher (87 vs its default model's 80, the same 87 as its model 2); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
+AIS-catcher (87 vs its default model's 80, the same 87 as its model 2); HFDL ~97% of dumphfdl on 21931 kHz and ahead of it on 6661 kHz (19 vs 18); VDL2 leads dumpvdl2 on both
 vendored captures; ACARS ahead of acarsdec (18 vs 18 as recorded, 13 vs 7 with +2 dB noise); Iridium IDA
 exceeds gr-iridium (+32%).
 
@@ -68,6 +68,7 @@ exceeds gr-iridium (+32%).
 | VDL2 | 44 | dumpvdl2 41 | sigidwiki | floor 42 |
 | VDL2 (2nd path) | 13 | dumpvdl2 2.6.0 12 | Opflasher 2.5 MS/s (105k slice) | floor 10 |
 | HFDL | 36 | dumphfdl 37 (97%) | 21931 kHz sigidwiki | floor 31 |
+| HFDL (2nd path) | 19 LPDUs | dumphfdl 1.7.0 18 | 6661 kHz, KuupaOrk, 24 kS/s, 15 min | floor 24 session frames (private fixture) |
 | AIS | 87 (53 unique) | AIS-catcher v0.71 80 default (m12), 87 model 2 | 5 min, Sacramento, 96 kS/s | floor 85 |
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
@@ -193,6 +194,27 @@ dropped (unparsable HFNPDUs emit an envelope event).
 Residual gap: 1 frame vs dumphfdl. The frame-exact diff shows the data
 LPDUs match the oracle one-for-one; the misses are the weakest bursts
 (4.0-5.0 dB SNR at 300 bps), a sensitivity tail, not a convention bug.
+
+Second real-RF path (2026-12-09): KuupaOrk's 6661 kHz capture (24 kS/s
+cs16, 15 min, ground station 4 frequency, aircraft downlinks only, all
+300 bps at 2-5 dB). dumphfdl 1.7.0 decodes 18 LPDUs over the whole file.
+xng decoded 15: several bursts matched the preamble cleanly (M1 and T
+coherent metrics 0.5-0.8) yet their embedded-T EVM was ~0.5 dB and every
+CRC failed, i.e. the 7-tap / mu 0.10 equalizer and the 0.08 / 0.002
+decision-directed carrier loop were tracking noise. Retuned to 5 taps,
+mu 0.06, loop gains 0.04 / 0.0005 (a plateau: 0.02-0.04 and
+0.0002-0.0005 decode the same on both captures): **19 LPDUs vs
+dumphfdl's 18**, the 21931 kHz capture unchanged (26 bursts, 54 session
+frames), and the synthetic 1200 bps sweep at -5.8 dB goes from 1/40 to
+15/40. Frame-exact diff: dumphfdl alone gets UAL844 (performance data);
+xng alone gets AMX026 (performance data) and the UAL158 logon resume.
+Decoding 8 s slices with dumphfdl turns up three more (LPE248, ACA86, a
+B-LXN ACARS) that neither decoder gets on the whole file, so 23 LPDUs are
+known on it. xng's hunt never locks on the UAL844 and LPE248 bursts; the
+B-LXN and ACA86 bursts lock but fail CRC, as do seven bursts at
+50-872 s that dumphfdl gets nothing from either. Next levers: hunt
+sensitivity for the two unlocked bursts, and soft-decision work on the
+locked failures (embedded-T EVM ~0.8-1.1 dB on them).
 
 Standing falsifications: wider ±2/±3-sample retry shifts gain nothing;
 lowering the A1 detection threshold 0.4 → 0.32 is catastrophic (false A1
