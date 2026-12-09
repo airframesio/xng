@@ -9,12 +9,17 @@
 //! P-style SU; T bursts continue with more SUs.
 
 use crate::demod::MskDemod;
-use crate::frame::UW;
+use crate::frame::{aero_viterbi, UW};
 use crate::su;
 use num_complex::Complex;
 use xng_dsp::checksum::HDLC_FCS;
 use xng_dsp::scramble::Lfsr15;
 use xng_dsp::viterbi::Viterbi;
+use xng_dsp::{lowpass_taps, Fir};
+
+/// Lowpass ahead of the burst-start and CFO measurement.
+const CFO_LPF_HZ: f64 = 1_500.0;
+const CFO_LPF_TAPS: usize = 101;
 
 const UW_TOLERANCE: u32 = 4;
 /// UW must appear within this many bits of burst start.
@@ -67,7 +72,7 @@ pub struct BurstPacketizer {
 impl BurstPacketizer {
     pub fn new() -> Self {
         Self {
-            viterbi: Viterbi::k7(),
+            viterbi: aero_viterbi(),
             t_reasm: su::Reassembler::new(),
             r_reasm: su::RIsuReassembler::new(),
         }
@@ -75,18 +80,28 @@ impl BurstPacketizer {
 
     /// Process one demodulated burst bit stream (soft, hard).
     pub fn process(&mut self, bits: &[(f32, u8)]) -> Option<BurstResult> {
-        // UW hunt (the discriminator demod has no polarity ambiguity).
+        // UW hunt in both polarities: the demod itself has no polarity
+        // ambiguity, but a C-band LNB's high-side LO (5 150 MHz minus the
+        // 3.6 GHz downlink) inverts the spectrum, so off-air bursts arrive
+        // with every bit inverted (JAERO's real 1200 bps burst samples).
         let mut shift: u32 = 0;
-        let mut uw_end = None;
+        let mut found = None;
         for (i, &(_, hard)) in bits.iter().enumerate().take(UW_SEARCH_BITS + 32) {
             shift = (shift << 1) | hard as u32;
-            if i >= 31 && (shift ^ UW).count_ones() <= UW_TOLERANCE {
-                uw_end = Some(i + 1);
-                break;
+            if i >= 31 {
+                if (shift ^ UW).count_ones() <= UW_TOLERANCE {
+                    found = Some((i + 1, false));
+                    break;
+                }
+                if (!shift ^ UW).count_ones() <= UW_TOLERANCE {
+                    found = Some((i + 1, true));
+                    break;
+                }
             }
         }
-        let start = uw_end?;
-        let coded: Vec<f32> = bits[start..].iter().map(|&(s, _)| s).collect();
+        let (start, inverted) = found?;
+        let coded: Vec<f32> =
+            bits[start..].iter().map(|&(s, _)| if inverted { -s } else { s }).collect();
         if coded.len() < SECTION1_CODED {
             return None;
         }
@@ -158,23 +173,53 @@ impl Default for BurstPacketizer {
     }
 }
 
+/// Noise-floor training length at the channel rate (about 21 ms at 24 kHz),
+/// in blocks of [`GATE_BLOCK`] samples.
+const GATE_WARMUP: usize = 512;
+const GATE_BLOCK: usize = 64;
+/// Power smoothing (one pole, ~8 ms at 24 kHz): long enough that noise
+/// alone never reaches the trigger, short next to the ~100 ms preamble.
+const GATE_ALPHA: f32 = 0.005;
+/// Trigger: smoothed power 4 dB over the noise floor. Off-air C-band bursts
+/// are often only a few dB over the floor in the 5 kHz channel.
+const GATE_ON: f32 = 2.5;
+/// Samples kept from before the trigger, so the burst's leading carrier is
+/// not lost to the smoothing delay.
+const GATE_PREROLL: usize = 1_024;
+
 /// Burst gate: collects samples while energy is present, then hands the
 /// whole burst to a fresh demod pass (CFO measured from the carrier
 /// section, timing locked on the alternating section).
 pub struct BurstGate {
     noise: f32,
+    /// Samples seen so far; the first [`GATE_WARMUP`] only train the noise
+    /// floor (a fixed starting guess either fires on the first noise sample
+    /// or misses weak bursts, depending on the input scaling).
+    seen: usize,
+    block_sum: f32,
     power_ma: f32,
-    /// Slow average of the in-burst power; burst end is detected relative
-    /// to this (10 dB drop), independent of the noise-floor estimate.
+    /// Slow average of the in-burst power; the burst ends when the power
+    /// falls back to within a quarter of the way from the floor to it.
     burst_power: f32,
     active: Option<Vec<Complex<f32>>>,
+    history: std::collections::VecDeque<Complex<f32>>,
     quiet: u32,
     max_samples: usize,
 }
 
 impl BurstGate {
     pub fn new(max_samples: usize) -> Self {
-        Self { noise: 1e-6, power_ma: 0.0, burst_power: 0.0, active: None, quiet: 0, max_samples }
+        Self {
+            noise: 0.0,
+            seen: 0,
+            block_sum: 0.0,
+            power_ma: 0.0,
+            burst_power: 0.0,
+            active: None,
+            history: std::collections::VecDeque::with_capacity(GATE_PREROLL + 1),
+            quiet: 0,
+            max_samples,
+        }
     }
 
     /// Push samples; returns completed bursts.
@@ -182,31 +227,52 @@ impl BurstGate {
         let mut out = Vec::new();
         for &x in input {
             let p = x.norm_sqr();
-            self.power_ma += 0.2 * (p - self.power_ma);
+            if self.seen < GATE_WARMUP {
+                // Noise floor = quietest 64-sample block of the warm-up, so a
+                // burst that starts inside it does not raise the floor.
+                self.seen += 1;
+                self.block_sum += p;
+                if self.seen.is_multiple_of(GATE_BLOCK) {
+                    let mean = self.block_sum / GATE_BLOCK as f32;
+                    self.block_sum = 0.0;
+                    if self.seen == GATE_BLOCK || mean < self.noise {
+                        self.noise = mean;
+                    }
+                }
+                self.power_ma = self.noise;
+                self.history.push_back(x);
+                if self.history.len() > GATE_PREROLL {
+                    self.history.pop_front();
+                }
+                continue;
+            }
+            self.power_ma += GATE_ALPHA * (p - self.power_ma);
             match &mut self.active {
                 None => {
-                    self.noise += 1e-4 * (p - self.noise);
-                    if self.power_ma > self.noise * 8.0 {
-                        self.active = Some(Vec::with_capacity(4096));
+                    self.history.push_back(x);
+                    if self.history.len() > GATE_PREROLL {
+                        self.history.pop_front();
+                    }
+                    self.noise += 2e-4 * (self.power_ma - self.noise);
+                    if self.power_ma > self.noise * GATE_ON {
+                        let mut buf = Vec::with_capacity(16_384);
+                        buf.extend(self.history.drain(..));
+                        self.active = Some(buf);
                         self.burst_power = self.power_ma;
                         self.quiet = 0;
                     }
                 }
                 Some(buf) => {
                     buf.push(x);
-                    self.burst_power += 0.01 * (self.power_ma - self.burst_power).max(0.0);
-                    if self.power_ma < self.burst_power * 0.1 {
+                    self.burst_power += 0.002 * (self.power_ma - self.burst_power).max(0.0);
+                    let end = self.noise + 0.25 * (self.burst_power - self.noise);
+                    if self.power_ma < end {
                         self.quiet += 1;
-                        if self.quiet > 256 {
-                            out.push(self.active.take().unwrap());
-                        }
                     } else {
                         self.quiet = 0;
                     }
-                    if let Some(buf) = &self.active {
-                        if buf.len() > self.max_samples {
-                            out.push(self.active.take().unwrap());
-                        }
+                    if self.quiet > 256 || buf.len() > self.max_samples {
+                        out.push(self.active.take().unwrap());
                     }
                 }
             }
@@ -226,12 +292,24 @@ fn cfo_remove(samples: &[Complex<f32>], channel_rate: f64, bit_rate: f64) -> Opt
         return None;
     }
 
+    // Measure on a lowpassed copy (±1.5 kHz, zero delay): anything else in
+    // the 5 kHz channel (a neighbouring carrier, or the mirror image when
+    // the input is real audio from an SSB receiver) otherwise pulls the
+    // carrier estimate off and leaves every bit with a frequency bias.
+    let taps = lowpass_taps(CFO_LPF_HZ / channel_rate, CFO_LPF_TAPS);
+    let mut lpf = Fir::new(taps);
+    let mut padded = samples.to_vec();
+    padded.extend(std::iter::repeat_n(Complex::new(0.0, 0.0), CFO_LPF_TAPS / 2));
+    let mut filtered = Vec::with_capacity(padded.len());
+    lpf.process(&padded, &mut filtered);
+    let filtered = &filtered[CFO_LPF_TAPS / 2..];
+
     // The gate may include leading noise (cold-start): locate the actual
     // signal by power — first point reaching half the burst's smoothed
     // peak — and measure the CFO on the carrier section right after it.
     let mut ma = 0.0f32;
     let mut smoothed = Vec::with_capacity(samples.len());
-    for x in samples {
+    for x in filtered {
         ma += 0.1 * (x.norm_sqr() - ma);
         smoothed.push(ma);
     }
@@ -240,7 +318,7 @@ fn cfo_remove(samples: &[Complex<f32>], channel_rate: f64, bit_rate: f64) -> Opt
     let skip = (start + (2.0 * spb) as usize).min(samples.len().saturating_sub(window));
 
     let mut sum = Complex::new(0.0f32, 0.0);
-    for w in samples[skip..skip + window].windows(2) {
+    for w in filtered[skip..skip + window].windows(2) {
         sum += w[1] * w[0].conj();
     }
     let cfo = sum.arg(); // radians per sample

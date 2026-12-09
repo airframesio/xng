@@ -1,0 +1,16 @@
+[package]
+name = "xng-mode-bluetooth"
+description = "Native Bluetooth receiver for xng: BLE link layer (LE 1M GFSK, dewhitening, CRC-24, advertising PDUs and advertising data) and Bluetooth Classic BR baseband (access-code LAP detection, packet header, UAP recovery, FHS), plus pcap corpus I/O"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+num-complex = { workspace = true }
+xng-dsp = { workspace = true }
+xng-types = { workspace = true }

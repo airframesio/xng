@@ -42,7 +42,7 @@ Per-mode coverage matrix (✓ = present):
 | ACARS | ✓ (BENCH-1) | — | ✓ | acarsdec / libacars |
 | VDL2 | ✓ | — | ✓ | dumpvdl2 2.6.0 |
 | HFDL | ✓ | — | ✓ | dumphfdl |
-| AIS | ✓ | ✓ (MLSE) | ✓ | AIS-catcher / pyais |
+| AIS | ✓ (local phase) | ✓ (MLSE) | ✓ | AIS-catcher / pyais |
 | UAT | ✓ (live) | — | ✓ | dump978 |
 | Radiosonde (RS41) | ✓ | — | ✓ | rs1729 rs41mod |
 | NAVTEX | ✓ | — | ✓ | fldigi / YaND |
@@ -54,8 +54,8 @@ Per-mode coverage matrix (✓ = present):
 | EOT | ✓ (audio WAV) | ✓ | ✓ | PyEOT recording, BCH |
 | DSC/ADS-L/ATCS/VDES | — | ✓ | ✓ | spec (facts) |
 
-Sensitivity targets, where measured: ADS-B ≥ 98% of readsb; AIS ~91% of
-AIS-catcher (deep-fade tail); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
+Sensitivity targets, where measured: ADS-B ahead of readsb (185 vs 171 unique, at equal quiet-RF CPU); AIS ≥
+AIS-catcher (87 vs its default model's 80, the same 87 as its model 2); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
 vendored captures; ACARS ahead of acarsdec (18 vs 18 as recorded, 13 vs 7 with +2 dB noise); Iridium IDA
 exceeds gr-iridium (+32%).
 
@@ -63,12 +63,12 @@ exceeds gr-iridium (+32%).
 
 | mode | xng | oracle | capture | CI gate |
 |---|---|---|---|---|
-| ADS-B / Mode S | 164 | readsb 167 (98%) | modes1 @2.4 MS/s | floor (modes1 @2 MS/s) |
-| ADS-B / Mode S | 161 | dump1090-fa 162 (99%) | modes1 @2 MS/s | floor |
+| ADS-B / Mode S | 185 live / 187 max | readsb 171 (167 `--no-fix`) | modes1 @2.4 MS/s | floor 335 session frames (modes1 @2 MS/s) |
+| ADS-B / Mode S | 173 live / 176 max | dump1090-fa 162 | modes1 @2 MS/s | floor |
 | VDL2 | 44 | dumpvdl2 41 | sigidwiki | floor 42 |
 | VDL2 (2nd path) | 13 | dumpvdl2 2.6.0 12 | Opflasher 2.5 MS/s (105k slice) | floor 10 |
 | HFDL | 36 | dumphfdl 37 (97%) | 21931 kHz sigidwiki | floor 31 |
-| AIS | 48 | AIS-catcher 53 (91%) | 5 min, Sacramento | fixture floor |
+| AIS | 87 (53 unique) | AIS-catcher v0.71 80 default (m12), 87 model 2 | 5 min, Sacramento, 96 kS/s | floor 85 |
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
@@ -85,28 +85,48 @@ Capture: `modes1.bin`, the canonical dump1090 test capture
 decodes it natively at 2 MS/s; the oracles get it resampled to their
 preferred rate (2.4 MS/s SC16).
 
-Approach: magnitude PPM demod with near-floor candidate gates (the CRC
-layer arbitrates, so strict pre-gates only cost frames). At fractional
-rates (2.4 MS/s, the RTL-SDR's best) half-µs slots are integrated from
-prefix sums with fractional edges and bits decided at interpolated
-half-bit centers; the timing grid is scanned at several sub-sample phases
-and the streams merged by bytes+position (bursts landing between samples
-split pulse energy across slots). Pass count is effort-gated (live = 2
-passes, max = 16; the count asymptotes at 16). xng decodes 5 frames
-readsb misses and 7 that dump1090-fa misses.
+Approach (rewritten 2026-12-08, PR feature/adsb-cpu): a cheap screen picks
+candidates, and only candidates get the expensive timing passes.
 
-Residual gap: ~3 frames vs readsb, attributable to readsb's
-phase-classified per-phase bit templates. The modes1 captures saturate
-both decoders, so further movement needs new captures with genuinely
-weak/dense traffic.
+- Noise floor: 5th percentile of 32-sample power-chunk means (÷0.728 bias,
+  0.25 s EMA). A plain mean is inflated 7-30× on busy captures and hid weak
+  frames; the old 1.2× mean gate let about a third of noise samples through
+  on every pass, which is where the CPU went.
+- Screen: pulse energy minus half the quiet-slot energy over the four
+  preamble pulses, from box-filter rows at 2 phases, in vectorised 4096-
+  sample strips. Candidates are local peaks (radius 3) at ≥ 3× noise.
+- Per peak: each timing pass (8 at live, 16 at max for 2.4 MS/s; integer,
+  lerp or fractional grids by rate) is tried once at the sample nearest the
+  peak, gated on stat ≥ 3× noise and pulse/quiet contrast (one damaged
+  slot allowed). Looks are tried strongest first.
+- Bits: power at half-bit centres in the held-sample frame; early reject
+  when the DF can't be accepted (overlay DFs need a known ICAO); damaged
+  preambles need mean bit confidence ≥ 0.5.
+- Soft repair: DF17/18 with a CRC error that isn't a single-bit fix try
+  pairs of flips among the 12 least confident bits (syndrome table, never
+  changing the DF).
+- Overlap: inside a decoded frame a new candidate needs 2× that frame's
+  screen value.
+- CRC-24 is table driven.
+
+xng now decodes all but about 6 of readsb's frames (snipped or garbled
+preambles in the dump1090 test file) and about 20 readsb doesn't.
+
+Synthetic SNR sweep (400 DF17 frames per file, scipy AWGN, 2.4 MS/s;
+`syn_score.sh`): 8 dB xng 28 live / 31 max vs readsb 2; 10 dB 326 / 336 vs
+readsb 90; 0 false frames at every level.
 
 Standing falsifications (do not retry without a stronger prior):
 - In-frame collision rescanning pollutes the ICAO cache: false
   mid-frame DF11/DF17-shaped candidates fill the cache and evict real
   aircraft (−7 unique). No cache-clock policy fixes this; a cache large
   enough to be pollution-proof would weaken the overlay-DF trust model.
-- Two-bit syndrome-pair repair for DF17 (known-ICAO-gated) gains zero
-  frames and halves max-effort throughput.
+- Two-bit syndrome-pair repair for DF17 over all bit pairs
+  (known-ICAO-gated) gains zero frames and halves max-effort throughput.
+  The soft repair above is different: only the 12 least confident bits,
+  so 66 pairs, and it does gain frames.
+- Restricting the timing passes to the screen's best phase loses frames:
+  try every pass near the peak instead.
 - Replacing the on-grid stream with an interpolated one loses frames
   (the midpoint samples blur pulse/quiet contrast): the phases must be
   scanned independently and unioned, never substituted.
@@ -179,47 +199,91 @@ anchors consume real bursts, dropping to 19 events).
 
 ## AIS
 
-Capture: 5 min at 162.000 MHz / 6 MS/s (Airspy Mini + VHF whip,
-Sacramento; inland, so mostly weak distant type-4 base-station reports,
-a sensitivity test by construction). CI fixture floor.
+Capture: 5 min at 162.000 MHz (Airspy Mini + VHF whip, Sacramento;
+inland, so mostly weak distant base stations: 3669712 and 3669146 sending
+type 4 every 10 s and type 20 every 20 s on both channels), stored as
+96 kS/s cs16 (`bench/data/ais_96k.cs16`). CI fixture floor.
 
-Approach: two demods run per channel. The streaming path is an
-FM-discriminator GMSK demod (needs ~14 dB SNR). The weak-signal path is
-coherent: a power gate finds bursts, a complex template (last preamble
-bits + start flag) anchors them, fine CFO comes from the template phase
-slope, and a 16-state GMSK-exact MLSE Viterbi (phase-quadrant × two
-in-flight levels, branch waveforms synthesized from the true BT=0.4
-Gaussian phase pulse) decodes them, with both GMSK and MSK pulse
-hypotheses tried per burst and the FCS arbitrating. Weak bursts are also
-re-decoded at shifted timing windows (the stride-2 hunt lands a sample
-or two off; the fractional refine only spans ±0.5). Confirmed FCS-valid
-bursts are reconstructed and subtracted (successive interference
-cancellation) and the residual re-hunted.
+Result (2026-12-08, x86 4 vCPU, `xng decode ... --json`, messages counted
+from the printed NMEA): **87 messages (53 unique payloads), 2.9-3.6 s
+CPU**. AIS-catcher v0.71 (dd40d59) on the same file: default model 12
+80 messages (50 unique) in 1.8 s, all of them also in xng's 87; model 2
+87, the same set as xng's. xng 0.35.8 printed 61 (48 unique) and spent
+28 s (live) to 53 s (max). No false frames on the fixture, on 120 s of
+the sonde capture or on 20 s of quiet 1090 RF decoded as AIS.
 
-The wide hypothesis fan-out makes random FCS-16 passes a real rate, so
+Three paths run per channel:
+
+1. **Local-phase demod** (`localphase.rs`, the main path). GMSK with
+   h = 0.5 is offset-QPSK with near-half-sine pulses at the bit instants
+   (MSK ≡ OQPSK; Laurent's main pulse), so rotating the k-th bit sample by
+   −k·π/2 leaves a BPSK sequence `±A·e^{jθ}`. θ comes from the
+   magnitude-normalised squares of the 9 bit samples around each bit (no
+   preamble, no loop to converge, and it follows the phase wander real
+   transmitters show over a burst); the BPSK sign is the parity of the
+   levels so far, so the NRZI data bit is `b_k == b_{k−2}`. Each of the 5
+   sample phases is its own lane (no timing recovery), and a 17-step
+   carrier-offset grid (±1200 Hz, 150 Hz steps) gives 85 lanes, each with
+   its own HDLC deframer. Lanes only run while a squelch (8-bit power ≥
+   3.5× floor, 48-bit hang) is open, so an idle channel costs only the
+   power bookkeeping. 85 lanes find random FCS-16 passes in noise (two in
+   5 min here, one with message type 41), so a frame must carry ≥ 3× the
+   noise floor over its own span (real frames: ≥ 5.2×, noise passes:
+   ≤ 2.3×) and a message type 1-27.
+2. **Discriminator demod** (the old streaming path): nearly free, and its
+   DC tracker follows strong bursts beyond the offset grid.
+3. **Coherent MLSE** (`coherent.rs`): the weak-signal path for AWGN-like
+   bursts, ~1.5 dB below the local-phase demod at the low end of the
+   sweep. It now skips anchors inside bursts another path decoded (it
+   cancels them once, so a colliding burst still gets a pass, and their
+   MMSIs count as confirmed), hunts only where 16 bits hold ≥ 3× the floor,
+   decodes only anchors whose next 64 bits hold ≥ 3× the floor, and
+   memoizes template metrics across overlapping hunts.
+
+What was wrong before: the discriminator's DC tracker is pulled by the
+data inside a burst, so weak bursts arrived with a residual offset the
+slicer could not take; the coherent path's noise floor was seeded at 1e-6
+and only learned from bits under twice the floor, so on real channel
+noise it never closed and hunted (and rescue-decoded false anchors)
+everywhere: that was the 53 s. The quantile noise floor (`NoiseFloor`,
+30th percentile of per-bit power, ≈ 0.45× the mean on this channel
+filter) now serves both paths. On the output side, the runtime's
+cross-channel dedup dropped the channel B copy of every base-station
+message and, with its 2.5 s wall-clock window, repeats inside ~15 s of a
+file decoded at 6x real time; AIS now skips it (the decoder dedups each
+burst within its channel by sample time).
+
+Synthetic sweep (`cargo run --release -p xng-mode-ais --example sweep`,
+90 bursts per point, random offset ±1000 Hz, timing and phase, AWGN at
+96 kS/s through the DDC; SNR = signal over noise in 9.6 kHz):
+
+| SNR dB | 4 | 5 | 6 | 7 | 8 | 10 |
+|---|---|---|---|---|---|---|
+| xng 0.35.8 | 6 | 9 | 27 | 50 | 59 | 72 |
+| this change | 6 | 9 | 34 | 63 | 81 | 89 |
+
+Standing falsifications: a discriminator with five parallel timing lanes
+gets 8 of the 79 located bursts (the offset, not the timing, is what
+fails); a 4th-power or discriminator AFC instead of the offset grid lost
+20-50 of them; a decision-directed phase refinement and wider matched
+filters (5 and 7 taps) gave nothing over the squared-sample estimate and
+the 3-tap box. Soft-bit list repair is still out: it forged MMSIs under
+FCS-16 (below), and nothing here repairs bits.
+
+The earlier MLSE notes still hold for the coherent path: the wide
+hypothesis fan-out makes random FCS-16 passes a real rate, so
 rescue-decoded frames require a sane message type (1-27) and a confirmed
-source MMSI (already seen, or a second held frame from the same MMSI:
-the Mode S two-sighting policy transplanted). Result: zero false
-decodes, 48 a clean subset of AIS-catcher's 53.
-
-Residual gap: 5 payloads that anchor but never produce an FCS-valid
-frame under any tested hypothesis, the deepest fades on this capture.
-
-Standing falsification (do not retry without a stronger prior): soft-bit
-list repair manufactures false frames under the weak FCS-16. A
-max-log soft-output trellis with a Chase-style search flipping the K
-least-reliable bits recovered none of the 5 genuine misses and instead
+source MMSI (already seen, or a second held frame from the same MMSI).
+A max-log soft-output trellis with a Chase-style search flipping the K
+least-reliable bits recovered none of the genuine misses and instead
 forged a valid-FCS frame from a foreign MMSI; it even subverted the
-two-sighting MMSI guard (the repair emits several FCS-valid variants of
-one burst, and two variants sharing the forged MMSI "confirm" each
-other). FCS-16 is too weak to gate a search that large. At the noise
-floor, sensitivity is a capture problem, not a code problem.
+two-sighting MMSI guard. FCS-16 is too weak to gate a search that large.
 
 Reproduce:
 
 ```
-xng decode ais_6m.cs16 -f cs16 -m ais -r 6000000 -c 162000000 --channels 161.975,162.025
-AIS-catcher -r CS16 ais_6m.cs16 -s 6000000 -n
+xng decode bench/data/ais_96k.cs16 -f cs16 -m ais -r 96000 -c 162000000 --channels 161.975,162.025 --json
+AIS-catcher -r CS16 bench/data/ais_96k.cs16 -s 96000 -n            # -m 2 for model 2
 ```
 
 ## Iridium
@@ -371,14 +435,21 @@ Aero still lack vendorable off-air captures, see the Iridium section).
 
 | mode | effort | speed |
 |---|---|---|
-| adsb | `live` (default for SDR) | 16.6× |
-| adsb | `max` (default for files) | 5.3× |
-| ais | full | 8.6× |
+| adsb | `live` (default for SDR) | 16.6× (before the 2026-12-08 rewrite) |
+| adsb | `max` (default for files) | 5.3× (before the 2026-12-08 rewrite) |
+| ais | full | 8.6× (before 2026-12-08; now ~85× on 4 vCPU x86: 300 s in 3.6 s max, 3.1 s live) |
 | vdl2 | full | 85× |
 | hfdl | full | 283× |
 
+ADS-B after the rewrite (cloud x86, one core, min of 3 runs): the quiet
+20 s capture takes 0.24 s live / 0.33 s max (readsb 0.26 s; before: 25 s
+live, 98 s max), so ~80× real time on quiet RF. Dense traffic (modes1 ×20,
+3.6 s) takes 0.80 s live / 1.4 s max vs readsb 0.15 s: busy RF is still
+the gap.
+
 Pi-class hardware runs ~5-8× slower than the bench machine: `live`
-effort keeps ADS-B comfortably real-time there; AIS lands ~1.4×. ADS-B
+effort keeps ADS-B comfortably real-time there; AIS, after the 2026-12-08
+local-phase rework, has ample headroom. ADS-B
 and AIS earn their speed from cached GMSK/PPM waveform tables, a
 traceback-matrix Viterbi (no O(n²) path clones), stride-2 template
 hunting with low-metric span skipping, and the `--demod-effort` knob
@@ -429,12 +500,14 @@ position, and admits the ICAO to the cache. Random phantoms never repeat
 an address (P ≈ 2⁻²⁴ per pair), so they die in the pending table (capped
 at 64, age-evicted). Address-overlaid frames already required a cached
 ICAO, so they inherit confirmed-only trust. The staleness clock ticks on
-sightings, not candidate attempts.
+sightings, not candidate attempts. A second sighting must be at least
+16 samples from the first: the same reply decoded again on another timing
+pass is not a second sighting.
 
 Cost: zero on modes1 (a single heavily-repeated aircraft, the gate still
 reads its floor). Benefit: the quiet live capture drops from 70 phantoms
 to exactly 0, matching both oracles. CI fences this with a ceiling gate:
-`adsb_quiet_max = 4` (measured 1) on the first 20 s of the quiet capture,
+`adsb_quiet_max = 4` (measured 0 since the 2026-12-08 rewrite) on the first 20 s of the quiet capture,
 so any future relaxation of the candidate gates that revives the phantoms
 fails the bench job.
 

@@ -56,5 +56,14 @@ JAERO 10.68 s. xng runs the 600, 1200 and 10 500 bps chains on every
 channel at once; JAERO runs the one rate it was set to.
 
 Not measured: 1200 bps continuous P channel (no off-air recording;
-covered by the same demodulator and loopback tests) and the C-band burst
-path (unchanged).
+covered by the same demodulator and loopback tests).
+
+C-band bursts: `jaero-harness file.s16 1200 <center> burst` runs JAERO's
+`BurstMskDemodulator` (or `BurstOqpskDemodulator` at 10500) with AeroL in
+burst mode and prints `RPKT`/`TPKT` lines per CRC-good packet besides the
+`ISU` lines. xng's side is the `burst_bench` example
+(`burst_bench file.s16 48000 <center>`). On JAERO's
+`1200bps_burst_sample1.wav` (carrier ~1850 Hz) and `..._sample2.wav`
+(~2086 Hz) xng decodes the one 20-SU ISU of each (two bursts each); the
+JAERO side was not run (the cloud sandbox refuses to run JAERO; run it
+on a desktop).
