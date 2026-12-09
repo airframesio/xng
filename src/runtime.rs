@@ -539,7 +539,15 @@ impl ModeChannel {
                 if offset.abs() > 1e-6 {
                     return Err("drone-rf uses the whole capture: pass one channel equal to the centre (-c)".into());
                 }
-                Ok(Self::DroneRf(Box::new(DroneRfDecoder::new(sample_rate)?.with_center(freq))))
+                let mut dec = DroneRfDecoder::new(sample_rate)?.with_center(freq);
+                // Profiles enrolled by the user are added to the built-in set.
+                if let Ok(path) = std::env::var("XNG_DRONERF_PROFILES") {
+                    let text = std::fs::read_to_string(&path).map_err(|e| format!("XNG_DRONERF_PROFILES {path}: {e}"))?;
+                    let db = xng_mode_dronerf::profiles::ProfileDb::from_json(&text)
+                        .map_err(|e| format!("XNG_DRONERF_PROFILES {path}: {e}"))?;
+                    dec.profiles_mut().merge(db);
+                }
+                Ok(Self::DroneRf(Box::new(dec)))
             }
             // DME: the channel frequency names the X/Y channel and its pulse
             // spacing (reply or interrogation side).

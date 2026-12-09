@@ -358,8 +358,11 @@ mod tests {
     #[test]
     fn builtin_profiles_load() {
         let db = ProfileDb::builtin();
+        let names: std::collections::BTreeSet<&str> = db.profiles.iter().map(|p| p.name.as_str()).collect();
+        assert!(names.len() >= 37, "{} devices", names.len());
         for p in &db.profiles {
             assert!(!p.emitters.is_empty(), "{}", p.name);
+            assert!(!p.make.is_empty() && !p.model.is_empty(), "{}", p.name);
         }
     }
 }

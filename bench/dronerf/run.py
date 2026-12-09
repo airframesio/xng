@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """drone-rf benchmark on RFUAV excerpts (see README.md).
 
-  run.py DATA [--out results.json] [--write-profiles FILE] [--sets test,val]
+  run.py [DATA] [--out results.json] [--write-profiles FILE] [--sets test,val]
               [--noise none,0,10,20] [--profiles FILE]
 
-DATA is the folder fetch_rfuav.py filled. Every file in DATA/enr is enrolled
+DATA is the folder fetch_rfuav.py filled; without it, `$XNG_CORPUS/iq/dronerf`
+is used, and the run is skipped (exit 0) when neither holds excerpts. Every file in DATA/enr is enrolled
 (first 0.5 s), then every file of the chosen sets is classified against all
 profiles; the answer is right when the best-scoring device is the file's own.
 `--noise X` adds white noise X dB above the excerpt's own mean power before
@@ -49,13 +50,18 @@ def enroll(data):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("data")
+    ap.add_argument("data", nargs="?")
     ap.add_argument("--out", default=os.path.join(HERE, "results.json"))
     ap.add_argument("--write-profiles")
     ap.add_argument("--profiles")
     ap.add_argument("--sets", default="test,val")
     ap.add_argument("--noise", default="none,0,10,20")
     args = ap.parse_args()
+    if not args.data and os.environ.get("XNG_CORPUS"):
+        args.data = os.path.join(os.environ["XNG_CORPUS"], "iq", "dronerf")
+    if not args.data or not glob.glob(os.path.join(args.data, "enr", "*.cf32")):
+        print("drone-rf bench: no excerpts (pass DATA or set XNG_CORPUS); skipped")
+        return
 
     if args.profiles:
         db_path = args.profiles
