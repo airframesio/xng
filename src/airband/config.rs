@@ -45,6 +45,7 @@ pub struct AirbandChannel {
     pub gain_db: Option<f32>,
     pub afc_max_hz: Option<f32>,
     pub agc: Option<bool>,
+    pub carrier_squelch: Option<bool>,
 }
 
 impl AirbandChannel {
@@ -86,6 +87,9 @@ impl AirbandChannel {
         }
         if let Some(v) = self.agc {
             c.agc = v;
+        }
+        if let Some(v) = self.carrier_squelch {
+            c.carrier_squelch = v;
         }
         c
     }

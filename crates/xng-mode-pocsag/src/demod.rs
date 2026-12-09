@@ -27,21 +27,37 @@ use num_complex::Complex;
 const FREQ_ALPHA: f32 = 0.0003;
 /// Channel power smoothing for the level estimate.
 const LEVEL_ALPHA: f32 = 0.002;
+/// Discriminator clip, radians/sample: 1.6x the phase step of a 4.5 kHz
+/// deviation at [`CHANNEL_RATE`].
+const CLICK_CLIP: f32 = (1.6 * std::f64::consts::TAU * 4_500.0 / CHANNEL_RATE) as f32;
 /// Timing-loop gain (fraction of phase error applied per zero crossing).
-const TIMING_GAIN: f64 = 0.10;
+const TIMING_GAIN: f64 = 0.05;
 
 /// Supported POCSAG baud rates (ITU-R M.584-2 §1).
 pub const BAUDS: [f64; 3] = [512.0, 1200.0, 2400.0];
 
 /// Streaming FSK→bits demodulator for one POCSAG channel at a fixed baud.
+///
+/// The clipped discriminator output goes through a one-bit moving sum (the
+/// matched filter for NRZ). The bit decision is that sum at the end of each
+/// bit; the bit clock is steered by the filtered signal's zero crossings, which
+/// fall half a bit after the decision instants. Steering on the *filtered*
+/// signal matters: the raw discriminator crosses zero many times per bit in
+/// noise, and following those crossings walks the clock off the bits.
 pub struct FskDemod {
     samples_per_bit: f64,
     prev_sample: Complex<f32>,
-    prev_disc: f32,
     freq_offset: f32,
-    timing: f64,
-    acc: f32,
     level: f32,
+    /// One-bit moving sum of the discriminator.
+    ring: Vec<f32>,
+    ring_pos: usize,
+    sum: f32,
+    prev_sum: f32,
+    /// Samples since the last bit decision (fractional).
+    timing: f64,
+    /// Soft value of each bit pushed (the moving sum at the decision).
+    soft: Vec<f32>,
 }
 
 impl FskDemod {
@@ -49,14 +65,18 @@ impl FskDemod {
     pub fn new(baud: f64) -> Self {
         let samples_per_bit = CHANNEL_RATE / baud;
         assert!(samples_per_bit >= 4.0, "need ≥4 samples/bit for FSK timing");
+        let n = samples_per_bit.round() as usize;
         Self {
             samples_per_bit,
             prev_sample: Complex::new(0.0, 0.0),
-            prev_disc: 0.0,
             freq_offset: 0.0,
-            timing: 0.0,
-            acc: 0.0,
             level: 0.0,
+            ring: vec![0.0; n],
+            ring_pos: 0,
+            sum: 0.0,
+            prev_sum: 0.0,
+            timing: 0.0,
+            soft: Vec::new(),
         }
     }
 
@@ -64,29 +84,56 @@ impl FskDemod {
     /// A positive (higher-frequency) tone slices to 1; negative to 0. The
     /// absolute POCSAG polarity is resolved later by the sync hunt.
     pub fn process(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>) {
+        let spb = self.samples_per_bit;
         for &x in input {
             self.level += LEVEL_ALPHA * (x.norm_sqr() - self.level);
 
             let raw = (x * self.prev_sample.conj()).arg();
             self.prev_sample = x;
+            // Clip FM clicks: below the FM threshold a noise spike makes the
+            // phase jump by up to 2*pi in one sample, which would swamp a
+            // bit's sum. A real tone never exceeds ~1.6x the nominal
+            // deviation, so anything beyond that is noise.
+            let raw = raw.clamp(-CLICK_CLIP, CLICK_CLIP);
             self.freq_offset += FREQ_ALPHA * (raw - self.freq_offset);
             let disc = raw - self.freq_offset;
 
-            if disc != 0.0 && self.prev_disc != 0.0 && (disc < 0.0) != (self.prev_disc < 0.0) {
-                let spb = self.samples_per_bit;
-                let err = self.timing - (self.timing / spb).round() * spb;
+            self.sum += disc - self.ring[self.ring_pos];
+            self.ring[self.ring_pos] = disc;
+            self.ring_pos = (self.ring_pos + 1) % self.ring.len();
+            if self.ring_pos == 0 {
+                // Re-sum now and then so float error never builds up.
+                self.sum = self.ring.iter().sum();
+            }
+
+            self.timing += 1.0;
+            if (self.sum < 0.0) != (self.prev_sum < 0.0) && self.prev_sum != 0.0 {
+                // Crossing time, interpolated, relative to the last decision;
+                // it should sit half a bit after it.
+                let frac = (self.prev_sum / (self.prev_sum - self.sum)) as f64;
+                let at = self.timing - 1.0 + frac;
+                let mut err = at - spb / 2.0;
+                if err > spb / 2.0 {
+                    err -= spb;
+                } else if err < -spb / 2.0 {
+                    err += spb;
+                }
                 self.timing -= TIMING_GAIN * err;
             }
-            self.prev_disc = disc;
+            self.prev_sum = self.sum;
 
-            self.acc += disc;
-            self.timing += 1.0;
-            if self.timing >= self.samples_per_bit {
-                self.timing -= self.samples_per_bit;
-                bits.push((self.acc >= 0.0) as u8);
-                self.acc = 0.0;
+            if self.timing >= spb {
+                self.timing -= spb;
+                bits.push((self.sum >= 0.0) as u8);
+                self.soft.push(self.sum);
             }
         }
+    }
+
+    /// Take the soft values of the bits pushed since the last call (same
+    /// order as the bits; sign = decision, magnitude = confidence).
+    pub fn take_soft(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.soft)
     }
 
     /// Smoothed channel power in dBFS.

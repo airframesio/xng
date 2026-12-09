@@ -19,6 +19,11 @@ count() { # file fmt mode rate center channels
     grep "session complete" | grep -o '[0-9]* frame' | grep -o '[0-9]*'
 }
 
+count_tx() { # file fmt rate center channels — airband transmissions (squelch opens)
+  "$XNG" decode "$1" -f "$2" -m airband -r "$3" -c "$4" --channels "$5" 2>&1 |
+    grep "session complete" | grep -o '[0-9]* transmission' | grep -o '[0-9]*'
+}
+
 count_crc() { # file fmt mode rate center channels — sums CRC-OK frames across channels
   # ACARS emits bad-CRC frames too (noise-dependent), so its gate counts only
   # frames with valid CRC, summed over the per-channel "N with valid CRC" lines.
@@ -167,13 +172,33 @@ check_max dsc_vhf_max "$dsc_vhf"
 # ATCSspec200 = four inbound locomotive frames, Atcssample1 = two inbound
 # wayside indications.
 ATCS_DIR="${XNG_CORPUS:-}/iq/atcs"
-if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null; then
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null \
+  && python3 -c "import numpy" 2>/dev/null; then
   tmp=$(mktemp -d)
   for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
     python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
     check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
   done
   rm -rf "$tmp"
+fi
+
+# Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
+# sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at
+# 118.75 MHz (release asset). Four active channels hold 15 calls by a
+# carrier-level reference: strong and weak ones, calls already on the air
+# when the file starts and still on it when it ends, an offset carrier
+# (118.955) and a reply inside the hang time. RTLSDR-Airband 7.0.1 caught 6
+# of them on the full-rate file, xng without the carrier squelch 6; xng now
+# opens on all 15 (16 transmissions: one weak call is heard in two parts).
+# Four empty channels of the same capture must open nothing.
+if [ -f bench/data/airband_1m_118750.cu8 ]; then
+  ab=$(count_tx bench/data/airband_1m_118750.cu8 cu8 1000000 118750000 118.5,118.7,118.825,118.955)
+  check airband_offair "$ab"
+  check_max airband_offair_max "$ab"
+  abq=$(count_tx bench/data/airband_1m_118750.cu8 cu8 1000000 118750000 118.4,118.6,119.05,119.15)
+  check_max airband_quiet_max "$abq"
+else
+  echo "skip: bench/data/airband_1m_118750.cu8 not present (release asset)"
 fi
 
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,
@@ -194,6 +219,35 @@ if [ -f bench/data/acars_100k.cs16 ]; then
   check acars_offair "$acars"
 else
   echo "skip: bench/data/acars_100k.cs16 not present (release asset)"
+fi
+
+# Paging and rail telemetry (release assets): receiver-audio WAVs, read as
+# audio (`-f audio` FM-modulates them onto IQ). POCSAG: multimon-ng's three
+# test samples (512 / 1200 / 2400 bps, originally sigidwiki), one message each,
+# matching multimon-ng's expected output. FLEX: multimon-ng's P2000 1600 bps
+# 2-level sample: 34 pages, split pages joined, the two group calls with
+# their member pagers. EOT: PyEOT's demo recording, three BCH-clean
+# end-of-train packets.
+paging_present=1
+for f in pocsag_512_22050.wav pocsag_1200_22050.wav pocsag_2400_22050.wav \
+  flex_p2000_22050.wav eot_pyeot_48000.wav; do
+  [ -f "bench/data/$f" ] || paging_present=0
+done
+if [ "$paging_present" = 1 ]; then
+  pocsag=0
+  for b in 512 1200 2400; do
+    n=$(count bench/data/pocsag_${b}_22050.wav audio pocsag 48000 929000000 929M)
+    pocsag=$((pocsag + n))
+  done
+  check pocsag_offair "$pocsag"
+  check_max pocsag_offair_max "$pocsag"
+  flex=$(count bench/data/flex_p2000_22050.wav audio flex 64000 169650000 169.65M)
+  check flex_p2000 "$flex"
+  eot=$(count bench/data/eot_pyeot_48000.wav audio eot 48000 457937500 457.9375M)
+  check eot_offair "$eot"
+  check_max eot_offair_max "$eot"
+else
+  echo "skip: paging / EOT WAVs not present (release assets)"
 fi
 
 # BLE advertising: three off-air packets on channel 37 (BTLE project sample,
