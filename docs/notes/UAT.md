@@ -125,8 +125,12 @@ the leading high-degree symbols held at zero:
   least reliable octets are erased and errors-and-erasures decoding is
   retried. An erased octet costs one parity octet instead of two, so a
   block with `e` erasures still corrects `(nparity − e)/2` unknown errors.
-  The budget stops at `nparity − 8` erasures (`ERASURE_RESERVE`): spending
-  every parity octet on erasures would let any word "decode". For the
+  The budget stops at `nparity − 10` erasures (`ERASURE_RESERVE`: 2 for a
+  short downlink, 4 for a long one, 10 per uplink block): spending every
+  parity octet on erasures would let any word "decode". An erasure decode
+  is also refused if it changed an octet, outside the erased set, that was
+  received with above-median confidence: real errors sit on weak octets, a
+  miscorrection does not care. For the
   uplink the confidences are **deinterleaved with the octets**, so a fade
   across consecutive octets becomes a few known-weak octets in each of the
   six blocks. The long downlink code is accepted only for a non-zero MDB
@@ -351,26 +355,32 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
   frames, two seeds, SNR = burst power over noise power in the 2.083 MHz
   sample band (Eb/N0 is 3 dB higher):
 
-  | SNR | xng 0.36.0 before | xng | dump978-fa |
+  | SNR | xng before | xng | dump978-fa |
   |---|---|---|---|
   | 30 dB | 447 | 1143, 1143 | 1141, 1141 |
   | 12 dB | 411 | 1143, 1143 | 1141, 1141 |
-  | 9 dB | 385 | 1143, 1143 | 1117, 1117 |
-  | 8 dB | | 1143, 1143 | 755, 800 |
-  | 7 dB | | 1143, 1143 | 220, 231 |
-  | 6 dB | | 1143, 1141 | 53, 51 |
-  | 5 dB | | 1108, 1113 | 3, 6 |
-  | 4 dB | | 959, 939 | 0, 0 |
-  | 3 dB | | 303, 270 | 0, 0 |
+  | 9 dB | 385 | 1143, 1143 | 1115, 1112 |
+  | 8 dB | | 1143, 1143 | 752, 750 |
+  | 7 dB | | 1143, 1143 | 248, 239 |
+  | 6 dB | | 1143, 1143 | 52, 58 |
+  | 5 dB | | 1099, 1108 | 5, 2 |
+  | 4 dB | | 929, 922 | 0, 0 |
+  | 3 dB | | 263, 250 | 0, 0 |
   | noise only | | 0 false | 0 false |
 
-  Neither decoder printed a false frame anywhere in the sweep. xng holds
-  half the frames to about 3.5 dB, dump978-fa to about 7.7 dB: roughly
-  4 dB. The "before" column is the previous demod on the same files (seed
-  1): it lost nearly every uplink, because its carrier tracker needed a
+  Neither decoder printed a false frame in this sweep, and xng printed none
+  in a further 27,000 bursts at 2 to 5 dB (six seeds). xng holds half the
+  frames to about 3.5 dB, dump978-fa to about 7.7 dB: roughly 4 dB. The
+  "before" column is the previous demod on the same kind of file (seed 1):
+  it lost nearly every uplink, because its carrier tracker needed a
   lead-in the generator, like a real transmitter, does not send. With the
   receiver's sample clock off by ±60 ppm the 6 dB result is unchanged to
-  within 5 frames (`uat_synth --ppm`); at 100 ppm xng drops to 1088.
+  within 5 frames (`uat_synth --ppm`); at 100 ppm xng drops about 5%.
+
+  An earlier setting of the erasure decoder (8 parity octets held back, no
+  check on which octets were changed) was about 1% more sensitive at 4 dB
+  but let through roughly one miscorrected frame per 3,000 bursts at 3 to
+  4 dB; the reserve of 10 and the confident-octet check removed them.
 
   What this does and does not show: both decoders read identical bytes,
   and the frames are real, but the channel is a model. Real captures add
@@ -380,7 +390,7 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
   `rtl_sdr -f 978000000 -s 2083334`).
 - **CI gate** — `bench/run.sh` generates 408 bursts from the 51 frames in
   `tests/data/uat_frames.txt` at 5 dB and requires ≥ 350 frames
-  (`uat_synth_5db`; xng decodes 381, dump978-fa 3), and requires zero
+  (`uat_synth_5db`; xng decodes 376, dump978-fa 3), and requires zero
   frames from the same run 40 dB under the noise (`uat_noise_max`).
 - **Front-end tests** — `tests/soft.rs`: all 51 fixture frames back to back
   without a lead-in, each at its own carrier offset and level, in noise,

@@ -103,7 +103,7 @@ fn correct_block(
 /// `(nparity - e) / 2` unknown errors; with every parity octet spent on
 /// erasures any word "decodes", so the soft decoder never erases more than
 /// `nparity - ERASURE_RESERVE` octets.
-pub const ERASURE_RESERVE: usize = 8;
+pub const ERASURE_RESERVE: usize = 10;
 
 /// Soft-decision correction of one block: hard-decision first, then
 /// errors-and-erasures with the `2, 4, 6, …` least reliable octets erased
@@ -122,13 +122,25 @@ pub fn correct_block_soft(
     }
     let mut order: Vec<usize> = (0..block.len()).collect();
     order.sort_by(|&a, &b| reliability[a].total_cmp(&reliability[b]));
+    // Confidence below which an octet counts as doubtful: the block median.
+    let doubtful = reliability[order[block.len() / 2]];
     let max = nparity.saturating_sub(ERASURE_RESERVE);
     let mut e = 2;
     while e <= max {
         block.copy_from_slice(&original);
         if correct_block(block, data_len, nparity, &order[..e]).is_ok() {
-            let changed = block.iter().zip(&original).filter(|(a, b)| a != b).count();
-            return Ok(changed);
+            // Second guard against a miscorrection (a wrong codeword that
+            // happens to lie within reach): every octet the decoder changed
+            // outside the erased set must itself have been doubtful. Real
+            // errors sit on weak octets; a miscorrection "fixes" octets
+            // without regard to how strongly they were received.
+            let confident_change = order[e..]
+                .iter()
+                .any(|&i| block[i] != original[i] && reliability[i] > doubtful);
+            if !confident_change {
+                let changed = block.iter().zip(&original).filter(|(a, b)| a != b).count();
+                return Ok(changed);
+            }
         }
         e += 2;
     }

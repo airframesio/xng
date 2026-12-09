@@ -93,7 +93,7 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
-| UAT 978 | 1143/1143 at 6 dB, 1108 at 5 dB | dump978-fa 53 at 6 dB, 3 at 5 dB | **generated**: 1143 real frames re-modulated, 8-bit, 2.083 MS/s | floor 350 of 408 at 5 dB, noise ceiling 0 |
+| UAT 978 | 1143/1143 at 6 dB, 1099 at 5 dB | dump978-fa 52 at 6 dB, 5 at 5 dB | **generated**: 1143 real frames re-modulated, 8-bit, 2.083 MS/s | floor 350 of 408 at 5 dB, noise ceiling 0 |
 | ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
 | POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
 | FLEX 1600/2 | 34 pages, 7 of 7 FLEX_NEXT lines (split pages joined, group calls with members) | multimon-ng FLEX_NEXT 7 lines | multimon-ng P2000 sample (audio) | floor 34 |
@@ -515,18 +515,19 @@ seeds; SNR is burst power over noise power in the sample band:
 | SNR | xng | dump978-fa |
 |---|---|---|
 | 12 dB and up | 1143, 1143 | 1141, 1141 |
-| 9 dB | 1143, 1143 | 1117, 1117 |
-| 8 dB | 1143, 1143 | 755, 800 |
-| 7 dB | 1143, 1143 | 220, 231 |
-| 6 dB | 1143, 1141 | 53, 51 |
-| 5 dB | 1108, 1113 | 3, 6 |
-| 4 dB | 959, 939 | 0, 0 |
-| 3 dB | 303, 270 | 0, 0 |
+| 9 dB | 1143, 1143 | 1115, 1112 |
+| 8 dB | 1143, 1143 | 752, 750 |
+| 7 dB | 1143, 1143 | 248, 239 |
+| 6 dB | 1143, 1143 | 52, 58 |
+| 5 dB | 1099, 1108 | 5, 2 |
+| 4 dB | 929, 922 | 0, 0 |
+| 3 dB | 263, 250 | 0, 0 |
 
-No false frame from either decoder, including on noise alone. That is
-about 4 dB of sensitivity (half the frames at 3.5 dB against 7.7 dB). The
-demod before this change decoded 447 of the 1143 at 30 dB on the same file:
-it needed a lead-in before the sync word that real bursts do not have.
+No false frame from either decoder, including on noise alone, and none
+from xng in a further 27,000 bursts at 2 to 5 dB. That is about 4 dB of
+sensitivity (half the frames at 3.5 dB against 7.7 dB). The demod before
+this change decoded 447 of the 1143 at 30 dB: it needed a lead-in before
+the sync word that real bursts do not have.
 
 Limits of the claim: real frames, identical input bytes for both decoders,
 but a modelled channel. It has not been repeated on an antenna recording
@@ -539,7 +540,7 @@ blocks of the sample; dump978-fa itself no longer decodes FIS-B contents
 [UAT.md](UAT.md).
 
 CI gate: 408 generated bursts at 5 dB, floor 350 (`uat_synth_5db`, xng
-381); the same run 40 dB under the noise must decode nothing
+376); the same run 40 dB under the noise must decode nothing
 (`uat_noise_max`).
 
 ## ACARS (POA)
