@@ -729,7 +729,13 @@ and [NAVAID.md](NAVAID.md).
 
 - ATCS (PR 368): two real recordings decode with the AAR S-5800 radio
   layer, ATCSspec200 4 of 4 frames and Atcssample1 2 of 2, header and
-  packet CRC good. The application messages inside are not decoded.
+  packet CRC good. Code line controls, indications and recalls are decoded
+  to bits and to changes since a control point's last indication; addresses
+  split into fields with the railroad named. Not run against ATCS Monitor
+  (closed source, no copy available), so there is no head-to-head. Against
+  its own previous version on noisy synthetic bursts: 88 % decoded at 8 dB
+  SNR (36 % before) and no loss up to 2.7 kHz of carrier error (71 % lost
+  at 10 dB before). See [ATCS.md](ATCS.md).
 - LoRa (PR 364): first check on real RF, a slice of the EPFL LoRaIQ
   dataset (14 frames, SF7/125 kHz and SF10/250 kHz, known payloads):
   14 of 14 with good CRC, payloads match (13 of 14 before). Meshtastic,

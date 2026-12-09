@@ -682,10 +682,42 @@ pub fn summary(msg: &Message) -> String {
         MessageBody::Atcs { kind, details } => {
             let mut s = format!("ATCS {kind}");
             for (key, label) in [("source", "src"), ("destination", "dst"), ("channel_group", "grp"), ("send_seq", "ps"), ("recv_seq", "pr")] {
-                if let Some(v) = details.get(key) {
+                // Addresses read better with their fields apart.
+                let dotted = details.get(format!("{key}_dotted").as_str()).filter(|v| v.is_string());
+                if let Some(v) = dotted.or_else(|| details.get(key)) {
                     if !v.is_null() {
                         s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
                     }
+                }
+            }
+            if let Some(mark) = ["source_railroad_mark", "destination_railroad_mark"]
+                .iter()
+                .find_map(|k| details.get(*k).and_then(|v| v.as_str()))
+                .filter(|m| !m.is_empty())
+            {
+                s.push_str(&format!(" rr={mark}"));
+            }
+            if let Some(label) = details.get("label").and_then(|v| v.as_str()) {
+                s.push_str(&format!(" label={label}"));
+                // Code line traffic already says what it is in the kind.
+                if let Some(name) = details.get("label_name").and_then(|v| v.as_str()).filter(|_| details.get("code_line").is_none()) {
+                    s.push_str(&format!(" ({name})"));
+                }
+            }
+            if let Some(n) = details.get("message_number") {
+                s.push_str(&format!(" msg={n}"));
+            }
+            if let Some(bytes) = details.get("code_line_bytes").and_then(|v| v.as_str()).filter(|b| !b.is_empty()) {
+                let list = |key: &str| {
+                    details.get(key).and_then(|v| v.as_array()).map(|a| {
+                        a.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+                    })
+                };
+                s.push_str(&format!(" bits={bytes} set=[{}]", list("bits_set").unwrap_or_default()));
+                match (list("bits_turned_on"), list("bits_turned_off")) {
+                    (Some(on), Some(off)) if on.is_empty() && off.is_empty() => s.push_str(" unchanged"),
+                    (Some(on), Some(off)) => s.push_str(&format!(" on=[{on}] off=[{off}]")),
+                    _ => {}
                 }
             }
             if let Some(t) = details.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
