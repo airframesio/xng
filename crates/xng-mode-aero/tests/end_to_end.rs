@@ -31,7 +31,16 @@ fn p_channel_bits(rate: u32) -> Vec<u8> {
 
     let mut enc = FrameEncoder::new(rate);
     let mut bits: Vec<u8> = (0..160).map(|i| (i % 2) as u8).collect(); // idle
+    // The P channel is a continuous TDM carrier: lead in with frames of
+    // fill SUs, as on air. The coherent demod acquires carrier and clock
+    // during the first ~half second.
+    let fill: Vec<u8> = (0..6).flat_map(|_| su::fill_su()).collect();
+    let lead = 2;
+    for f in 0..lead {
+        bits.extend(enc.encode(&fill, f as u8));
+    }
     for (f, chunk) in sus.chunks(6).enumerate() {
+        let f = f + lead;
         let mut frame_bytes = Vec::with_capacity(72);
         for s in chunk {
             frame_bytes.extend_from_slice(s);
