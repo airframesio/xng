@@ -165,6 +165,23 @@ dsc_vhf=$(count bench/data/dsc_vhf_24000.cs8 cs8 dsc 24000 156525000 156525000)
 check dsc_vhf "$dsc_vhf"
 check_max dsc_vhf_max "$dsc_vhf"
 
+# ATCS real recordings (Signal Identification Wiki FM audio; redistribution
+# unconfirmed, so they live only in the private corpus). Runs when XNG_CORPUS
+# points at a clone with its LFS files and ffmpeg + numpy are present. Counts
+# S-5800 frames whose packet CRC passes after RS(16,12) correction:
+# ATCSspec200 = four inbound locomotive frames, Atcssample1 = two inbound
+# wayside indications.
+ATCS_DIR="${XNG_CORPUS:-}/iq/atcs"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null \
+  && python3 -c "import numpy" 2>/dev/null; then
+  tmp=$(mktemp -d)
+  for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
+    python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
+    check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
+  done
+  rm -rf "$tmp"
+fi
+
 # Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
 # sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at
 # 118.75 MHz (release asset). Four active channels hold 15 calls by a
@@ -237,5 +254,20 @@ fi
 # vendored with the crate's tests). More in bench/bluetooth/run.sh.
 ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
 check ble_offair "$ble"
+
+# Navaids (release assets): real VOR, localizer and DME recordings. VOR KLO
+# and ARL and the 110.70 localizer are voracious' off-air AM fixtures (MIT)
+# rebuilt as IQ; the DME is 12 s of the Colmenar CNR reply channel (Daniel
+# Estevez, CC BY 4.0). Radial within 2 degrees of voracious' readings, DDM
+# within 0.010 of the envelope's own tones, the idents, and a DME pair rate
+# that multipath echoes no longer inflate (it read 2900/s before the gate).
+# Sources and checks: bench/navaid/offair_check.py, docs/notes/NAVAID.md.
+while read -r name value; do
+  case "$name" in
+    skip) echo "skip: navaid fixture $value not present (release asset)" ;;
+    *_max) check_max "$name" "$value" ;;
+    *) check "$name" "$value" ;;
+  esac
+done < <(python3 bench/navaid/offair_check.py "$XNG" bench/data)
 
 exit $fail

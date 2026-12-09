@@ -35,7 +35,8 @@ struct TuneOpts {
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
     /// glideslope), fpv (analog FPV video transmitter detection),
-    /// ble (advertising on 2402/2426/2480 MHz) or bt-classic
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic
+    /// or ble5 (Bluetooth 5 extended advertising and long range)
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -127,6 +128,10 @@ struct TuneOpts {
     /// FPV: milliseconds analysed per decision and per scan hop (default 40)
     #[arg(long)]
     fpv_dwell_ms: Option<f64>,
+    /// Bluetooth 5: decode only LE Coded (long range) packets, skipping
+    /// extended advertising on LE 1M and LE 2M (less CPU per channel)
+    #[arg(long)]
+    ble5_coded_only: bool,
 }
 
 impl TuneOpts {
@@ -192,6 +197,10 @@ impl TuneOpts {
     /// The library-level tune request these flags describe.
     fn tune(&self) -> tuning::Tune {
         self.install_lora();
+        xng_mode_ble5::set_config(xng_mode_ble5::Ble5Config {
+            uncoded: !self.ble5_coded_only,
+            ..Default::default()
+        });
         tuning::Tune {
             mode: self.mode.clone(),
             sample_rate: self.sample_rate,
@@ -532,6 +541,27 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Decode Bluetooth LE advertising from a hardware sniffer's packet
+    /// capture instead of an SDR: extended advertising and long range
+    /// (including drone Remote ID) as `ble5`, Bluetooth 4 advertising as
+    /// `ble`. Reads pcap or pcapng from the nRF Sniffer, Sniffle or
+    /// Wireshark (link types 251, 256, 272)
+    BleSniff {
+        /// Capture to read: a file, a FIFO a sniffer is writing, or "-"
+        /// for stdin (the default when no sniffer command is given)
+        #[arg(long)]
+        pcap: Option<PathBuf>,
+        /// Report only Bluetooth 5 traffic (extended advertising, LE
+        /// Coded); leave out Bluetooth 4 advertising
+        #[arg(long)]
+        bt5_only: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+        /// Sniffer command that writes pcap to its stdout (after --), e.g.
+        /// `-- tshark -i COM5-4.4 -w -`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Soak-test one mode: monitor all channels that fit the SDR bandwidth
     /// for a sustained period, then report per-channel statistics and
     /// reception advice
@@ -778,6 +808,14 @@ fn main() -> anyhow::Result<()> {
             }
             outputs.airframes = Some(router);
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
+        }
+        Command::BleSniff { pcap, bt5_only, output, command } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::ble_sniff::run(
+                commands::ble_sniff::BleSniffOpts { pcap, command, bt5_only },
+                station_ident,
+                outputs,
+            )
         }
         Command::Survey {
             sdr,

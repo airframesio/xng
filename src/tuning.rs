@@ -67,6 +67,15 @@ pub fn parse_tune(tune: &Tune) -> anyhow::Result<(xng_types::Mode, f64, u64, Vec
         return Ok((mode, rate, center, vec![center]));
     }
     // Sonde sessions scan the band by default, so channels are optional.
+    // Bluetooth 5 without --channels: every LE channel inside the capture.
+    if mode == xng_types::Mode::Ble5 && tune.channels.is_empty() {
+        let channels = xng_mode_ble5::channels_in_capture(center, rate);
+        anyhow::ensure!(
+            !channels.is_empty(),
+            "no Bluetooth LE channel fits this capture: centre it on one (2402..2480 MHz, 2 MHz apart)"
+        );
+        return Ok((mode, rate, center, channels));
+    }
     anyhow::ensure!(!tune.channels.is_empty() || mode == xng_types::Mode::Sonde, "missing --channels");
     let channels = tune
         .channels
