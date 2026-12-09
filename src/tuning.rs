@@ -61,7 +61,22 @@ pub fn parse_tune(tune: &Tune) -> anyhow::Result<(xng_types::Mode, f64, u64, Vec
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing -c/--center-freq"))?;
     let center = crate::freq::parse_hz(center)?;
-    anyhow::ensure!(!tune.channels.is_empty(), "missing --channels");
+    // The FPV detector takes the whole capture: its one "channel" is the
+    // capture centre.
+    if mode == xng_types::Mode::Fpv {
+        return Ok((mode, rate, center, vec![center]));
+    }
+    // Sonde sessions scan the band by default, so channels are optional.
+    // Bluetooth 5 without --channels: every LE channel inside the capture.
+    if mode == xng_types::Mode::Ble5 && tune.channels.is_empty() {
+        let channels = xng_mode_ble5::channels_in_capture(center, rate);
+        anyhow::ensure!(
+            !channels.is_empty(),
+            "no Bluetooth LE channel fits this capture: centre it on one (2402..2480 MHz, 2 MHz apart)"
+        );
+        return Ok((mode, rate, center, channels));
+    }
+    anyhow::ensure!(!tune.channels.is_empty() || mode == xng_types::Mode::Sonde, "missing --channels");
     let channels = tune
         .channels
         .iter()
@@ -82,16 +97,30 @@ pub fn resolve_tune_auto(
 ) -> anyhow::Result<(xng_types::Mode, f64, u64, Vec<u64>)> {
     let mode: xng_types::Mode = tune.mode.parse().map_err(|e: String| anyhow::anyhow!(e))?;
     let (plan_rate, plan_channels) = crate::commands::scan::plan(mode);
+    // Explicit channels wider than the plan's capture (airband on an Airspy,
+    // say) need a faster rate: ask the device for one that holds them, so an
+    // Airspy Mini takes 6 MS/s and an R2 10 MS/s by themselves.
+    let floor = match explicit_span_hz(&tune.channels)? {
+        Some(span) => plan_rate.max(rate_for_span(span, crate::commands::scan::passband(mode))),
+        None if sonde_wide(mode, tune, sdr) => SONDE_WIDE_RATE,
+        None => plan_rate,
+    };
     let rate = match tune.sample_rate {
         Some(r) => r,
         None => {
             let caps = crate::sdr_open::probe_rate_caps(sdr);
-            let r = crate::commands::scan::choose_rate(&caps, mode, plan_rate);
+            let r = crate::commands::scan::choose_rate(&caps, mode, floor);
+            if r < floor - 1e-6 {
+                tracing::warn!(
+                    "auto-tune: the channels span more than this radio can capture ({} S/s at most); \
+                     some will be refused",
+                    r as u64
+                );
+            }
             if r != plan_rate {
                 tracing::info!(
-                    "auto-tune: using {} S/s (device does not offer the plan's {} S/s)",
-                    r as u64,
-                    plan_rate as u64
+                    "auto-tune: {}",
+                    crate::commands::scan::rate_change_reason(&caps, mode, r, plan_rate)
                 );
             }
             if let Some(hint) = crate::commands::scan::rate_choice_hint(mode, r, plan_rate) {
@@ -100,6 +129,17 @@ pub fn resolve_tune_auto(
             r
         }
     };
+
+    // FPV: one detector over the whole capture, centred where asked (the
+    // first listed channel when no centre is given, else Fat Shark 4).
+    if mode == xng_types::Mode::Fpv {
+        let center = match (&tune.center_freq, tune.channels.first()) {
+            (Some(c), _) => crate::freq::parse_hz(c)?,
+            (None, Some(c)) => crate::freq::parse_hz(c)?,
+            (None, None) => plan_channels[0],
+        };
+        return Ok((mode, rate, center, vec![center]));
+    }
 
     // Explicit channels: only the center may need deriving.
     if !tune.channels.is_empty() {
@@ -112,6 +152,22 @@ pub fn resolve_tune_auto(
             Some(c) => crate::freq::parse_hz(c)?,
             None => centroid_off_dc(&channels, crate::commands::scan::passband(mode) > 0.0),
         };
+        return Ok((mode, rate, center, channels));
+    }
+
+    // Sonde scanning on a fast radio: center the capture on the band so
+    // the scanner watches as much of 400-406 MHz as the rate holds.
+    if sonde_wide(mode, tune, sdr) && rate > 2_400_000.0 {
+        let center = SONDE_BAND_CENTER;
+        let half = (rate * 0.4) as i64;
+        let channels: Vec<u64> =
+            plan_channels.iter().copied().filter(|f| (*f as i64 - center as i64).abs() <= half).collect();
+        tracing::info!(
+            "auto-tune: sonde scan over {:.3} to {:.3} MHz at {} S/s",
+            (center as i64 - half) as f64 / 1e6,
+            (center as i64 + half) as f64 / 1e6,
+            rate as u64
+        );
         return Ok((mode, rate, center, channels));
     }
 
@@ -149,6 +205,42 @@ pub fn resolve_tune_auto(
     Ok((mode, rate, center, channels))
 }
 
+/// Rate a fast radio is asked for when a sonde session scans with nothing
+/// tuned by hand: 6 MS/s holds 400.6-405.4 MHz (Airspy Mini, HackRF,
+/// SDRplay); an Airspy R2 takes 10 MS/s and holds the whole band.
+const SONDE_WIDE_RATE: f64 = 6_000_000.0;
+const SONDE_BAND_CENTER: u64 = 403_000_000;
+
+/// A sonde session with no rate, center or channels given, on a radio that
+/// is not an RTL-SDR (those drop samples above 2.4 MS/s, so they keep the
+/// plan's narrower capture).
+fn sonde_wide(mode: xng_types::Mode, tune: &Tune, sdr: &str) -> bool {
+    mode == xng_types::Mode::Sonde
+        && tune.channels.is_empty()
+        && tune.center_freq.is_none()
+        && tune.sample_rate.is_none()
+        && !sdr.to_ascii_lowercase().contains("rtlsdr")
+}
+
+/// Spread of explicitly listed channels in Hz (lowest to highest), or None
+/// when there are fewer than two.
+fn explicit_span_hz(channels: &[String]) -> anyhow::Result<Option<f64>> {
+    if channels.len() < 2 {
+        return Ok(None);
+    }
+    let hz = channels.iter().map(|c| crate::freq::parse_hz(c)).collect::<anyhow::Result<Vec<u64>>>()?;
+    let (lo, hi) = (*hz.iter().min().unwrap(), *hz.iter().max().unwrap());
+    Ok(Some((hi - lo) as f64))
+}
+
+/// Smallest sample rate that holds channels spread over `span` Hz, each
+/// `passband` Hz wide either side, with 50 kHz for the centre being nudged
+/// off a channel and 10% kept clear of the band edges. A 2 MHz airband
+/// spread stays within 2.4 MS/s; 4.8 MHz needs 6 MS/s (Airspy Mini).
+pub fn rate_for_span(span: f64, passband: f64) -> f64 {
+    (span + 2.0 * passband + 50_000.0) / 0.9
+}
+
 /// Midpoint of a channel set. For DDC modes (`avoid_dc`) the midpoint is
 /// nudged off any exact channel so no carrier sits at DC; whole-capture
 /// modes (Mode S) require the channel AT the center, so they pass
@@ -157,4 +249,35 @@ pub fn centroid_off_dc(channels: &[u64], avoid_dc: bool) -> u64 {
     let center =
         (channels.iter().min().unwrap() + channels.iter().max().unwrap()) / 2;
     if avoid_dc && channels.contains(&center) { center + 25_000 } else { center }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::rate_for_span;
+    use crate::commands::scan::{choose_rate, passband, RateCaps};
+    use xng_types::Mode;
+
+    fn floor(span_mhz: f64) -> f64 {
+        2_400_000f64.max(rate_for_span(span_mhz * 1e6, passband(Mode::Airband)))
+    }
+
+    #[test]
+    fn two_mhz_of_airband_keeps_the_plan_rate() {
+        assert_eq!(floor(2.0), 2_400_000.0);
+        let rtl = RateCaps::Ranges(vec![(225_001.0, 300_000.0, 0.0), (900_001.0, 3_200_000.0, 0.0)]);
+        assert_eq!(choose_rate(&rtl, Mode::Airband, floor(2.0)), 2_400_000.0);
+    }
+
+    #[test]
+    fn wide_airband_takes_the_airspy_fast_rate() {
+        let mini = RateCaps::Discrete(vec![6_000_000, 3_000_000]);
+        let r2 = RateCaps::Discrete(vec![10_000_000, 2_500_000]);
+        // Narrow lists stay on the slow rate.
+        assert_eq!(choose_rate(&mini, Mode::Airband, floor(2.0)), 3_000_000.0);
+        assert_eq!(choose_rate(&r2, Mode::Airband, floor(2.0)), 2_500_000.0);
+        // 4.8 MHz (the Mini's usable span) needs 6 MS/s; 8 MHz needs 10.
+        assert_eq!(choose_rate(&mini, Mode::Airband, floor(4.8)), 6_000_000.0);
+        assert_eq!(choose_rate(&r2, Mode::Airband, floor(4.8)), 10_000_000.0);
+        assert_eq!(choose_rate(&r2, Mode::Airband, floor(8.0)), 10_000_000.0);
+    }
 }

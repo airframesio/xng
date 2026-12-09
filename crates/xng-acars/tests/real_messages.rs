@@ -327,11 +327,18 @@ fn aklcdya_real_cpdlc_contact_with_unit_and_frequency() {
     };
     assert!(envelope.crc_ok, "real off-air message must pass CRC");
     let m = message.expect("CPDLC body decodes");
-    assert_eq!(m.msg_id, 2);
+    assert_eq!(m.min, Some(2));
     assert_eq!(m.timestamp.as_deref(), Some("22:54:22"));
-    assert_eq!(m.element, "uM118PositionICAOunitnameFrequency");
-    assert_eq!(m.args, vec!["LUNBI", "AUCKLAND control", "123.900 MHz"]);
-    assert_eq!(m.text, "AT LUNBI CONTACT AUCKLAND control 123.900 MHz");
+    assert_eq!(m.elements[0].tag, "uM118PositionICAOunitnameFrequency");
+    assert_eq!(
+        serde_json::Value::Object(m.elements[0].values.clone()),
+        serde_json::json!({
+            "position": {"fix": "LUNBI"},
+            "unit_name": {"facility": "AUCKLAND", "function": "control"},
+            "frequency": {"mhz": 123.9},
+        })
+    );
+    assert_eq!(m.text, "AT LUNBI CONTACT AUCKLAND CONTROL 123.900 MHz");
 }
 
 
@@ -474,4 +481,49 @@ fn stands_and_parking_positions() {
 fn label_5z_gate_request_is_not_a_gate() {
     let d = decode("5Z", "/C3 GATE REQ       / KAUS KIAH\r\n", true);
     assert!(!matches!(d.app, Some(AcarsApp::Gate(_))), "{:?}", d.app);
+}
+
+// Headerless CRJ MDC blocks (continuation pages without the PAGE/MDC header).
+const MDC_BLOCK: &str =
+    "LEG:05651  DATE:01DEC26 TIME:00:00  \r\n\n------------------------------------\r\n\
+L N1                      83.3 %    \r\nR N1                      83.3 %    \r\n\
+L N2                      86.9 %    \r\nR N2           ";
+
+#[test]
+fn h1_headerless_mdc_block_decodes_as_maintenance() {
+    let d = decode("H1", MDC_BLOCK, true);
+    let Some(AcarsApp::Maintenance(m)) = d.app else {
+        panic!("expected maintenance: {:?}", d.app)
+    };
+    assert_eq!(m.leg.as_deref(), Some("05651"));
+}
+
+#[test]
+fn h1_headerless_mdc_block_behind_bare_cfb_is_not_generic_cfb() {
+    let d = decode("H1", &format!("#CFB{MDC_BLOCK}"), true);
+    let Some(AcarsApp::Maintenance(m)) = d.app else {
+        panic!("expected maintenance: {:?}", d.app)
+    };
+    assert_eq!(m.leg.as_deref(), Some("05651"));
+}
+
+#[test]
+fn h1_bare_cfb_without_mdc_block_stays_generic() {
+    use xng_acars::cfb::CfbKind;
+    let d = decode("H1", "#CFBHELLO WORLD", true);
+    let Some(AcarsApp::Cfb(c)) = d.app else {
+        panic!("expected CFB: {:?}", d.app)
+    };
+    assert_eq!(c.kind, CfbKind::Generic);
+}
+
+#[test]
+fn h1_787_ei_uplink_decodes_as_maintenance() {
+    let d = decode("H1", "- #EIEM07R0", false);
+    assert_eq!(d.sublabel.as_deref(), Some("EI"));
+    let Some(AcarsApp::Maintenance(m)) = d.app else {
+        panic!("expected maintenance: {:?}", d.app)
+    };
+    assert_eq!(m.family, "ei_command");
+    assert_eq!(m.report, "EM07");
 }

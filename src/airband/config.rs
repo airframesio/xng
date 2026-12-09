@@ -45,6 +45,7 @@ pub struct AirbandChannel {
     pub gain_db: Option<f32>,
     pub afc_max_hz: Option<f32>,
     pub agc: Option<bool>,
+    pub carrier_squelch: Option<bool>,
 }
 
 impl AirbandChannel {
@@ -86,6 +87,9 @@ impl AirbandChannel {
         }
         if let Some(v) = self.agc {
             c.agc = v;
+        }
+        if let Some(v) = self.carrier_squelch {
+            c.carrier_squelch = v;
         }
         c
     }
@@ -255,6 +259,11 @@ pub struct AtcFeedSettings {
     pub token: Option<String>,
     /// Station name shown to listeners.
     pub station_name: Option<String>,
+    /// The ATC station's UUID on Airframes (HELLO `station.uuid`), to put
+    /// this feeder on an existing ATC station of the account. Default: the
+    /// one saved in station-uuids.json, first the one Airframes derives
+    /// from the feeder id.
+    pub station_uuid: Option<String>,
     /// Ask the network not to show the account's username next to this
     /// feeder's feeds.
     pub hide_username: bool,
@@ -271,6 +280,13 @@ pub struct AtcFeedSettings {
     pub streams: Vec<String>,
     /// Receiver description shown to listeners (`{"type":"rtlsdr",...}`).
     pub receiver: Option<serde_json::Value>,
+    /// Look each channel without an `atc-frequency` up in the Airframes ATC
+    /// catalog by carrier and station position, and feed it under the entry
+    /// found (also its name as the label when the channel has none).
+    pub catalog_match: bool,
+    /// api-server base URL for catalog lookups (default: the one the
+    /// sign-in belongs to, else https://api.airframes.io).
+    pub api: Option<String>,
 }
 
 impl Default for AtcFeedSettings {
@@ -281,6 +297,7 @@ impl Default for AtcFeedSettings {
             credentials: None,
             token: None,
             station_name: None,
+            station_uuid: None,
             hide_username: false,
             location_precision_m: 100,
             bitrate: 24_000,
@@ -288,6 +305,8 @@ impl Default for AtcFeedSettings {
             insecure: false,
             streams: Vec::new(),
             receiver: None,
+            catalog_match: true,
+            api: None,
         }
     }
 }

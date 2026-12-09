@@ -7,10 +7,18 @@ on:
     tags:
       - v*
 
+# A newer push to master replaces an older image build still running; tag
+# builds always finish. Multi-arch QEMU builds take 2-3 h, so a build that
+# hangs is stopped at 4 h instead of holding a runner all day.
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
 jobs:
   docker:
     name: Build and Push Docker Image
     runs-on: ubuntu-latest
+    timeout-minutes: 240
     steps:
       -
         name: Checkout

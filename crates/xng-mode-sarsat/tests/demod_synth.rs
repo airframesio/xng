@@ -32,7 +32,7 @@ fn decodes_known_long_beacon_synth_iq() {
     let frames = dec.process(&iq);
     assert!(!frames.is_empty(), "demod recovered no frame from synthetic IQ");
 
-    let f = &frames[0];
+    let f = frames[0].as_first().expect("first-generation frame");
     assert_eq!(f.hex, hex, "recovered hex must match the modulated beacon");
     let b = &f.beacon;
     assert_eq!(b.protocol_type, "PLB - Serial");
@@ -70,7 +70,7 @@ fn decodes_with_ddc_and_cfo_synth_iq() {
     let frames = dec.process(&iq);
     assert!(!frames.is_empty(), "no frame recovered through DDC+CFO");
 
-    let f = &frames[0];
+    let f = frames[0].as_first().expect("first-generation frame");
     assert_eq!(f.hex, hex);
     let b = &f.beacon;
     assert_eq!(b.protocol_type, "ELT - Serial");

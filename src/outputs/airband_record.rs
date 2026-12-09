@@ -288,7 +288,9 @@ impl Recorder {
             return Ok(());
         }
         if let AudioEvent::Transcript(t) = ev {
-            self.add_transcript(t);
+            if !t.no_speech {
+                self.add_transcript(t);
+            }
             return Ok(());
         }
         let r = if self.continuous { self.handle_continuous(ev) } else { self.handle_split(ev) };
@@ -642,6 +644,7 @@ mod tests {
             model: "base.en".into(),
                 language: None,
                 confidence: None,
+                no_speech: false,
             })))
             .unwrap();
         }

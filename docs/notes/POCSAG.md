@@ -11,55 +11,76 @@ codewords). Every 32-bit codeword is a flag bit + 20 information bits +
 **BCH(31,21,2)** check bits + an even-parity bit. The crate splits into a
 spec-anchored DECODE/framing core (BCH, codeword layout, text tables) and
 a 2-FSK IQ front end. The DECODE core is verified against hand-built,
-spec-cited codewords; the DEMOD is verified ONLY by a synthetic
-modulate→AWGN→demod test — no off-air IQ exists.
+spec-cited codewords; the DEMOD on the multimon-ng test recordings (below)
+and on synthetic modulate→AWGN→demod runs.
 
-Status: **WIRED, SYNTHETIC-ONLY validation.** Runtime mode `Mode::Pocsag`,
-`MessageBody::Pocsag`, and a `PocsagChannelDecoder` that owns an
-`xng_dsp::Ddc`. The framing/decode layer is anchored to spec-cited
-byte/bit vectors; the IQ→bits front end is exercised only by a synthetic
-modulate→complex-AWGN→demod path. There is **no real off-air capture** in
-this crate.
+Status: **OFF-AIR CHECKED.** The three POCSAG recordings in multimon-ng's
+test suite (SIGIDWIKI samples, 512 / 1200 / 2400 bit/s, FM receiver audio)
+each decode to the message multimon-ng's tests expect, with no BCH fixes:
+
+| Recording | xng (Dec 2026) | xng before | multimon-ng test expects |
+|---|---|---|---|
+| `POCSAG_sample_-_512_bps` | 273040 fn 3 alpha `512 B SIDE ZZZZZZ` | nothing | `Address: 273040 Function: 3 Alpha: 512 B SIDE ZZZZZZ` |
+| `POCSAG_sample_-_1200_bps` | 273040 fn 3 alpha `+++TIME=0008300324+++TIME=0008300324` | partial copies | `Address: 273040 Function: 3 Alpha: +++TIME=0008300324` (substring) |
+| `POCSAG_sample_-_2400_bps` | 1022869 fn 1 alpha `+++TIME=0008300324+++TIME=0008300324` | nothing | `Address: 1022869 Function: 1 Alpha: +++TIME=0008300324` |
+
+`xng decode FILE.wav -m pocsag -r 48000 -c 929M --channels 929` reads such
+receiver-audio WAVs directly (a mono WAV is FM-modulated back into IQ).
+Bench gate `pocsag_offair` (bench/run.sh) holds all three.
+
+What was wrong before: the runtime opened every channel at 1200 bit/s only;
+a message was cut at each batch end (the 2400 sample's message spans two
+batches); the growing bit buffer was re-scanned, so a message came out
+several times as it grew; function 1 was always shown as numeric (the
+2400 sample sends text with function 1); and the bit clock followed every
+zero crossing of the raw discriminator, which in noise walked it off the
+bits (a cliff at about 14 dB carrier-to-noise).
+
+Weak signals (the three recordings FM-modulated at ±4.5 kHz with complex
+noise added, 5 seeds per level, carrier-to-noise in 12.5 kHz, whole
+message exact): 512 bit/s 5/5 down to 1 dB; 1200 bit/s 5/5 down to 3 dB;
+2400 bit/s 4/5 at 6 dB, 2/5 at 4 dB. Before the clock fix nothing decoded
+below 14 dB (512) or 12 dB (2400). A minute of pure noise gives no message.
 
 ## Pipeline
 
 ```
 wideband capture IQ
   → Ddc                     mix by freq_offset_hz, decimate to CHANNEL_RATE (38.4 kS/s)
-  → demod::FskDemod         freq discriminator + DC tracker + baud-rate timing → 1 bit/symbol
-recovered NRZ bit history (any polarity)
-  → demod::find_sync        locate sync codeword 0x7CD215D8 (≤2 errs), resolve polarity
-  → demod::word_at          read 32 bits MSB-first per codeword
-  → bch::correct            BCH(31,21,2) syndrome correction + even parity per codeword
-  → frame::classify         address / message / idle by flag bit + frame position
-  → frame::decode_numeric / frame::decode_alpha   payload bits → text
-  → PocsagFrame             (capcode, function, baud, kind, text, fec_corrected, raw)
+  → demod::FskDemod x3      clipped discriminator, one-bit matched filter, clock steered
+                            on the filtered signal's zero crossings; 512, 1200 and 2400
+                            bit/s lanes all run, each with its own BatchReader
+  → BatchReader             hunt sync 0x7CD215D8 (≤2 errs, either polarity) and believe it
+                            only if ≥6 of the 16 codewords behind it are within one bit of
+                            a codeword; then batch after batch while the sync keeps coming
+  → bch::correct            BCH(31,21,2) + parity; else soft repair: flip 1-2 of the 6
+                            least reliable bits, then BCH may fix one more
+  → frame::classify         address / message / idle
+  → frame::choose_text      numeric or alpha by content (function 3 leans alpha)
+  → PocsagFrame             (capcode, function, baud, kind, text, fec_corrected, damaged, raw)
   → to_message              → xng_types::Message bus form
 ```
 
-Two entry points:
+Entry points:
 
-- `PocsagChannelDecoder::new(input_rate, freq_offset_hz, baud)` —
-  channelized IQ entry (mirrors the AIS/NAVTEX `*ChannelDecoder`
-  contract). `baud` must be one of 512 / 1200 / 2400 or `new` returns
-  `Err`. `process(iq)` feeds the DDC + demod, accumulates the channel's
-  bit history (re-scanning from a small overlap before the last scan
-  point so a sync straddling a chunk boundary is still found), and emits
-  `PocsagFrame`s as complete batches decode. Dedups by
-  `capcode|function|kind|text` so a growing buffer does not re-emit the
-  same message. When `input_rate == CHANNEL_RATE` and offset is 0 the DDC
-  is skipped (IQ is already channelized).
-- `decode_bits(bits, baud)` — the verified bit→message core (in
-  `lib.rs`): finds the sync codeword, fixes polarity, then reads
-  consecutive batches and returns one `PocsagFrame` per address codeword
-  that carried information.
+- `PocsagChannelDecoder::new(input_rate, freq_offset_hz, baud)` — one rate
+  (512 / 1200 / 2400), or `0` / `new_auto` for all three at once (what the
+  runtime uses: networks often mix rates on one frequency). `process(iq)`
+  returns messages once they are complete: a message closes on an idle
+  codeword, the next address, loss of sync, or `flush()` at the end of a
+  recording (which also reads a final batch cut short).
+- `BatchReader` / `decode_bits(bits, baud)` — the bit-stream core.
+  Messages carry on across batch boundaries. A codeword BCH cannot fix
+  inside a message is kept as received (`damaged` counts them, and
+  `crc_ok` is false for that message) so the rest of the text stays
+  aligned.
 
 `to_message(f, frequency_hz, level_dbfs, source)` normalizes a
 `PocsagFrame` into the bus `Message`: `mode = Mode::Pocsag`, body
 `MessageBody::Pocsag { kind, details }` where `kind` is
 `"numeric"` / `"alpha"` / `"tone"` and `details` is a JSON object with
-`capcode`, `function`, `baud`, `text`. `decode.crc_ok = true` (every
-emitted codeword passed BCH + parity, possibly after correction),
+`capcode`, `function`, `baud`, `text`, `damaged`. `decode.crc_ok` is
+true when every codeword passed BCH + parity (possibly after correction),
 `decode.fec_corrected = Some(total bits flipped by BCH)`, RSSI from the
 channel level, and the raw 32-bit codewords (big-endian bytes) travel as
 `raw`.
@@ -79,14 +100,19 @@ The public IQ constants:
 The 2-FSK NRZ demodulator, structured after the NAVTEX FSK demod but for
 a wider-shift, faster signal:
 
-- per-sample frequency discriminator `arg(x · conj(x_prev))`;
+- per-sample frequency discriminator `arg(x · conj(x_prev))`, **clipped**
+  at 1.6x the phase step of a 4.5 kHz deviation (below the FM threshold a
+  noise click jumps the phase by up to 2π in one sample, which would swamp
+  a bit);
 - a **slow DC tracker** (`FREQ_ALPHA = 0.0003`) that absorbs residual
   carrier/tuning offset so only the FSK swing remains;
-- per-bit **integrate-and-dump** at the selected baud
-  (`samples_per_bit = CHANNEL_RATE / baud`) with a zero-crossing timing
-  nudge (`TIMING_GAIN = 0.10`);
-- hard slice → one bit per symbol: a positive (higher-frequency) tone
-  slices to 1, negative to 0.
+- a one-bit moving sum (the matched filter for NRZ); the bit decision is
+  that sum at the end of each bit, and its value is kept as the bit's soft
+  value (`take_soft`);
+- bit clock steered by the **filtered** signal's zero crossings (they fall
+  half a bit after the decision instants; `TIMING_GAIN = 0.05`). The old
+  demod followed the raw discriminator's crossings, which noise makes many
+  times per bit.
 
 NRZ polarity is ambiguous on air (it depends on the receiver's sideband),
 so the demod does NOT try to fix absolute polarity — the channel decoder
@@ -199,7 +225,8 @@ The DECODE/framing layer verifies against **spec-cited** ground truth —
 hand-built codewords assembled from the ITU-R M.584-2 field layout, not an
 encode→decode self-loopback hidden behind the modulator. The DEMOD front
 end is validated **only** by a synthetic modulate→AWGN→demod path. There
-is **no real off-air IQ** anywhere in this crate. All tests are inline
+is no recording vendored in this crate (the off-air checks are the bench
+gate and xng-corpus `iq/pocsag/`). All tests are inline
 `#[cfg(test)]` modules in each source file (there is no `tests/`
 directory).
 
@@ -253,21 +280,16 @@ stays spec-anchored by its own codeword tests.
 
 ## Known limitations / deferred
 
-- **No real off-air validation.** The entire DEMOD chain is validated only
-  by the synthetic modulate→complex-AWGN→demod path; no recorded POCSAG
-  capture exists in this crate. The crate's own header states this
-  explicitly: "no off-air IQ is available." All BER/SNR figures (14 dB,
-  12 dB, < 5 % raw BER) are synthetic AWGN, not real RF.
-- **Operator-known baud and offset.** `PocsagChannelDecoder::new` requires
-  the caller to supply both the baud (512/1200/2400) and the
-  `freq_offset_hz`; there is no automatic baud detection and no automatic
-  channel/carrier acquisition. The demod's slow DC tracker absorbs only
-  residual tuning error, not a coarse offset.
-- **Function-code heuristic for numeric vs alpha.** The numeric/alpha
-  class is chosen solely by `function == 3 → alpha`, the de-facto
-  convention; a transmission whose paging plan uses a different mapping
-  would be mis-classed. (The body is decoded one way per the function
-  code; both decodings are available in `frame` but only one is emitted.)
+- **Three public recordings, all clean.** They prove the format and the
+  framing; weak-signal figures come from adding noise to them. A long
+  live capture from a busy network (mixed rates, many messages) is the
+  next check, against multimon-ng on the same file.
+- **No automatic carrier acquisition.** The demod's slow DC tracker
+  absorbs only residual tuning error, not a coarse offset.
+- **Numeric vs alpha is a guess by content.** `frame::choose_text` decodes
+  both and picks the believable one (function 3 leans alpha); a short
+  numeric page made only of characters that are also printable alpha
+  could be shown the wrong way.
 - **Orphan message codewords dropped.** Message codewords seen before any
   address codeword in a batch are discarded — they cannot be attributed to
   a capcode.
@@ -299,14 +321,14 @@ stays spec-anchored by its own codeword tests.
    integer-bit invariant (asserted by
    `channel_rate_is_integer_bit_multiple_for_all_bauds`).
 6. `PocsagChannelDecoder::new` returns `Err` for any baud not in
-   `BAUDS = [512, 1200, 2400]`; baud is per-decoder, fixed at
-   construction.
-7. The channel decoder dedups on `capcode|function|kind|text` and
-   re-scans with overlap across `process` chunks — do not assume one
-   frame per call or that a repeated identical page is re-emitted.
-8. BCH `correct` returns `None` for > 2 errors; such codewords are
-   skipped, so `crc_ok` is `true` for every *emitted* frame by
-   construction (only correctable codewords ever reach a `PocsagFrame`).
+   `BAUDS = [512, 1200, 2400]`; `0` means all three.
+7. Every transmission of a message is reported (pagers resend on purpose);
+   there is no dedup across transmissions.
+8. A message only comes out when it closes. At the end of a file, call
+   `flush()` (the runtime does) or the last message is lost.
+9. Test signals need a short carrier tail after the last batch
+   (`modulate::frame_bits` adds 32 bits) or the demod has not clocked out
+   the final bits when the input stops.
 
 ## Key references
 

@@ -14,6 +14,8 @@
 //! - Aero-L  UDP  `:5571`  JAERO JDUMP JSON
 //! - Aero-C  UDP  `:5561`  JAERO JDUMP JSON
 //! - Iridium TCP  `:5590`  iridium-toolkit ACARS JSON, one object per line
+//! - Sonde   UDP  `:5573`  radiosonde_auto_rx payload summary JSON (the sonde
+//!   intake next to the aggregator, ms-importer-sondehub)
 //!
 //! STD-C / ADS-B / UAT / … have no per-port ingest — those modes reach
 //! Airframes via asf-2.0 only.
@@ -37,6 +39,10 @@ pub enum Proto {
     Tcp,
     /// HTTP POST of batched JSON (the AIS intake).
     Http,
+    /// Only through the feed gateway (`transport = "quic"`): a mode with no
+    /// per-port ingest, sent while the gateway lists it and dropped
+    /// otherwise.
+    Gateway,
 }
 
 impl std::str::FromStr for Proto {
@@ -46,6 +52,7 @@ impl std::str::FromStr for Proto {
             "udp" => Ok(Proto::Udp),
             "tcp" => Ok(Proto::Tcp),
             "http" => Ok(Proto::Http),
+            "gateway" => Ok(Proto::Gateway),
             other => Err(format!("unknown transport `{other}` (use udp, tcp or http)")),
         }
     }
@@ -57,6 +64,7 @@ impl Proto {
             Proto::Udp => "udp",
             Proto::Tcp => "tcp",
             Proto::Http => "http",
+            Proto::Gateway => "gateway",
         }
     }
 }
@@ -68,6 +76,8 @@ pub struct AirframesTarget {
     pub port: u16,
     pub proto: Proto,
     pub station_id: String,
+    /// Sent as `station_uuid` so the station keeps its feed when renamed.
+    pub station_uuid: Option<String>,
 }
 
 impl AirframesTarget {
@@ -89,6 +99,13 @@ pub struct Route {
 #[derive(Clone, Debug, Default)]
 pub struct AirframesRouter {
     pub routes: Vec<Route>,
+    /// Send every feed as its own stream on one connection to the Airframes
+    /// feed gateway, falling back to the per-port ingests while it is down
+    /// (`transport = "quic"`). See [`crate::outputs::airframes_quic`].
+    pub quic: Option<crate::outputs::airframes_quic::QuicSettings>,
+    /// The stations fed, registered with the signed-in account
+    /// ([`crate::outputs::station_link`]).
+    pub links: Vec<crate::outputs::station_link::StationLink>,
 }
 
 impl AirframesRouter {
@@ -122,6 +139,26 @@ impl AirframesRouter {
     pub fn resolve(&self, mode: Mode, sdr_id: Option<&str>) -> Option<&AirframesTarget> {
         self.resolve_all(mode, sdr_id).into_iter().next()
     }
+
+    /// A station is named or numbered differently on Airframes now: feed it
+    /// as such from here on.
+    pub fn apply(&mut self, renamed: &[crate::outputs::station_link::Renamed]) {
+        for r in renamed {
+            for route in &mut self.routes {
+                let t = &mut route.target;
+                if t.station_id == r.from.0 && t.station_uuid.as_deref() == Some(r.from.1.as_str()) {
+                    t.station_id = r.to.0.clone();
+                    t.station_uuid = Some(r.to.1.clone());
+                }
+            }
+            for l in &mut self.links {
+                if l.ident == r.from.0 && l.uuid == r.from.1 {
+                    l.ident = r.to.0.clone();
+                    l.uuid = r.to.1.clone();
+                }
+            }
+        }
+    }
 }
 
 /// The default public Airframes ingest for a mode, or `None` if that mode has
@@ -135,6 +172,7 @@ pub fn default_endpoint(mode: Mode) -> Option<(&'static str, u16, Proto)> {
         Mode::AeroL => Some((AIRFRAMES_HOST, 5571, Proto::Udp)),
         Mode::AeroC => Some((AIRFRAMES_HOST, 5561, Proto::Udp)),
         Mode::Iridium => Some((AIRFRAMES_HOST, 5590, Proto::Tcp)),
+        Mode::Sonde => Some((AIRFRAMES_HOST, 5573, Proto::Udp)),
         _ => None,
     }
 }
@@ -166,9 +204,30 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         // No public per-port Airframes ingest — fed via asf-2.0, not the
         // per-mode router (so no station-id suffix).
         Mode::Aprs | Mode::Pocsag | Mode::Eot | Mode::Flex | Mode::Vdes | Mode::Time => None,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => None,
+        // Navaid reports: shown locally; no Airframes ingest yet.
+        Mode::Dme => None,
+        // Drone RF fingerprints: shown locally; fed via asf-2.0 only.
+        Mode::DroneRf => None,
+        // Drone Remote ID: shown locally; no Airframes ingest yet.
+        Mode::RidWifi => None,
         // Airband audio feeds the ATC aggregator (`--atc-feed`), not the
         // per-port message ingests.
         Mode::Airband => None,
+        // Drone Remote ID goes out over asf-2.0 only.
+        Mode::RidBt => None,
+        // Navaid monitoring goes out over asf-2.0 only.
+        Mode::Vor | Mode::Ils => None,
+        // Drone identification goes out over asf-2.0 only.
+        Mode::DjiDroneid => None,
+        // Drone link detections stay local: no Airframes ingest.
+        Mode::DroneLink => None,
+        // Drone detections go out over asf-2.0 only.
+        Mode::Fpv => None,
+        // Bluetooth sightings are shown locally and go out over asf-2.0.
+        Mode::Ble | Mode::BtClassic | Mode::Ble5 => None,
+        // Analog video reports go out over asf-2.0 only; pictures stay local.
+        Mode::AnalogVideo => None,
         Mode::Extern => None,
     }
 }
@@ -208,7 +267,10 @@ pub fn cli_router(feed: bool, station_id: &str, modes: &[Mode]) -> AirframesRout
     if !feed {
         return AirframesRouter::default();
     }
-    let routes = modes
+    let explicit = crate::outputs::station_uuid::from_env();
+    let station_uuid = crate::outputs::station_uuid::resolve("base", station_id, explicit.as_deref());
+    let station_id = &crate::outputs::station_uuid::effective_ident("base", station_id);
+    let routes: Vec<Route> = modes
         .iter()
         .filter_map(|&mode| {
             if !has_serializer(mode) {
@@ -223,28 +285,61 @@ pub fn cli_router(feed: bool, station_id: &str, modes: &[Mode]) -> AirframesRout
                     port,
                     proto,
                     station_id: station_id.to_string(),
+                    station_uuid: Some(station_uuid.clone()),
                 },
             })
         })
         .collect();
-    AirframesRouter { routes }
+    let links = modes
+        .iter()
+        .find_map(|&m| crate::outputs::station_link::source_type(m))
+        .map(|source_type| crate::outputs::station_link::StationLink {
+            slot: "base".into(),
+            ident: station_id.to_string(),
+            uuid: station_uuid.clone(),
+            source_type,
+            explicit_uuid: explicit.is_some(),
+        })
+        .into_iter()
+        .collect();
+    AirframesRouter { routes, quic: None, links }
 }
 
 /// Serialize a message into its mode's native Airframes line/datagram
 /// payload (no trailing newline), stamping `station_id`. Returns `None` when
 /// the body doesn't match the mode or isn't something that ingest takes. AIS
 /// is batched separately (see [`AisBatcher`]).
-fn serialize(msg: &Message, mode: Mode, station_id: &str) -> Option<Vec<u8>> {
-    use crate::outputs::{acarsdec_json, dumphfdl_json, dumpvdl2_json, iridium_toolkit_json, jaero_json};
-    let v = match mode {
+fn serialize(msg: &Message, mode: Mode, station_id: &str, station_uuid: Option<&str>) -> Option<Vec<u8>> {
+    use crate::outputs::{
+        acarsdec_json, dumphfdl_json, dumpvdl2_json, iridium_toolkit_json, jaero_json, sonde_summary,
+    };
+    let mut v = match mode {
         Mode::AcarsPoa => acarsdec_json::format_acarsdec_with_station(msg, Some(station_id)),
         Mode::Vdl2 => dumpvdl2_json::format_dumpvdl2(msg, Some(station_id)),
         Mode::Hfdl => dumphfdl_json::format_dumphfdl(msg, Some(station_id)),
         Mode::AeroL | Mode::AeroC => jaero_json::format_jaero(msg, Some(station_id)),
         Mode::Iridium => iridium_toolkit_json::format_iridium_toolkit(msg, station_id),
+        Mode::Sonde => sonde_summary::format_payload_summary(msg, station_id),
         _ => None,
     }?;
+    if let Some(u) = station_uuid {
+        stamp_station_uuid(&mut v, mode, u);
+    }
     Some(v.to_string().into_bytes())
+}
+
+/// Add `station_uuid` next to the field the ingest reads the station ident
+/// from (the sonde payload summary: next to `station`).
+fn stamp_station_uuid(v: &mut serde_json::Value, mode: Mode, uuid: &str) {
+    let obj = match mode {
+        Mode::Vdl2 => v.get_mut("vdl2"),
+        Mode::Hfdl => v.get_mut("hfdl"),
+        Mode::Iridium => v.get_mut("source"),
+        _ => Some(v),
+    };
+    if let Some(serde_json::Value::Object(o)) = obj {
+        o.insert("station_uuid".into(), serde_json::Value::String(uuid.to_string()));
+    }
 }
 
 /// Lines queued per TCP ingest while it is unreachable; the oldest are kept
@@ -349,12 +444,13 @@ async fn udp_dest(endpoint: &str) -> std::io::Result<(std::net::SocketAddr, UdpS
 struct TcpFeed {
     tx: mpsc::Sender<Vec<u8>>,
     dropped: u64,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl TcpFeed {
     fn spawn(endpoint: String) -> Self {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(TCP_QUEUE);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             // A line that failed to write is retried on the next connection.
             let mut pending: Option<Vec<u8>> = None;
@@ -389,7 +485,7 @@ impl TcpFeed {
                 }
             }
         });
-        Self { tx, dropped: 0 }
+        Self { tx, dropped: 0, task }
     }
 
     fn send(&mut self, mut line: Vec<u8>, endpoint: &str) -> bool {
@@ -418,20 +514,26 @@ const AIS_INTERVAL: Duration = Duration::from_secs(5);
 /// in AIS-catcher's `jsonaiscatcher` envelope under the feed's station id.
 struct AisBatcher {
     tx: mpsc::Sender<serde_json::Value>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl AisBatcher {
-    fn spawn(url: String, station: String) -> Self {
+    fn spawn(url: String, station: String, station_uuid: Option<String>) -> Self {
         let (tx, mut rx) = mpsc::channel::<serde_json::Value>(AIS_BATCH * 4);
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
             let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build();
             let mut queue: VecDeque<serde_json::Value> = VecDeque::new();
             let mut dropped: u64 = 0;
             let mut tick = tokio::time::interval(AIS_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The bus closed: post what is queued once more, then end.
+            let mut closed = false;
             loop {
+                if closed && queue.is_empty() {
+                    break;
+                }
                 tokio::select! {
-                    m = rx.recv() => match m {
+                    m = rx.recv(), if !closed => match m {
                         Some(m) => {
                             queue.push_back(m);
                             while queue.len() > AIS_QUEUE {
@@ -442,13 +544,13 @@ impl AisBatcher {
                                 }
                             }
                         }
-                        None => break,
+                        None => closed = true,
                     },
                     _ = tick.tick() => {
                         while !queue.is_empty() {
                             let n = queue.len().min(AIS_BATCH);
                             let batch: Vec<_> = queue.iter().take(n).cloned().collect();
-                            let body = crate::outputs::aiscatcher_json::envelope(&station, batch);
+                            let body = crate::outputs::aiscatcher_json::envelope(&station, station_uuid.as_deref(), batch);
                             let (agent2, url2) = (agent.clone(), url.clone());
                             let res = tokio::task::spawn_blocking(move || post_gzip_json(&agent2, &url2, &body)).await;
                             match res {
@@ -465,11 +567,15 @@ impl AisBatcher {
                                 }
                             }
                         }
+                        if closed && !queue.is_empty() {
+                            tracing::warn!("airframes ais: {} message(s) not posted at shutdown", queue.len());
+                            break;
+                        }
                     }
                 }
             }
         });
-        Self { tx }
+        Self { tx, task }
     }
 }
 
@@ -488,28 +594,70 @@ fn post_gzip_json(agent: &ureq::Agent, url: &str, body: &serde_json::Value) -> R
 }
 
 /// Consume the bus and feed each message to every target for its mode.
-pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRouter) -> std::io::Result<()> {
+pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: AirframesRouter) -> std::io::Result<()> {
     let mut sent: u64 = 0;
     // Deliveries per target, for the shutdown log when there's more than one.
     let mut per_target: std::collections::BTreeMap<String, u64> = Default::default();
     let mut udp: HashMap<String, UdpFeed> = HashMap::new();
     let mut tcp: HashMap<String, TcpFeed> = HashMap::new();
-    let mut ais: HashMap<(String, String), AisBatcher> = HashMap::new();
+    let mut ais: HashMap<(String, String, Option<String>), AisBatcher> = HashMap::new();
+    let uplink = router.quic.clone().map(|mut q| {
+        // A caller's tag (xng extern: the decoder format) plus the routes.
+        q.instance_tag = match q.instance_tag.as_str() {
+            "" => instance_tag(&router),
+            t => format!("{t}-{}", instance_tag(&router)),
+        };
+        crate::outputs::airframes_quic::Uplink::spawn(q)
+    });
+    let mut via_quic: u64 = 0;
+    let mut gateway_dropped: u64 = 0;
+    // Register the stations with the signed-in account; renames on the
+    // website (and the station UUID Airframes answers) apply at once.
+    let (renames_tx, mut renames) = tokio::sync::mpsc::unbounded_channel();
+    crate::outputs::station_link::spawn(
+        router.links.clone(),
+        router.quic.as_ref().and_then(|q| q.credentials.clone()),
+        Some(renames_tx),
+    );
     loop {
-        match rx.recv().await {
+        let next = tokio::select! {
+            m = rx.recv() => m,
+            Some(r) = renames.recv() => {
+                router.apply(&r);
+                continue;
+            }
+        };
+        match next {
             Ok(msg) => {
                 let sdr_id = msg.source.sdr.as_ref().map(|s| s.id.as_str());
                 // Targets under one station id share one serialization.
-                let mut line: Option<(&str, Option<Vec<u8>>)> = None;
-                for target in router.resolve_all(msg.mode, sdr_id) {
+                let mut line: Option<(String, Option<String>, Option<Vec<u8>>)> = None;
+                let targets: Vec<AirframesTarget> =
+                    router.resolve_all(msg.mode, sdr_id).into_iter().cloned().collect();
+                for target in &targets {
+                    if let (Some(up), true) = (&uplink, via_gateway(target)) {
+                        if quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
+                            via_quic += 1;
+                            continue;
+                        }
+                    }
                     let endpoint = target.endpoint();
                     let delivered = match target.proto {
+                        Proto::Gateway => {
+                            // Gateway-only mode the gateway does not take (now).
+                            gateway_dropped += 1;
+                            continue;
+                        }
                         Proto::Udp | Proto::Tcp => {
-                            if line.as_ref().map(|(id, _)| *id) != Some(target.station_id.as_str()) {
-                                let bytes = serialize(&msg, msg.mode, &target.station_id);
-                                line = Some((target.station_id.as_str(), bytes));
+                            let same = line
+                                .as_ref()
+                                .is_some_and(|(id, uuid, _)| *id == target.station_id && *uuid == target.station_uuid);
+                            if !same {
+                                let bytes =
+                                    serialize(&msg, msg.mode, &target.station_id, target.station_uuid.as_deref());
+                                line = Some((target.station_id.clone(), target.station_uuid.clone(), bytes));
                             }
-                            let Some(bytes) = line.as_ref().and_then(|(_, b)| b.clone()) else {
+                            let Some(bytes) = line.as_ref().and_then(|(_, _, b)| b.clone()) else {
                                 continue;
                             };
                             if target.proto == Proto::Udp {
@@ -524,9 +672,13 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRou
                         }
                         Proto::Http => match crate::outputs::aiscatcher_json::format_aiscatcher(&msg) {
                             Some(v) => {
-                                let key = (endpoint.clone(), target.station_id.clone());
+                                let key = (endpoint.clone(), target.station_id.clone(), target.station_uuid.clone());
                                 let batcher = ais.entry(key).or_insert_with(|| {
-                                    AisBatcher::spawn(format!("http://{endpoint}/"), target.station_id.clone())
+                                    AisBatcher::spawn(
+                                        format!("http://{endpoint}/"),
+                                        target.station_id.clone(),
+                                        target.station_uuid.clone(),
+                                    )
                                 });
                                 batcher.tx.try_send(v).is_ok()
                             }
@@ -545,27 +697,142 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, router: AirframesRou
             Err(broadcast::error::RecvError::Closed) => break,
         }
     }
-    // Let each UDP target send what it still has queued, as the direct sends
-    // did before; bounded so a stuck lookup can't hold up shutdown.
-    let deadline = tokio::time::Instant::now() + UDP_DRAIN;
+    // Let each UDP target send what it still has queued; bounded so a stuck
+    // lookup can't hold up shutdown.
+    let udp_deadline = tokio::time::Instant::now() + UDP_DRAIN;
     for UdpFeed { tx, task, .. } in udp.into_values() {
         drop(tx);
-        let _ = tokio::time::timeout_at(deadline, task).await;
+        let _ = tokio::time::timeout_at(udp_deadline, task).await;
     }
     // Counts are messages handed to each target's sender (UDP and TCP send
     // from their own tasks).
-    tracing::info!("airframes output: {sent} message(s) sent");
+    tracing::info!("airframes output: {sent} message(s) sent per port, {via_quic} over the feed gateway, {gateway_dropped} not taken");
     if per_target.len() > 1 {
         for (target, n) in &per_target {
             tracing::info!("airframes output: {n} to {target}");
         }
     }
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    let uplink_done = async {
+        if let Some(up) = uplink {
+            up.finish(deadline).await;
+        }
+    };
+    tokio::join!(drain_writers(tcp, ais), uplink_done);
     Ok(())
+}
+
+/// How long finishing (a decoded file, `xng extern` input that ended) waits
+/// for the per-port writers to send what they queued.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Lets the TCP and AIS writers finish their queues (they end once their
+/// sender is dropped), up to [`DRAIN_TIMEOUT`] in all; says what did not.
+async fn drain_writers(tcp: HashMap<String, TcpFeed>, ais: HashMap<(String, String, Option<String>), AisBatcher>) {
+    let mut tasks: Vec<(String, tokio::task::JoinHandle<()>)> = Vec::new();
+    for (endpoint, f) in tcp {
+        drop(f.tx);
+        tasks.push((endpoint, f.task));
+    }
+    for ((endpoint, _, _), b) in ais {
+        drop(b.tx);
+        tasks.push((endpoint, b.task));
+    }
+    let deadline = tokio::time::Instant::now() + DRAIN_TIMEOUT;
+    for (endpoint, mut task) in tasks {
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            tracing::warn!("airframes output: {endpoint} did not take all queued messages before exit");
+        }
+    }
+}
+
+/// A short stable tag for what this process feeds (its routes), so the
+/// gateway tells two xng processes on one host apart.
+fn instance_tag(router: &AirframesRouter) -> String {
+    let mut keys: Vec<String> = router
+        .routes
+        .iter()
+        .map(|r| format!("{}:{}:{}", r.sdr_id.as_deref().unwrap_or("any"), r.mode.as_str(), r.target.station_id))
+        .collect();
+    keys.sort();
+    // FNV-1a: stable across builds (std's hasher is not guaranteed to be).
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in keys.join(",").bytes() {
+        h = (h ^ b as u64).wrapping_mul(0x100000001b3);
+    }
+    format!("{:08x}", h as u32)
+}
+
+/// Whether a route's messages may go through the feed gateway. A mode
+/// pointed at another host (a private ingest) keeps its per-port feed: the
+/// gateway relays only to Airframes.
+fn via_gateway(target: &AirframesTarget) -> bool {
+    target.proto == Proto::Gateway || target.host == AIRFRAMES_HOST
+}
+
+/// Offer a message to the feed gateway uplink. False: send it per port.
+/// `hold`: a gateway-only mode, kept until the gateway decides on its feed.
+fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> bool {
+    use crate::outputs::airframes_quic::{xng_payload, FeedSpec, XNG_FORMAT};
+    let Some(format) = up.wire_format(msg.mode) else { return false };
+    let bytes = if format == XNG_FORMAT {
+        let Some(b) = xng_payload(msg, &target.station_id) else { return false };
+        b
+    } else if msg.mode == Mode::Ais {
+        // One single-message batch body per DATA frame (the AIS intake's shape).
+        let Some(v) = crate::outputs::aiscatcher_json::format_aiscatcher(msg) else { return false };
+        crate::outputs::aiscatcher_json::envelope(&target.station_id, target.station_uuid.as_deref(), vec![v]).to_string().into_bytes()
+    } else {
+        let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        b
+    };
+    // xng extern feeds are named for the decoder they wrap, so one instance
+    // running xng and acarsdec on the same mode keeps two feeds.
+    let app = &msg.source.app;
+    let decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
+    let spec = FeedSpec {
+        key: format!("{}:{}:{}{}", sdr_id.unwrap_or("any"), msg.mode.as_str(), target.station_id, decoder_tag),
+        mode: msg.mode,
+        format,
+        station_ident: target.station_id.clone(),
+        station_uuid: target.station_uuid.clone(),
+        sdr_id: sdr_id.map(str::to_string),
+        decoder: (app.name.clone(), app.version.clone()),
+    };
+    let capture_us = msg.timestamp.timestamp_micros().max(0) as u64;
+    up.send(&spec, capture_us, bytes, hold)
+}
+
+/// Routes for modes that have no per-port ingest but can go through the
+/// feed gateway (sent while it lists them). `station_id` gives each mode's id.
+pub fn add_gateway_routes(router: &mut AirframesRouter, modes: &[(Option<String>, Mode, String, Option<String>)]) {
+    for (sdr_id, mode, station_id, station_uuid) in modes {
+        if !crate::outputs::airframes_quic::gateway_eligible(*mode)
+            || router.routes.iter().any(|r| r.mode == *mode && r.sdr_id == *sdr_id)
+        {
+            continue;
+        }
+        router.routes.push(Route {
+            sdr_id: sdr_id.clone(),
+            mode: *mode,
+            target: AirframesTarget { host: String::new(), port: 0, proto: Proto::Gateway, station_id: station_id.clone(), station_uuid: station_uuid.clone() },
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_hosts_stay_per_port() {
+        let t = |host: &str, proto| AirframesTarget { host: host.into(), port: 5550, proto, station_id: "X".into(), station_uuid: None };
+        assert!(via_gateway(&t(AIRFRAMES_HOST, Proto::Udp)));
+        assert!(via_gateway(&t("", Proto::Gateway)));
+        assert!(!via_gateway(&t("acars.example.net", Proto::Udp)));
+        assert!(!via_gateway(&t("10.0.0.5", Proto::Tcp)));
+    }
 
     #[test]
     fn auto_suffix_appends_and_swaps() {
@@ -579,6 +846,7 @@ mod tests {
     #[test]
     fn resolve_prefers_exact_session_then_wildcard() {
         let r = AirframesRouter {
+            links: Vec::new(),
             routes: vec![
                 Route {
                     sdr_id: Some("rtl0".into()),
@@ -588,6 +856,7 @@ mod tests {
                         port: 5550,
                         proto: Proto::Udp,
                         station_id: "EXACT".into(),
+                        station_uuid: None,
                     },
                 },
                 Route {
@@ -598,9 +867,11 @@ mod tests {
                         port: 5550,
                         proto: Proto::Udp,
                         station_id: "WILD".into(),
+                        station_uuid: None,
                     },
                 },
             ],
+            quic: None,
         };
         assert_eq!(r.resolve(Mode::AcarsPoa, Some("rtl0")).unwrap().station_id, "EXACT");
         assert_eq!(r.resolve(Mode::AcarsPoa, Some("other")).unwrap().station_id, "WILD");
@@ -765,6 +1036,7 @@ mod tests {
         assert_eq!(default_endpoint(Mode::AeroL), Some((AIRFRAMES_HOST, 5571, Proto::Udp)));
         assert_eq!(default_endpoint(Mode::AeroC), Some((AIRFRAMES_HOST, 5561, Proto::Udp)));
         assert_eq!(default_endpoint(Mode::Iridium), Some((AIRFRAMES_HOST, 5590, Proto::Tcp)));
+        assert_eq!(default_endpoint(Mode::Sonde), Some((AIRFRAMES_HOST, 5573, Proto::Udp)));
         // No public per-port ingest → asf-2.0 only.
         assert_eq!(default_endpoint(Mode::StdC), None);
         assert_eq!(default_endpoint(Mode::Adsb), None);
@@ -807,7 +1079,7 @@ mod tests {
             for f in dec.process(chunk) {
                 if f.acars.is_some() {
                     let m = xng_mode_vdl2::to_message(&f, 136_975_000, -10.77, prov());
-                    if let Some(b) = serialize(&m, Mode::Vdl2, "XX-TEST-VDL2") {
+                    if let Some(b) = serialize(&m, Mode::Vdl2, "XX-TEST-VDL2", None) {
                         out.push(("dumpvdl2", String::from_utf8(b).unwrap()));
                         break 'vdl2;
                     }
@@ -822,7 +1094,7 @@ mod tests {
             for e in dec.process(chunk) {
                 if e.acars.as_ref().is_some_and(|b| b.crc_ok) {
                     let m = xng_mode_aero::to_message(&e, 1_545_000_000, -20.0, prov());
-                    if let Some(b) = serialize(&m, Mode::AeroL, "XX-TEST-IMSL") {
+                    if let Some(b) = serialize(&m, Mode::AeroL, "XX-TEST-IMSL", None) {
                         out.push(("jaero", String::from_utf8(b).unwrap()));
                         break 'aero;
                     }
@@ -846,12 +1118,25 @@ mod tests {
         perf[16] = 2; // flight leg
         perf[17] = 7; // ground station
         let perf = pdu::build_mpdu_downlink(7, 0xC7, &[pdu::build_lpdu_hfnpdu(&perf)]);
+        // A squitter from Shannon, and frequency data inside a logon resume.
+        let squitter = pdu::build_spdu(7, 1069, 52);
+        let rev = |x: u8| x.reverse_bits();
+        let mut resume = vec![0x4F, rev(0x89), rev(0x64), rev(0x06), 0xFF, 0xD5];
+        resume.extend_from_slice(b"ETD75F");
+        resume.extend_from_slice(&[0x00, 0x00, 0x02, 0x00, 0x00]); // a position
+        resume.extend_from_slice(&((9u16 * 3600 + 34 * 60 + 42) / 2).to_le_bytes());
+        resume.extend_from_slice(&[3, 0b100, 0, 0b0101 << 4, 0, 0]);
+        let fcs = xng_dsp::checksum::HDLC_FCS.checksum(&resume);
+        resume.extend(fcs.to_le_bytes());
+        let resume = pdu::build_mpdu_downlink(3, 0xFF, &[resume]);
         let mut events = parser.parse(&logon, 1800);
         events.extend(parser.parse(&acars, 1800));
         events.extend(parser.parse(&perf, 1800));
+        events.extend(parser.parse(&squitter, 300));
+        events.extend(parser.parse(&resume, 300));
         for e in &events {
             let m = xng_mode_hfdl::to_message(e, 8_927_000, -23.0, prov());
-            if let Some(b) = serialize(&m, Mode::Hfdl, "XX-TEST-HFDL") {
+            if let Some(b) = serialize(&m, Mode::Hfdl, "XX-TEST-HFDL", None) {
                 out.push(("dumphfdl", String::from_utf8(b).unwrap()));
             }
         }
@@ -868,7 +1153,7 @@ mod tests {
             raw_bits: Vec::new(),
         };
         let m = xng_mode_iridium::to_message(&f, 1_626_270_000, -41.0, prov());
-        out.push(("iridium-toolkit", String::from_utf8(serialize(&m, Mode::Iridium, "XX-TEST-IRDM").unwrap()).unwrap()));
+        out.push(("iridium-toolkit", String::from_utf8(serialize(&m, Mode::Iridium, "XX-TEST-IRDM", None).unwrap()).unwrap()));
 
         // AIS: a class A position report and a static/voyage report.
         let mut msgs = Vec::new();
@@ -901,8 +1186,16 @@ mod tests {
             };
             msgs.push(crate::outputs::aiscatcher_json::format_aiscatcher(&m).unwrap());
         }
-        let env = crate::outputs::aiscatcher_json::envelope("XX-TEST-AIS", msgs);
+        let env = crate::outputs::aiscatcher_json::envelope("XX-TEST-AIS", None, msgs);
         out.push(("aiscatcher", env.to_string()));
+
+        // Sonde: the rs1729/RS rs41.txt example frame (sonde K1930293, near Zagreb).
+        const RS41_FRAME: &str = "8635f44093df1a602c87e0fa0521e8943d9cef4c7a67393f6d39fb546461f2111b6447ab79a746c80350cda5344157f8c0c12234f46902220f792816174b313933303239331a00000300000a00002f0007322ce53e31991abf12dada3eb68468c16755d51c7a2a15310216060245f302000d08a31607821e08bb210219060243f302000000000000000000000000000000220d7c1e0807d03cdc071fd81ddb19d70a8d0eb602b60cb518d40692ff00ff00ff001c277d59b8d83301ff0f881f0f38f4fe18b283038735ff000000003eb8ff4947201e6e3aff55415f13fc6e005440440cf100009e9f7406f85800832b631719d70010bebc172a8b00000000000000000000000000000000000000000000a48b7b15366181193ef05d07e1245b1be0f721f801f60804107b0b76110000000000000000000000000000000000ecc7";
+        let bytes: Vec<u8> =
+            (0..RS41_FRAME.len()).step_by(2).map(|i| u8::from_str_radix(&RS41_FRAME[i..i + 2], 16).unwrap()).collect();
+        let d = xng_mode_sonde::decode_dewhitened(&bytes).unwrap();
+        let m = xng_mode_sonde::to_message(&d, 403_000_000, -30.0, prov());
+        out.push(("sonde", String::from_utf8(serialize(&m, Mode::Sonde, "XX-TEST-SONDE", None).unwrap()).unwrap()));
 
         if let Ok(dir) = std::env::var("XNG_WIRE_SAMPLES_DIR") {
             let mut files: HashMap<&str, String> = HashMap::new();
@@ -924,16 +1217,27 @@ mod tests {
         let count = |feed: &str| samples.iter().filter(|(f, _)| *f == feed).count();
         assert_eq!(count("dumpvdl2"), 1, "{samples:#?}");
         assert_eq!(count("jaero"), 1, "{samples:#?}");
-        assert_eq!(count("dumphfdl"), 2, "ACARS + performance data: {samples:#?}");
+        assert_eq!(
+            count("dumphfdl"),
+            5,
+            "logon confirm, ACARS, performance data, squitter, frequency data: {samples:#?}"
+        );
         assert_eq!(count("iridium-toolkit"), 1);
         assert_eq!(count("aiscatcher"), 1);
+        assert_eq!(count("sonde"), 1);
         for (feed, line) in &samples {
             let v: serde_json::Value = serde_json::from_str(line).unwrap();
             match *feed {
                 "dumpvdl2" => assert_eq!(v["vdl2"]["station"], "XX-TEST-VDL2"),
                 "dumphfdl" => {
                     assert_eq!(v["hfdl"]["station"], "XX-TEST-HFDL");
-                    assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "A1B2C3", "{v}");
+                    if v["hfdl"].get("spdu").is_some() {
+                        assert_eq!(v["hfdl"]["spdu"]["src"]["id"], 7, "{v}");
+                    } else if v["hfdl"]["lpdu"]["hfnpdu"]["type"]["id"] == 213 {
+                        assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "896406", "{v}");
+                    } else {
+                        assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "A1B2C3", "{v}");
+                    }
                 }
                 "jaero" => {
                     assert_eq!(v["station"], "XX-TEST-IMSL");
@@ -945,6 +1249,22 @@ mod tests {
                 }
                 "iridium-toolkit" => assert_eq!(v["source"]["station_id"], "XX-TEST-IRDM"),
                 "aiscatcher" => assert_eq!(v["msgs"].as_array().unwrap().len(), 2),
+                "sonde" => {
+                    // The radiosonde_auto_rx payload summary the sonde intake reads.
+                    assert_eq!(v["type"], "PAYLOAD_SUMMARY");
+                    assert_eq!(v["station"], "XX-TEST-SONDE");
+                    assert_eq!(v["callsign"], "K1930293");
+                    assert_eq!(v["model"], "RS41");
+                    assert_eq!(v["frame"], 5910);
+                    assert_eq!(v["sats"], 8);
+                    assert_eq!(v["freq"], "403.000 MHz");
+                    assert!((v["latitude"].as_f64().unwrap() - 46.050_263).abs() < 1e-5, "{v}");
+                    assert!((v["altitude"].as_f64().unwrap() - 28_410.02).abs() < 0.1, "{v}");
+                    // GPS week 1800, TOW 131874 s = 2014-07-07 12:37:54 GPS, 16 leap seconds then
+                    // (xng uses today's 18, a 2 s offset only for frames before 2017).
+                    assert_eq!(v["datetime"], "2014-07-07T12:37:36.000Z", "{v}");
+                    assert_eq!(v["software_name"], "xng");
+                }
                 _ => unreachable!(),
             }
         }
@@ -1008,11 +1328,40 @@ mod tests {
             flate2::read::GzDecoder::new(&body[..]).read_to_string(&mut json).unwrap();
             json
         });
-        let b = AisBatcher::spawn(format!("http://{addr}/"), "XX-TEST-AIS".into());
+        let b = AisBatcher::spawn(
+            format!("http://{addr}/"),
+            "XX-TEST-AIS".into(),
+            Some("3f2b8c1e-7d4a-4c9e-9b1f-2a6e5d4c3b2a".into()),
+        );
         b.tx.send(serde_json::json!({ "type": 1, "mmsi": 366053209 })).await.unwrap();
         let json = tokio::task::spawn_blocking(move || server.join().unwrap()).await.unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["stationid"], "XX-TEST-AIS");
+        assert_eq!(v["station_uuid"], "3f2b8c1e-7d4a-4c9e-9b1f-2a6e5d4c3b2a");
         assert_eq!(v["msgs"][0]["mmsi"], 366053209);
+    }
+
+    #[test]
+    fn station_uuid_goes_next_to_the_station_ident() {
+        use serde_json::json;
+        let u = "3f2b8c1e-7d4a-4c9e-9b1f-2a6e5d4c3b2a";
+        let mut acars = json!({ "station_id": "XX" });
+        stamp_station_uuid(&mut acars, Mode::AcarsPoa, u);
+        assert_eq!(acars["station_uuid"], u);
+        let mut vdl2 = json!({ "vdl2": { "station": "XX" } });
+        stamp_station_uuid(&mut vdl2, Mode::Vdl2, u);
+        assert_eq!(vdl2["vdl2"]["station_uuid"], u);
+        let mut hfdl = json!({ "hfdl": { "station": "XX" } });
+        stamp_station_uuid(&mut hfdl, Mode::Hfdl, u);
+        assert_eq!(hfdl["hfdl"]["station_uuid"], u);
+        let mut jaero = json!({ "station": "XX" });
+        stamp_station_uuid(&mut jaero, Mode::AeroC, u);
+        assert_eq!(jaero["station_uuid"], u);
+        let mut iridium = json!({ "source": { "station_id": "XX" } });
+        stamp_station_uuid(&mut iridium, Mode::Iridium, u);
+        assert_eq!(iridium["source"]["station_uuid"], u);
+        let mut sonde = json!({ "station": "XX" });
+        stamp_station_uuid(&mut sonde, Mode::Sonde, u);
+        assert_eq!(sonde["station_uuid"], u, "the sonde payload summary carries it next to `station`");
     }
 }

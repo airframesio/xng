@@ -138,13 +138,16 @@ pub fn parse(text: &str, downlink: bool) -> Option<AcarsApp> {
             envelope,
         },
         Imi::At1 | Imi::Cr1 | Imi::Cc1 | Imi::Dr1 => AcarsApp::Cpdlc {
-            // Only AT1 carries ATCDownlink/UplinkMessage; CR1/CC1/DR1 are
-            // context-management bodies (different ASN.1, not decoded yet).
-            message: if imi == Imi::At1 {
-                crate::cpdlc::decode(body, downlink)
-            } else {
-                None
+            // AT1 messages, CR1 connect requests, CC1 connect confirms and
+            // DR1 disconnects all carry an ATC up/downlink message (a DR1
+            // may carry none).
+            kind: match imi {
+                Imi::At1 => "message",
+                Imi::Cr1 => "connect_request",
+                Imi::Cc1 => "connect_confirm",
+                _ => "disconnect",
             },
+            message: crate::cpdlc::decode(body, downlink),
             envelope,
             payload_hex: body.iter().map(|b| format!("{b:02x}")).collect(),
         },
@@ -201,10 +204,29 @@ mod tests {
         assert!(envelope.crc_ok);
         assert_eq!(envelope.imi, Imi::At1);
         let m = message.as_ref().expect("CPDLC body decodes");
-        assert_eq!(m.msg_id, 5);
-        assert_eq!(m.element, "dM0NULL");
+        assert_eq!(m.min, Some(5));
+        assert_eq!(m.elements[0].tag, "dM0NULL");
         assert_eq!(m.text, "WILCO");
-        assert!(!m.more_elements);
+        assert!(m.complete);
+    }
+
+    #[test]
+    fn cpdlc_connect_request_and_disconnect() {
+        let app = parse("/ABJCAYA.CR1.N199512023A268E2499326F934", false).expect("parses");
+        let AcarsApp::Cpdlc { envelope, kind, message, .. } = &app else {
+            panic!("expected CPDLC");
+        };
+        assert!(envelope.crc_ok);
+        assert_eq!(*kind, "connect_request");
+        assert_eq!(message.as_ref().unwrap().text, "DIII LABEL B");
+
+        let app = parse("/USADCXA.DR1.N588AT7270", true).expect("parses");
+        let AcarsApp::Cpdlc { envelope, kind, message, .. } = &app else {
+            panic!("expected CPDLC");
+        };
+        assert!(envelope.crc_ok);
+        assert_eq!(*kind, "disconnect");
+        assert!(message.is_none());
     }
 
     #[test]

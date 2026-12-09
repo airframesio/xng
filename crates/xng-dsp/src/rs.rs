@@ -29,6 +29,23 @@ impl Gf256 {
         Self { exp, log }
     }
 
+    /// The same field with `α^gen_log` as the generator that `pow`, `exp`
+    /// and `log` count in (`gen_log` coprime to 255). Codes whose roots are
+    /// powers of `β = α^gen_log` (CCSDS: β = α^11) decode with these tables.
+    pub fn with_generator(prim_poly: u16, gen_log: u32) -> Self {
+        assert_eq!(gcd(gen_log % 255, 255), 1, "generator must be primitive");
+        let base = Self::new(prim_poly);
+        let mut exp = [0u8; 512];
+        let mut log = [0u8; 256];
+        for (i, e) in exp.iter_mut().enumerate() {
+            *e = base.exp[(gen_log as usize * i) % 255];
+            if i < 255 {
+                log[*e as usize] = i as u8;
+            }
+        }
+        Self { exp, log }
+    }
+
     #[inline]
     pub fn mul(&self, a: u8, b: u8) -> u8 {
         if a == 0 || b == 0 {
@@ -60,6 +77,14 @@ impl Gf256 {
     }
 }
 
+fn gcd(a: u32, b: u32) -> u32 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
 /// RS(255, 255-NPAR) codec; `first_root` is the exponent b such that the
 /// generator is ∏ (x − α^(b+i)) for i in 0..NPAR.
 pub struct ReedSolomon {
@@ -72,7 +97,13 @@ pub struct ReedSolomon {
 
 impl ReedSolomon {
     pub fn new(prim_poly: u16, npar: usize, first_root: u32) -> Self {
-        let gf = Gf256::new(prim_poly);
+        Self::with_generator(prim_poly, 1, npar, first_root)
+    }
+
+    /// Generator ∏ (x − β^(b+i)) with `β = α^gen_log` (CCSDS RS(255,223):
+    /// `with_generator(0x187, 11, 32, 112)`).
+    pub fn with_generator(prim_poly: u16, gen_log: u32, npar: usize, first_root: u32) -> Self {
+        let gf = Gf256::with_generator(prim_poly, gen_log);
         // gen = ∏ (x - α^(b+i))
         let mut gen = vec![0u8; npar + 1];
         gen[0] = 1;
@@ -297,6 +328,25 @@ impl ReedSolomon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ccsds_beta_roots_correct_sixteen_errors() {
+        let rs = ReedSolomon::with_generator(0x187, 11, 32, 112);
+        let data: Vec<u8> = (0..223u32).map(|i| (i * 37 + 11) as u8).collect();
+        let mut cw = data.clone();
+        cw.extend(rs.encode(&data));
+        let clean = cw.clone();
+        assert_eq!(rs.correct(&mut cw.clone(), &[]), Ok(0));
+        for k in 0..16 {
+            cw[k * 15 + 3] ^= 0x5A + k as u8;
+        }
+        assert_eq!(rs.correct(&mut cw, &[]), Ok(16));
+        assert_eq!(cw, clean);
+        // The generator's roots are powers of α^11, not α.
+        let gf = Gf256::with_generator(0x187, 11);
+        let alpha = Gf256::new(0x187);
+        assert_eq!(gf.pow(1, 1), alpha.pow(1, 11));
+    }
 
     fn vdl2_rs() -> ReedSolomon {
         ReedSolomon::new(0x187, 6, 120)

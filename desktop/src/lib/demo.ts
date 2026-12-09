@@ -28,6 +28,7 @@ const PLANS: Record<string, { rate: number; channels: number[] }> = {
 const MODE_IDS = [
   "acars", "ais", "adsb", "vdl2", "std-c", "aero-l", "aero-c", "hfdl", "iridium", "uat", "sarsat",
   "dsc", "navtex", "sonde", "ads-l", "atcs", "aprs", "pocsag", "eot", "flex", "vdes", "time",
+  "meshtastic", "meshcore", "fanet",
 ];
 
 function plan(mode: string) {
@@ -47,6 +48,7 @@ const TEXTS = [
 
 interface Plane {
   icao: string;
+  actype?: string;
   flight: string;
   reg: string;
   lat: number;
@@ -129,6 +131,7 @@ export function demoBackend(): Backend {
       const home = { lat: 37.62, lon: -122.38 };
       const planes: Plane[] = Array.from({ length: 28 }, () => ({
         icao: hex(6),
+        actype: "B738",
         flight: pick(AIRLINES) + Math.floor(rnd(10, 2400)),
         reg: "N" + Math.floor(rnd(100, 999)) + pick(["UA", "DL", "AA", "SW", "AS"]),
         lat: home.lat + rnd(-1.6, 1.6),
@@ -139,6 +142,11 @@ export function demoBackend(): Backend {
         msgs: 0,
         trail: [],
       }));
+      // An air taxi among the airliners: a Joby S4, which flies with no ICAO type.
+      planes.push({
+        icao: "A6F2CB", flight: "N547JX", reg: "N547JX", lat: home.lat + 0.12, lon: home.lon + 0.18,
+        trk: 60, spd: 110, alt: 1500, msgs: 0, trail: [],
+      });
       const ships: Entity[] = Array.from({ length: 9 }, (_, i) => ({
         mmsi: 366000000 + Math.floor(rnd(1000, 999999)),
         name: ["PACIFIC STAR", "GOLDEN BEAR", "MATSONIA", "BAY CLIPPER", "SEA LION", "OLEUM", "DELTA PILOT", "ZELINSKY", "HORIZON"][i],
@@ -267,7 +275,7 @@ export function demoBackend(): Backend {
           aircraft: planes.map((p) => ({
             id: p.icao, icao: p.icao, flight: p.flight, reg: p.reg, lat: p.lat, lon: p.lon,
             trk: Math.round(p.trk), spd: Math.round(p.spd), alt: p.alt, msgs: p.msgs, seen: now,
-            trail: [...p.trail], actype: "B738",
+            trail: [...p.trail], actype: p.actype,
           })),
           vessels: ships.map((s) => ({ ...s, seen: now })),
           beacons: [], trains: [], pagers: [], alerts: [],

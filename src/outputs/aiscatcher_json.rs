@@ -217,8 +217,8 @@ pub fn format_aiscatcher(msg: &Message) -> Option<Value> {
 }
 
 /// One AIS intake POST body: AIS-catcher's `jsonaiscatcher` envelope.
-pub fn envelope(station: &str, msgs: Vec<Value>) -> Value {
-    json!({
+pub fn envelope(station: &str, station_uuid: Option<&str>, msgs: Vec<Value>) -> Value {
+    let mut v = json!({
         "protocol": "jsonaiscatcher",
         "encodetime": chrono::Utc::now().format("%Y%m%d%H%M%S").to_string(),
         "stationid": station,
@@ -230,7 +230,11 @@ pub fn envelope(station: &str, msgs: Vec<Value>) -> Value {
         },
         "device": { "product": "xng", "vendor": "", "serial": "", "setting": "" },
         "msgs": msgs,
-    })
+    });
+    if let Some(u) = station_uuid {
+        v["station_uuid"] = json!(u);
+    }
+    v
 }
 
 #[cfg(test)]
@@ -266,6 +270,27 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn long_range_report_on_channel_c_keeps_channel_and_position() {
+        let bits = xng_mode_ais::nmea::payload_to_bits("KC5E2b@U19PFdLbL");
+        let mut m = msg(27, xng_mode_ais::fields::decode(27, &bits).unwrap());
+        m.frequency_hz = 156_775_000;
+        if let MessageBody::Ais { nmea, mmsi, .. } = &mut m.body {
+            *nmea = vec!["!AIVDM,1,1,,C,KC5E2b@U19PFdLbL,0*01".into()];
+            *mmsi = Some(206_914_217);
+        }
+        let v = format_aiscatcher(&m).unwrap();
+        assert_eq!(v["type"], 27);
+        assert_eq!(v["channel"], "C");
+        assert!((v["lat"].as_f64().unwrap() - 4.84).abs() < 0.01, "{v}");
+        assert!((v["lon"].as_f64().unwrap() - 137.0233).abs() < 0.01, "{v}");
+        assert_eq!(v["speed"], 57.0);
+        assert_eq!(v["course"], 167.0);
+        assert_eq!(v["status"], 2);
+        assert_eq!(v["accuracy"], false);
+        assert_eq!(v["raim"], false);
     }
 
     #[test]
@@ -351,7 +376,7 @@ mod tests {
 
     #[test]
     fn envelope_names_the_station() {
-        let e = envelope("XX-TEST-AIS", vec![json!({ "type": 1 })]);
+        let e = envelope("XX-TEST-AIS", None, vec![json!({ "type": 1 })]);
         assert_eq!(e["protocol"], "jsonaiscatcher");
         assert_eq!(e["stationid"], "XX-TEST-AIS");
         assert_eq!(e["msgs"].as_array().unwrap().len(), 1);

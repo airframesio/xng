@@ -3,22 +3,63 @@
 //! Input: complex channel IQ at 24 kHz (10 samples/bit at 2400 bd), AM
 //! carrier with audio MSK tones at 1200/2400 Hz.
 //!
-//! Chain: AM envelope (|IQ|, immune to carrier frequency offset) → DC block
-//! (EMA highpass removes the carrier level) → complex mix by −1800 Hz (the
-//! tone midpoint) → 1300 Hz lowpass (wide enough for the MSK main lobe at
-//! ±600 Hz ± 2400 bd transitions; rejects the −3000/−4200 Hz mixing images)
-//! → per-sample frequency discriminator (1200 Hz → −600 Hz, 2400 Hz →
-//! +600 Hz) → per-bit integrate-and-dump with zero-crossing timing recovery
-//! → differential decode (ARINC 618 §4.4.2: 1200 Hz = bit change, 2400 Hz =
-//! no change; all-ones pre-key radiates continuous 2400 Hz).
+//! Chain: coherent AM detection ([`CoherentAm`]) → DC block → complex mix by
+//! −1800 Hz (the tone midpoint) → 1300 Hz lowpass → bit timing from the
+//! zero crossings of a per-sample frequency discriminator → coherent MSK
+//! decisions ([`MskDetector`]) at the bit boundaries.
 //!
-//! The differential mapping makes the bit stream polarity-ambiguous at
-//! start-up (the initial state is unknown when we tune in mid-burst), so
-//! the deframer hunts for the sync pattern in both polarities.
+//! ## Why coherent, twice
+//!
+//! Until 2026-12 both stages were noncoherent: the AM envelope `|IQ|`, then
+//! the discriminator integrated over each bit to pick 1200 or 2400 Hz, with
+//! the ARINC 618 differential rule (1200 Hz = bit change) applied to the tone
+//! decisions. That cost twice:
+//!
+//! - One wrong tone decision inverts every later bit until the next wrong
+//!   one. Odd parity survives an inverted character, so these runs (spaces
+//!   read as `_`) slipped past the parity check and needed a dedicated
+//!   repair (`frame::correct_tone_errors`).
+//! - The envelope detector has a threshold: below a few dB of carrier to
+//!   noise in the channel, `|carrier + noise|` is mostly noise and the tones
+//!   are lost before the MSK stage ever sees them.
+//!
+//! MSK with h = 1/2 is offset QPSK with half-sine pulses: at each bit
+//! boundary the tone phase sits on one of four points a quarter turn apart,
+//! alternating between the I and Q axes. The differential tone rule makes the
+//! transmitted bit equal to the sign of that projection (up to one polarity
+//! for the whole burst, which the deframer already hunts). A matched filter
+//! centred on the boundary and a decision-directed phase loop read the bit
+//! straight off it, so a wrong decision costs one bit — which parity flags
+//! and the syndrome FEC repairs — instead of a stretch.
+//!
+//! The AM carrier is likewise recovered (frequency from lag products, phase
+//! from a centred average that nulls both tones) and the audio is read as
+//! the in-phase component, which has no threshold.
+//!
+//! CRC-OK out of 400 bursts (`examples/sensitivity.rs`, clean channel,
+//! ungated, identical noise; sigma is per I/Q component against a 0.5
+//! carrier):
+//!
+//! | sigma | 0.15 | 0.20 | 0.25 | 0.30 | 0.35 | 0.40 |
+//! |---|---|---|---|---|---|---|
+//! | envelope + discriminator (before) | 393 | 301 | 38 | 0 | 0 | 0 |
+//! | envelope + coherent MSK | 399 | - | 371 | 225 | 1 | 0 |
+//! | coherent AM + coherent MSK (shipped) | 396 | 384 | 380 | 348 | 244 | 48 |
+//!
+//! About 3 dB from the MSK stage and 1.5-2 dB more from the AM stage. With
+//! the carrier 700 Hz or -2400 Hz off: 389/385/372/361/256/53 and
+//! 389/384/375/349/240/50 (the carrier recovery reaches ±6 kHz, wider than
+//! the channel).
+//!
+//! On the Opflasher recording (`acars_100k.cs16`) with noise added, frames
+//! with a good CRC, this demod / the old one / acarsdec 3.7 (on the 12.5 kHz
+//! AM WAV made from the same IQ): as recorded 18/16/18, +6 dB noise
+//! 17/7/14, +2 dB 13/4/7, 0 dB 9/1/3.
 
 use crate::squelch::{Gate, Squelch};
 use crate::CHANNEL_RATE;
 use num_complex::Complex;
+use std::collections::VecDeque;
 use xng_dsp::{lowpass_taps, Fir, Nco};
 
 const BAUD: f64 = 2400.0;
@@ -27,36 +68,12 @@ const TONE_MID_HZ: f64 = 1800.0;
 const AUDIO_LPF_CUTOFF: f64 = 1300.0;
 /// Sizing here is set by **sensitivity**, not by image rejection: 51 taps
 /// already puts the −3000 Hz mixing image 83 dB down, far below the capture's
-/// noise floor, yet decode yield keeps improving well past that.
-///
-/// CRC-OK out of **400 bursts** per σ, `examples/sensitivity.rs` against the
-/// real demod, only `AUDIO_LPF_TAPS` varied:
-///
-/// | taps | 0.18 | 0.20 | 0.22 |
-/// |------|------|------|------|
-/// |   51 |  336 |  262 |  133 |
-/// |   81 |  353 |  269 |  150 |
-/// |  101 |  356 |  282 |  172 |
-/// |  121 |  361 |  295 |  175 |
-///
-/// Monotone in taps across all three discriminating columns, and 121 over 51
-/// is +7%/+13%/+32% — far outside run-to-run scatter. σ = 0.15 and σ = 0.25
-/// are omitted because they are saturated and floored respectively; they move
-/// with the seed rather than with the tap count.
-///
-/// The trial count matters here. This table previously reported 60 trials,
-/// where reruns of the *same* build span 52–56 / 41–49 / 20–29 — a spread as
-/// large as the differences being attributed to tap count. The conclusion was
-/// right but the evidence did not support it; 400 trials does.
-///
-/// This convolution used to be ~40% of pipeline CPU, which made trimming it
-/// tempting; the contiguous-window `Fir` rewrite made it ~2× cheaper instead,
-/// so restoring 101 → 121 taps costs ~0.2 percentage points of one core across
-/// 16 channels (`examples/cpu_budget.rs`: the audio-LPF line is 1.21% at 121
-/// taps and scales with tap count). Buying the top of that table for that
-/// price is the right trade. Do not trim it without re-running the sweep
-/// against the REAL demod — a reimplemented chain gives misleadingly flat
-/// results.
+/// noise floor, yet decode yield kept improving well past that (measured with
+/// the noncoherent detector, 400 bursts per σ: 51 taps 336/262/133, 121 taps
+/// 361/295/175 at σ 0.18/0.20/0.22). Do not trim it without re-running
+/// `examples/sensitivity.rs` against the REAL demod — a reimplemented chain
+/// gives misleadingly flat results. ~1.2% of one core across 16 channels
+/// (`examples/cpu_budget.rs`).
 const AUDIO_LPF_TAPS: usize = 121;
 /// Envelope DC tracker: fc ≈ alpha·fs/2π ≈ 19 Hz, settles within the pre-key.
 const DC_ALPHA: f32 = 0.005;
@@ -79,6 +96,193 @@ const NOISE_GATE: f32 = 8.0;
 /// recovers over a few seconds of channel activity.
 const NOISE_RECOVER: f32 = 2.0e-5;
 
+/// Carrier phase reference window in samples: 2.5 ms, a whole number of
+/// periods of both 1200 and 2400 Hz, so the MSK sidebands cancel in it.
+/// 40-120 measured the same; 60 sits in the middle.
+const CAM_WIN: usize = 60;
+/// Lag of the fine carrier-frequency product: unambiguous to ±1200 Hz, the
+/// lag-2 product picks the alias (±6 kHz).
+const CAM_LAG: usize = 10;
+/// EMA factor of the lag products (~10 ms).
+const CAM_ALPHA: f32 = 0.004;
+/// Samples between carrier-frequency updates. Every sample buys ~3% more
+/// frames at the very bottom (σ 0.35) for +60% channel CPU; 16 does not.
+const CAM_UPDATE: usize = 16;
+
+/// MSK matched-filter half width in samples (one bit).
+const MF_HALF: usize = SAMPLES_PER_BIT;
+/// Filtered samples kept for the matched filter (two bits plus slack).
+const HIST: usize = 64;
+/// MSK phase loop gains per bit (proportional, integral). Picked on the
+/// Opflasher recording with added noise (the most frames at every level;
+/// 0.1 / 0.005 lost one frame at 40 dB and two at 0 dB). The simulated burst
+/// prefers 0.1 / 0.005 by a few % at σ 0.35: its tones are perfectly steady.
+const MSK_ALPHA: f32 = 0.15;
+const MSK_BETA: f32 = 0.01;
+/// Largest tone-frequency error the MSK loop follows, rad per bit (0.03 =
+/// 11 Hz). Without the clamp the integrator random-walks on noise between
+/// bursts and half the bursts arrive with the loop far off.
+const NU_MAX: f32 = 0.03;
+
+/// Coherent AM detector.
+///
+/// The carrier frequency comes from the angle of smoothed lag products
+/// (`x[n]·conj(x[n-L])`; the symmetric AM sidebands add a real factor and do
+/// not bias it), the carrier phase from a centred average of the derotated
+/// signal over [`CAM_WIN`] samples, and the output is each sample's
+/// component along that phase.
+struct CoherentAm {
+    buf: [Complex<f32>; CAM_WIN + 1],
+    lagbuf: [Complex<f32>; CAM_LAG],
+    prev2: [Complex<f32>; 2],
+    n: usize,
+    acf: Complex<f32>,
+    acf2: Complex<f32>,
+    rot: Complex<f32>,
+    step_rot: Complex<f32>,
+    sum: Complex<f32>,
+}
+
+impl CoherentAm {
+    fn new() -> Self {
+        let zero = Complex::new(0.0, 0.0);
+        Self {
+            buf: [zero; CAM_WIN + 1],
+            lagbuf: [zero; CAM_LAG],
+            prev2: [zero; 2],
+            n: 0,
+            acf: zero,
+            acf2: zero,
+            rot: Complex::new(1.0, 0.0),
+            step_rot: Complex::new(1.0, 0.0),
+            sum: zero,
+        }
+    }
+
+    /// One channel sample in, one audio sample out (delayed by `CAM_WIN/2`).
+    fn step(&mut self, x: Complex<f32>) -> f32 {
+        let old = self.lagbuf[self.n % CAM_LAG];
+        self.lagbuf[self.n % CAM_LAG] = x;
+        self.acf += (x * old.conj() - self.acf) * CAM_ALPHA;
+        let old2 = self.prev2[self.n % 2];
+        self.prev2[self.n % 2] = x;
+        self.acf2 += (x * old2.conj() - self.acf2) * CAM_ALPHA;
+        if self.n.is_multiple_of(CAM_UPDATE) {
+            let coarse = self.acf2.im.atan2(self.acf2.re) / 2.0;
+            let fine = self.acf.im.atan2(self.acf.re);
+            let lag = CAM_LAG as f32;
+            let k = ((coarse * lag - fine) / std::f32::consts::TAU).round();
+            let w = (fine + k * std::f32::consts::TAU) / lag;
+            let (s, c) = w.sin_cos();
+            self.step_rot = Complex::new(c, -s);
+            // Renormalise the rotator against rounding drift.
+            self.rot /= self.rot.norm_sqr().sqrt();
+        }
+        self.rot *= self.step_rot;
+        let d = x * self.rot;
+        let len = self.buf.len();
+        let leaving = self.buf[self.n % len];
+        self.buf[self.n % len] = d;
+        self.sum += d - leaving;
+        self.n += 1;
+        let mid = self.buf[(self.n + len - 1 - CAM_WIN / 2) % len];
+        let m = self.sum.norm_sqr().sqrt();
+        if m > 0.0 {
+            (mid * self.sum.conj()).re / m
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Coherent MSK bit decisions at the bit boundaries.
+struct MskDetector {
+    hist: [Complex<f32>; HIST],
+    /// Samples written to `hist` so far.
+    n: u64,
+    /// Bit boundaries (absolute sample positions) waiting for the second
+    /// half of their matched-filter window.
+    pending: VecDeque<f64>,
+    /// Boundary counter mod 4: undoes the quarter turn per bit.
+    k: u8,
+    /// Phase loop state: carrier phase (rad) and frequency (rad per bit).
+    theta: f32,
+    nu: f32,
+    /// Matched-filter magnitude EMA, scales the soft output.
+    amp: f32,
+}
+
+impl MskDetector {
+    fn new() -> Self {
+        Self {
+            hist: [Complex::new(0.0, 0.0); HIST],
+            n: 0,
+            pending: VecDeque::new(),
+            k: 0,
+            theta: 0.0,
+            nu: 0.0,
+            amp: 0.0,
+        }
+    }
+
+    /// Matched filter (half-cosine over ±1 bit) centred on sample `t`.
+    fn mf(&self, t: f64) -> Complex<f32> {
+        let lo = (t - MF_HALF as f64).ceil().max(0.0) as u64;
+        let hi = ((t + MF_HALF as f64).floor() as u64).min(self.n.saturating_sub(1));
+        let lo = lo.max(self.n.saturating_sub(HIST as u64));
+        let mut acc = Complex::new(0.0f32, 0.0);
+        for i in lo..=hi {
+            let w = (std::f64::consts::FRAC_PI_2 * (i as f64 - t) / MF_HALF as f64).cos() as f32;
+            acc += self.hist[(i % HIST as u64) as usize] * w;
+        }
+        acc
+    }
+
+    /// Store one filtered sample; emit the decisions whose window is now
+    /// complete.
+    fn push(&mut self, y: Complex<f32>, bits: &mut Vec<u8>, mut soft: Option<&mut Vec<f32>>) {
+        self.hist[(self.n % HIST as u64) as usize] = y;
+        self.n += 1;
+        while let Some(&t) = self.pending.front() {
+            if (self.n as f64) <= t + MF_HALF as f64 + 1.0 {
+                break;
+            }
+            self.pending.pop_front();
+            // Undo the quarter turn per bit, then the carrier phase.
+            let walk = match self.k {
+                0 => Complex::new(1.0, 0.0),
+                1 => Complex::new(0.0, -1.0),
+                2 => Complex::new(-1.0, 0.0),
+                _ => Complex::new(0.0, 1.0),
+            };
+            self.k = (self.k + 1) & 3;
+            let (s, c) = self.theta.sin_cos();
+            let u = self.mf(t) * walk * Complex::new(c, -s);
+            let mag = u.norm_sqr().sqrt();
+            if mag > 0.0 {
+                let e = u.re.signum() * u.im / mag;
+                self.nu = (self.nu + MSK_BETA * e).clamp(-NU_MAX, NU_MAX);
+                self.theta += MSK_ALPHA * e + self.nu;
+                if self.theta > std::f32::consts::PI {
+                    self.theta -= std::f32::consts::TAU;
+                } else if self.theta < -std::f32::consts::PI {
+                    self.theta += std::f32::consts::TAU;
+                }
+            }
+            self.amp += 0.05 * (mag - self.amp);
+            if let Some(soft) = soft.as_deref_mut() {
+                soft.push(u.re.abs() / self.amp.max(1e-9) * 5.0);
+            }
+            bits.push((u.re >= 0.0) as u8);
+        }
+    }
+
+    /// A bit boundary fell at absolute sample position `t`.
+    fn boundary(&mut self, t: f64) {
+        self.pending.push_back(t);
+    }
+}
+
 pub struct MskDemod {
     mix: Nco,
     lpf: Fir,
@@ -89,20 +293,18 @@ pub struct MskDemod {
     /// Bit-timing phase in samples, advances by 1 per sample, wraps at
     /// SAMPLES_PER_BIT (the bit boundary).
     timing: f64,
-    /// Discriminator integrator over the current bit window.
-    acc: f32,
-    /// Differential decode state (last emitted bit).
-    prev_bit: u8,
     /// Smoothed envelope power for RSSI.
     level: f32,
-    /// Envelope DC (carrier level) tracker.
+    /// DC (carrier level) tracker of the coherent AM output.
     dc: f32,
     /// Noise-floor estimate: envelope power EMA over inter-burst silence
     /// (gated by `NOISE_GATE`). 0.0 until the first sample seeds it.
     noise: f32,
     /// Presence gate. Everything from the NCO mix downstream runs only on the
-    /// samples this passes; the envelope and the EMAs above run always.
+    /// samples this passes; the AM detector and the EMAs above run always.
     squelch: Squelch,
+    am: CoherentAm,
+    msk: MskDetector,
 }
 
 impl MskDemod {
@@ -116,12 +318,12 @@ impl MskDemod {
             prev_sample: Complex::new(0.0, 0.0),
             prev_disc: 0.0,
             timing: 0.0,
-            acc: 0.0,
-            prev_bit: 1, // pre-key state is all ones
             level: 0.0,
             dc: 0.0,
             noise: 0.0,
             squelch: Squelch::new(),
+            am: CoherentAm::new(),
+            msk: MskDetector::new(),
         }
     }
 
@@ -136,20 +338,26 @@ impl MskDemod {
 
     /// Feed channel IQ; append hard bit decisions to `bits`.
     ///
-    /// The envelope and its EMAs are computed for every sample, but only the
+    /// The AM detector and the level EMAs run on every sample, but only the
     /// samples the presence gate passes go on to the mix, the lowpass and the
-    /// bit loop — on an idle channel that is almost none of them, which is
-    /// where the saving comes from. The gate also replays a short pre-roll
-    /// when it opens; see [`crate::squelch`] for why that is belt-and-braces
-    /// rather than load-bearing.
+    /// bit loop — on an idle channel that is almost none of them. The gate
+    /// also replays a short pre-roll when it opens; see [`crate::squelch`]
+    /// for why that is belt-and-braces rather than load-bearing.
     pub fn process(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>) {
-        // AM envelope → DC block → complex, mixed down by the tone midpoint.
+        self.process_soft(input, bits, None);
+    }
+
+    /// [`Self::process`], also appending each bit's reliability to `soft`
+    /// when given: the size of the bit's coherent projection against the
+    /// burst's typical size (about 5 on a clean signal), so small means the
+    /// decision was close. The deframer uses it to find the bits most likely
+    /// to be wrong (see [`crate::frame`]).
+    pub fn process_soft(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>, mut soft: Option<&mut Vec<f32>>) {
+        // Coherent AM → DC block → complex, mixed down by the tone midpoint.
         self.mixed.clear();
         for x in input {
-            let env = x.norm();
-            let p = env * env;
+            let p = x.norm_sqr();
             self.level += LEVEL_ALPHA * (p - self.level);
-            self.dc += DC_ALPHA * (env - self.dc);
             // Noise floor: seed on the first sample, then track only samples
             // near the floor (silence); freeze on bursts. A high seed (tuned
             // in mid-burst) self-corrects, since silence samples fall well
@@ -168,7 +376,9 @@ impl MskDemod {
                 // the silence EMA above and only creeps <1 dB on long bursts.
                 self.noise *= 1.0 + NOISE_RECOVER;
             }
-            let value = env - self.dc;
+            let audio = self.am.step(*x);
+            self.dc += DC_ALPHA * (audio - self.dc);
+            let value = audio - self.dc;
             match self.squelch.step(value) {
                 Gate::Closed => {}
                 Gate::Open => self.mixed.push(Complex::new(value, 0.0)),
@@ -191,43 +401,14 @@ impl MskDemod {
         self.lpf.process(&self.mixed, &mut self.filtered);
 
         for &y in &self.filtered {
-            // Frequency discriminator: the imaginary part of y·conj(prev) is
-            // |y||prev|·sin(Δφ) — the classic atan2-free discriminator. On a
-            // clean signal the tones sit ±600 Hz off the 1800 Hz midpoint,
-            // i.e. ±9°/sample, where sin(Δφ) tracks Δφ to within 0.4%.
-            //
-            // That 0.4% is the NOISELESS figure and it is not the whole story:
-            // under noise Δφ ranges over the full circle, where sin saturates
-            // and past ±90° actually decreases. Sign is preserved, so nothing
-            // breaks — it behaves as a soft limiter, not as an equal. It is a
-            // deliberate trade, and it is slightly lossy. 400 bursts per σ
-            // (`examples/sensitivity.rs`), identical noise:
-            //
-            //   σ         0.15  0.18  0.20  0.22  0.25
-            //   atan2      394   362   296   179    23
-            //   this        393   361   295   175    20
-            //
-            // ~1-2% down at the cliff, for a discriminator measured at 4.1×
-            // cheaper than atan2 on this machine (116.4 ms vs 28.6 ms per 20 M
-            // samples; ~0.17 points of one core across 16 channels). Worth it,
-            // but state it rather than imply equivalence — and note the ratio
-            // is a few ×, not the orders of magnitude an earlier revision of
-            // this comment claimed.
-            //
-            // The divide is load-bearing and NOT optional. The raw cross
-            // product is amplitude-weighted where atan2 is not: under noise
-            // |y| fluctuates sample to sample, so loud-but-noisy samples
-            // dominate the bit accumulator and marginal frames are lost.
-            // Deleting `/ mag` still passes every test in this repository
-            // while giving 382 / 295 / 159 / 46 / 0 against the row above —
-            // less than a third of the yield at σ = 0.22 and nothing at all at
-            // σ = 0.25. `examples/sensitivity.rs` is the only thing that
-            // catches that, which is why it is committed.
-            //
-            // `norm_sqr().sqrt()` rather than `norm()`: the latter is
-            // `f32::hypot`, an out-of-line libm call whose overflow guarding
-            // buys nothing here (|d| = |y||prev| sits far inside f32 range).
-            // 1.5× faster, and bit-identical decode yield.
+            let pos = self.msk.n;
+            self.msk.push(y, bits, soft.as_deref_mut());
+
+            // Frequency discriminator for the timing loop only: the imaginary
+            // part of y·conj(prev) over its magnitude is sin(Δφ), whose sign
+            // changes where the tone does, i.e. at bit boundaries. The divide
+            // keeps loud noisy samples from dominating; `norm_sqr().sqrt()`
+            // avoids the out-of-line `hypot`.
             let d = y * self.prev_sample.conj();
             let mag = d.norm_sqr().sqrt();
             let disc = if mag > 0.0 { d.im / mag } else { 0.0 };
@@ -243,15 +424,11 @@ impl MskDemod {
             }
             self.prev_disc = disc;
 
-            self.acc += disc;
             self.timing += 1.0;
             if self.timing >= SAMPLES_PER_BIT as f64 {
                 self.timing -= SAMPLES_PER_BIT as f64;
-                // Mean frequency < 0 → 1200 Hz tone → bit change.
-                let change = (self.acc < 0.0) as u8;
-                self.acc = 0.0;
-                self.prev_bit ^= change;
-                bits.push(self.prev_bit);
+                // The boundary fell `timing` samples before this one.
+                self.msk.boundary(pos as f64 - self.timing);
             }
         }
     }

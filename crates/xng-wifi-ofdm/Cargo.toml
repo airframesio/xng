@@ -1,0 +1,12 @@
+[package]
+name = "xng-wifi-ofdm"
+description = "802.11a/g OFDM (20 MHz, 6 to 54 Mbit/s) receiver and test modulator for xng: SDR IQ in, MPDUs out"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+num-complex = { workspace = true }
+rustfft = { workspace = true }

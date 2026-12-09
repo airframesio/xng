@@ -9,25 +9,56 @@ layers are pinned to the published off-air unit-test vectors of the MIT
 `TAOSW.DSC_Decoder` reference decoder — no decoder code was copied (see
 PROVENANCE.md).
 
-**Status: END-TO-END MF/HF, decode oracle-validated, demod synthetic-validated.**
-The symbol layer (10-bit CCIR 493 decode + embedded zero-count check +
-DX/RX time-diversity de-interleave) and the message layer (format-driven
-field parse to a structured `DscMessage` → JSON) are oracle-validated
-against real off-air sequences. The MF/HF FSK front end is now
-implemented: a `DscChannelDecoder` owns an `xng_dsp::Ddc` and a
-frequency-discriminator FSK slicer, hunts the M.493 phasing sequence, and
-feeds aligned bits into the decode core. DSC is wired to the runtime
-`--mode dsc` dispatch, to scan, to `xng_types::Mode::Dsc` /
-`MessageBody::Dsc`, and to console/airframes/HTTP outputs. The demod is
-validated **synthetically only** (modulate→demod loopback) — no recorded
-off-air DSC IQ exists to pin it. Source: `crates/xng-mode-dsc/src/`.
+**Status: MF/HF and VHF channel 70, end to end.** The symbol and message
+layers are pinned to the TAOSW off-air vectors. The MF/HF FSK front end is
+validated synthetically (no public MF/HF IQ). The VHF front end
+(`src/vhf.rs`, 2026-12-08) decodes five real off-air channel 70 calls
+(UK south coast, RTL-SDR) with good ECC, both from the FM audio and through
+the IQ path, and an empty-channel recording decodes nothing
+(`tests/vhf_real.rs`, bench gate `dsc_vhf`). Source: `crates/xng-mode-dsc/src/`.
 
-> **No real off-air IQ validation.** Unlike SONDE (119/119 vs rs1729 on a
-> real RS41 capture), NAVTEX (a real USCG message decoded via the DDC), and
-> UAT (a live 50 s off-air capture), DSC has no usable real IQ sample: the
-> available material is SSB-audio only, not complex IQ. The IQ→bits demod
-> therefore stays synthetic-validated; the symbol→message decode core stays
-> anchored to the external off-air oracle vectors.
+## VHF channel 70 (`vhf.rs`)
+
+Channels above 30 MHz (`is_vhf`) use `DscChannelDecoder::new_vhf`: a DDC to
+24 kS/s (8 kHz passband), an FM discriminator, then two quadrature tone
+correlators (1300 Hz = Y = binary 1, 2100 Hz = B = binary 0) integrated over
+one bit. The soft value `(|Y| − |B|) / (|Y| + |B|)` ignores the audio level
+and most de-emphasis tilt. Calls last well under a second, so there is no
+timing loop: every 0.25 s the last 2 s of soft values are sliced at every
+sample phase of the 1200 Bd clock, the phasing sequence is hunted in each,
+and the best complete decode wins (good ECC first, then fewest erasures).
+Only calls with a good ECC (or no erasures) are reported, a call is
+reported once, and a call sent again within 5 s with the same content is
+dropped as a repeat (coast stations often send twice). `VhfDscDecoder::new_audio`
+takes FM audio directly.
+
+Shared changes that also help MF/HF:
+
+- **Late lock.** `decode_from_bits` finds the first data character from the
+  RX phasing count (111 down to 104), falling back to the DX run of 125s,
+  instead of assuming six DX phasing characters. A receiver that locks on the
+  second phasing character no longer drops the first format specifier.
+- **Distress relays and acknowledgements** (first telecommand 112 / 110 on
+  all-ships, individual or area calls) now decode the distress fields that
+  follow it: `distress_mmsi` (none when sent as 126s), nature, position (none
+  when all 9s), time, `subsequent_comm`, then EOS and ECC. Their normalized
+  `kind` is `distress_relay` / `distress_acknowledgement`.
+- **Group calls** (format 114) decode like individual calls.
+- **Working channel**: a `90…` frequency field sets `channel` (e.g. 16).
+  All-ships calls read the frequency field whatever the telecommand.
+
+### Measured (2026-12-08)
+
+| test | result |
+|---|---|
+| real off-air VHF calls (individual x2, distress relay, all-ships urgency, distress acknowledgement) | 5/5, ECC good, audio and IQ paths |
+| empty channel 6.5 s / noise 60 s | 0 decodes |
+| synthetic call, AWGN, CNR in 25 kHz | 20/20 down to 4 dB, 17/20 at 3 dB, 4/20 at 2 dB |
+| CPU, 18.5 s of 24 kS/s IQ | 0.05 s |
+
+The MIT `vhf-dsc` Python decoder (the source of the recordings) publishes
+5/5 on the same calls; it could not be run here, so the noise threshold has
+no rival number. xng also decodes MF/HF, which it does not.
 
 ## Pipeline
 

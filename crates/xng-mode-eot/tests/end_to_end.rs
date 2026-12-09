@@ -197,10 +197,10 @@ fn scan_finds_packet_after_bit_sync_preamble() {
 // ---------------------------------------------------------------------------
 // Synthetic IQ demod validation (modulate -> AWGN -> demod).
 //
-// These build the on-air Manchester-FSK waveform for a KNOWN spec-built EOT
-// packet and run it through the real EotChannelDecoder (DDC + FSK
-// discriminator + chip timing + Manchester decode + sync hunt + the verified
-// framing core), asserting the recovered fields. The modulate->demod path is
+// These build the on-air waveform (1200 bit/s AFSK over narrowband FM) for a
+// KNOWN spec-built EOT packet and run it through the real EotChannelDecoder
+// (DDC + FM discriminator + AFSK demod + sync hunt + the verified framing
+// core), asserting the recovered fields. The modulate->demod path is
 // SELF-GENERATED (see modulate.rs): the field map / BCH stay anchored to the
 // cited decoders by the framing tests above. Reported as SYNTHETIC.
 // ---------------------------------------------------------------------------
@@ -264,7 +264,7 @@ fn channel_decoder_recovers_clean_synth_iq() {
 #[test]
 fn channel_decoder_recovers_with_carrier_offset_via_ddc_synth_iq() {
     // Off-center carrier in a wider capture: the DDC mixes it down and the
-    // discriminator DC tracker absorbs the residual tuning error.
+    // tone correlators ignore the discriminator DC from residual tuning error.
     let unit = 0x0_3C3C & 0x1_FFFF;
     let packet = build_spec_packet(0, 0b10, 0, unit, 64, 80, 0, 0, 0, 1, 1, 1, 0);
 
@@ -316,7 +316,7 @@ fn synthetic_awgn_ber_frame_recovery() {
         }
     }
 
-    // At ~10 dB SNR the integrate-and-dump FSK + Manchester chain should
+    // At ~10 dB SNR the FM discriminator + AFSK chain should
     // recover the BCH-clean frame on the large majority of trials.
     assert!(
         recovered as f64 / trials as f64 >= 0.75,
@@ -365,4 +365,33 @@ fn to_message_emits_eot_body_from_synth_iq() {
         }
         other => panic!("expected MessageBody::Eot, got {other:?}"),
     }
+}
+
+/// HOT -> EOT command (S-5701 layout) through FM + AFSK at a wideband rate
+/// with an offset: the unit ID and command come back.
+#[test]
+fn hot_command_synth_iq() {
+    use xng_mode_eot::hot::{CMD_EMERGENCY, CMD_STATUS_REQUEST};
+    let rate = 240_000.0;
+    let offset = 25_000.0;
+    let mut iq = Vec::new();
+    for (unit, cmd) in [(0x1_A2B3u32, CMD_EMERGENCY), (12_345, CMD_STATUS_REQUEST)] {
+        let audio = modulate::afsk_audio(&modulate::hot_burst_bits(unit, cmd), rate);
+        iq.extend(modulate::fm_modulate(&audio, rate, offset, 0.8));
+        iq.extend(vec![num_complex::Complex::new(0.0f32, 0.0); 24_000]);
+    }
+    let mut dec = EotChannelDecoder::new(rate, offset).expect("decoder");
+    let mut cmds = Vec::new();
+    let mut telemetry = 0;
+    for chunk in iq.chunks(4096) {
+        telemetry += dec.process(chunk).len();
+        cmds.extend(dec.take_commands());
+    }
+    assert_eq!(telemetry, 0);
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!(cmds[0].unit_addr, 0x1_A2B3);
+    assert_eq!(cmds[0].command_text, "emergency");
+    assert_eq!(cmds[1].unit_addr, 12_345);
+    assert_eq!(cmds[1].command_text, "status_request");
+    assert!(cmds.iter().all(|c| c.copies_ok == 3 && c.parity_ok));
 }

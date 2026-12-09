@@ -1,11 +1,14 @@
 <script lang="ts">
   import { clock, mhz } from "../lib/format";
   import { modeMeta } from "../lib/modes";
+  import { engineSplit } from "../lib/engineSplit";
   import { app } from "../lib/store.svelte";
   import Icon from "./Icon.svelte";
 
   const m = $derived(app.selected);
   const json = $derived(m ? JSON.stringify(m.detail, null, 2) : "");
+  // Engine trend reports: left/right values side by side.
+  const split = $derived(m ? engineSplit(m.detail) : []);
   let copied = $state(false);
 
   async function copy() {
@@ -37,6 +40,19 @@
       </button>
     </header>
     <p class="summary mono selectable">{m.summary}</p>
+    {#if split.length}
+      <table class="split mono selectable">
+        <caption>Left and right engines</caption>
+        <thead>
+          <tr><th scope="col"><span class="sr">Parameter</span></th><th scope="col">Left</th><th scope="col">Right</th><th scope="col">Difference</th></tr>
+        </thead>
+        <tbody>
+          {#each split as row (row.name)}
+            <tr><th scope="row">{row.name}</th><td>{row.left}</td><td>{row.right}</td><td>{row.difference}</td></tr>
+          {/each}
+        </tbody>
+      </table>
+    {/if}
     <div class="jsonhead">
       <span>Decoded message</span>
       <button class="btn sm" onclick={copy}><Icon name="copy" size={13} /> {copied ? "Copied" : "Copy JSON"}</button>
@@ -48,7 +64,7 @@
 <style>
   .detail {
     display: grid;
-    grid-template-rows: auto auto auto 1fr;
+    grid-template-rows: auto auto auto auto 1fr;
     height: 100%;
     min-height: 0;
     min-width: 0;
@@ -89,6 +105,53 @@
     line-height: 1.5;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  .split {
+    margin: 0 16px 12px;
+    width: calc(100% - 32px);
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .split caption {
+    caption-side: top;
+    text-align: left;
+    padding-bottom: 4px;
+    font-family: var(--sans, inherit);
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .split thead th {
+    padding: 0 6px 4px;
+    border-bottom: 1px solid var(--line);
+    font-size: 10.5px;
+    font-weight: 500;
+    letter-spacing: 0.04em;
+    text-align: right;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .split tbody th {
+    padding: 2px 6px;
+    font-weight: 400;
+    text-align: left;
+    white-space: nowrap;
+    color: var(--muted);
+  }
+  .split td {
+    padding: 2px 6px;
+    text-align: right;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .split tbody tr + tr {
+    border-top: 1px solid var(--line);
+  }
+  .sr {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
   }
   .jsonhead {
     display: flex;

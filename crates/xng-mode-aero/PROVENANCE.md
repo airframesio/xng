@@ -55,12 +55,52 @@ Ported facts/structures (from `aerol.cpp/.h`, `mskdemodulator.cpp`,
 
 Divergence from JAERO (documented intentionally):
 
-- 600/1200 bps demodulator: JAERO uses a coherent OQPSK-decomposition MSK
-  demod with FFT square-law coarse AFC; xng's primary L-band P-channel path
-  uses a frequency-discriminator MSK demod with offset tracking (simpler;
-  the direct deviation mapping makes the discriminator output the data bits
-  directly). For the C-band R/T feeder bursts a coherent (decision-directed
-  / Costas) detector is now available and used as a fallback — see AERO-6.
+- 600/1200 bps demodulator: the continuous L-band P channel now uses
+  `msk::CoherentMsk`, a port of JAERO's coherent OQPSK-decomposition MSK
+  demod (see AERO-9 below). The frequency-discriminator demod
+  (`demod::MskDemod`) is kept for the C-band R/T feeder bursts, where
+  instant acquisition matters, with the coherent burst detector as a
+  fallback — see AERO-6.
+
+AERO-9 — coherent continuous P channel + weak-signal framing (2026-12):
+
+- `msk::CoherentMsk` ports `mskdemodulator.cpp` + `coarsefreqestimate.cpp`:
+  half-sine matched filter over two bit periods, one-second AGC with the
+  2.84 clip, de-offset point `I(t) + j·Q(t−Tb)`, symbol timing from the
+  fb/2 line of its magnitude (resonator + quarter-period delay + timing
+  oscillator, JAERO's tanh-weighted corrections, slower with DCD), the
+  tanh cross-product carrier discriminator with JAERO's phase/frequency
+  aggression (×0.6 at 1200 bps, gentler with DCD), moving-average bias
+  rotation, MSE lock metric, the FFT coarse CFO search (band-limit, square,
+  two lines at 2f0 ± fb/2, smoothed log spectrum) applied while unlocked,
+  and differential decoding of the rail decisions. It runs on the 24 kHz
+  complex channel instead of 48 kHz real audio: the resonator is designed
+  for JAERO's bandwidth in Hz and per-sample loop gains are scaled by
+  48 000 / fs. JAERO mixes with e^{+jωt} (taking the mirrored image of
+  the real audio), so the carrier-correction and bit signs are mirrored
+  here. Departures: the soft differential decode uses the min-sum rule
+  (weaker of the two decisions) instead of the earlier decision's
+  magnitude, and the MSE window starts "unlocked" (JAERO's all-zero
+  window reads as a perfect lock for the first ~2 s and holds off the
+  coarse search). DCD comes from the framer (UW seen within two frames).
+- UW flywheel (P channel and 10.5k): where the next UW is due (one frame
+  after the last, ±1 bit) the framer accepts up to 6 (P) / 8 per rail
+  (10.5k) UW bit errors instead of 2. Weak frames whose Viterbi would
+  still decode otherwise lose their UW first (a third of the frames at
+  the 10.5k sensitivity edge).
+- 10.5k OQPSK lock: lock is declared with hysteresis. Noise shrinks the
+  4th-power statistic (≈0.25 where frames still decode), so the old fixed
+  0.4 test called a good weak lock lost and let the coarse search retune
+  the carrier every few hundred ms. Acquire at 0.4, or at 0.2 once the
+  coarse spectral estimate agrees the carrier is within 4 Hz; hold until
+  MSE > 0.65 or the statistic falls to 0.1 (a spinning constellation), or
+  two coarse estimates in a row put the carrier more than 4 Hz off. Soft
+  values are scaled by 0.75 and clipped to ±1 as JAERO feeds its Viterbi.
+- Head to head with JAERO (its own demodulators and AeroL, built
+  headless) on JAERO's off-air samples with added white noise, counting
+  unique reassembled ISU user-data units: see the PR / xng-vs-decoders
+  doc. xng now recovers more than JAERO at every noise level at 600 and
+  10 500 bps.
 
 AERO-6 — coherent burst detector + real FEC-correction count:
 
@@ -129,6 +169,10 @@ modulator/demodulator pair cancels them):
   data bit — libcorrect's 109/79 polynomial order in JAERO. With this
   order the off-air frames decode with zero Viterbi residual and all SU
   CRCs pass; with 171-first they are pseudorandom.
+- C-band R/T bursts (JAERO's real 1200 bps burst samples, 2026-12-09):
+  the same 0o133-first pair order (the burst path had used 0o171-first
+  and decoded nothing off air), and the UW arrives inverted because the
+  C-band LNB inverts the spectrum; the packetizer accepts both polarities.
 - Frame layout, 64×6 per-384-bit-block deinterleaving, the shared LFSR15
   scrambler reset per frame, LSB-first packing, and the X-25 SU CRC are
   all confirmed exactly as implemented.

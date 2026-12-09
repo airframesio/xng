@@ -31,8 +31,11 @@
 //! that previously lived in `demod.rs` unsupportable as printed even though its
 //! conclusion was right.
 //!
-//! Only sigma 0.18/0.20/0.22 discriminate: 0.15 is saturated and 0.25 is down
-//! in the floor, so those two move for reasons unrelated to the change.
+//! Since the coherent demod (2026-12) the cliff sits at sigma 0.30-0.40; the
+//! old envelope + discriminator demod got 393/301/38 at 0.15/0.20/0.25 and
+//! nothing above. Only the middle three columns discriminate: 0.20 is
+//! saturated and 0.40 is down in the floor, so those two move for reasons
+//! unrelated to the change.
 //!
 //! ## The squelch control
 //!
@@ -55,7 +58,7 @@ use xng_mode_acars::{AcarsChannelDecoder, CHANNEL_RATE};
 const TEXT: &str = "SENSITIVITY SWEEP PAYLOAD";
 /// 400, not 60 — see the scatter note in the module docs. ~7 s.
 const TRIALS: u64 = 400;
-const SIGMAS: [f32; 5] = [0.15, 0.18, 0.20, 0.22, 0.25];
+const SIGMAS: [f32; 5] = [0.20, 0.25, 0.30, 0.35, 0.40];
 /// Two seconds of silence ahead of the burst so the DC and noise EMAs are
 /// fully converged when it arrives, which is the state a live receiver is in
 /// essentially always. A short lead-in measures the settling transient as much

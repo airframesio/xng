@@ -1,125 +1,277 @@
-//! EOT/HOT 1200-baud Manchester-FSK demodulator.
+//! EOT/HOT 1200-baud AFSK demodulator.
 //!
-//! Input: complex channel IQ at [`crate::CHANNEL_RATE`], already mixed to
-//! baseband and decimated by the crate's [`xng_dsp::Ddc`]. On air EOT is
-//! narrowband 1200-baud binary FSK with Manchester line coding (each data bit
-//! is two opposite chips), per the cited PyEOT / EOTDecode decoders.
+//! On air EOT/HOT is narrowband FM carrying **audio FSK** (FFSK): 1200 bit/s
+//! NRZ, mark (logical 1) on a 1200 Hz tone and space (logical 0) on 1800 Hz.
+//! That is what the public decoders do: PyEOT's GNU Radio flowgraph FM
+//! demodulates to audio, shifts the audio down by 1500 Hz, runs a quadrature
+//! (frequency) demod and slices at 1200 bit/s, with no Manchester step; the
+//! frame-sync hunt runs straight on those bits. The PyEOT sample recording
+//! (`demo3eot.wav`) shows the same thing: all its energy sits between 900 and
+//! 2100 Hz.
 //!
-//! Chain (mirrors the narrow-shift FSK structure used by the NAVTEX core):
+//! Chain, for audio at any rate (the IQ path feeds its FM-discriminator audio;
+//! WAV recordings go in directly):
 //!
-//! - per-sample frequency discriminator (`arg(x . conj(x_prev))`),
-//! - slow DC tracker that absorbs residual carrier/tuning offset so only the
-//!   FSK swing remains,
-//! - per-CHIP integrate-and-dump at the Manchester chip rate (`2 * BAUD`),
-//!   with zero-crossing timing recovery (chip transitions are dense in
-//!   Manchester coding, giving the loop plenty of edges),
-//! - mark/space slicing -> one chip decision per chip period.
+//! - mark and space tone correlators, each a one-bit sliding window,
+//! - two slicers: raw `|mark| - |space|`, and the same with each tone
+//!   normalised by its own peak envelope (de-emphasised or pre-emphasised audio
+//!   tilts one tone well below the other),
+//! - [`PHASES`] bit-clock phases per slicer, free running at 1200 bit/s (a
+//!   packet is 91 bits, so crystal clock error never slips a bit inside one),
+//! - each lane hunts `101010` + the 11-bit frame sync and hands the 74-bit
+//!   packet to the BCH check, which may repair up to two bit errors.
 //!
-//! The emitted **chip** stream is Manchester-paired into logical bits by the
-//! channel decoder (which tries both pairing phases) and scanned for the frame
-//! sync. This module only produces the chip stream and the level estimate.
+//! The same packet seen by several lanes is reported once.
 
-use crate::CHANNEL_RATE;
-use num_complex::Complex;
+use crate::{bch, frame, hot};
 
-/// Manchester chip rate = two chips per 1200-baud data bit.
-pub const CHIP_RATE: f64 = 2.0 * crate::modulate::BAUD;
-/// Carrier-offset (discriminator DC) tracking factor. Slow: soaks up fixed
-/// tuning error, never the per-chip FSK swing.
-const FREQ_ALPHA: f32 = 0.0005;
-/// Channel power smoothing for the level estimate.
-const LEVEL_ALPHA: f32 = 0.002;
-/// Timing-loop gain (fraction of phase error applied per zero crossing).
-const TIMING_GAIN: f64 = 0.10;
+/// Data rate, bit/s.
+pub const BAUD: f64 = 1200.0;
+/// Mark tone (logical 1), Hz.
+pub const MARK_HZ: f64 = 1200.0;
+/// Space tone (logical 0), Hz.
+pub const SPACE_HZ: f64 = 1800.0;
+/// Bit-clock phases tried per slicer.
+pub const PHASES: usize = 8;
+/// Slicers per phase (raw and envelope-normalised).
+const SLICERS: usize = 2;
+/// Bits a lane keeps: the 17-bit hunt run + the 63 packet bits after the sync.
+const WINDOW: usize = 6 + frame::PACKET_BITS;
+/// Peak-envelope decay per sample (per-tone normalisation), as a time
+/// constant in bits.
+const ENV_BITS: f64 = 24.0;
+/// Most hunt-run bits allowed to differ (the 6-bit clock tail is often bent by
+/// the receiver's squelch opening).
+const HUNT_MAX_ERR: u32 = 1;
+/// A packet seen again within this many seconds is the same transmission.
+const DEDUP_SECONDS: f64 = 0.5;
 
-/// Streaming FSK->chips demodulator for one EOT channel.
-pub struct FskDemod {
-    samples_per_chip: f64,
-    prev_sample: Complex<f32>,
-    prev_disc: f32,
-    freq_offset: f32,
-    timing: f64,
-    acc: f32,
-    level: f32,
+/// One packet the demod recovered.
+#[derive(Debug, Clone)]
+pub struct DemodPacket {
+    /// The 74 packet bits (frame sync + data + check), after any BCH repair.
+    pub bits: Vec<u8>,
+    /// Bits the BCH repair flipped (0 when the check verified as received).
+    pub corrected: u32,
+    /// Audio sample index at which the packet ended.
+    pub sample: u64,
 }
 
-impl FskDemod {
-    /// Build a demod for the fixed [`CHANNEL_RATE`] / 2400-chip EOT signal.
-    pub fn new() -> Self {
-        let samples_per_chip = CHANNEL_RATE / CHIP_RATE;
-        assert!(
-            samples_per_chip >= 4.0,
-            "need >=4 samples/chip for FSK timing"
-        );
+struct Lane {
+    clock: f64,
+    bits: Vec<u8>,
+    /// Last 24 bits, for the HOT -> EOT frame sync.
+    sync: u32,
+    /// HOT command bodies being collected after a frame sync.
+    hot: Vec<Vec<u8>>,
+}
+
+/// One HOT -> EOT command the demod recovered.
+#[derive(Debug, Clone)]
+pub struct DemodCommand {
+    pub command: hot::HotCommand,
+    /// Audio sample index at which the command ended.
+    pub sample: u64,
+}
+
+/// Most frame sync bits allowed to differ for a HOT command (the three BCH
+/// copies behind it make false syncs harmless).
+const HOT_SYNC_MAX_ERR: u32 = 2;
+
+/// Streaming audio -> EOT packet demodulator.
+pub struct AfskDemod {
+    spb: f64,
+    win: usize,
+    dm: (f64, f64),
+    ds: (f64, f64),
+    pm: (f64, f64),
+    ps: (f64, f64),
+    hist_m: Vec<(f32, f32)>,
+    hist_s: Vec<(f32, f32)>,
+    sum_m: (f64, f64),
+    sum_s: (f64, f64),
+    pos: usize,
+    env_m: f64,
+    env_s: f64,
+    env_decay: f64,
+    lanes: Vec<Lane>,
+    n: u64,
+    rate: f64,
+    recent: Vec<(Vec<u8>, u64)>,
+    recent_hot: Vec<(hot::HotCommand, u64)>,
+    commands: Vec<DemodCommand>,
+}
+
+impl AfskDemod {
+    /// Demod for audio at `rate` samples/s (at least 8 kS/s).
+    pub fn new(rate: f64) -> Self {
+        assert!(rate >= 8_000.0, "EOT audio needs >= 8 kS/s");
+        let spb = rate / BAUD;
+        let win = spb.round() as usize;
+        let rot = |f: f64| {
+            let w = std::f64::consts::TAU * f / rate;
+            (w.cos(), -w.sin())
+        };
+        let lanes = (0..PHASES * SLICERS)
+            .map(|i| Lane {
+                clock: spb * (i % PHASES) as f64 / PHASES as f64,
+                bits: Vec::new(),
+                sync: 0,
+                hot: Vec::new(),
+            })
+            .collect();
         Self {
-            samples_per_chip,
-            prev_sample: Complex::new(0.0, 0.0),
-            prev_disc: 0.0,
-            freq_offset: 0.0,
-            timing: 0.0,
-            acc: 0.0,
-            level: 0.0,
+            spb,
+            win,
+            dm: rot(MARK_HZ),
+            ds: rot(SPACE_HZ),
+            pm: (1.0, 0.0),
+            ps: (1.0, 0.0),
+            hist_m: vec![(0.0, 0.0); win],
+            hist_s: vec![(0.0, 0.0); win],
+            sum_m: (0.0, 0.0),
+            sum_s: (0.0, 0.0),
+            pos: 0,
+            env_m: 1e-9,
+            env_s: 1e-9,
+            env_decay: (-1.0 / (ENV_BITS * spb)).exp(),
+            lanes,
+            n: 0,
+            rate,
+            recent: Vec::new(),
+            recent_hot: Vec::new(),
+            commands: Vec::new(),
         }
     }
 
-    /// Feed channel IQ; append one chip decision per recovered chip to `chips`
-    /// (1 = mark / positive frequency, 0 = space / negative).
-    pub fn process(&mut self, input: &[Complex<f32>], chips: &mut Vec<u8>) {
-        for &x in input {
-            self.level += LEVEL_ALPHA * (x.norm_sqr() - self.level);
-
-            let raw = (x * self.prev_sample.conj()).arg();
-            self.prev_sample = x;
-            self.freq_offset += FREQ_ALPHA * (raw - self.freq_offset);
-            let disc = raw - self.freq_offset;
-
-            // Chip transitions cross zero at chip boundaries; nudge the clock.
-            if disc != 0.0 && self.prev_disc != 0.0 && (disc < 0.0) != (self.prev_disc < 0.0) {
-                let spc = self.samples_per_chip;
-                let err = self.timing - (self.timing / spc).round() * spc;
-                self.timing -= TIMING_GAIN * err;
+    /// Feed audio samples; returns the packets completed in them.
+    pub fn process(&mut self, audio: &[f32], out: &mut Vec<DemodPacket>) {
+        for &a in audio {
+            let a = a as f64;
+            // Tone oscillators (renormalised now and then to stop drift).
+            self.pm = cmul(self.pm, self.dm);
+            self.ps = cmul(self.ps, self.ds);
+            if self.n.is_multiple_of(4096) {
+                self.pm = unit(self.pm);
+                self.ps = unit(self.ps);
             }
-            self.prev_disc = disc;
+            let m = (a * self.pm.0, a * self.pm.1);
+            let s = (a * self.ps.0, a * self.ps.1);
+            let (om, os) = (self.hist_m[self.pos], self.hist_s[self.pos]);
+            self.sum_m.0 += m.0 - om.0 as f64;
+            self.sum_m.1 += m.1 - om.1 as f64;
+            self.sum_s.0 += s.0 - os.0 as f64;
+            self.sum_s.1 += s.1 - os.1 as f64;
+            self.hist_m[self.pos] = (m.0 as f32, m.1 as f32);
+            self.hist_s[self.pos] = (s.0 as f32, s.1 as f32);
+            self.pos = (self.pos + 1) % self.win;
+            if self.n.is_multiple_of(8192) {
+                // Re-sum the windows so float error never accumulates.
+                self.sum_m = self
+                    .hist_m
+                    .iter()
+                    .fold((0.0, 0.0), |s, v| (s.0 + v.0 as f64, s.1 + v.1 as f64));
+                self.sum_s = self
+                    .hist_s
+                    .iter()
+                    .fold((0.0, 0.0), |s, v| (s.0 + v.0 as f64, s.1 + v.1 as f64));
+            }
+            let mm = self.sum_m.0.hypot(self.sum_m.1);
+            let ms = self.sum_s.0.hypot(self.sum_s.1);
+            self.env_m = (self.env_m * self.env_decay).max(mm);
+            self.env_s = (self.env_s * self.env_decay).max(ms);
+            let soft = [mm - ms, mm / self.env_m - ms / self.env_s];
+            self.n += 1;
 
-            self.acc += disc;
-            self.timing += 1.0;
-            if self.timing >= self.samples_per_chip {
-                self.timing -= self.samples_per_chip;
-                chips.push((self.acc >= 0.0) as u8);
-                self.acc = 0.0;
+            for li in 0..self.lanes.len() {
+                let lane = &mut self.lanes[li];
+                lane.clock += 1.0;
+                if lane.clock < self.spb {
+                    continue;
+                }
+                lane.clock -= self.spb;
+                let bit = (soft[li / PHASES] > 0.0) as u8;
+                lane.bits.push(bit);
+                // HOT -> EOT commands: collect the three blocks after each
+                // frame sync and decode them.
+                for body in lane.hot.iter_mut() {
+                    body.push(bit);
+                }
+                if lane.hot.first().is_some_and(|b| b.len() >= hot::BODY_BITS) {
+                    let body = lane.hot.remove(0);
+                    if let Some(cmd) = hot::parse_body(&body) {
+                        let n = self.n;
+                        let horizon = (DEDUP_SECONDS * self.rate) as u64;
+                        self.recent_hot.retain(|(_, at)| n - at < horizon);
+                        let same = |c: &hot::HotCommand| c.unit_addr == cmd.unit_addr && c.command == cmd.command;
+                        if !self.recent_hot.iter().any(|(c, _)| same(c)) {
+                            self.recent_hot.push((cmd.clone(), n));
+                            self.commands.push(DemodCommand { command: cmd, sample: n });
+                        }
+                    }
+                }
+                lane.sync = ((lane.sync << 1) | bit as u32) & ((1 << hot::HOT_SYNC_BITS) - 1);
+                if (lane.sync ^ hot::HOT_SYNC).count_ones() <= HOT_SYNC_MAX_ERR && lane.hot.len() < 4 {
+                    lane.hot.push(Vec::with_capacity(hot::BODY_BITS));
+                }
+                if lane.bits.len() > 4 * WINDOW {
+                    lane.bits.drain(..lane.bits.len() - WINDOW);
+                }
+                if lane.bits.len() < WINDOW {
+                    continue;
+                }
+                let w = &lane.bits[lane.bits.len() - WINDOW..];
+                if let Some(p) = check_window(w) {
+                    let n = self.n;
+                    let horizon = (DEDUP_SECONDS * self.rate) as u64;
+                    self.recent.retain(|(_, at)| n - at < horizon);
+                    if !self.recent.iter().any(|(b, _)| *b == p.0) {
+                        self.recent.push((p.0.clone(), n));
+                        out.push(DemodPacket {
+                            bits: p.0,
+                            corrected: p.1,
+                            sample: n,
+                        });
+                    }
+                }
             }
         }
     }
+}
 
-    /// Smoothed channel power in dBFS.
-    pub fn level_dbfs(&self) -> f32 {
-        10.0 * self.level.max(1e-12).log10()
+impl AfskDemod {
+    /// HOT -> EOT commands completed since the last call.
+    pub fn take_commands(&mut self) -> Vec<DemodCommand> {
+        std::mem::take(&mut self.commands)
     }
 }
 
-impl Default for FskDemod {
-    fn default() -> Self {
-        Self::new()
+/// Test a 80-bit window (hunt run + packet tail): returns the repaired packet
+/// bits and the number of bits fixed.
+fn check_window(w: &[u8]) -> Option<(Vec<u8>, u32)> {
+    let tail_err = w[..6]
+        .iter()
+        .zip(frame::BIT_SYNC_TAIL.iter())
+        .filter(|(a, b)| a != b)
+        .count() as u32;
+    if tail_err > HUNT_MAX_ERR || w[6..17] != frame::FRAME_SYNC {
+        return None;
     }
+    let mut packet = w[6..].to_vec();
+    let corrected = bch::repair(&mut packet[frame::DATA_START..frame::PACKET_BITS])?;
+    if corrected + tail_err > 2 {
+        return None;
+    }
+    Some((packet, corrected))
 }
 
-/// Manchester-decode a chip stream into logical bits, starting at chip offset
-/// `phase` (0 or 1 selects which chip begins a bit pair). A bit pair `[1,0]`
-/// decodes to logical 1, `[0,1]` to logical 0; an invalid pair (`[0,0]` or
-/// `[1,1]`, e.g. from noise) decodes to the first chip's value as a soft
-/// fallback so the sync hunt can still slide over it.
-pub fn manchester_decode(chips: &[u8], phase: usize) -> Vec<u8> {
-    if phase >= chips.len() {
-        return Vec::new();
-    }
-    chips[phase..]
-        .chunks_exact(2)
-        .map(|c| match (c[0], c[1]) {
-            (1, 0) => 1,
-            (0, 1) => 0,
-            _ => c[0], // ambiguous; keep something so framing can re-sync
-        })
-        .collect()
+fn cmul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
+    (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+}
+
+fn unit(a: (f64, f64)) -> (f64, f64) {
+    let m = a.0.hypot(a.1);
+    (a.0 / m, a.1 / m)
 }
 
 #[cfg(test)]
@@ -127,15 +279,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manchester_decode_inverts_encode() {
-        let bits = [1u8, 0, 1, 1, 0, 0, 1];
-        let chips = crate::modulate::manchester_encode(&bits);
-        assert_eq!(manchester_decode(&chips, 0), bits.to_vec());
-    }
-
-    #[test]
-    fn manchester_decode_phase_one_skips_leading_chip() {
-        // [0,1,0] -> phase 1 pairs (1,0) -> logical 1.
-        assert_eq!(manchester_decode(&[0, 1, 0], 1), vec![1]);
+    fn tones_and_rate_match_pyeot() {
+        // PyEOT shifts the audio by 1500 Hz (midway between the tones) and
+        // runs its clock recovery at 1200 bit/s.
+        assert_eq!((MARK_HZ + SPACE_HZ) / 2.0, 1500.0);
+        assert_eq!(BAUD, 1200.0);
     }
 }

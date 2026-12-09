@@ -71,9 +71,22 @@ fn parse_wind(s: &str) -> (Option<u16>, Option<u16>) {
     (dir, speed)
 }
 
-/// Decode the met fields from a `4J` POSWX position-weather report. Returns
-/// `None` when no met field is present.
+/// Decode the met fields from a `4J` POSWX position-weather report, or the
+/// altitude, winds and temperature sent with label `16`, `17`/`32` and H1
+/// `*POS` position reports ([`crate::position::report`]). Returns `None`
+/// when no met field is present.
 pub fn decode(label: &str, text: &str) -> Option<Met> {
+    if matches!(label, "16" | "17" | "32") || (label == "H1" && text.starts_with("*POS")) {
+        let r = crate::position::report(label, text)?;
+        let m = Met {
+            wind_dir_deg: r.wind_dir_deg,
+            wind_speed_kt: r.wind_speed_kt,
+            temperature_c: r.temperature_c,
+            true_airspeed_kt: r.true_airspeed_kt,
+            altitude_ft: r.altitude_ft,
+        };
+        return if m.is_empty() { None } else { Some(m) };
+    }
     if label != "4J" {
         return None;
     }

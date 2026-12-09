@@ -1,0 +1,19 @@
+[package]
+name = "xng-mode-rid-wifi"
+description = "Drone Remote ID over Wi-Fi for xng: ASTM F3411 / ASD-STAN EN 4709-002 beacon vendor elements and the French signalement electronique beacon, from pcap, a monitor-mode interface or SDR IQ"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+xng-types = { workspace = true }
+xng-wifi = { workspace = true }
+xng-odid = { workspace = true }
+xng-mode-rid-nan = { workspace = true }
+xng-wifi-ofdm = { workspace = true }
+num-complex = { workspace = true }

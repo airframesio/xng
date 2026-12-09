@@ -102,12 +102,15 @@ impl Engine {
 
         let multi = sessions.len() > 1;
         crate::airband::hub::hub().reset();
+        crate::video::hub().reset();
         let mut prepared = Vec::with_capacity(sessions.len());
         let mut infos = Vec::with_capacity(sessions.len());
-        for (source, cfg) in sessions {
+        for (source, mut cfg) in sessions {
             let sample_rate = source.sample_rate();
             let capture_center =
                 if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
+            let label = if multi { format!("[{}] ", cfg.mode) } else { String::new() };
+            runtime::drop_out_of_capture(&mut cfg, sample_rate, capture_center, &label)?;
             let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg).map_err(|e| {
                 if multi { anyhow::anyhow!("[{}] {e}", cfg.mode) } else { e }
             })?;
@@ -348,6 +351,7 @@ mod tests {
             zmq: vec![],
             airframes: None,
             own_ship_mmsi: None,
+            sonde: Default::default(),
             airband: Default::default(),
         }
     }
@@ -371,6 +375,8 @@ mod tests {
             ais_filter: Default::default(),
             demod_effort: runtime::DemodEffort::Live,
             max_ppm: None,
+            sonde: Default::default(),
+            fpv: Default::default(),
             airband: Default::default(),
         }
     }
@@ -379,6 +385,21 @@ mod tests {
         let d = std::env::temp_dir().join(format!("xng-engine-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn channels_outside_the_capture_are_dropped_not_fatal() {
+        // Airwaves OS gave an Airspy 119.400 to 123.050 MHz on xng 0.30.1,
+        // which captured 2.5 MS/s around 121.225 MHz.
+        let mut c = cfg(Mode::Airband, 121_225_000, vec![119_400_000, 121_100_000, 121_700_000]);
+        runtime::drop_out_of_capture(&mut c, 2_500_000.0, 121_225_000, "").unwrap();
+        assert_eq!(c.channels_hz, vec![121_100_000, 121_700_000]);
+        // None left: an error, so a station leaves the session out.
+        let mut c = cfg(Mode::Airband, 121_225_000, vec![119_400_000]);
+        assert!(runtime::drop_out_of_capture(&mut c, 2_500_000.0, 121_225_000, "").is_err());
+        // No channels listed (a plan mode): nothing to drop.
+        let mut c = cfg(Mode::AcarsPoa, 131_000_000, vec![]);
+        runtime::drop_out_of_capture(&mut c, 2_400_000.0, 131_000_000, "").unwrap();
     }
 
     #[test]
@@ -498,7 +519,8 @@ mod tests {
         )
         .err()
         .expect("out-of-capture channel must fail");
-        assert!(err.to_string().contains("outside the capture"), "{err}");
+        // The only channel doesn't fit: nothing left to decode.
+        assert!(err.to_string().contains("no channel fits the capture"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 
