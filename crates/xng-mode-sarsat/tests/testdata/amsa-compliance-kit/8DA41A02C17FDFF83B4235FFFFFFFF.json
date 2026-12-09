@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"8DA41A02C17FDFF83B4235FFFFFFFF",
+"hexId":"1B48340582FFBFF",
+"countryCode":218,
+"protocolType":"ELT - Serial",
+"cSTypeApproval":104,
+"beaconSerialNumber":705,
+"errorCorrectingCode1":"000001110110100001000",
+"encodedPositionSource":"EXTERNAL",
+"homing121_5MHz":true,
+"isLongMessageDefault":true}

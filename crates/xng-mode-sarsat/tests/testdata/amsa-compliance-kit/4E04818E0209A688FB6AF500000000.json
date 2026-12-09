@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"4E04818E0209A688FB6AF500000000",
+"hexId":"9C09031C04134D1",
+"countryCode":224,
+"userProtocolType":"Maritime",
+"shipMmsiLast6Digits":"387550",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"000111110110110101011",
+"emergencyCodePresent":true,
+"activationType":"Automatic and Manual",
+"natureOfDistress":"Maritime Emergency Codes(Listing, in danger of capsizing) 0101"}

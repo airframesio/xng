@@ -26,6 +26,11 @@
 //! demod passes its per-bit tone reliability, the corrector also tries
 //! undoing one such stretch between two of the least reliable tone decisions
 //! and accepts it only when the CRC and every character's parity then check.
+//!
+//! Since the demod went coherent (2026-12) a wrong decision costs one bit, so
+//! these stretches are rare; what is left of them is a half-turn slip of the
+//! demod's phase loop, which inverts everything after it, i.e. a stretch that
+//! runs to the end of the block. The repair still covers that.
 
 use crate::fec;
 use xng_dsp::checksum::acars_crc;

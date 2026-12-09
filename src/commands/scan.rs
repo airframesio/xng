@@ -52,16 +52,22 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         ),
         // UAT 978 MHz is wideband like ADS-B (whole capture, single center).
         Mode::Uat => (2_400_000.0, k(&[978_000])),
-        // COSPAS-SARSAT 406 MHz beacon channels.
-        Mode::Sarsat => (2_400_000.0, k(&[406_025, 406_028, 406_037])),
-        // DSC MF/HF distress + calling (the implemented 100 Bd FSK path).
-        Mode::Dsc => (768_000.0, vec![2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500]),
+        // COSPAS-SARSAT 406 MHz first-generation channels, plus 406.050
+        // where second-generation (DSSS) beacons transmit.
+        Mode::Sarsat => (2_400_000.0, k(&[406_025, 406_028, 406_037, 406_050])),
+        // DSC MF/HF distress + calling (100 Bd FSK) and VHF channel 70
+        // (156.525 MHz, 1200 Bd AFSK on FM).
+        Mode::Dsc => (
+            768_000.0,
+            vec![2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500, 156_525_000],
+        ),
         // NAVTEX international (518), national (490), HF (4209.5 kHz).
         Mode::Navtex => (768_000.0, vec![518_000, 490_000, 4_209_500]),
         // Radiosonde common RS41 frequencies (400–406 MHz; sondes also hop).
         Mode::Sonde => (2_400_000.0, k(&[402_700, 404_000, 405_000])),
-        // ADS-L on the EASA SRD860 868 MHz band.
-        Mode::AdsL => (2_000_000.0, k(&[868_200])),
+        // ADS-L on the EASA SRD860 band: both M-band channels (Traffic
+        // alternates between them) and the O-band channel.
+        Mode::AdsL => (2_000_000.0, k(&[868_200, 868_400, 869_525])),
         // ATCS rail data radio (900 MHz band, representative channels).
         Mode::Atcs => (2_400_000.0, k(&[896_000, 900_000])),
         // APRS / AX.25 packet — the whole 2-meter channel cluster fits one
@@ -118,7 +124,7 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Sarsat => k(&[406_025]),
         Mode::Dsc => vec![2_187_500],
         Mode::Navtex => vec![518_000],
-        Mode::AdsL => k(&[868_200]),
+        Mode::AdsL => k(&[868_200, 868_400]),
         Mode::Aprs => k(&[144_390]),
         Mode::Pocsag => k(&[929_000]),
         Mode::Eot => k(&[457_937]),
