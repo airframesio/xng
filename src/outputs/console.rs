@@ -548,6 +548,35 @@ pub fn summary(msg: &Message) -> String {
             {
                 s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
             }
+            // FIS-B uplink: name the products it carries, with the radar
+            // block count and the first overlay shape or report line.
+            if let Some(frames) = details.get("info_frames").and_then(|v| v.as_array()) {
+                for p in frames.iter().filter_map(|f| f.get("fisb")) {
+                    let id = p.get("product_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    s.push_str(&format!(" [{id}"));
+                    if let Some(blocks) = p.pointer("/nexrad/blocks").and_then(|v| v.as_array()) {
+                        s.push_str(&format!(" NEXRAD {} block(s)", blocks.len()));
+                    } else if let Some(g) = p.pointer("/overlay/graphic_records/0") {
+                        let shape = g.get("geometry").and_then(|v| v.as_str()).unwrap_or("shape");
+                        let n = g.get("vertices").and_then(|v| v.as_array()).map_or(0, |v| v.len());
+                        s.push_str(&format!(" {shape} {n} pt"));
+                    } else if let Some(t) = p
+                        .pointer("/overlay/text_records/0/text")
+                        .or_else(|| p.pointer("/reports/0/text"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let line: String = t.lines().next().unwrap_or("").chars().take(60).collect();
+                        s.push_str(&format!(" {line}"));
+                    } else if let Some(seg) = p.get("segment") {
+                        s.push_str(&format!(
+                            " part {}/{}",
+                            seg.get("apdu_number").and_then(|v| v.as_u64()).unwrap_or(0),
+                            seg.get("product_file_length").and_then(|v| v.as_u64()).unwrap_or(0)
+                        ));
+                    }
+                    s.push(']');
+                }
+            }
             s
         }
         MessageBody::Sarsat { kind, details } => {
