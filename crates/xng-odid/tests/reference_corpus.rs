@@ -47,7 +47,14 @@ fn compare(msg: &OdidMessage, raw: &[u8], r: &Value) {
     match msg {
         OdidMessage::BasicId(b) => {
             assert_eq!((b.id_type.code() as u64, b.ua_type.code() as u64), (u(r, "id_type"), u(r, "ua_type")), "{r}");
-            assert_eq!(c_string(&b.id_raw), unhex(r["uas_id"].as_str().unwrap()), "{r}");
+            // The reference copies serial numbers and registrations as text
+            // and every other ID type byte for byte.
+            let want = unhex(r["uas_id"].as_str().unwrap());
+            if matches!(b.id_type, IdType::SerialNumber | IdType::CaaRegistration) {
+                assert_eq!(c_string(&b.id_raw), want, "{r}");
+            } else {
+                assert_eq!(b.id_raw.to_vec(), want, "{r}");
+            }
         }
         OdidMessage::Location(l) => {
             assert_eq!(l.status.code() as u64, u(r, "status"), "{r}");
@@ -119,9 +126,17 @@ fn compare(msg: &OdidMessage, raw: &[u8], r: &Value) {
 
 #[test]
 fn matches_the_reference_decoder() {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/corpus.jsonl");
-    let Ok(corpus) = std::fs::read_to_string(path) else {
-        eprintln!("SKIPPED: {path} not generated (see tests/oracle/README.md); nothing was compared");
+    // The durable copy lives in xng-corpus (`XNG_CORPUS=/path/to/xng-corpus`);
+    // a freshly generated file next to the generator is used otherwise.
+    let local = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/corpus.jsonl").to_string();
+    let candidates: Vec<String> = std::env::var("XNG_CORPUS")
+        .ok()
+        .map(|root| format!("{root}/iq/odid/corpus.jsonl"))
+        .into_iter()
+        .chain([local])
+        .collect();
+    let Some(corpus) = candidates.iter().find_map(|p| std::fs::read_to_string(p).ok()) else {
+        eprintln!("SKIPPED: no corpus at {candidates:?} (see tests/oracle/README.md); nothing was compared");
         return;
     };
     let (mut singles, mut packs) = (0, 0);
