@@ -201,6 +201,12 @@ pub fn decode(frame: &[u8], channels: &[Channel]) -> Option<Decoded> {
     let route = header & 0x03;
     let ptype = (header >> 2) & 0x0F;
     let ver = header >> 6;
+    // Only payload version 1 (bits 0) exists; the firmware drops newer
+    // ones. This also turns away most non-MeshCore LoRa traffic, which
+    // shares the "private network" sync word 0x12.
+    if ver != 0 {
+        return None;
+    }
     let mut d = Map::new();
     d.insert("protocol".into(), json!("meshcore"));
     d.insert("route".into(), json!(ROUTE_TYPES[route as usize]));
