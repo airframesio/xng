@@ -18,6 +18,13 @@ on:
 permissions:
   contents: write
 
+# A newer push to a pull request cancels that pull request's older run. A tag
+# run is never cancelled, so a release is not left half published. The desktop
+# workflow called below uses its own "desktop-" group, so the two never collide.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   # Linux binaries and .debs are built in Ubuntu 22.04 (glibc 2.35), so they
   # run on Ubuntu 22.04+, Debian 12 and Raspberry Pi OS Bookworm. armhf

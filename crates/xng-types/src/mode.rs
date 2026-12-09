@@ -87,6 +87,9 @@ pub enum Mode {
     /// on the 5.8 GHz and 1.2/1.3 GHz channel plans). Detection only: no
     /// picture.
     Fpv,
+    /// Drone Remote ID over Bluetooth (ASTM F3411 / EN 4709-002 Open Drone
+    /// ID in Bluetooth 4 legacy and Bluetooth 5 long range advertisements).
+    RidBt,
     /// Bluetooth Low Energy advertising (LE 1M GFSK on 2402/2426/2480 MHz):
     /// device sightings with decoded advertising data.
     Ble,
@@ -137,6 +140,7 @@ impl Mode {
             Mode::DroneLink => "drone-link",
             Mode::RidWifi => "rid-wifi",
             Mode::Fpv => "fpv",
+            Mode::RidBt => "rid-bt",
             Mode::Ble => "ble",
             Mode::BtClassic => "bt-classic",
             Mode::AnalogVideo => "analog-video",
@@ -233,6 +237,7 @@ impl std::str::FromStr for Mode {
                 Ok(Mode::RidWifi)
             }
             "fpv" | "fpv-detect" | "analog-fpv" | "vtx" => Ok(Mode::Fpv),
+            "rid-bt" | "ridbt" | "rid-bluetooth" | "remoteid-bt" | "remote-id-bt" => Ok(Mode::RidBt),
             "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
             "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
                 Ok(Mode::BtClassic)
@@ -256,6 +261,14 @@ mod tests {
             let parsed: Mode = mode.as_str().parse().unwrap();
             assert_eq!(parsed, *mode);
         }
+    }
+
+    #[test]
+    fn rid_bt_names() {
+        assert_eq!("rid-bt".parse::<Mode>(), Ok(Mode::RidBt));
+        assert_eq!("RID-Bluetooth".parse::<Mode>(), Ok(Mode::RidBt));
+        assert_eq!(Mode::RidBt.as_str(), "rid-bt");
+        assert_eq!(serde_json::to_string(&Mode::RidBt).unwrap(), "\"rid_bt\"");
     }
 
     #[test]

@@ -7,6 +7,7 @@ pub mod extern_cmd;
 pub mod extern_odid;
 pub mod ingest;
 pub mod iq_info;
+pub mod rid_bt;
 pub mod scan;
 pub mod selftest;
 pub mod station;
