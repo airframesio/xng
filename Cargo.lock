@@ -4785,6 +4785,7 @@ dependencies = [
  "xng-mode-ble5",
  "xng-mode-bluetooth",
  "xng-mode-dme",
+ "xng-mode-dronelink",
  "xng-mode-dsc",
  "xng-mode-eot",
  "xng-mode-flex",
@@ -4978,6 +4979,18 @@ dependencies = [
  "serde",
  "serde_json",
  "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-dronelink"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "rustfft",
+ "serde",
+ "serde_json",
  "xng-types",
 ]
 
