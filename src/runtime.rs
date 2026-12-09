@@ -19,6 +19,7 @@ use xng_mode_stdc::StdcChannelDecoder;
 use xng_mode_vdl2::{Vdl2ChannelDecoder, Vdl2MultiChannelDecoder};
 // New-mode decode cores (IQ demod + ChannelDecoder + to_message per crate).
 use xng_mode_adsl::AdslChannelDecoder;
+use xng_mode_bluetooth::{BleChannelDecoder, ClassicChannelDecoder};
 use xng_mode_atcs::AtcsChannelDecoder;
 use xng_mode_aprs::AprsChannelDecoder;
 use xng_mode_dsc::DscChannelDecoder;
@@ -426,6 +427,10 @@ pub(crate) enum ModeChannel {
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
+    /// BLE advertising channel (LE 1M).
+    Ble(Box<BleChannelDecoder>),
+    /// Bluetooth Classic (BR) channel: access codes, headers, FHS.
+    BtClassic(Box<ClassicChannelDecoder>),
     /// DME / TACAN ground transponder (receive only).
     Dme(Box<DmeChannelDecoder>),
     /// RF drone fingerprinting over the whole capture.
@@ -505,15 +510,28 @@ impl ModeChannel {
                 }
                 Ok(Self::Uat(UatChannelDecoder::new(sample_rate)?))
             }
-            Mode::Sarsat => Ok(Self::Sarsat(SarsatChannelDecoder::new(sample_rate, offset)?)),
-            Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::new(sample_rate, offset)?)),
+            Mode::Sarsat => {
+                let mut d = SarsatChannelDecoder::new(sample_rate, offset)?;
+                // Second-generation (DSSS) beacons sit around 406.050 MHz; a
+                // channel near there also runs the SGB receiver when the
+                // capture is wide enough.
+                if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000
+                    && sample_rate >= xng_mode_sarsat::sgb::SGB_RATE
+                {
+                    d.enable_second_generation()?;
+                }
+                Ok(Self::Sarsat(d))
+            }
+            Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
             Mode::Navtex => Ok(Self::Navtex(NavtexChannelDecoder::new(sample_rate, offset)?)),
             // 1680 MHz sondes (LMS6-1680) need their own wide channel.
             Mode::Sonde if freq >= 1_000_000_000 => {
                 Ok(Self::Sonde(SondeChannelDecoder::new_l_band(sample_rate, offset)?))
             }
             Mode::Sonde => Ok(Self::Sonde(SondeChannelDecoder::new(sample_rate, offset)?)),
-            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::new(sample_rate, offset)?)),
+            // 868.2 / 868.4 MHz carry the M-band, 869.525 MHz the two O-band
+            // modulations; the decoder picks by channel frequency.
+            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG transmits at 512/1200/2400 Bd; 1200 is the most common.
@@ -562,6 +580,9 @@ impl ModeChannel {
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
             }
+            // BLE: the channel frequency selects the whitening sequence.
+            Mode::Ble => Ok(Self::Ble(Box::new(BleChannelDecoder::new(sample_rate, offset, freq)?))),
+            Mode::BtClassic => Ok(Self::BtClassic(Box::new(ClassicChannelDecoder::new(sample_rate, offset, freq)?))),
             // VOR: any channel; ILS: localizer or glideslope by frequency.
             Mode::Vor => Ok(Self::Navaid(Box::new(NavaidChannelDecoder::new(NavaidKind::Vor, sample_rate, offset)?))),
             Mode::Ils => {
@@ -581,6 +602,10 @@ impl ModeChannel {
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
             Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Dsc => xng_mode_dsc::passband_hz(freq),
+            Mode::Sarsat if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000 => {
+                xng_mode_sarsat::sgb::SGB_PASSBAND_HZ
+            }
             // 1680 MHz sondes (LMS6-1680) swing about ±50 kHz.
             Mode::Sonde if freq >= 1_000_000_000 => xng_mode_sonde::LBAND_PASSBAND_HZ,
             _ => Self::passband_hz(mode),
@@ -611,6 +636,7 @@ impl ModeChannel {
             Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
+            Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
             Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
             _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
         }
@@ -630,7 +656,7 @@ impl ModeChannel {
             Self::Adsb(_) => 2_000_000.0,
             Self::Uat(_) => xng_mode_uat::CHANNEL_RATE,
             Self::Sarsat(_) => xng_mode_sarsat::CHANNEL_RATE,
-            Self::Dsc(_) => xng_mode_dsc::CHANNEL_RATE,
+            Self::Dsc(d) => d.channel_rate(),
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
             Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
             Self::Adsl(_) => xng_mode_adsl::CHANNEL_RATE,
@@ -642,6 +668,8 @@ impl ModeChannel {
             Self::Vdes(_) => xng_mode_vdes::CHANNEL_RATE,
             Self::Time(_) => xng_mode_time::CHANNEL_RATE,
             Self::Lora(d) => d.channel_rate(),
+            Self::Ble(d) => d.channel_rate(),
+            Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::DroneRf(_) => xng_mode_dronerf::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
@@ -685,6 +713,8 @@ impl ModeChannel {
             Self::Vdes(d) => d.level_dbfs(),
             Self::Time(d) => d.level_dbfs(),
             Self::Lora(d) => d.level_dbfs(),
+            Self::Ble(d) => d.level_dbfs(),
+            Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
             Self::DroneRf(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
@@ -886,10 +916,11 @@ impl ModeChannel {
             Self::Adsl(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
-                let level = dec.level_dbfs();
+                // A Traffic Uplink packet carries several aircraft: one
+                // message each.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_adsl::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| xng_mode_adsl::to_messages(f, freq, prov.clone()))
                     .collect();
                 (msgs, seen, seen)
             }
@@ -991,6 +1022,28 @@ impl ModeChannel {
                     .map(|f| xng_mode_time::to_message(f, freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
+            }
+            Self::Ble(dec) => {
+                let seen_before = dec.frames_seen;
+                let frames = dec.process(iq);
+                let noise = dec.noise_dbfs();
+                let msgs: Vec<Message> = frames
+                    .iter()
+                    .map(|f| xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()))
+                    .collect();
+                (msgs, dec.frames_seen - seen_before, frames.len() as u64)
+            }
+            Self::BtClassic(dec) => {
+                // "Seen" counts access codes of any LAP; "ok" the sightings
+                // that passed confirmation and were reported.
+                let seen_before = dec.frames_seen;
+                let sightings = dec.process(iq);
+                let noise = dec.noise_dbfs();
+                let msgs: Vec<Message> = sightings
+                    .iter()
+                    .map(|s| xng_mode_bluetooth::classic_to_message(s, freq, noise, prov.clone()))
+                    .collect();
+                (msgs, dec.frames_seen - seen_before, sightings.len() as u64)
             }
             Self::Lora(dec) => {
                 let bad_before = dec.crc_failures;
@@ -1775,7 +1828,13 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    if dedup.is_duplicate(&msg) {
+    // AIS skips the cross-channel dedup: the same payload on channels A
+    // and B is two transmissions (base stations repeat type 4/20 on both,
+    // and feeds expect both), and the AIS decoder already dedups each
+    // burst within its channel by sample time. The dedup's wall-clock
+    // window also spans ~15 s of a file decoded at 6x real time, which
+    // dropped repeats on the same channel.
+    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {

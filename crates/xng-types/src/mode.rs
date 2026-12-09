@@ -72,6 +72,12 @@ pub enum Mode {
     /// RF drone fingerprinting: make/model and link type of drones and
     /// their controllers from the signal alone (wideband, no payload read).
     DroneRf,
+    /// Bluetooth Low Energy advertising (LE 1M GFSK on 2402/2426/2480 MHz):
+    /// device sightings with decoded advertising data.
+    Ble,
+    /// Bluetooth Classic (BR/EDR) baseband: piconet access codes (LAP),
+    /// packet headers, UAP recovery and inquiry-response FHS packets.
+    BtClassic,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -108,6 +114,8 @@ impl Mode {
             Mode::Vor => "vor",
             Mode::Ils => "ils",
             Mode::DroneRf => "drone-rf",
+            Mode::Ble => "ble",
+            Mode::BtClassic => "bt-classic",
             Mode::Extern => "extern",
         }
     }
@@ -144,6 +152,8 @@ impl Mode {
             Mode::Vor,
             Mode::Ils,
             Mode::DroneRf,
+            Mode::Ble,
+            Mode::BtClassic,
         ]
     }
 }
@@ -188,6 +198,10 @@ impl std::str::FromStr for Mode {
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
             "drone-rf" | "dronerf" | "rf-fingerprint" | "drone-fingerprint" => Ok(Mode::DroneRf),
+            "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
+            "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
+                Ok(Mode::BtClassic)
+            }
             other => Err(format!("unknown mode: {other}")),
         }
     }

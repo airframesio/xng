@@ -1,0 +1,635 @@
+{
+ "packets": [
+  {
+   "name": "traffic_glider_icao_v0",
+   "packet": "0057ee0023d80667955b5b5247bef24941c8d56aaacd0d5f",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "3C5EE2",
+      "address_table": 5,
+      "relay": false,
+      "protocol_version": 0,
+      "flight_state": "airborne",
+      "aircraft_category_code": 4,
+      "emergency": "no_emergency",
+      "sil": 3,
+      "design_assurance": 2,
+      "nic": 11,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 3,
+      "velocity_accuracy": 2,
+      "timestamp_s": 10.0,
+      "lat": 47.5,
+      "lon": 8.5,
+      "ground_speed_mps": 120.0,
+      "track_deg": 90.0,
+      "alt_hae_m": 1000,
+      "vertical_rate_mps": 10.0
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "traffic_drone_open_v1",
+   "packet": "01892bdd951645b3d72b56e53217526f4306b4bfd58fe6b6",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "2A0F31",
+      "address_table": 9,
+      "relay": false,
+      "protocol_version": 1,
+      "flight_state": "airborne",
+      "aircraft_category_code": 11,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 10,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 2,
+      "velocity_accuracy": 2,
+      "timestamp_s": 1.75,
+      "lat": 52.3731,
+      "lon": 4.8922,
+      "ground_speed_mps": 12.5,
+      "track_deg": 247.5,
+      "alt_hae_m": 95,
+      "vertical_rate_mps": -1.5
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "traffic_paraglider_fanet_relayed",
+   "packet": "003c3dcf5d75d16cdbe20fd8f56aee46e0df3c5eda77a0a6",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "11ABCD",
+      "address_table": 8,
+      "relay": true,
+      "protocol_version": 0,
+      "flight_state": "airborne",
+      "aircraft_category_code": 7,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 9,
+      "horizontal_accuracy": 5,
+      "vertical_accuracy": 2,
+      "velocity_accuracy": 1,
+      "timestamp_s": 14.75,
+      "lat": -33.9249,
+      "lon": 18.4241,
+      "ground_speed_mps": 9.0,
+      "track_deg": 12.65625,
+      "alt_hae_m": 1450,
+      "vertical_rate_mps": 2.5
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "traffic_heavy_rotorcraft_medical_v1",
+   "packet": "0159aa377f7da131e7477ed3995e733afb007a72b537828b",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "DD4E21",
+      "address_table": 6,
+      "relay": false,
+      "protocol_version": 1,
+      "flight_state": "airborne",
+      "aircraft_category_code": 15,
+      "emergency": "lifeguard_medical",
+      "sil": 1,
+      "design_assurance": 1,
+      "nic": 8,
+      "horizontal_accuracy": 4,
+      "vertical_accuracy": 1,
+      "velocity_accuracy": 1,
+      "timestamp_s": 0.0,
+      "lat": 46.2044,
+      "lon": 6.1432,
+      "ground_speed_mps": 61.0,
+      "track_deg": 180.0,
+      "alt_hae_m": 2400,
+      "vertical_rate_mps": -10.0
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "traffic_no_fix_v1",
+   "packet": "01ce24238bb14a17ef16bc4f963b43ce541b711613b24474",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "7F00FF",
+      "address_table": 0,
+      "relay": false,
+      "protocol_version": 1,
+      "flight_state": "undefined",
+      "aircraft_category_code": 1,
+      "emergency": "undefined",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 0,
+      "horizontal_accuracy": 0,
+      "vertical_accuracy": 0,
+      "velocity_accuracy": 0
+     },
+     "absent": [
+      "timestamp_s",
+      "lat",
+      "lon",
+      "ground_speed_mps",
+      "track_deg",
+      "alt_hae_m",
+      "vertical_rate_mps"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "traffic_parked_v1",
+   "packet": "0148e2faa339e36d3e1b7a127d7cbe9646a21456f6e4db5c",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "400A1B",
+      "address_table": 5,
+      "relay": false,
+      "protocol_version": 1,
+      "flight_state": "on_ground",
+      "aircraft_category_code": 1,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 11,
+      "horizontal_accuracy": 7,
+      "vertical_accuracy": 3,
+      "velocity_accuracy": 3,
+      "timestamp_s": 3.0,
+      "lat": 51.4775,
+      "lon": -0.4614,
+      "ground_speed_mps": 0.0,
+      "alt_hae_m": -12,
+      "vertical_rate_mps": 0.0
+     },
+     "absent": [
+      "track_deg"
+     ]
+    }
+   ]
+  },
+  {
+   "name": "traffic_unscrambled_key3_v1",
+   "packet": "610287158d04872b4f7c4a977a03329f0143b0a0563c4a41",
+   "records": [
+    {
+     "kind": "traffic",
+     "expect": {
+      "address": "123456",
+      "address_table": 7,
+      "relay": false,
+      "protocol_version": 1,
+      "flight_state": "airborne",
+      "aircraft_category_code": 11,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 10,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 2,
+      "velocity_accuracy": 2,
+      "timestamp_s": 1.75,
+      "lat": 52.3731,
+      "lon": 4.8922,
+      "ground_speed_mps": 12.5,
+      "track_deg": 247.5,
+      "alt_hae_m": 95,
+      "vertical_rate_mps": -1.5
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "status_v1",
+   "packet": "01e3777d54d729596c5b4d3baa2703de",
+   "records": [
+    {
+     "kind": "status",
+     "expect": {
+      "address": "3C5EE2",
+      "address_table": 5,
+      "protocol_version": 1,
+      "max_protocol_version": 1,
+      "m_band_receive": "full",
+      "o_band_ldr_receive": "occasional",
+      "o_band_hdr_receive": "none",
+      "mobile": "online",
+      "receives": [
+       "flarm",
+       "fanet",
+       "ogn_tracker",
+       "adsb_1090",
+       "mode_s"
+      ],
+      "transmits": [
+       "flarm",
+       "fanet",
+       "ogn_tracker"
+      ],
+      "transponder": "mode_s",
+      "traffic_uplink_client": true,
+      "fisb_client": false
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "traffic_uplink_three_targets_v1",
+   "packet": "01e955bace6c013a05d42fe3ae96dad8a4750d24b96c057b7f9ae212c923c9fb0fec17ddfc3723fd77c9434ee494690abf55e4c6a5d0d2eff5a253ee3c069f364ce85a29",
+   "records": [
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "3C5EE2",
+      "address_table": 5,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 4,
+      "emergency": "no_emergency",
+      "sil": 3,
+      "design_assurance": 2,
+      "nic": 11,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 3,
+      "velocity_accuracy": 2,
+      "timestamp_s": 10.0,
+      "lat": 47.5,
+      "lon": 8.5,
+      "ground_speed_mps": 120.0,
+      "track_deg": 90.0,
+      "alt_hae_m": 1000,
+      "vertical_rate_mps": 10.0
+     },
+     "absent": []
+    },
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "2A0F31",
+      "address_table": 9,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 11,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 10,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 2,
+      "velocity_accuracy": 2,
+      "timestamp_s": 1.75,
+      "lat": 52.3731,
+      "lon": 4.8922,
+      "ground_speed_mps": 12.5,
+      "track_deg": 247.5,
+      "alt_hae_m": 95,
+      "vertical_rate_mps": -1.5
+     },
+     "absent": []
+    },
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "DD4E21",
+      "address_table": 6,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 15,
+      "emergency": "lifeguard_medical",
+      "sil": 1,
+      "design_assurance": 1,
+      "nic": 8,
+      "horizontal_accuracy": 4,
+      "vertical_accuracy": 1,
+      "velocity_accuracy": 1,
+      "timestamp_s": 0.0,
+      "lat": 46.2044,
+      "lon": 6.1432,
+      "ground_speed_mps": 61.0,
+      "track_deg": 180.0,
+      "alt_hae_m": 2400,
+      "vertical_rate_mps": -10.0
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "traffic_uplink_four_targets_fec_v1",
+   "packet": "81bce33e742fd140e0e906d86c6642cb1ac55caba9d549e08fc245969e2ed37f817c4de666ad80acb6b1b5b259852e81cb74a8bdefe5f7be98086fa1fc0080dffe404bf95c58ee2b20822dcbba1a000beaace42e29357a4543bca9c331686aa716cc64b9059542af58131a8ace0da6f31b7bef039d",
+   "records": [
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "3C5EE2",
+      "address_table": 5,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 4,
+      "emergency": "no_emergency",
+      "sil": 3,
+      "design_assurance": 2,
+      "nic": 11,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 3,
+      "velocity_accuracy": 2,
+      "timestamp_s": 10.0,
+      "lat": 47.5,
+      "lon": 8.5,
+      "ground_speed_mps": 120.0,
+      "track_deg": 90.0,
+      "alt_hae_m": 1000,
+      "vertical_rate_mps": 10.0
+     },
+     "absent": []
+    },
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "2A0F31",
+      "address_table": 9,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 11,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 10,
+      "horizontal_accuracy": 6,
+      "vertical_accuracy": 2,
+      "velocity_accuracy": 2,
+      "timestamp_s": 1.75,
+      "lat": 52.3731,
+      "lon": 4.8922,
+      "ground_speed_mps": 12.5,
+      "track_deg": 247.5,
+      "alt_hae_m": 95,
+      "vertical_rate_mps": -1.5
+     },
+     "absent": []
+    },
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "DD4E21",
+      "address_table": 6,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 15,
+      "emergency": "lifeguard_medical",
+      "sil": 1,
+      "design_assurance": 1,
+      "nic": 8,
+      "horizontal_accuracy": 4,
+      "vertical_accuracy": 1,
+      "velocity_accuracy": 1,
+      "timestamp_s": 0.0,
+      "lat": 46.2044,
+      "lon": 6.1432,
+      "ground_speed_mps": 61.0,
+      "track_deg": 180.0,
+      "alt_hae_m": 2400,
+      "vertical_rate_mps": -10.0
+     },
+     "absent": []
+    },
+    {
+     "kind": "traffic_uplink",
+     "expect": {
+      "address": "11ABCD",
+      "address_table": 8,
+      "uplink_station": "0A0B0C",
+      "flight_state": "airborne",
+      "aircraft_category_code": 7,
+      "emergency": "no_emergency",
+      "sil": 0,
+      "design_assurance": 0,
+      "nic": 9,
+      "horizontal_accuracy": 5,
+      "vertical_accuracy": 2,
+      "velocity_accuracy": 1,
+      "timestamp_s": 14.75,
+      "lat": -33.9249,
+      "lon": 18.4241,
+      "ground_speed_mps": 9.0,
+      "track_deg": 12.65625,
+      "alt_hae_m": 1450,
+      "vertical_rate_mps": 2.5
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "ogn_info_registration",
+   "packet": "008e46aa0ae584706761eab05290ca323577912b5921e79c",
+   "records": [
+    {
+     "kind": "ogn_diagnostics",
+     "expect": {
+      "address": "123456",
+      "record": "info",
+      "info_key": "registration",
+      "info_value": "D-KXNG"
+     },
+     "absent": []
+    }
+   ]
+  },
+  {
+   "name": "remote_id_placeholder",
+   "packet": "01549c1d12f0e56dad5fd973155f742f3578a60c2ed4ce726665d98bd550ed771655bd01",
+   "records": [
+    {
+     "kind": "remote_id",
+     "expect": {
+      "address": "2A0F31",
+      "data": "000102030405060708090a0b0c0d0e0f101112131415161718191a"
+     },
+     "absent": []
+    }
+   ]
+  }
+ ],
+ "captures": [
+  {
+   "file": "iq/m_band_1000k.cs8",
+   "format": "cs8",
+   "sample_rate": 1000000,
+   "center_hz": 868200000,
+   "channels": [
+    868200000
+   ],
+   "snr_db": 18.0,
+   "expect": [
+    "traffic_glider_icao_v0",
+    "status_v1",
+    "traffic_drone_open_v1",
+    "traffic_paraglider_fanet_relayed"
+   ],
+   "bursts": [
+    {
+     "start_s": 0.002,
+     "band": "m",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": 0,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.01,
+     "band": "m",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": 0,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.017,
+     "band": "m",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": 9000,
+     "inverted": false,
+     "gain_db": -3
+    },
+    {
+     "start_s": 0.026,
+     "band": "m",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": -6000,
+     "inverted": true,
+     "gain_db": 0
+    }
+   ]
+  },
+  {
+   "file": "iq/m_band_both_2000k.cs8",
+   "format": "cs8",
+   "sample_rate": 2000000,
+   "center_hz": 868300000,
+   "channels": [
+    868200000,
+    868400000
+   ],
+   "snr_db": 1.0,
+   "expect": [
+    "traffic_glider_icao_v0",
+    "traffic_drone_open_v1",
+    "traffic_heavy_rotorcraft_medical_v1",
+    "status_v1"
+   ],
+   "bursts": [
+    {
+     "start_s": 0.002,
+     "band": "m",
+     "channel_offset_hz": -100000,
+     "carrier_error_hz": 2000,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.004,
+     "band": "m",
+     "channel_offset_hz": 100000,
+     "carrier_error_hz": -4000,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.011,
+     "band": "m",
+     "channel_offset_hz": 100000,
+     "carrier_error_hz": 5000,
+     "inverted": false,
+     "gain_db": -2
+    },
+    {
+     "start_s": 0.013,
+     "band": "m",
+     "channel_offset_hz": -100000,
+     "carrier_error_hz": 0,
+     "inverted": false,
+     "gain_db": 0
+    }
+   ]
+  },
+  {
+   "file": "iq/o_band_2000k.cs8",
+   "format": "cs8",
+   "sample_rate": 2000000,
+   "center_hz": 869525000,
+   "channels": [
+    869525000
+   ],
+   "snr_db": 15.0,
+   "expect": [
+    "traffic_glider_icao_v0",
+    "traffic_drone_open_v1",
+    "traffic_uplink_three_targets_v1",
+    "traffic_uplink_four_targets_fec_v1"
+   ],
+   "bursts": [
+    {
+     "start_s": 0.002,
+     "band": "o-ldr",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": 1500,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.014,
+     "band": "o-hdr",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": -8000,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.019,
+     "band": "o-hdr",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": 3000,
+     "inverted": false,
+     "gain_db": 0
+    },
+    {
+     "start_s": 0.024,
+     "band": "o-hdr",
+     "channel_offset_hz": 0,
+     "carrier_error_hz": -2000,
+     "inverted": false,
+     "gain_db": 0
+    }
+   ]
+  }
+ ]
+}

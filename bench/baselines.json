@@ -1,8 +1,8 @@
 {
   "_comment": "Minimum decode counts per fixture. Raise these when a demod improvement lands (they are the new floor); never lower without a documented tradeoff. Calibration history in docs/notes/BENCHMARKS.md. Keys ending in _max are CEILINGS (false-positive gates): fail when the count EXCEEDS the value.",
-  "acars_offair": 13,
-  "adsb_modes1": 310,
-  "ais_offair": 65,
+  "acars_offair": 17,
+  "adsb_modes1": 335,
+  "ais_offair": 85,
   "vdl2_offair": 42,
   "vdl2_offair2": 12,
   "hfdl_offair": 34,
@@ -18,5 +18,10 @@
   "sonde_rs92_offair": 115,
   "sonde_weak_7db": 105,
   "navtex_offair": 25,
+  "ble_offair": 3,
+  "sarsat_epirb": 1,
+  "sarsat_sgb": 2,
+  "dsc_vhf": 5,
+  "dsc_vhf_max": 5,
   "adsb_quiet_max": 4
 }

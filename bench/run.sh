@@ -139,6 +139,27 @@ for t in m10 m20 imet4 imet54 lms6 mrz mts01 rs92; do
   fi
 done
 
+# COSPAS-SARSAT 406 (vendored): the real first-generation EPIRB burst
+# (sigidwiki Epirbsignal.zip, 37.5 kS/s) and two real second-generation
+# (T.018 DSSS) bursts recorded by F4MLV (normal and self-test, cut to
+# 153.6 kS/s). dec406 publishes the same two SGB messages; xng matches them
+# bit for bit.
+epirb=$(count bench/data/sarsat_37500.cs16 cs16 sarsat 37500 406026600 406028000)
+check sarsat_epirb "$epirb"
+sgb=0
+for t in normal selftest; do
+  n=$(count bench/data/sgb/sgb_${t}_153600.cs8 cs8 sarsat 153600 406050000 406050000)
+  sgb=$((sgb + n))
+done
+check sarsat_sgb "$sgb"
+
+# VHF DSC channel 70 (vendored): five real off-air calls (UK south coast,
+# MIT vhf-dsc samples) FM-modulated onto 24 kS/s IQ, then 6.5 s of empty
+# channel that must decode nothing. vhf-dsc publishes 5/5 on the same calls.
+dsc_vhf=$(count bench/data/dsc_vhf_24000.cs8 cs8 dsc 24000 156525000 156525000)
+check dsc_vhf "$dsc_vhf"
+check_max dsc_vhf_max "$dsc_vhf"
+
 # NAVTEX: SDRplay official navtex.zip IQ demo (release asset), 62.5 kS/s cs16,
 # center 516 kHz, NAVTEX channel at 518 kHz — exercises the narrow-passband DDC.
 if [ -f bench/data/navtex_62500.cs16 ]; then
@@ -158,5 +179,10 @@ if [ -f bench/data/acars_100k.cs16 ]; then
 else
   echo "skip: bench/data/acars_100k.cs16 not present (release asset)"
 fi
+
+# BLE advertising: three off-air packets on channel 37 (BTLE project sample,
+# vendored with the crate's tests). More in bench/bluetooth/run.sh.
+ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
+check ble_offair "$ble"
 
 exit $fail
