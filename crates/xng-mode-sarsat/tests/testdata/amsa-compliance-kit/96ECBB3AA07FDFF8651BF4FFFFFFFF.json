@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"96ECBB3AA07FDFF8651BF4FFFFFFFF",
+"hexId":"2DD9767540FFBFF",
+"countryCode":366,
+"protocolType":"Ship Security MMSI",
+"shipSecurityMmsi":766890,
+"fixedBits":"0000",
+"errorCorrectingCode1":"000011001010001101111",
+"encodedPositionSource":"EXTERNAL",
+"homing121_5MHz":false,
+"isLongMessageDefault":true}

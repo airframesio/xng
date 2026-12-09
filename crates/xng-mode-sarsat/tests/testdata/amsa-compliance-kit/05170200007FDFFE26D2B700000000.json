@@ -1,0 +1,10 @@
+{"messageType":"Standard Location (Short)",
+"hexData":"05170200007FDFFE26D2B700000000",
+"hexId":"0A2E040000FFBFF",
+"countryCode":81,
+"protocolType":"PLB - Serial",
+"cSTypeApproval":8,
+"beaconSerialNumber":0,
+"errorCorrectingCode1":"110001001101101001010",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true}

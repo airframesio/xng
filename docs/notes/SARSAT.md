@@ -88,9 +88,9 @@ protocol flag:
 | 0101 | Aircraft operator | `Aircraft Operator` |
 | 1101 | Return Link Service | `Return Link Service` |
 | 1001 | ELT-DT | `ELT(DT) Location` |
-| 1000 | Ship security | `Ship Security` (structural) |
-| 1110 | National ELT | `National ELT` (structural) |
-| 1111 | Standard test | `Standard Test Location` (structural) |
+| 1100 | Ship security | `Ship Security MMSI` (structural) |
+| 1110 | Standard test | `Test` (structural) |
+| 1000 / 1010 / 1011 / 1111 | National Location (ELT / EPIRB / PLB / test) | 18-bit serial, 2-minute coarse position plus 4-second offset |
 | 0000 | Orbitography reservation | `Reserved (orbitography)` |
 | other | — | `Location` (generic) |
 
@@ -309,46 +309,83 @@ exercises the DDC mix+decimate and the carrier loop) cover the path;
 mapping. The modulate→demod path is therefore self-generated; the decode
 core stays oracle-anchored.
 
-**Real off-air IQ.** `bench/data/sarsat_37500.cs16` is a real 406 EPIRB
-burst (sigidwiki `Epirbsignal.zip`, 37.5 kS/s cs16, ~0.5 s, vendored,
-80 KB). It is weak/drifting and currently decodes **0 frames**: the
-inverted biphase-L polarity now syncs (handled by the dual-polarity
-`find_frame`), but a clean decode of this capture also needs a
-decision-directed carrier PLL (a 2-attempt PLL was tried and reverted as
-data-limited). It is therefore vendored but **not count-gated**.
+**Real off-air IQ.** Three real recordings are vendored and bench-gated
+(`bench/run.sh`: `sarsat_epirb`, `sarsat_sgb`):
 
-There is **no count-style head-to-head benchmark** (no peer decoder run
-on bulk captures), and SARSAT is **not** in CI's count gates — the decode
-core is fenced by the exact-result oracle fixtures above, and the only
-real IQ fixture does not yet decode.
+- `bench/data/sarsat_37500.cs16`: a real first-generation EPIRB burst
+  (sigidwiki `Epirbsignal.zip`, 37.5 kS/s, channel 406.028 MHz at +1.4 kHz).
+  Decodes `A00B0CB61FC0FF02A3C6779F3C0010` (National Location PLB, country
+  512, serial 13016) with one PDF-2 bit corrected. Before 2026-12-08 it
+  decoded 0 frames.
+- `bench/data/sgb/sgb_{normal,selftest}_153600.cs8`: two real
+  second-generation bursts recorded by F4MLV (the dec406 test recordings,
+  cut to 153.6 kS/s). Both messages match dec406's published decodes bit
+  for bit (23-hex IDs `9C77FFFE1A7F00000000000` and `9C77FFFA18CF00000000000`).
+
+**Compliance kit.** `tests/compliance_kit.rs` runs all 114 vectors of the
+AMSA kit (vendored under `tests/testdata/amsa-compliance-kit/`, Apache-2.0)
+and requires every field to match: 114/114 (98/114 before the National
+Location and protocol code table fixes).
+
+**Noise.** `tests/awgn.rs` (deterministic noise; `--ignored` for the sweep
+and the 10-minute run):
+
+| signal | decodes (of 10) |
+|---|---|
+| first gen, 180 Hz offset, SNR in 8 kHz | 0 dB 10, −1 dB 10, −2 dB 9, −3 dB 7, −4 dB 5 |
+| second gen, SNR in 153.6 kHz | −14 dB 10, −16 dB 0 |
+| 10 min of noise | 0 false decodes |
+
+The old first-gen demod decoded 0/10 at a 180 Hz offset even at 40 dB.
+dec406 documents its second-gen threshold as +2.5 dB SNR at 192 kHz (about
++3.5 dB at 153.6 kHz), so xng is about 17 dB more sensitive on SGB. dec406
+could not be built here; the comparison uses its published numbers.
+
+## Demodulators (2026-12-08)
+
+**First generation** (`src/fgb.rs`). The channel (8 kS/s, 20 samples per
+bit) is scanned in blocks. Each block is derotated by a lag-2 frequency
+estimate, then every timing phase and both polarities are tried against the
+24-bit sync (15 ones then `000101111`, self-test `011010000`, at most 2
+errors). Bits are decided two ways: differentially (the angle between the
+two half-bit integrals, ±2.2 rad for a 1/0) and coherently against a
+moving-average carrier reference (the sum of the half-bits over ±6 bits,
+which follows drift and phase jumps). A quality gate (mean
+`cos(|d| − 2.2)` ≥ 0.72 over the sync and over the whole burst) keeps noise
+out. Each decision set is BCH-corrected (PDF-1 up to 3 bits, PDF-2 up to 2)
+and the one needing the fewest corrections wins.
+
+**Second generation** (`src/sgb.rs`, C/S T.018). OQPSK DSSS at 300 bps,
+38.4 kchip/s, 256 chips per bit; I and Q PRNs from the x^23+x^18+1 LFSR
+(normal and self-test seeds), Q half a chip late, data bits alternate I/Q.
+Acquisition: delay-multiply FFT correlation at 2 samples per chip over the
+25-bit preamble, a ±400 Hz fine frequency search, a phase fit on the
+preamble, then decision-directed tracking. The 250-bit message is corrected
+with BCH(250,202) (t=6, GF(2^8)/0x11D; Berlekamp–Massey and Chien search)
+and decoded (TAC, serial, country, homing/RLS flags, position, vessel ID,
+beacon type, rotating field, 23-hex ID). It runs on channels within 10 kHz
+of 406.050 MHz when the capture is at least 153.6 kS/s; `xng scan` plans
+406.050.
 
 ## Known limitations / intentional gaps
 
-- **No real off-air decode yet.** The IQ demod (`SarsatChannelDecoder`)
-  ships and is wired into the runtime, but it is validated only by a
-  self-generated modulate→demod loopback. The one vendored real EPIRB
-  capture (`bench/data/sarsat_37500.cs16`) decodes **0 frames** — the
-  inverted biphase-L polarity syncs, but this weak/drifting capture also
-  needs a decision-directed carrier PLL (follow-up; a 2-attempt PLL was
-  reverted as data-limited). So demod correctness on real captures is
-  **not yet established** — treat the demod as synthetic-validated only.
 - **Modulator is a test-signal source, not a spec encoder.**
   `src/modulate.rs` exists only to feed the demod loopback (biphase-L
   ±1.1 rad / 400 bps); it is not a C/S-compliance modulator.
-- **BCH is detect-only.** `BchField::ok` flags whether the transmitted
-  parity matches the recomputed parity; the codes are not used to
-  *correct* bit errors (no syndrome/error-locator step).
+- **BCH**: `BchField::ok` reports the parity check; the demod path
+  corrects PDF-1 (3 bits), PDF-2 (2 bits) and SGB (6 bits) before decoding.
 - **Sub-protocols not modelled field-by-field.** Of the ~35
   sub-protocols in the reference decoder, the crate fully models the
   serial ELT/EPIRB/PLB, aircraft address, aircraft operator, RLS, and
   the location/user position layouts. Ship MMSI digit packing, radio
-  call-sign, ELT-DT inner fields, the national/test variants, and the
+  call-sign, ELT-DT inner fields, the test variants, and the
   nature-of-distress / emergency-code flags are **not** decoded — those
   families still return the verified common fields (hex ID, country
   code, protocol type, BCH) rather than shipping unverified sub-fields.
-- **Second-generation beacons (C/S T.018, SGB)** — the 250-bit /
-  spread-spectrum beacon — are not decoded (no public oracle vectors
-  were used).
+- **Second generation**: the rotating field is kept raw (`rotating_field`)
+  next to the decoded G.008 values (hours since activation, minutes since
+  the last location, altitude, activation, battery); other rotating layouts
+  are not decoded field by field.
 
 ## Gotchas
 

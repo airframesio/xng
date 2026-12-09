@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"9A97B240337FDFF815CCF6FFFFFFFF",
+"hexId":"352F648066FFBFF",
+"countryCode":425,
+"protocolType":"PLB - Serial",
+"cSTypeApproval":713,
+"beaconSerialNumber":51,
+"errorCorrectingCode1":"000000101011100110011",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":false,
+"isLongMessageDefault":true}

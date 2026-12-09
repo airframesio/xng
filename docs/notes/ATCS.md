@@ -165,6 +165,41 @@ Any other type/length leaves `line`/`node` as `None` — the line/node
 split is railroad- and type-specific, so it is **not fabricated** for
 undocumented formats; the raw routing string is always preserved.
 
+## Real recordings (2026-12-08): the on-air framing is not plain HDLC
+
+The Signal Identification Wiki has three FM-audio clips of real ATCS
+(`ATCSspec200.mp3`, `Atcssample1.mp3`, `Atcs_AF.mp3`; now in the private
+xng-corpus `iq/atcs/`, with its `atcs_IQ.wav`, which holds only an
+unmodulated carrier). Sliced at 4800 bd with a clock-recovery loop, every
+burst in `ATCSspec200` and `Atcssample1` reads (one polarity):
+
+```text
+...0101010101010101 0000(00)111000010010010101 0010001000110111111...
+   bit sync           24-bit-ish frame sync     data
+```
+
+The three bursts of `ATCSspec200` are the same packet sent three times
+(identical after the sync except a few bits). The data holds runs of six and
+seven ones in both the NRZ and NRZI readings, so it is **not** HDLC
+bit-stuffed on air, and no CRC-valid HDLC frame comes out under NRZ/NRZI and
+either polarity. xng's `frame.rs` assumes flags and stuffing (from the
+"HDLC-LAPB" in the standard's layer list, which describes layer 2 inside the
+radio frame, not the bits on air), so **xng does not decode real ATCS yet**.
+The next step needs the radio link layer of AAR S-5800 (formerly Spec 200):
+how the frame after the sync is coded (FEC and interleaving are likely; the
+Siemens R/LINK manual gives about 26 bytes for a control or indication
+message, while a burst carries about 880 bits after the sync), or more
+recordings with known content. `Atcs_AF.mp3` does not show the same sync and
+may be a different system or rate.
+
+Above the radio layer, the codeline messages are known from the Siemens
+R/LINK ATCS manual (COM-00-94-03, Appendix A, public): after the 22-byte ATCS
+header, a 16-bit label (control 9.0.1 = `$1201`, indication 9.2.11 =
+`$128B`, recall 9.1.8 = `$1248`; the dotted form packs 7, 3 and 6 bits), a
+version byte (typically 3), then for controls and indications the number of
+bytes, the bits used in the last byte, and the control or indication bytes.
+These are not decoded yet because no real frame has reached that layer.
+
 ## Sourcing / oracles
 
 The decode core verifies against external references, never an

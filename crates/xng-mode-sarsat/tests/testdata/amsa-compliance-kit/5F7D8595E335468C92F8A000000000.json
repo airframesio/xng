@@ -1,0 +1,12 @@
+{"messageType":"User (Short)",
+"hexData":"5F7D8595E335468C92F8A000000000",
+"hexId":"BEFB0B2BC66A8D1",
+"countryCode":503,
+"userProtocolType":"Radio Call Sign",
+"radioCallsign":"EIGZ9",
+"specificBeaconNumber":"0",
+"auxiliaryRadioLocatingDevice":"121.5 MHz",
+"errorCorrectingCode1":"100100100101111100010",
+"emergencyCodePresent":true,
+"activationType":"Manual Activation Only",
+"natureOfDistress":"Maritime Emergency Codes(Unspecified distress) 0000"}
