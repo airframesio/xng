@@ -153,6 +153,23 @@ and the CRC, using the messages found in the real capture. The Rust code
 never writes them. There is no public off-air Bluetooth 4 Remote ID capture
 that we could find; one would replace the synthetic legacy files.
 
+### Where the captures live
+
+The durable copy of every capture is airframesio/xng-corpus, folder
+`iq/rid-bt/` (see `bench/README.md`). `bench/rid-bt/xng-corpus/` holds that
+folder's `manifest.jsonl` and `SOURCES.md`. The crate keeps the small slice
+above in `tests/data` (about 340 kB) so `cargo test` and CI check it without
+the corpus. Captures that are only in the corpus are tested when
+`XNG_CORPUS` points at a clone and skipped otherwise:
+
+```sh
+XNG_CORPUS=../xng-corpus cargo test -p xng-mode-rid-bt --test corpus
+```
+
+Today that is one file, `cdc_ble_legacy_random2.pcap` (Bluetooth 4 legacy,
+two spoofed transmitters, 188 frames; expected frames from
+Mattbusel/remoteid). New captures go to the corpus, not to `tests/data`.
+
 ### Side by side with a second decoder
 
 `bench/rid-bt/compare-remoteid.sh` builds Mattbusel/remoteid (MIT, pinned

@@ -17,7 +17,11 @@ fn hex(b: &[u8]) -> String {
 }
 
 fn decode(name: &str) -> (Vec<RidBtFrame>, ReceiverStats, CaptureStats) {
-    let file = std::fs::File::open(data(name)).unwrap();
+    decode_path(&data(name))
+}
+
+fn decode_path(path: &str) -> (Vec<RidBtFrame>, ReceiverStats, CaptureStats) {
+    let file = std::fs::File::open(path).unwrap();
     let mut reader = CaptureReader::new(BufReader::new(file)).unwrap();
     let mut rx = RidBtReceiver::new();
     let mut frames = Vec::new();
@@ -318,4 +322,35 @@ fn messages_follow_the_drone_schema() {
     assert_eq!(located["link"]["source"], "hci");
     assert!(located["link"].get("channel").is_none(), "a host trace has no channel");
     assert!(msgs.iter().all(|m| m.frequency_hz == 0));
+}
+
+/// Captures that live only in airframesio/xng-corpus (`iq/rid-bt/`), found
+/// through `XNG_CORPUS`. Skipped when the corpus is not checked out, as in CI.
+#[test]
+fn xng_corpus_bt4_legacy_capture() {
+    let Ok(root) = std::env::var("XNG_CORPUS") else {
+        eprintln!("XNG_CORPUS not set: skipped");
+        return;
+    };
+    let dir = format!("{root}/iq/rid-bt");
+    let capture = format!("{dir}/cdc_ble_legacy_random2.pcap");
+    let Ok(expected) = std::fs::read_to_string(format!("{dir}/cdc_ble_legacy_random2.expected.jsonl")) else {
+        eprintln!("{dir}: capture not in the corpus: skipped");
+        return;
+    };
+    // One line per frame, as printed by Mattbusel/remoteid's `frames`.
+    let expected: Vec<Value> = expected.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    let (frames, stats, cap) = decode_path(&capture);
+    assert_eq!(frames.len(), expected.len());
+    assert_eq!((cap.crc_bad, stats.duplicates, stats.missed), (0, 0, 0));
+    let mut senders = BTreeMap::new();
+    for (f, e) in frames.iter().zip(&expected) {
+        let addr = format_addr(&f.sender.unwrap());
+        assert_eq!(addr, e["addr"]);
+        assert_eq!(f.counter as u64, e["counter"].as_u64().unwrap());
+        assert_eq!(hex(&f.payload), e["payload_hex"]);
+        assert_eq!(f.transport, Transport::Bt4Legacy);
+        *senders.entry(addr).or_insert(0u32) += 1;
+    }
+    assert_eq!(senders.len(), 2);
 }
