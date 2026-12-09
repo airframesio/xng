@@ -55,7 +55,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: linux-release
-        save-if: true # TEMP: measure warm-cache timings on this PR; revert to master-only before merge
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     # Same features as the release build (sherpa: local transcription).
     - name: Build
       run: cargo build --release --features airspy,airspyhf,sherpa
@@ -78,7 +78,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: linux-test
-        save-if: true # TEMP: measure warm-cache timings on this PR; revert to master-only before merge
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     - uses: taiki-e/install-action@nextest
     # nextest runs the test binaries side by side (cargo test runs them one
     # after another); it does not run doctests, so those follow.
@@ -128,7 +128,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: linux-transcribe
-        save-if: true # TEMP: measure warm-cache timings on this PR; revert to master-only before merge
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     - name: Run tests (local Whisper transcription)
       run: cargo test --features whisper --lib transcribe
     - name: Run tests (sherpa-onnx transcription)
@@ -150,7 +150,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: windows-release
-        save-if: true # TEMP: measure warm-cache timings on this PR; revert to master-only before merge
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     - name: Build
       run: cargo build --release --features sherpa
     - name: Self-test
@@ -190,7 +190,7 @@ jobs:
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: windows-test
-        save-if: true # TEMP: measure warm-cache timings on this PR; revert to master-only before merge
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     - uses: taiki-e/install-action@nextest
     - name: Run tests
       run: cargo nextest run --workspace
