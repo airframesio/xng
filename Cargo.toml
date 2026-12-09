@@ -87,6 +87,13 @@ zeromq = { version = "0.6.0", default-features = false, features = ["tokio-runti
 [profile.test]
 opt-level = 2
 
+# The xng crate itself (CLI, outputs, dashboard) has no DSP loops of its own:
+# the decoders it calls stay optimized as dependencies. Built unoptimized, its
+# tests compile about four times faster (it was the longest step of every
+# test build) and still run in seconds.
+[profile.test.package.xng]
+opt-level = 0
+
 [package]
 name = "xng"
 description = "Next-generation multi-mode SDR decoder for ACARS, VDL2, HFDL, satcom, AIS, and more"
