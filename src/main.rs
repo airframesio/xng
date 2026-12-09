@@ -34,7 +34,9 @@ struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
-    /// glideslope), ble (advertising on 2402/2426/2480 MHz), bt-classic,
+    /// glideslope), fpv (analog FPV video transmitter detection),
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
+    /// ble5 (Bluetooth 5 extended advertising and long range)
     /// or drone-rf (drone and controller RF fingerprinting)
     #[arg(short, long, default_value = "acars")]
     mode: String,
@@ -113,6 +115,24 @@ struct TuneOpts {
     /// Sonde: band to scan, lo-hi in MHz (default 400-406)
     #[arg(long)]
     sonde_band: Option<String>,
+    /// FPV: scan these band groups by retuning the radio (comma separated:
+    /// 5g8 = bands A/B/E/F/R, 5g8x = H, 5g3 = D/U/O/L, 1g2, all). Without
+    /// it the session watches the tuned centre only
+    #[arg(long, value_delimiter = ',')]
+    fpv_scan: Vec<String>,
+    /// FPV: detection threshold over the noise floor in dB (default 5)
+    #[arg(long)]
+    fpv_threshold: Option<f32>,
+    /// FPV: report only carriers whose video line sync was confirmed
+    #[arg(long)]
+    fpv_confirmed_only: bool,
+    /// FPV: milliseconds analysed per decision and per scan hop (default 40)
+    #[arg(long)]
+    fpv_dwell_ms: Option<f64>,
+    /// Bluetooth 5: decode only LE Coded (long range) packets, skipping
+    /// extended advertising on LE 1M and LE 2M (less CPU per channel)
+    #[arg(long)]
+    ble5_coded_only: bool,
 }
 
 impl TuneOpts {
@@ -152,6 +172,17 @@ impl TuneOpts {
         xng_mode_lora::set_config(cfg);
     }
 
+    /// The FPV detection settings these flags describe.
+    fn fpv(&self) -> xng::fpv_scan::FpvSettings {
+        xng::fpv_scan::FpvSettings {
+            scan: self.fpv_scan.clone(),
+            threshold_db: self.fpv_threshold,
+            confirmed_only: self.fpv_confirmed_only,
+            dwell_ms: self.fpv_dwell_ms,
+            settle_ms: None,
+        }
+    }
+
     /// The sonde scanning settings these flags describe.
     fn sonde(&self) -> xng::sonde_scan::SondeScanSettings {
         xng::sonde_scan::SondeScanSettings {
@@ -167,6 +198,10 @@ impl TuneOpts {
     /// The library-level tune request these flags describe.
     fn tune(&self) -> tuning::Tune {
         self.install_lora();
+        xng_mode_ble5::set_config(xng_mode_ble5::Ble5Config {
+            uncoded: !self.ble5_coded_only,
+            ..Default::default()
+        });
         tuning::Tune {
             mode: self.mode.clone(),
             sample_rate: self.sample_rate,
@@ -507,6 +542,27 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Decode Bluetooth LE advertising from a hardware sniffer's packet
+    /// capture instead of an SDR: extended advertising and long range
+    /// (including drone Remote ID) as `ble5`, Bluetooth 4 advertising as
+    /// `ble`. Reads pcap or pcapng from the nRF Sniffer, Sniffle or
+    /// Wireshark (link types 251, 256, 272)
+    BleSniff {
+        /// Capture to read: a file, a FIFO a sniffer is writing, or "-"
+        /// for stdin (the default when no sniffer command is given)
+        #[arg(long)]
+        pcap: Option<PathBuf>,
+        /// Report only Bluetooth 5 traffic (extended advertising, LE
+        /// Coded); leave out Bluetooth 4 advertising
+        #[arg(long)]
+        bt5_only: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+        /// Sniffer command that writes pcap to its stdout (after --), e.g.
+        /// `-- tshark -i COM5-4.4 -w -`
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
     /// Soak-test one mode: monitor all channels that fit the SDR bandwidth
     /// for a sustained period, then report per-channel statistics and
     /// reception advice
@@ -720,6 +776,7 @@ fn main() -> anyhow::Result<()> {
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Max),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
                 },
             )
@@ -752,6 +809,14 @@ fn main() -> anyhow::Result<()> {
             }
             outputs.airframes = Some(router);
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
+        }
+        Command::BleSniff { pcap, bt5_only, output, command } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::ble_sniff::run(
+                commands::ble_sniff::BleSniffOpts { pcap, command, bt5_only },
+                station_ident,
+                outputs,
+            )
         }
         Command::Survey {
             sdr,
@@ -835,6 +900,7 @@ fn main() -> anyhow::Result<()> {
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: Default::default(),
                     outputs: runtime::OutputConfig {
                         console: ConsoleFormat::Pretty,
@@ -1083,6 +1149,7 @@ fn listen(
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
         },
     )

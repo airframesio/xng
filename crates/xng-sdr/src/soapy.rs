@@ -50,6 +50,8 @@ pub fn sample_rate_ranges(args: &str) -> Vec<(f64, f64, f64)> {
 
 /// A single-channel RX capture from a SoapySDR device.
 pub struct SoapyIqSource {
+    /// Kept for retuning.
+    dev: soapysdr::Device,
     stream: soapysdr::RxStream<Complex<f32>>,
     sample_rate: f64,
     center_freq_hz: u64,
@@ -85,7 +87,7 @@ impl SoapyIqSource {
         let stream = dev
             .rx_stream::<Complex<f32>>(&[0])
             .map_err(|e| SdrError::Device(format!("rx_stream: {e}")))?;
-        Ok(Self { stream, sample_rate, center_freq_hz, active: false })
+        Ok(Self { dev, stream, sample_rate, center_freq_hz, active: false })
     }
 }
 
@@ -119,5 +121,13 @@ impl IqSource for SoapyIqSource {
         self.stream
             .read(&mut [buf], 1_000_000)
             .map_err(|e| SdrError::Device(format!("stream read: {e}")))
+    }
+
+    fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+        self.dev
+            .set_frequency(soapysdr::Direction::Rx, 0, center_hz as f64, ())
+            .map_err(|e| SdrError::Device(format!("set_frequency: {e}")))?;
+        self.center_freq_hz = center_hz;
+        Ok(())
     }
 }

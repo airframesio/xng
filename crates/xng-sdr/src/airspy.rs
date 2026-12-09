@@ -284,6 +284,15 @@ impl IqSource for AirspyIqSource {
         self.center_freq_hz
     }
 
+    fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+        if !(FREQ_MIN_HZ..=FREQ_MAX_HZ).contains(&center_hz) {
+            return Err(SdrError::Config(format!("airspy tunes 24 MHz .. 1.75 GHz; {center_hz} Hz is outside")));
+        }
+        check("set_freq", unsafe { ffi::airspy_set_freq(self.dev, center_hz as u32) })?;
+        self.center_freq_hz = center_hz;
+        Ok(())
+    }
+
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
         self.reads += 1;
         // Stream-health watchdog: warn (periodically) only if the device or
