@@ -256,10 +256,24 @@ ADS-L reference IQ exists):
   demod, not a transmitter; a TX-grade encoder would need an external bit/IQ
   vector to anchor it independently. (`encrypt_key0`/`crc::calc` exist as test
   helpers, not a public encode path.)
-- **Only the iConspicuity payload type (0x02) is decoded.** FANET and OGNTP
-  payload types are a documented follow-up and are not parsed; unicast (bit 7
-  of Type) is recognized for routing the iConspicuity match but its distinct
-  semantics are not separately handled.
+- **Only the iConspicuity payload type (0x02) is decoded on the FSK link.**
+  OGNTP frames are not parsed yet; unicast (bit 7 of Type) is recognized for
+  routing the iConspicuity match but its distinct semantics are not
+  separately handled.
+
+## FANET on ADS-L channels
+
+An `ads-l` channel at 868.2 MHz (Europe) or 920.8 MHz (Americas, Australia)
+also runs a LoRa receiver for FANET (sync word 0xF1, SF7, 250 kHz in Europe,
+500 kHz at 920.8 MHz; `xng_mode_lora::fanet_decoder`). FANET frames come out
+as ADS-L messages with `protocol: "fanet"` and a `lora` block. Decoded
+payload types: tracking, name, message, service (gateway, temperature, wind,
+humidity, pressure, state of charge), ground tracking, thermal and hardware
+info; landmarks are kept as hex. Written from the public Skytraxx FANET
+protocol description (`crates/xng-mode-lora/src/fanet.rs`), no code copied.
+Tests: unit tests in `fanet.rs` and `tests/fanet_loopback.rs` (both bands
+through the channel decoder). Not yet checked against a real FANET
+recording.
 
 ## Key references
 
