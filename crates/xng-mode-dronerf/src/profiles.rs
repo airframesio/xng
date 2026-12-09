@@ -11,8 +11,12 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Profile {
-    /// Unique name, e.g. `FRSKY X14`.
+    /// Device name, e.g. `FRSKY X14`.
     pub name: String,
+    /// Setting the device was in, when it has several that look different
+    /// on the air (e.g. `VTSBW=20`). Name and variant together are unique.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub variant: String,
     #[serde(default)]
     pub make: String,
     #[serde(default)]
@@ -57,16 +61,16 @@ impl ProfileDb {
         serde_json::from_str(s).map_err(|e| e.to_string())
     }
 
-    /// Add or replace profiles by name.
+    /// Add profiles, replacing those with the same name and variant.
     pub fn merge(&mut self, other: ProfileDb) {
         for p in other.profiles {
-            self.profiles.retain(|q| q.name != p.name);
+            self.profiles.retain(|q| q.name != p.name || q.variant != p.variant);
             self.profiles.push(p);
         }
     }
 
     /// Candidates for one emitter, best first, scores under `min_score`
-    /// dropped. One entry per profile (its closest emitter).
+    /// dropped. One entry per device (its closest emitter in any variant).
     pub fn candidates(&self, e: &Emitter, min_score: f64) -> Vec<Match> {
         let mut out: Vec<Match> = self
             .profiles
@@ -87,6 +91,14 @@ impl ProfileDb {
             })
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
+        let mut seen: Vec<String> = Vec::new();
+        out.retain(|m| {
+            let new = !seen.contains(&m.name);
+            if new {
+                seen.push(m.name.clone());
+            }
+            new
+        });
         out
     }
 
@@ -118,6 +130,15 @@ impl ProfileDb {
             .map(|p| (p.name.clone(), (cover(&p.emitters, seen) * cover(seen, &p.emitters)).sqrt()))
             .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1));
+        // One entry per device: its best variant.
+        let mut seen: Vec<String> = Vec::new();
+        out.retain(|(name, _)| {
+            let new = !seen.contains(name);
+            if new {
+                seen.push(name.clone());
+            }
+            new
+        });
         out
     }
 }

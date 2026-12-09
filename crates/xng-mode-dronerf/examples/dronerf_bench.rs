@@ -3,15 +3,19 @@
 //! ```text
 //! dronerf_bench bursts   <in.cf32> <rate> [seconds]
 //! dronerf_bench run      <in.cf32> <rate> <center_hz> [seconds] [--all] [--db profiles.json]
-//! dronerf_bench enroll   <name> <make> <model> <source> <in.cf32> <rate> <center_hz> [seconds]
+//! dronerf_bench enroll   <name> <variant> <make> <model> <source> <in.cf32> <rate> <center_hz> [seconds]
 //! dronerf_bench classify <profiles.json> <in.cf32> <rate> [seconds] [noise_db] [skip_seconds]
+//! dronerf_bench slice    <in.cf32> <rate> <start_s> <duration_s> <offset_hz> <decimation> <out.cs8>
 //! ```
 //!
 //! `bursts` prints one JSON line per measured burst. `run` is the live
 //! decoder on a file: one JSON line per detection. `enroll` prints a
 //! profile. `classify` scores a capture against every profile and prints
 //! the ranking as JSON; `noise_db` adds white noise that many dB above the
-//! capture's own mean power first.
+//! capture's own mean power first. `slice` cuts one stretch out of a wide
+//! recording, moves `offset_hz` to the centre, low-pass filters, keeps every
+//! `decimation`-th sample and writes signed 8-bit I/Q (the crate's
+//! `tests/data` fixtures are made this way).
 
 use num_complex::Complex;
 use std::io::{Read, Seek, SeekFrom};
@@ -91,10 +95,10 @@ fn main() {
             );
         }
         Some("enroll") => {
-            let fs: f64 = a[7].parse().unwrap();
-            let center: f64 = a[8].parse().unwrap();
-            let iq = read_cf32(&a[6], 0, (fs * secs(&a, 9, 0.5)) as usize);
-            let p = enroll(&a[2], &a[3], &a[4], &a[5], center as u64, &iq, fs, 4);
+            let fs: f64 = a[8].parse().unwrap();
+            let center: f64 = a[9].parse().unwrap();
+            let iq = read_cf32(&a[7], 0, (fs * secs(&a, 10, 0.5)) as usize);
+            let p = enroll(&a[2], &a[3], &a[4], &a[5], &a[6], center as u64, &iq, fs, 4);
             println!("{}", serde_json::to_string(&p).unwrap());
         }
         Some("classify") => {
@@ -113,8 +117,43 @@ fn main() {
                 serde_json::json!({"seen": em.iter().take(3).collect::<Vec<_>>(), "emitters": em.len(), "max_snr_db": if snr.is_finite() { Some(snr) } else { None }, "ranking": rank.iter().take(5).collect::<Vec<_>>()})
             );
         }
+        Some("slice") => {
+            let fs: f64 = a[3].parse().unwrap();
+            let (t0, dur, off): (f64, f64, f64) = (a[4].parse().unwrap(), a[5].parse().unwrap(), a[6].parse().unwrap());
+            let d: usize = a[7].parse().unwrap();
+            let iq = read_cf32(&a[2], (t0 * fs) as usize, (dur * fs) as usize);
+            // Windowed-sinc low-pass at 0.4 of the output rate.
+            let taps = 16 * d + 1;
+            let fc = 0.4 / d as f64;
+            let h: Vec<f32> = (0..taps)
+                .map(|i| {
+                    let m = i as f64 - (taps - 1) as f64 / 2.0;
+                    let sinc = if m == 0.0 { 2.0 * fc } else { (2.0 * std::f64::consts::PI * fc * m).sin() / (std::f64::consts::PI * m) };
+                    let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (taps - 1) as f64).cos();
+                    (sinc * w) as f32
+                })
+                .collect();
+            let w = -2.0 * std::f64::consts::PI * off / fs;
+            let mixed: Vec<Complex<f32>> = iq
+                .iter()
+                .enumerate()
+                .map(|(n, s)| {
+                    let p = (w * n as f64).rem_euclid(2.0 * std::f64::consts::PI);
+                    s * Complex::new(p.cos() as f32, p.sin() as f32)
+                })
+                .collect();
+            let out: Vec<Complex<f32>> = (0..mixed.len().saturating_sub(taps))
+                .step_by(d)
+                .map(|i| h.iter().zip(&mixed[i..i + taps]).map(|(h, x)| x * h).sum())
+                .collect();
+            let peak = out.iter().map(|s| s.re.abs().max(s.im.abs())).fold(0f32, f32::max).max(1e-12);
+            let k = 120.0 / peak;
+            let bytes: Vec<u8> = out.iter().flat_map(|s| [(s.re * k).round() as i8 as u8, (s.im * k).round() as i8 as u8]).collect();
+            std::fs::write(&a[8], &bytes).unwrap();
+            eprintln!("{} samples at {} S/s -> {}", out.len(), fs / d as f64, a[8]);
+        }
         _ => {
-            eprintln!("usage: dronerf_bench bursts|run|enroll|classify ...");
+            eprintln!("usage: dronerf_bench bursts|run|enroll|classify|slice ...");
             std::process::exit(2);
         }
     }

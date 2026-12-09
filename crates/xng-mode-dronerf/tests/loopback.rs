@@ -118,7 +118,7 @@ fn enrolled_emitter_is_named_and_its_clock_offset_measured() {
     // type whose crystal is 40 ppm fast.
     let enrol = sim(vec![fsk_hopper()], 7);
     let mut db = ProfileDb::default();
-    db.profiles.push(enroll("TEST TX", "Test", "TX-1", "synthetic", 2_440_000_000, &enrol, FS, 4));
+    db.profiles.push(enroll("TEST TX", "", "Test", "TX-1", "synthetic", 2_440_000_000, &enrol, FS, 4));
     assert_eq!(db.profiles[0].emitters.len(), 1);
 
     let again = run(&sim(vec![fsk_hopper()], 8), db.clone(), false, 100_000);

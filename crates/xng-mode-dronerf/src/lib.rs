@@ -406,8 +406,10 @@ pub fn observe(iq: &[Complex<f32>], sample_rate: f64) -> (Vec<Emitter>, Vec<Burs
 
 /// Build a profile from a capture of one known drone or controller: its
 /// `max_emitters` most prominent emitters.
+#[allow(clippy::too_many_arguments)]
 pub fn enroll(
     name: &str,
+    variant: &str,
     make: &str,
     model: &str,
     source: &str,
@@ -423,6 +425,7 @@ pub fn enroll(
     em.truncate(max_emitters);
     profiles::Profile {
         name: name.to_string(),
+        variant: variant.to_string(),
         make: make.to_string(),
         model: model.to_string(),
         source: source.to_string(),
