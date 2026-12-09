@@ -60,6 +60,9 @@ pub enum Mode {
     Meshtastic,
     /// MeshCore LoRa mesh packets (sync word 0x12).
     MeshCore,
+    /// FANET (Flying Ad-hoc Network): LoRa tracking, names, messages and
+    /// weather from paragliders, UAVs and ground stations (sync word 0xF1).
+    Fanet,
     /// DME / TACAN ground transponders (962–1213 MHz pulse pairs, receive
     /// only): pair rate, Morse ident, channel and VOR/ILS pairing.
     Dme,
@@ -110,6 +113,7 @@ impl Mode {
             Mode::Airband => "airband",
             Mode::Meshtastic => "meshtastic",
             Mode::MeshCore => "meshcore",
+            Mode::Fanet => "fanet",
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
@@ -148,6 +152,7 @@ impl Mode {
             Mode::Airband,
             Mode::Meshtastic,
             Mode::MeshCore,
+            Mode::Fanet,
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
@@ -194,6 +199,7 @@ impl std::str::FromStr for Mode {
             "airband" | "voice" | "atc" => Ok(Mode::Airband),
             "meshtastic" | "mesh" => Ok(Mode::Meshtastic),
             "meshcore" => Ok(Mode::MeshCore),
+            "fanet" | "fanet+" | "fanet-plus" => Ok(Mode::Fanet),
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
