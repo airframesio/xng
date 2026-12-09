@@ -60,8 +60,8 @@ pub const PREAMBLE_BITS: usize = 96;
 pub const MIN_BIT_SYNC_RUN: usize = 16;
 /// A two-bit repair must only flip bits among this many least confident.
 pub const WEAK_BITS: usize = 16;
-/// Bits a lane keeps: the preamble searched, then the packet.
-const WINDOW: usize = PREAMBLE_BITS + frame::PACKET_BITS;
+/// Bits a lane keeps: the preamble searched, the packet, then the trailer bit.
+const WINDOW: usize = PREAMBLE_BITS + frame::PACKET_BITS + 1;
 /// Peak-envelope decay per sample (per-tone normalisation), as a time
 /// constant in bits.
 const ENV_BITS: f64 = 24.0;
@@ -78,7 +78,8 @@ const DEDUP_SECONDS: f64 = 0.5;
 /// One packet the demod recovered.
 #[derive(Debug, Clone)]
 pub struct DemodPacket {
-    /// The 74 packet bits (frame sync + data + check), after any BCH repair.
+    /// The 74 packet bits (frame sync + data + check), after any BCH repair,
+    /// then the trailer bit as received.
     pub bits: Vec<u8>,
     /// Bits the BCH repair flipped (0 when the check verified as received).
     pub corrected: u32,
@@ -271,15 +272,20 @@ impl AfskDemod {
                     lane.bits.drain(..cut);
                     lane.margin.drain(..cut);
                 }
-                if lane.bits.len() < frame::BIT_SYNC_TAIL.len() + frame::PACKET_BITS {
+                if lane.bits.len() < frame::BIT_SYNC_TAIL.len() + frame::PACKET_BITS + 1 {
                     continue;
                 }
+                // The newest bit is the trailer, which follows the packet and
+                // is outside the check.
+                let end = lane.bits.len() - 1;
                 let at = lane.bits.len().saturating_sub(WINDOW);
-                if let Some((bits, corrected)) = check_window(&lane.bits[at..], &lane.margin[at..]) {
+                if let Some((mut bits, corrected)) = check_window(&lane.bits[at..end], &lane.margin[at..end]) {
+                    bits.push(lane.bits[end]);
                     let n = self.n;
                     let horizon = (DEDUP_SECONDS * self.rate) as u64;
                     self.recent.retain(|(_, at)| n - at < horizon);
-                    if !self.recent.iter().any(|(b, _)| *b == bits) {
+                    let packet = &bits[..frame::PACKET_BITS];
+                    if !self.recent.iter().any(|(b, _)| b[..frame::PACKET_BITS] == *packet) {
                         self.recent.push((bits.clone(), n));
                         out.push(DemodPacket { bits, corrected, sample: n });
                     }

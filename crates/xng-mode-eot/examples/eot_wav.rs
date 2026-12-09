@@ -5,9 +5,10 @@
 //!
 //! Prints one line per packet and a final `packets: N` count. With `--json`,
 //! one object per line: `{"t", "corrected", "bits", "frame"}` for an EOT
-//! packet (`bits` the 74 packet bits after any repair, `t` the time in
-//! seconds into the file at the end of the 256-sample chunk in which it was
-//! reported, so up to 256 samples after the packet ends), and
+//! packet (`bits` the 74 packet bits after any repair, then the trailer
+//! bit, which no check covers; `t` the time in seconds into the file at the
+//! end of the 256-sample chunk in which it was reported, so up to 256
+//! samples after the packet ends), and
 //! `{"t", "hot"}` for a HOT command. That is enough to line the output up
 //! with another decoder's.
 

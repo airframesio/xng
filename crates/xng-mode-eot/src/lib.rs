@@ -89,7 +89,8 @@ pub fn scan_bits(bits: &[u8]) -> Vec<EotFrame> {
         if bits[i..i + pat.len()] == pat[..] {
             let start = i + sync_off;
             if start + frame::PACKET_BITS <= bits.len() {
-                if let Some(f) = frame::parse_packet(&bits[start..start + frame::PACKET_BITS]) {
+                let end = (start + frame::PACKET_BITS + 1).min(bits.len());
+                if let Some(f) = frame::parse_packet(&bits[start..end]) {
                     out.push(f);
                     // Skip past this packet to avoid re-matching inside it.
                     i = start + frame::PACKET_BITS;
@@ -108,7 +109,7 @@ pub struct EotDecodedFrame {
     /// Parsed telemetry fields.
     pub frame: EotFrame,
     /// The 74 raw packet bits (sync + data + check), one byte per bit, after
-    /// any BCH repair.
+    /// any BCH repair, then the trailer bit.
     pub packet_bits: Vec<u8>,
     /// Bits the BCH repair flipped.
     pub corrected: u32,

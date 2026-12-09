@@ -128,10 +128,30 @@ Both cited decoders model a **74-bit packet** after the bit sync:
   packet[ 0:11]  frame sync word  = 11100010010   (11 bits)
   packet[11:56]  data block       (45 bits, BCH-protected)
   packet[56:74]  BCH check word    (18 bits, ciphered)
+  packet[74]     trailer bit      (1 bit, not covered by the check)
 ```
 
 `DATA_START = 11`, `DATA_END = 56`, `PACKET_BITS = 74`. `parse_packet`
 returns `None` if the slice is short or the frame sync word is wrong.
+
+**Trailer.** The demod hands over the trailer as a 75th bit, one bit
+after the check ends. `EotFrame.repeater` is `Some(trailer == 0)`, or
+`None` when the slice stops at 74 bits. Later revisions of the standard
+send 1 from an EOT unit and 0 from a repeater; the initial standard
+always sent 1. The
+bit has no check of its own, so it is reported as read. Duplicates are
+matched on the 74 checked bits, so a misread trailer cannot make a second
+packet. In a 13-minute off-air EOT recording (January 2024):
+- **Repeater traffic.** 285 of the 288 packets xng decodes read 0, from
+  22 units. Those frames all carry one transmitter's marks: the same
+  discriminator DC level and deviation, the same nonstandard bit-sync
+  ending (`0100011001` then `101010`), and the same schedule of three
+  pairs 0.5 s apart.
+- **Direct traffic.** The one unit also heard directly has its own carrier
+  offset and a plain 73-bit alternating bit sync, and reads 1 on its
+  direct copies.
+- **Misreads.** Another decoder reads the trailer differently on 9 of
+  about 300 frames, all weak reads.
 
 ### Data-block field map
 
