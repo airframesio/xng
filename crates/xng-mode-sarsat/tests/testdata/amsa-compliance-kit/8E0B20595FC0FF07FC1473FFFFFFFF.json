@@ -1,0 +1,11 @@
+{"messageType":"National Location (Long)",
+"hexData":"8E0B20595FC0FF07FC1473FFFFFFFF",
+"hexId":"1C1640B2BF81FE0",
+"countryCode":224,
+"protocolType":"Personal (PLB)",
+"beaconSerialNumber":33125,
+"errorCorrectingCode1":"111111111000001010001",
+"additionalDataFlag":"NATIONAL USE",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true,
+"isLongMessageDefault":true}

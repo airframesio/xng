@@ -101,13 +101,50 @@ coefficients are designed at 48 kHz, so the OQPSK chains are always fed
 0/±120/−250 Hz; ACARS recovered through RF loopback at 120 Hz CFO and
 from a 240 kHz wideband capture at +15 kHz offset).
 
-**C-band R/T bursts** (`burst.rs`). A `BurstGate` collects samples while
-energy is present (8× noise-floor trigger, 10 dB-drop end relative to a
-slow in-burst power average), then `demod_burst` re-processes the whole
-burst: locate signal start by power, measure CFO on the leading carrier
-section (conjugate-product over a 30-symbol window), mix it down, run the
-discriminator demod. Burst layout: unmodulated carrier → alternating
-1010 → UW within ~300 bits.
+**C-band R/T bursts** (`burst.rs`). A `BurstGate` learns the noise floor
+from the quietest 64-sample block of its first 512 samples, opens when the
+smoothed power (one pole, ~8 ms) is 4 dB over the floor (keeping 1 024
+samples from before the trigger) and closes when the power falls back to a
+quarter of the way from the floor to the burst level; bursts can last
+12 s (a 29-column T burst at 600 bps is ~10.5 s). `demod_burst` then
+re-processes the whole burst: on a ±1.5 kHz lowpassed copy, locate the
+signal start by power and measure the CFO on the leading carrier section
+(conjugate-product over a 30-symbol window), mix it down, run the
+discriminator demod. Burst layout: unmodulated carrier (126 symbols at
+1200 bps) → alternating 1010 (74) → UW within ~300 bits.
+
+Off-air (2026-12-09, JAERO's `1200bps_burst_sample1/2.wav`, vendored as
+`tests/data/1200bps_burst{1,2}.i16`, test `tests/offair_cband.rs`): the
+path decoded nothing until four fixes, none visible to loopback:
+
+- The UW arrives **inverted**: a C-band LNB's high-side LO (5 150 MHz minus
+  the 3.6 GHz downlink) inverts the spectrum. The UW hunt accepts both
+  polarities and negates the soft bits after an inverted UW (JAERO's
+  `mskBurstDetector` does the same).
+- The burst Viterbi used `Viterbi::k7()` (0o171 output first); the Aero
+  code sends 0o133 first, as the P channel had already found. Both now use
+  `frame::aero_viterbi()`.
+- The gate's fixed starting floor fired on the first noise samples and its
+  4 s limit cut the 2 s bursts in half.
+- The CFO was measured on the full 5 kHz channel, where the audio's mirror
+  image (real-audio input) or any neighbour pulled it off.
+
+Each recording holds two 1200 bps T bursts carrying one 20-SU ISU (an
+ADS-C report); both decode with every SU CRC good (Viterbi residual 1-27
+coded bits). With the recording scaled by 0.25 and white noise added
+(3 seeds per file, a message needs both bursts): σ 1000 6/6, σ 1500 4/6,
+σ 2000 0/6. JAERO's own burst demodulators could not be run for
+comparison (bench/aero-jaero has a burst mode for running on a desktop).
+
+**Not decoded: 10.5 kbps OQPSK C-band bursts.** JAERO's
+`10.5k_burst_sample.mp3` is the only public recording. A prototype burst
+demod (carrier from the leading tone, timing by a 4th-power search, the
+dual-rail UW, whole-matrix 64×(5+3k) deinterleave as in JAERO's
+`RTChannelDeleaveFECScram::update`) finds the UW with 0-2 errors on every
+burst, but no R packet or T header CRC passes at any interleaver size,
+bit offset or rail inversion. The mp3 coding (26 ms frames) visibly
+degrades the data between UWs; a lossless 10.5k burst recording, or JAERO
+run on this file, is needed to tell a demod problem from a damaged sample.
 
 ## Framing / FEC
 

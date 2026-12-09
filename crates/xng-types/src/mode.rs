@@ -73,6 +73,12 @@ pub enum Mode {
     /// OcuSync, ExpressLRS, Crossfire, ...) found by their signal shape,
     /// timing and hopping, without decoding. Receive only.
     DroneLink,
+    /// Bluetooth Low Energy advertising (LE 1M GFSK on 2402/2426/2480 MHz):
+    /// device sightings with decoded advertising data.
+    Ble,
+    /// Bluetooth Classic (BR/EDR) baseband: piconet access codes (LAP),
+    /// packet headers, UAP recovery and inquiry-response FHS packets.
+    BtClassic,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -109,6 +115,8 @@ impl Mode {
             Mode::Vor => "vor",
             Mode::Ils => "ils",
             Mode::DroneLink => "drone-link",
+            Mode::Ble => "ble",
+            Mode::BtClassic => "bt-classic",
             Mode::Extern => "extern",
         }
     }
@@ -145,6 +153,8 @@ impl Mode {
             Mode::Vor,
             Mode::Ils,
             Mode::DroneLink,
+            Mode::Ble,
+            Mode::BtClassic,
         ]
     }
 }
@@ -189,6 +199,10 @@ impl std::str::FromStr for Mode {
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
             "drone-link" | "dronelink" | "drone-links" | "ocusync" | "elrs" => Ok(Mode::DroneLink),
+            "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
+            "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
+                Ok(Mode::BtClassic)
+            }
             other => Err(format!("unknown mode: {other}")),
         }
     }

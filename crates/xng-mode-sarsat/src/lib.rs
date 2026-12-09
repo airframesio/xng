@@ -1,38 +1,33 @@
-//! COSPAS-SARSAT 406 MHz First-Generation Beacon (FGB) message decoder.
+//! COSPAS-SARSAT 406 MHz distress beacon decoder: first generation
+//! (C/S T.001) and second generation (C/S T.018).
 //!
-//! Decodes the C/S T.001 short (112-bit) and long (144-bit) distress-beacon
-//! messages from their hex form (15 hex = 60 protocol/ID bits; 30 hex = 120
-//! transmitted bits, the frame sync prefix already removed) into structured
-//! fields:
+//! First generation: decodes the short (112-bit) and long (144-bit) messages
+//! from their hex form (15 hex = the 60-bit beacon ID; 22 hex = a short
+//! message after the frame sync; 30 hex = a long message) into structured
+//! fields: message type and format, country code, the protocol-specific
+//! identification, the 15-hex beacon ID, the encoded position, and the
+//! BCH(21,15) PDF-1 / BCH(12,7) PDF-2 checks.
 //!
-//! * message type (Standard Location / User / National / Return Link Service /
-//!   ELT-DT) and short/long format,
-//! * country code (maritime identification digits, MID),
-//! * the protocol-specific beacon identification (serial / location / aircraft
-//!   protocols),
-//! * the 15-hex (short) / 22-hex (long) beacon ID,
-//! * the encoded position where present (coarse + offset for Standard Location,
-//!   absolute lat/lon for User Location, coarse for Return Link Service),
-//! * BCH(21,15) PDF-1 and BCH(12,7) PDF-2 error-correction verification.
+//! Second generation ([`sgb`]): DSSS OQPSK despreading, BCH(250,202) with
+//! 6-bit correction, the T.018 message fields and the 23-hex beacon ID.
 //!
-//! This crate provides both the **message/frame decoder** (hex/bits ->
-//! structured fields, [`decode_hex`]) and the **IQ demodulator**
-//! ([`SarsatChannelDecoder`]): a DDC + biphase-L (Manchester) PSK demod that
-//! recovers the beacon from channelized capture IQ and feeds it to
-//! [`decode_hex`]. The decode core is oracle-anchored; the demod path is
-//! validated by a self-generated modulate->demod loopback — see PROVENANCE.md.
+//! [`SarsatChannelDecoder`] runs both demodulators on channel IQ. The
+//! first-generation demod ([`fgb`]) uses differential bit decisions with
+//! PDF-1/PDF-2 error correction ([`fec`]); it decodes the real off-air EPIRB
+//! recording in `bench/data`. The second-generation receiver decodes the two
+//! real SGB recordings published with dec406. See PROVENANCE.md.
 //!
-//! Second-generation beacons (C/S T.018, SGB) are not decoded here.
-//!
-//! Verification: the field layout, the two BCH generator polynomials, the
-//! bit offsets, and the position arithmetic are ported from the externally
-//! published reference decoder `amsa-code/fgb-decoder` (Apache-2.0) and every
-//! decode is asserted against that project's compliance-kit oracle vectors and
-//! the C/S T.001 worked examples. See PROVENANCE.md.
+//! Verification: the first-generation field layout, BCH polynomials, bit
+//! offsets and position arithmetic come from the reference decoder
+//! `amsa-code/fgb-decoder` (Apache-2.0), and every decode is asserted against
+//! its compliance-kit vectors. See PROVENANCE.md.
 
 pub mod bits;
 pub mod demod;
+pub mod fec;
+pub mod fgb;
 pub mod modulate;
+pub mod sgb;
 
 use serde::{Deserialize, Serialize};
 
@@ -46,55 +41,96 @@ use xng_dsp::Ddc;
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 // ============================================================================
-// IQ demodulation front-end (IQ → beacon) — wires the existing `decode_hex`
-// core to a biphase-L PSK demodulator. The decode core stays oracle-anchored
-// by tests/oracle.rs; the demod path is validated by a self-generated
-// modulate→demod loopback (see tests/demod_synth.rs and PROVENANCE.md).
+// IQ front end (IQ -> beacons)
 // ============================================================================
 
-/// Internal demod sample rate: 20 samples per 400 bps data bit (10 per biphase
-/// half-symbol). A clean integer divisor of common capture rates via the DDC.
+/// First-generation channel rate: 20 samples per 400 bps data bit.
 pub const CHANNEL_RATE: f64 = 8_000.0;
-/// One-sided DDC passband. COSPAS-SARSAT 406 MHz beacons are narrowband; the
-/// biphase-L ±1.1 rad spectrum at 400 bps fits inside ±1.5 kHz.
-pub const CHANNEL_PASSBAND_HZ: f64 = 1_500.0;
+/// One-sided first-generation passband: the biphase-L spectrum (main lobe
+/// ±800 Hz) plus room for the beacon's frequency offset.
+pub const CHANNEL_PASSBAND_HZ: f64 = 2_500.0;
 
-/// Bit-sync `1`-run length (C/S T.001).
-const BIT_SYNC_ONES: usize = 15;
-/// Normal-mode 9-bit frame sync (C/S T.001 distress message).
-const FRAME_SYNC: [u8; 9] = [0, 0, 0, 1, 0, 1, 1, 1, 1];
-/// Long-message data-bit count after sync (= 120 bits = 30 hex).
-const LONG_DATA_BITS: usize = 120;
+/// First-generation block: scan every 0.2 s, hold at most 1.2 s.
+const FGB_SCAN_EVERY: usize = 1_600;
+const FGB_MAX_BUF: usize = 9_600;
+/// Keep 0.6 s after a scan that found nothing (a long burst with its
+/// carrier is 0.52 s).
+const FGB_KEEP: usize = 4_800;
+/// Second-generation block: scan every 0.3 s; keep one burst length.
+const SGB_SCAN_EVERY: usize = 46_080;
 
-/// One decoded beacon plus the wire bits it came from.
+/// One decoded first-generation beacon plus the wire bits it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SarsatFrame {
     /// The decoded beacon.
     pub beacon: SarsatBeacon,
-    /// The beacon hex handed to `decode_hex` (15 or 30 hex).
+    /// The beacon hex handed to `decode_hex` (22 hex short, 30 hex long).
     pub hex: String,
+    /// Bits the BCH codes corrected.
+    pub corrected: u32,
+    /// Self-test frame sync.
+    pub self_test: bool,
 }
 
-/// Decodes COSPAS-SARSAT 406 MHz beacons from a (channelized) capture.
-///
-/// Owns an internal [`xng_dsp::Ddc`] that mixes the capture by `freq_offset_hz`
-/// and decimates to [`CHANNEL_RATE`]; [`BiphaseDemod`](demod::BiphaseDemod)
-/// recovers the biphase half-symbols, which this struct pairs into data bits and
-/// frames before handing the hex to the existing [`decode_hex`].
-pub struct SarsatChannelDecoder {
+/// One decoded second-generation beacon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SgbFrame {
+    pub beacon: sgb::SgbBeacon,
+    /// Carrier offset from the channel center, Hz.
+    pub freq_offset_hz: f32,
+}
+
+/// A beacon from either generation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum BeaconFrame {
+    First(SarsatFrame),
+    Second(SgbFrame),
+}
+
+impl BeaconFrame {
+    /// The first-generation frame, if this is one.
+    pub fn as_first(&self) -> Option<&SarsatFrame> {
+        match self {
+            BeaconFrame::First(f) => Some(f),
+            BeaconFrame::Second(_) => None,
+        }
+    }
+    /// The second-generation frame, if this is one.
+    pub fn as_second(&self) -> Option<&SgbFrame> {
+        match self {
+            BeaconFrame::Second(f) => Some(f),
+            BeaconFrame::First(_) => None,
+        }
+    }
+}
+
+struct SgbPath {
     ddc: Option<Ddc>,
-    demod: demod::BiphaseDemod,
+    rx: sgb::SgbReceiver,
+    buf: Vec<Complex<f32>>,
+    since_scan: usize,
+}
+
+/// Decodes COSPAS-SARSAT 406 MHz beacons from a capture.
+///
+/// The first-generation path mixes the capture by `freq_offset_hz` and
+/// decimates to [`CHANNEL_RATE`]; the optional second-generation path
+/// ([`Self::enable_second_generation`]) decimates to [`sgb::SGB_RATE`].
+pub struct SarsatChannelDecoder {
+    input_rate: f64,
+    freq_offset_hz: f64,
+    ddc: Option<Ddc>,
     channel_buf: Vec<Complex<f32>>,
-    /// Rolling biphase half-symbol history for sync correlation + assembly.
-    halves: Vec<u8>,
-    /// Recently emitted hex strings (dedup across overlapping detections).
-    recent: Vec<String>,
+    buf: Vec<Complex<f32>>,
+    since_scan: usize,
+    level: f32,
+    sgb: Option<Box<SgbPath>>,
 }
 
 impl SarsatChannelDecoder {
-    /// `input_rate` is any capture rate ≥ [`CHANNEL_RATE`]; the DDC resamples a
-    /// non-integer multiple. `freq_offset_hz` is the beacon center relative to
-    /// the capture center.
+    /// `input_rate` is any capture rate >= [`CHANNEL_RATE`]; the DDC resamples a
+    /// non-integer multiple. `freq_offset_hz` is the beacon channel center
+    /// relative to the capture center.
     pub fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
         let ddc = if (input_rate - CHANNEL_RATE).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
@@ -102,16 +138,53 @@ impl SarsatChannelDecoder {
             Some(Ddc::new(input_rate, CHANNEL_RATE, freq_offset_hz, CHANNEL_PASSBAND_HZ)?)
         };
         Ok(Self {
+            input_rate,
+            freq_offset_hz,
             ddc,
-            demod: demod::BiphaseDemod::new(),
             channel_buf: Vec::new(),
-            halves: Vec::new(),
-            recent: Vec::new(),
+            buf: Vec::new(),
+            since_scan: 0,
+            level: 0.0,
+            sgb: None,
         })
     }
 
-    /// Feed capture IQ; returns decoded beacon frames.
-    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<SarsatFrame> {
+    /// Also decode second-generation (DSSS) beacons on this channel. The
+    /// capture must be at least [`sgb::SGB_RATE`]; the channel should be
+    /// centered near 406.050 MHz (offsets up to about ±19 kHz are found).
+    pub fn enable_second_generation(&mut self) -> Result<(), String> {
+        if self.input_rate + 1e-6 < sgb::SGB_RATE {
+            return Err(format!(
+                "second-generation beacons need a capture of at least {} S/s",
+                sgb::SGB_RATE
+            ));
+        }
+        let ddc = if (self.input_rate - sgb::SGB_RATE).abs() < 1e-6 && self.freq_offset_hz.abs() < 1e-6 {
+            None
+        } else {
+            Some(Ddc::new(self.input_rate, sgb::SGB_RATE, self.freq_offset_hz, sgb::SGB_PASSBAND_HZ)?)
+        };
+        let rx = sgb::SgbReceiver::new(sgb::BURST_SAMPLES + 2 * SGB_SCAN_EVERY);
+        self.sgb = Some(Box::new(SgbPath { ddc, rx, buf: Vec::new(), since_scan: 0 }));
+        Ok(())
+    }
+
+    /// Whether the second-generation path is on.
+    pub fn second_generation(&self) -> bool {
+        self.sgb.is_some()
+    }
+
+    /// Feed capture IQ; returns decoded beacons.
+    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<BeaconFrame> {
+        let mut out = Vec::new();
+        self.process_first(input, &mut out);
+        if let Some(path) = self.sgb.as_mut() {
+            Self::process_second(path, input, &mut out);
+        }
+        out
+    }
+
+    fn process_first(&mut self, input: &[Complex<f32>], out: &mut Vec<BeaconFrame>) {
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
                 self.channel_buf.clear();
@@ -120,153 +193,100 @@ impl SarsatChannelDecoder {
             }
             None => input,
         };
-        self.demod.process(channel, &mut self.halves);
-
-        let mut out = Vec::new();
-        // Scan the accumulated half-symbol stream for frames.
-        let mut search_from = 0usize;
-        while let Some((next, frame)) = find_frame(&self.halves, search_from) {
-            search_from = next;
-            if let Some(f) = frame {
-                if !self.recent.contains(&f.hex) {
-                    self.recent.push(f.hex.clone());
-                    if self.recent.len() > 64 {
-                        self.recent.remove(0);
+        for &x in channel {
+            self.level += 0.005 * (x.norm_sqr() - self.level);
+        }
+        self.buf.extend_from_slice(channel);
+        self.since_scan += channel.len();
+        if self.since_scan < FGB_SCAN_EVERY && self.buf.len() < FGB_MAX_BUF {
+            return;
+        }
+        self.since_scan = 0;
+        loop {
+            match fgb::scan(&self.buf, CHANNEL_RATE as f32) {
+                fgb::Scan::Burst(b) => {
+                    let end = b.end.min(self.buf.len());
+                    self.buf.drain(..end);
+                    if let Some(f) = frame_from_bits(&b) {
+                        out.push(BeaconFrame::First(f));
                     }
-                    out.push(f);
+                }
+                fgb::Scan::Incomplete { keep_from } => {
+                    if keep_from > 0 {
+                        self.buf.drain(..keep_from.min(self.buf.len()));
+                    }
+                    if self.buf.len() > FGB_MAX_BUF {
+                        let drop = self.buf.len() - FGB_KEEP;
+                        self.buf.drain(..drop);
+                    }
+                    break;
+                }
+                fgb::Scan::None => {
+                    if self.buf.len() > FGB_KEEP {
+                        let drop = self.buf.len() - FGB_KEEP;
+                        self.buf.drain(..drop);
+                    }
+                    break;
                 }
             }
         }
-        // Keep only a tail long enough to span a frame straddling chunk
-        // boundaries (a long frame is 2·144 ≈ 288 half-symbols).
-        const KEEP: usize = 1024;
-        if self.halves.len() > KEEP {
-            let drop = self.halves.len() - KEEP;
-            self.halves.drain(0..drop);
+    }
+
+    fn process_second(path: &mut SgbPath, input: &[Complex<f32>], out: &mut Vec<BeaconFrame>) {
+        let before = path.buf.len();
+        match &mut path.ddc {
+            Some(ddc) => ddc.process(input, &mut path.buf),
+            None => path.buf.extend_from_slice(input),
         }
-        out
-    }
-
-    /// Smoothed channel power in dBFS.
-    pub fn level_dbfs(&self) -> f32 {
-        self.demod.level_dbfs()
-    }
-}
-
-/// Expected biphase half-symbol pattern for the preamble: 15 bit-sync `1`s
-/// followed by the 9-bit frame sync. biphase-L: data `1` → halves (1,0),
-/// data `0` → halves (0,1).
-fn preamble_halves() -> Vec<u8> {
-    let mut sync_bits = Vec::with_capacity(BIT_SYNC_ONES + FRAME_SYNC.len());
-    sync_bits.extend(std::iter::repeat_n(1u8, BIT_SYNC_ONES));
-    sync_bits.extend_from_slice(&FRAME_SYNC);
-    let mut halves = Vec::with_capacity(sync_bits.len() * 2);
-    for b in sync_bits {
-        if b == 1 {
-            halves.push(1);
-            halves.push(0);
-        } else {
-            halves.push(0);
-            halves.push(1);
-        }
-    }
-    halves
-}
-
-/// Decode one data bit from a half-symbol pair. `(1,0)` → 1, `(0,1)` → 0,
-/// a doubled half (no mid-bit transition) is invalid.
-fn pair_to_bit(a: u8, b: u8) -> Option<u8> {
-    match (a, b) {
-        (1, 0) => Some(1),
-        (0, 1) => Some(0),
-        _ => None,
-    }
-}
-
-/// Search `halves[from..]` for the preamble (allowing a few bit errors), then
-/// decode and assemble the following message. Returns `(next_search_index,
-/// maybe_frame)`. `maybe_frame` is `None` when a candidate sync matched but the
-/// message did not decode (so the caller advances past it). Returns `None` only
-/// when no further candidate exists.
-fn find_frame(halves: &[u8], from: usize) -> Option<(usize, Option<SarsatFrame>)> {
-    let pre = preamble_halves();
-    let pre_len = pre.len();
-    // Allow up to this many mismatched half-symbols in the preamble.
-    let max_errs = 6usize;
-    if halves.len() < from + pre_len + 2 {
-        return None;
-    }
-    let last_start = halves.len() - pre_len - 2;
-    // Biphase-L phase polarity is ambiguous — it depends on the sign of the
-    // recovered carrier phase, so a real beacon can arrive with every
-    // half-symbol inverted (a real off-air 406 EPIRB capture locked only
-    // inverted). Correlate both polarities and pick the GLOBAL best-matching
-    // preamble at or after `from`: the true preamble (≈0 errors) always beats
-    // the spurious matches the periodic bit-sync run produces at shifted
-    // positions / the opposite polarity, so neither orientation can preempt the
-    // real one. Lowest start wins ties (canonical before inverted).
-    let mut best: Option<(usize, usize, bool)> = None; // (errs, start, inverted)
-    for invert in [false, true] {
-        let flip = invert as u8;
-        for start in from..=last_start {
-            let errs = pre
-                .iter()
-                .zip(&halves[start..start + pre_len])
-                .filter(|(a, b)| (**b ^ flip) != **a)
-                .count();
-            if errs <= max_errs && best.is_none_or(|(be, _, _)| errs < be) {
-                best = Some((errs, start, invert));
+        path.since_scan += path.buf.len() - before;
+        let max = path.rx.max_samples();
+        while path.since_scan >= SGB_SCAN_EVERY || path.buf.len() > max {
+            path.since_scan = path.since_scan.saturating_sub(SGB_SCAN_EVERY);
+            loop {
+                let n = path.buf.len().min(max);
+                match sgb::scan(&path.rx, &path.buf[..n]) {
+                    sgb::SgbScan::Burst(b) => {
+                        path.buf.drain(..b.end.min(path.buf.len()));
+                        let beacon = sgb::decode_message(&b.bits, b.self_test, b.corrected);
+                        out.push(BeaconFrame::Second(SgbFrame { beacon, freq_offset_hz: b.freq_offset_hz }));
+                    }
+                    sgb::SgbScan::Failed { skip_to } => {
+                        path.buf.drain(..skip_to.min(path.buf.len()));
+                    }
+                    sgb::SgbScan::Incomplete { keep_from } => {
+                        path.buf.drain(..keep_from.min(path.buf.len()));
+                        break;
+                    }
+                    sgb::SgbScan::None => {
+                        let keep = sgb::BURST_SAMPLES;
+                        if path.buf.len() > keep {
+                            let drop = path.buf.len() - keep;
+                            path.buf.drain(..drop);
+                        }
+                        break;
+                    }
+                }
+            }
+            if path.buf.len() <= max {
+                break;
             }
         }
     }
-    let (_, start, inverted) = best?;
-    // Sync found. Data half-symbols begin right after the preamble; flip them
-    // to canonical polarity when the inverted orientation matched.
-    let data_start = start + pre_len;
-    let frame = if inverted {
-        let flipped: Vec<u8> = halves[data_start..].iter().map(|h| 1 - h).collect();
-        assemble(&flipped)
-    } else {
-        assemble(&halves[data_start..])
-    };
-    // Advance past this preamble regardless of decode success.
-    Some((start + pre_len, frame))
+
+    /// Smoothed first-generation channel power in dBFS.
+    pub fn level_dbfs(&self) -> f32 {
+        10.0 * self.level.max(1e-12).log10()
+    }
 }
 
-/// Pair the post-sync half-symbols into data bits and run the existing decoder.
-/// Reads the format flag (first data bit) to pick the long (30-hex) vs short
-/// (15-hex) form.
-fn assemble(data_halves: &[u8]) -> Option<SarsatFrame> {
-    // Need at least the format flag + the 15-hex ID body (61 data bits → 122
-    // half-symbols).
-    if data_halves.len() < 122 {
+/// Turn a demodulated first-generation burst into a decoded frame.
+fn frame_from_bits(b: &fgb::FgbBurst) -> Option<SarsatFrame> {
+    if b.bits.is_empty() {
         return None;
     }
-    // Decode up to LONG_DATA_BITS data bits.
-    let mut bits = Vec::with_capacity(LONG_DATA_BITS);
-    let mut i = 0;
-    while i + 1 < data_halves.len() && bits.len() < LONG_DATA_BITS {
-        match pair_to_bit(data_halves[i], data_halves[i + 1]) {
-            Some(b) => bits.push(b),
-            None => return None, // lost biphase alignment
-        }
-        i += 2;
-    }
-    let format_long = bits[0] == 1;
-    let hex = if format_long {
-        if bits.len() < LONG_DATA_BITS {
-            return None;
-        }
-        bits_to_hex(&to_bitstr(&bits[..LONG_DATA_BITS]))
-    } else {
-        // Short: the 15-hex beacon ID is data bits 1..61 (T.001 bits 26..85).
-        if bits.len() < 61 {
-            return None;
-        }
-        bits_to_hex(&to_bitstr(&bits[1..61]))
-    };
+    let hex = bits_to_hex(&to_bitstr(&b.bits));
     let beacon = decode_hex(&hex).ok()?;
-    Some(SarsatFrame { beacon, hex })
+    Some(SarsatFrame { beacon, hex, corrected: b.corrected, self_test: b.self_test })
 }
 
 fn to_bitstr(bits: &[u8]) -> String {
@@ -275,25 +295,49 @@ fn to_bitstr(bits: &[u8]) -> String {
 
 /// Convert a decoded beacon into the normalized message model.
 pub fn to_message(
-    f: &SarsatFrame,
+    f: &BeaconFrame,
     frequency_hz: u64,
     level_dbfs: f32,
     source: Provenance,
 ) -> Message {
-    let crc_ok = f.beacon.bch1.ok && f.beacon.bch2.as_ref().map(|b| b.ok).unwrap_or(true);
-    let raw = hex_to_raw_bytes(&f.hex);
-    Message {
-        mode: Mode::Sarsat,
-        timestamp: chrono::Utc::now(),
-        frequency_hz,
-        signal: SignalQuality { rssi_db: Some(level_dbfs), ..Default::default() },
-        decode: DecodeQuality { crc_ok, fec_corrected: None, errors: None },
-        body: MessageBody::Sarsat {
-            kind: f.beacon.protocol_type.clone(),
-            details: serde_json::to_value(&f.beacon).unwrap_or(serde_json::Value::Null),
-        },
-        raw: Some(raw),
-        source,
+    match f {
+        BeaconFrame::First(f) => {
+            let crc_ok = f.beacon.bch1.ok && f.beacon.bch2.as_ref().map(|b| b.ok).unwrap_or(true);
+            let mut details = serde_json::to_value(&f.beacon).unwrap_or(serde_json::Value::Null);
+            if let Some(m) = details.as_object_mut() {
+                m.insert("generation".into(), 1.into());
+                if f.self_test {
+                    m.insert("self_test".into(), true.into());
+                }
+            }
+            Message {
+                mode: Mode::Sarsat,
+                timestamp: chrono::Utc::now(),
+                frequency_hz,
+                signal: SignalQuality { rssi_db: Some(level_dbfs), ..Default::default() },
+                decode: DecodeQuality { crc_ok, fec_corrected: Some(f.corrected), errors: None },
+                body: MessageBody::Sarsat { kind: f.beacon.protocol_type.clone(), details },
+                raw: Some(hex_to_raw_bytes(&f.hex)),
+                source,
+            }
+        }
+        BeaconFrame::Second(s) => {
+            let details = serde_json::to_value(&s.beacon).unwrap_or(serde_json::Value::Null);
+            Message {
+                mode: Mode::Sarsat,
+                timestamp: chrono::Utc::now(),
+                frequency_hz: (frequency_hz as i64 + s.freq_offset_hz.round() as i64).max(0) as u64,
+                signal: SignalQuality { rssi_db: Some(level_dbfs), ..Default::default() },
+                decode: DecodeQuality {
+                    crc_ok: true,
+                    fec_corrected: Some(s.beacon.bch_corrected),
+                    errors: None,
+                },
+                body: MessageBody::Sarsat { kind: format!("{} (2nd gen)", s.beacon.beacon_type), details },
+                raw: Some(hex_to_raw_bytes(&s.beacon.message_hex)),
+                source,
+            }
+        }
     }
 }
 
@@ -426,14 +470,14 @@ pub struct SarsatBeacon {
 /// Errors from [`decode_hex`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecodeError {
-    /// The hex string was not 15 or 30 characters, or contained non-hex.
+    /// The hex string was not 15, 22 or 30 characters, or contained non-hex.
     BadLength,
 }
 
 impl std::fmt::Display for DecodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            DecodeError::BadLength => write!(f, "hex must be 15 or 30 hex characters"),
+            DecodeError::BadLength => write!(f, "hex must be 15, 22 or 30 hex characters"),
         }
     }
 }
@@ -521,6 +565,9 @@ enum Protocol {
     StdAircraftOperator,
     ReturnLinkService,
     EltDt,
+    /// National Location (codes 1000 aviation, 1010 maritime, 1011 personal,
+    /// 1111 test): 18-bit serial, 2-minute coarse position, 4-second offset.
+    National(&'static str),
     /// Location protocol whose 4-bit code we recognise structurally but don't
     /// model field-by-field. Carries the label.
     LocationOther(&'static str),
@@ -546,6 +593,7 @@ impl Protocol {
             Protocol::ReturnLinkService => "Return Link Service",
             Protocol::EltDt => "ELT(DT) Location",
             Protocol::LocationOther(s) => s,
+            Protocol::National(s) => s,
             Protocol::Orbitography => "Reserved (orbitography)",
             Protocol::UserSerial => "Serial",
             Protocol::UserAviation => "Aviation",
@@ -600,9 +648,12 @@ fn classify(bits: &str, user_family: bool) -> Protocol {
             "0101" => Protocol::StdAircraftOperator,
             "1101" => Protocol::ReturnLinkService,
             "1001" => Protocol::EltDt,
-            "1000" => Protocol::LocationOther("Ship Security"),
-            "1110" => Protocol::LocationOther("National ELT"),
-            "1111" => Protocol::LocationOther("Standard Test Location"),
+            "1100" => Protocol::LocationOther("Ship Security MMSI"),
+            "1110" => Protocol::LocationOther("Test"),
+            "1000" => Protocol::National("Aviation"),
+            "1010" => Protocol::National("Maritime (EPIRB)"),
+            "1011" => Protocol::National("Personal (PLB)"),
+            "1111" => Protocol::National("Test"),
             "0000" => Protocol::Orbitography,
             other => {
                 // Distinguish the orbitography reservation more precisely is
@@ -620,6 +671,14 @@ fn classify(bits: &str, user_family: bool) -> Protocol {
 /// `StandardLocation.hexIdWithDefaultLocation` / `BeaconProtocol.hexId`.
 fn compute_hex_id(bits: &str, proto: &Protocol) -> String {
     match proto {
+        Protocol::National(_) => {
+            // National Location: bits 26-58 + 13-bit and 14-bit default
+            // location pattern (NationalLocation.hexIdWithDefaultLocation).
+            let mut id = bits[26..59].to_string();
+            id.push_str("0111111100000");
+            id.push_str("01111111100000");
+            bits_to_hex(&id)
+        }
         Protocol::ReturnLinkService => {
             // RLS: bits 26-66 (index 26..67, 41 bits) + 9-bit + 10-bit default
             // location pattern. From ReturnLinkServiceLocation.
@@ -649,6 +708,7 @@ fn message_type_label(proto: &Protocol, format: Format) -> String {
     match proto {
         Protocol::ReturnLinkService => "Return Link Service Location".to_string(),
         Protocol::EltDt => "ELT(DT) Location".to_string(),
+        Protocol::National(_) => format!("National Location{fmt}"),
         Protocol::Orbitography => format!("Location{fmt}"),
         p if p.is_location() => format!("Standard Location{fmt}"),
         _ => format!("User{}", match format {
@@ -684,6 +744,9 @@ fn fill_identification(beacon: &mut SarsatBeacon, bits: &str, proto: &Protocol) 
             let (tac, id) = rls_tac_and_id(bits);
             beacon.rls_tac_number = Some(tac);
             beacon.rls_id = Some(id);
+        }
+        Protocol::National(_) => {
+            beacon.beacon_serial_number = Some(bits_to_u64(&bits[41..59]) as u32);
         }
         Protocol::UserSerial
         | Protocol::UserAviation
@@ -739,7 +802,7 @@ fn baudot5_decode(bitfield: &str) -> String {
 
 /// Modified-Baudot table (6-bit key -> ASCII), from the amsa-code Conversions
 /// `mbaudotToAsciiMap`. Letters, space, hyphen, slash and digits.
-fn baudot6_letter(v: u8) -> char {
+pub(crate) fn baudot6_letter(v: u8) -> char {
     match v {
         56 => 'A',
         51 => 'B',
@@ -797,6 +860,10 @@ fn long_carries_position(hex: &str) -> bool {
 }
 
 fn fill_position(beacon: &mut SarsatBeacon, bits: &str, proto: &Protocol, is_long_hex: bool) {
+    if matches!(proto, Protocol::National(_)) {
+        national_position(beacon, bits, is_long_hex);
+        return;
+    }
     if !is_long_hex {
         return;
     }
@@ -828,8 +895,13 @@ fn fill_position(beacon: &mut SarsatBeacon, bits: &str, proto: &Protocol, is_lon
                 latitude: lat_s as f64 / 3600.0,
                 longitude: lon_s as f64 / 3600.0,
             });
-            // Offset refinement for standard-location long messages.
-            if beacon.format == Format::Long {
+            // Offset refinement for standard-location long messages; a
+            // default (all 0 / all 1) tail carries no offset, so the coarse
+            // fix is the position.
+            let tail = bits_to_hex(&bits[113..145]);
+            if beacon.format == Format::Long && (tail == "FFFFFFFF" || tail == "00000000") {
+                beacon.position = beacon.coarse_position;
+            } else if beacon.format == Format::Long {
                 let (rlat, rlon) = offset_position(bits, lat_s, lon_s);
                 beacon.position = Some(Position {
                     latitude: rlat as f64 / 3600.0,
@@ -843,6 +915,59 @@ fn fill_position(beacon: &mut SarsatBeacon, bits: &str, proto: &Protocol, is_lon
             beacon.position = Some(p);
         }
     }
+}
+
+/// National Location position (NationalLocation in amsa-code/fgb-decoder):
+/// coarse bits 59-85 (sign, 7-bit degrees, 5-bit 2-minute units; sign, 8-bit
+/// degrees, 5-bit 2-minute units), default `011111110000001111111100000`;
+/// on a long message with bit 110 set, the offset bits 113-126 (per axis:
+/// sign `1` = add, 2-bit minutes, 4-bit 4-second units).
+fn national_position(beacon: &mut SarsatBeacon, bits: &str, is_long_hex: bool) {
+    if bits.len() < 86 || bits[59..86].contains('?') {
+        return;
+    }
+    if &bits[59..86] == "011111110000001111111100000" {
+        return;
+    }
+    let axis = |sign: usize, deg: std::ops::Range<usize>, min: std::ops::Range<usize>| {
+        let s = bits_to_u64(&bits[deg]) as i64 * 3600 + bits_to_u64(&bits[min]) as i64 * 120;
+        if &bits[sign..sign + 1] == "1" {
+            -s
+        } else {
+            s
+        }
+    };
+    let lat_s = axis(59, 60..67, 67..72);
+    let lon_s = axis(72, 73..81, 81..86);
+    beacon.coarse_position = Some(Position {
+        latitude: lat_s as f64 / 3600.0,
+        longitude: lon_s as f64 / 3600.0,
+    });
+    beacon.position = beacon.coarse_position;
+    if !is_long_hex || beacon.format != Format::Long || bits.len() < 127 {
+        return;
+    }
+    let hex_tail = bits_to_hex(&bits[113..145]);
+    if &bits[110..111] != "1" || hex_tail == "FFFFFFFF" || hex_tail == "00000000" {
+        return;
+    }
+    let off = &bits[113..127];
+    if off == "10011111001111" {
+        return;
+    }
+    let delta = |o: &str| {
+        let v = bits_to_u64(&o[1..3]) as i64 * 60 + bits_to_u64(&o[3..7]) as i64 * 4;
+        if &o[0..1] == "1" {
+            v
+        } else {
+            -v
+        }
+    };
+    let apply = |c: i64, d: i64| if c < 0 { -(c.abs() + d) } else { c + d };
+    beacon.position = Some(Position {
+        latitude: apply(lat_s, delta(&off[0..7])) as f64 / 3600.0,
+        longitude: apply(lon_s, delta(&off[7..14])) as f64 / 3600.0,
+    });
 }
 
 /// RLS coarse position seconds (lat, lon) from bits 67-85, 30-minute units.
@@ -1028,26 +1153,18 @@ mod unit {
         assert!(long_carries_position("A3E7B10016150D364D8B3689C09437"));
     }
 
-    /// Biphase-L polarity is ambiguous; a real off-air 406 EPIRB arrived with
-    /// every half-symbol inverted. `find_frame` must lock and decode BOTH the
-    /// canonical stream and its full inversion to the identical beacon.
+    /// Biphase-L polarity depends on the carrier phase; a real off-air EPIRB
+    /// arrives with the opposite sign. Both polarities must decode the same.
     #[test]
-    fn find_frame_recovers_both_polarities() {
+    fn fgb_scan_recovers_both_polarities() {
         let hex = "A3E7B10016150D364D8B3689C09437";
-        let framed = modulate::framed_bits(&modulate::message_bits_from_hex(hex));
-        let mut halves = vec![0u8; 6]; // short lead so the preamble isn't at index 0
-        for &b in &framed {
-            if b == 1 {
-                halves.extend_from_slice(&[1, 0]);
-            } else {
-                halves.extend_from_slice(&[0, 1]);
+        let iq = modulate::burst_iq(hex, CHANNEL_RATE, 0.0, 0.6);
+        for conj in [false, true] {
+            let y: Vec<Complex<f32>> = iq.iter().map(|v| if conj { v.conj() } else { *v }).collect();
+            match fgb::scan(&y, CHANNEL_RATE as f32) {
+                fgb::Scan::Burst(b) => assert_eq!(bits_to_hex(&to_bitstr(&b.bits)), hex),
+                _ => panic!("no burst (conj={conj})"),
             }
         }
-        let frame = find_frame(&halves, 0).expect("canonical preamble").1;
-        assert_eq!(frame.expect("canonical decode").hex, hex);
-
-        let inv: Vec<u8> = halves.iter().map(|h| 1 - h).collect();
-        let frame_inv = find_frame(&inv, 0).expect("inverted preamble").1;
-        assert_eq!(frame_inv.expect("inverted decode").hex, hex, "inverted polarity must decode identically");
     }
 }

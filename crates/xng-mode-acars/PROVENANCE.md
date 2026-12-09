@@ -9,7 +9,10 @@ only; no code from any decoder was read or ported):
 - ICAO Annex 10 (ISO-5 character set conventions).
 - reveng CRC catalogue (CRC-16/KERMIT parameters).
 - WAVECOM ACARS decoder reference (display conventions, e.g. label `_d`).
-- Textbook DSP (frequency-discriminator FSK demodulation, timing recovery).
+- Textbook DSP (frequency-discriminator FSK demodulation, timing recovery;
+  MSK as offset QPSK with half-sine pulses and coherent matched-filter
+  detection; coherent AM detection). No acarsdec code was read for the
+  coherent demod; acarsdec 3.7 was only run as a benchmark.
 
 Key verified facts encoded here:
 - MSK tones are differential: 1200 Hz = bit change, 2400 Hz = no change;
