@@ -181,20 +181,31 @@ an anechoic chamber, 16-bit IQ, 120 MS/s for 1 s at 2.44 GHz and 200 MS/s for
 | DJI Inspire 2, Matrice 100, Matrice 210, Phantom 4, Phantom 4 Pro Plus (11 files, 2.4 and 5.8 GHz) | Lightbridge | `dji-lightbridge`, video and control side, in all 11 | alarm (VIDEO_DIGITAL) in all 11 |
 | DJI Mavic Pro | OcuSync | `dji-ocusync`, video (18 MHz, 15 kHz spacing) and control side | no alarm |
 | DJI Mavic Mini | Wi-Fi in a 5 MHz channel | `wifi`, 5 MHz channel | no alarm |
-| Parrot Disco, Parrot Mambo video | ordinary Wi-Fi | nothing (rejected as Wi-Fi, by design) | no alarm |
-| Parrot Mambo control | Bluetooth Low Energy | nothing | no alarm |
-| Yuneec Typhoon H (3 files) | Yuneec control and video | nothing (no rule) | no alarm |
+| Yuneec Typhoon H at 2.4 GHz (2 files) | control link hopping over IEEE 802.15.4 channels | `yuneec` in both | no alarm |
+| Parrot Disco, Parrot Mambo video, Yuneec Typhoon H at 5.7 GHz | ordinary 20 MHz Wi-Fi | nothing | no alarm |
+| Parrot Mambo control | Bluetooth Low Energy connection | nothing | no alarm |
 
-xng named the link in 13 of 19 recordings; the baseline alarmed on 11 and
+xng named the link in 15 of 19 recordings; the baseline alarmed on 11 and
 names none. One recording (Inspire 2 at 2.4 GHz) also gave a second,
 unexplained report: 0.3 ms bursts on a 3.5 ms clock as `fhss-control`.
+
+The four it does not name cannot be named by this mode. Their signals are
+standard 802.11 OFDM in a 20 MHz channel and a standard Bluetooth LE
+connection (7.5 ms interval over the 37 data channels): the same shape,
+clock and width as a laptop or a headset, so a rule that fired on them would
+fire on every access point and phone. What tells such a drone from a router
+is in the frames, not the waveform: the vendor part of the MAC address and
+the network name (Parrot's access points announce the model). That is a job
+for the Wi-Fi and Bluetooth decoders, which read frames; this mode's part is
+to recognise the traffic as Wi-Fi or Bluetooth and stay quiet.
 
 Read this with care too:
 
 - The Lightbridge rules (9.5 MHz video bursts of 10 ms on a 14 ms frame,
   1.2 MHz control bursts on the same frame), the OcuSync control row (two
-  0.5 ms bursts per 10 ms) and the 5 MHz Wi-Fi rule were written from these
-  recordings. They were not known before, so the 13 are a fit to this set,
+  0.5 ms bursts per 10 ms), the 5 MHz Wi-Fi rule and the Yuneec 802.15.4
+  hopping rule were written from these
+  recordings. They were not known before, so the 15 are a fit to this set,
   not a blind test. Only the OcuSync video detection (15 kHz spacing) was in
   place beforehand, and it worked on the first real signal once the
   extractor fixes below were in.

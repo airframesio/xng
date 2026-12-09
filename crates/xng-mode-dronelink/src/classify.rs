@@ -27,6 +27,8 @@ pub mod family {
     /// A drone link built on Wi-Fi that ordinary Wi-Fi traffic cannot be
     /// mistaken for (5 MHz channels).
     pub const WIFI: &str = "wifi";
+    /// Yuneec's hopping control link on IEEE 802.15.4 channels.
+    pub const YUNEEC: &str = "yuneec";
     pub const ELRS: &str = "elrs";
     pub const CROSSFIRE: &str = "crossfire";
     pub const FRSKY: &str = "frsky";
@@ -772,6 +774,45 @@ pub fn classify_narrow(g: &[&BurstFeatures], capture_hz: f64, rate: f64, hop_s: 
     let mut starts: Vec<f64> = g.iter().map(|b| b.t_start_s).collect();
     starts.sort_by(|a, b| a.total_cmp(b));
     let tol = (2.5 * hop_s).max(60e-6);
+
+    // IEEE 802.15.4 bursts (2 MHz O-QPSK, about 2.5 MHz as seen here) that
+    // move over the 5 MHz channel raster. A Zigbee or Thread network stays
+    // on one channel; a link that hops over them is a control link, seen
+    // off air on the Yuneec Typhoon H (Tampere recordings).
+    if band.name == "2g4" && (1.8e6..=3.3e6).contains(&s.bw) && s.dur <= 3.0e-3 && g.len() >= 10 {
+        let mut channels: Vec<i64> = Vec::new();
+        let mut on_raster = 0usize;
+        for b in g {
+            let k = (capture_hz + b.center_offset_hz - 2_405e6) / 5e6;
+            if (k - k.round()).abs() <= 0.1 && (0.0..=15.0).contains(&k.round()) {
+                on_raster += 1;
+                if !channels.contains(&(k.round() as i64)) {
+                    channels.push(k.round() as i64);
+                }
+            }
+        }
+        let share = on_raster as f64 / g.len() as f64;
+        if share >= 0.85 && channels.len() >= 4 {
+            let r = report(
+                &s,
+                capture_hz,
+                band,
+                family::YUNEEC,
+                if channels.len() >= 6 && s.n >= 20 { 0.65 } else { 0.55 },
+                "oqpsk",
+                Some("802.15.4 hopping control".into()),
+                "yuneec:802154-hopping".into(),
+                format!(
+                    "{:.0}% of {} bursts ({:.1} MHz wide) on IEEE 802.15.4 channels, hopping over {} of them",
+                    share * 100.0,
+                    g.len(),
+                    s.bw / 1e6,
+                    channels.len()
+                ),
+            );
+            return Verdict::Link(Box::new(r));
+        }
+    }
 
     // Bluetooth: 625 µs slots, bursts of at most five slots, 1 MHz wide.
     if !band.sub_ghz && s.dur <= 3.0e-3 && s.bw > 0.4e6 && s.bw < 2.6e6 {

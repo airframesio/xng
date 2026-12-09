@@ -1,8 +1,8 @@
 {
  "summary": {
   "captures_with_a_link": 84,
-  "xng_detected": 78,
-  "xng_named_correctly": 78,
+  "xng_detected": 80,
+  "xng_named_correctly": 80,
   "xng_wrong_family": 1,
   "baseline_detected": 51,
   "captures_without_a_link": 4,
@@ -1713,7 +1713,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 1.64,
+   "xng_realtime_factor": 1.75,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1737,7 +1737,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 2.4,
+   "xng_realtime_factor": 2.44,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 30,
@@ -1761,7 +1761,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 1.64,
+   "xng_realtime_factor": 1.7,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1785,7 +1785,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 4.87,
+   "xng_realtime_factor": 4.95,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1814,7 +1814,7 @@
    ],
    "xng_reported_after_s": 0.6622,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.24,
+   "xng_realtime_factor": 0.21,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1840,7 +1840,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.3284,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.12,
+   "xng_realtime_factor": 0.14,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1866,7 +1866,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.3229,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.13,
+   "xng_realtime_factor": 0.14,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1892,7 +1892,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.6446,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.23,
+   "xng_realtime_factor": 0.2,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1918,7 +1918,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.6547,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.2,
+   "xng_realtime_factor": 0.23,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1970,7 +1970,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.3298,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.15,
+   "xng_realtime_factor": 0.16,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -1996,7 +1996,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.6652,
    "xng_confidence": 0.65,
-   "xng_realtime_factor": 0.25,
+   "xng_realtime_factor": 0.26,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2022,7 +2022,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.6415,
    "xng_confidence": 0.95,
-   "xng_realtime_factor": 0.19,
+   "xng_realtime_factor": 0.22,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2048,7 +2048,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.6551,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.21,
+   "xng_realtime_factor": 0.24,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2100,7 +2100,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.324,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.13,
+   "xng_realtime_factor": 0.14,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2126,7 +2126,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": 0.3259,
    "xng_confidence": 0.8,
-   "xng_realtime_factor": 0.14,
+   "xng_realtime_factor": 0.13,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2150,7 +2150,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 0.28,
+   "xng_realtime_factor": 0.29,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2174,7 +2174,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 0.31,
+   "xng_realtime_factor": 0.34,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2198,7 +2198,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 0.29,
+   "xng_realtime_factor": 0.32,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2215,14 +2215,16 @@
    "snr_db": null,
    "rate": 120000000.0,
    "seconds": 1.0,
-   "expect": "unknown",
-   "xng_families": [],
-   "xng_detected": false,
-   "xng_named": false,
+   "expect": "yuneec",
+   "xng_families": [
+    "yuneec"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
    "xng_false_links": [],
-   "xng_reported_after_s": null,
-   "xng_confidence": null,
-   "xng_realtime_factor": 0.33,
+   "xng_reported_after_s": 0.647,
+   "xng_confidence": 0.65,
+   "xng_realtime_factor": 0.3,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2239,14 +2241,16 @@
    "snr_db": null,
    "rate": 120000000.0,
    "seconds": 1.0,
-   "expect": "unknown",
-   "xng_families": [],
-   "xng_detected": false,
-   "xng_named": false,
+   "expect": "yuneec",
+   "xng_families": [
+    "yuneec"
+   ],
+   "xng_detected": true,
+   "xng_named": true,
    "xng_false_links": [],
-   "xng_reported_after_s": null,
-   "xng_confidence": null,
-   "xng_realtime_factor": 0.33,
+   "xng_reported_after_s": 0.6512,
+   "xng_confidence": 0.65,
+   "xng_realtime_factor": 0.3,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
@@ -2270,7 +2274,7 @@
    "xng_false_links": [],
    "xng_reported_after_s": null,
    "xng_confidence": null,
-   "xng_realtime_factor": 0.2,
+   "xng_realtime_factor": 0.19,
    "xng_rejected": {
     "analog_video": 0,
     "bluetooth": 0,
