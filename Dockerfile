@@ -1,12 +1,18 @@
-FROM rust:bookworm AS builder
+# Build stages follow cargo-chef: the third-party crates are compiled in a
+# layer of their own, keyed on the manifests and Cargo.lock only, so a change
+# to xng's source rebuilds xng and nothing else. CI builds each platform on a
+# runner of that architecture and keeps these layers in a registry cache
+# (.github/workflows/docker.yml).
+FROM rust:bookworm AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     pkg-config libssl-dev libclang-dev protobuf-compiler cmake \
     libsoapysdr-dev \
     && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --locked --version 0.1.78
 
 WORKDIR /usr/src/app
-COPY . .
+
 # Local speech-to-text (sherpa-onnx) so `--transcribe` works out of the box.
 # sherpa-onnx ships no 32-bit ARM library, so the armv7 image goes without it
 # (transcripts there need --whisper-url).
@@ -18,6 +24,9 @@ COPY . .
 # a prefix, and audiopus_sys looks in its lib/), and OPUS_STATIC from
 # .cargo/config.toml keeps it static, so the image still needs no libopus at
 # run time.
+#
+# /opt/xng-build-env holds the per-architecture settings; both cargo steps
+# below source it, so the dependencies and xng are built the same way.
 ARG TARGETARCH
 RUN set -e; \
     if [ "$TARGETARCH" = "arm" ]; then \
@@ -26,11 +35,22 @@ RUN set -e; \
         rm -rf /var/lib/apt/lists/*; \
         mkdir -p /opt/libopus/lib; \
         ln -s "/usr/lib/$(gcc -dumpmachine)/libopus.a" /opt/libopus/lib/; \
-        export LIBOPUS_LIB_DIR=/opt/libopus; \
-        FEATURES=""; \
+        echo 'export LIBOPUS_LIB_DIR=/opt/libopus' > /opt/xng-build-env; \
+        echo 'FEATURES=""' >> /opt/xng-build-env; \
     else \
-        FEATURES="--features sherpa"; \
-    fi; \
+        echo 'FEATURES="--features sherpa"' > /opt/xng-build-env; \
+    fi
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /usr/src/app/recipe.json recipe.json
+RUN . /opt/xng-build-env && \
+    cargo chef cook --release --recipe-path recipe.json --bin xng $FEATURES
+COPY . .
+RUN . /opt/xng-build-env && \
     cargo build --release --bin xng $FEATURES
 
 FROM debian:bookworm-slim
