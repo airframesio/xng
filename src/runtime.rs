@@ -575,7 +575,7 @@ impl ModeChannel {
             ))),
             // LoRa mesh: the preset (SF/BW) comes from --lora-preset or the
             // mode's default for the tuned carrier.
-            Mode::Meshtastic | Mode::MeshCore => {
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => {
                 // `freq` is already the channel's own frequency.
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
@@ -601,7 +601,7 @@ impl ModeChannel {
     /// capture); every other mode has a fixed passband.
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::capture_passband_hz(mode, freq as f64),
             Mode::Dsc => xng_mode_dsc::passband_hz(freq),
             // FANET at 920.8 MHz is 500 kHz wide.
             Mode::AdsL => xng_mode_lora::fanet::channel_for(freq as f64)
@@ -637,7 +637,7 @@ impl ModeChannel {
             Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
             Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
             Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
@@ -943,12 +943,15 @@ impl ModeChannel {
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
                 let seen = decoded.len() as u64;
+                let crc_ok = decoded.iter().filter(|d| d.frame.packet_crc_ok).count() as u64;
                 let level = dec.level_dbfs();
+                // Idle frames from the base count as seen, not as messages.
                 let msgs = decoded
                     .iter()
+                    .filter(|d| d.is_message())
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                (msgs, seen, crc_ok)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);
@@ -972,16 +975,21 @@ impl ModeChannel {
             }
             Self::Eot(dec) => {
                 let frames = dec.process(iq);
-                let seen = frames.len() as u64;
+                let commands = dec.take_commands();
+                let seen = (frames.len() + commands.len()) as u64;
                 let level = dec.level_dbfs();
-                // The receive frequency picks the link direction: ~452.9375 MHz
-                // carries HOT→EOT commands ("hot"); ~457.9375 MHz carries
-                // EOT→HOT telemetry ("eot").
-                let is_hot = (freq as i64 - 452_937_500).abs() < (freq as i64 - 457_937_500).abs();
-                let msgs = frames
+                // The 144-bit telemetry layout is only sent by the rear unit
+                // (EOT -> HOT); the head end's commands (HOT -> EOT, S-5701)
+                // have their own layout.
+                let mut msgs: Vec<Message> = frames
                     .iter()
-                    .map(|f| xng_mode_eot::to_message(f, freq, level, is_hot, prov.clone()))
+                    .map(|f| xng_mode_eot::to_message(f, freq, level, false, prov.clone()))
                     .collect();
+                msgs.extend(
+                    commands
+                        .iter()
+                        .map(|c| xng_mode_eot::command_to_message(c, freq, level, prov.clone())),
+                );
                 (msgs, seen, seen)
             }
             Self::Flex(dec) => {
@@ -1058,9 +1066,13 @@ impl ModeChannel {
                 let ok = frames.len() as u64;
                 let seen = ok + (dec.crc_failures - bad_before);
                 let level = dec.level_dbfs();
+                // A FANET frame from a UAV is also a drone detection.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| {
+                        std::iter::once(xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                            .chain(xng_mode_lora::to_drone_message(f, freq, level, prov.clone()))
+                    })
                     .collect();
                 (msgs, seen, ok)
             }
@@ -1172,7 +1184,8 @@ impl ModeChannel {
 
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
-    /// and an ident still being keyed, a sonde frame cut short.
+    /// and an ident still being keyed, a sonde frame cut short, a navaid's
+    /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
         if let Self::AirbandSet(set) = self {
             let results = set.finish(|k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
@@ -1208,6 +1221,16 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::Navaid(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_navaid::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let obs: Vec<_> = dec.finish().into_iter().collect();
+            let ok = obs.iter().filter(|o| o.status != xng_mode_navaid::NavaidStatus::NoSignal).count() as u64;
+            let msgs = obs.iter().map(|o| xng_mode_navaid::to_message(o, freq, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
             return;
         }
         if let Self::Flex(dec) = self {

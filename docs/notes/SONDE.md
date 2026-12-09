@@ -63,8 +63,11 @@ pulled a running DC removal toward the low tone), so the MTS01 decoder
 slices each frame again from its tone samples: the center level from the
 frame's levels, the symbol period and phase from a fit to all of its
 transitions.
-Its temperature and humidity are raw readings with no published
-calibration, so they go under `details.mts01` only.
+Its thermistor reading is the resistance in kΩ. xng turns it into
+`temp_c` with the beta equation auto_rx uses (R0 = 15 kΩ at 0 °C,
+B = 3000 K): 19.4 °C on the auto_rx sample, the same as auto_rx. No
+calibration is published, so this is an estimate. Humidity has no known
+conversion and stays raw under `details.mts01`, with both raw temperatures.
 
 Meisei sondes send their serial in rotating configuration slots (one slot
 every half second, the serial slot every 8 s), so the first reports of a
@@ -183,7 +186,7 @@ frames decode:
 | iMet-54 (4800) | 31.6 dB | 6.4 dB |
 | MRZ (2400) | 27.3 dB | 7.8 dB |
 | DFM-09 (2500) | 24.9 dB | 8.9 dB (6.2 dB, see below) |
-| MTS01 (1200) | over 34 dB | 11.5 dB |
+| MTS01 (1200) | over 34 dB | 11.5 dB (10.1 dB, see below) |
 | iMet-4 (1200) | 21.2 dB | 16.8 dB (14.3 dB, see below) |
 | M10 (9600) | 6.5 dB | 12.6 dB at auto_rx's -10 dB threshold (7.6 dB, see below) |
 | M20 (9600) | 12.2 dB | 12.1 dB (7.3 dB, see below) |
@@ -326,6 +329,46 @@ Earlier counts of 119/94 for RS41/DFM counted distinct reports, not frames.
   and 54/52 after the tracker change below); one wrong position at 13 dB
   seed 0, there before the change too (auto_rx: 12 dB 17/18, 14 dB 45).
   Allowing two corrections added one frame and one more wrong position.
+
+### MTS01 temperature and weak signal (December 2026)
+
+- **Temperature**: the thermistor reading becomes `temp_c` with the beta
+  equation auto_rx uses (19.4 C on the sample, as auto_rx).
+- **CRC repair** (`mts01::repair`): MTS01 has only a CRC-16, no FEC. A
+  frame that fails it gets the bits that are known set: the first byte
+  (0x80), the top bit of every text byte (ASCII), and past the text's end
+  each byte that reads as a NUL with weak one bits (the sample pads with
+  NULs and one stray `0`). Then the 10 weakest remaining bits are flipped
+  one and two at a time, and a candidate is kept only if the CRC checks
+  and the text is printable. Near the threshold most failed frames had one
+  to three wrong bits, half of them in those known bits.
+- **Header from the waveform**: the symbol slicer drifts over the gap
+  between bursts and sometimes missed a header outright at 12 to 14 dB.
+  The decoder now also correlates the samples with the header's waveform
+  and starts a capture a header length after the correlation's peak (the
+  preamble's alternation matches it too, less well, a few symbols early).
+  A capture within a header of another is not repeated.
+- **Carrier tracker first lock**: the first lock now needs two searches in
+  a row within 150 Hz of each other (both with the second tone 2x the
+  floor). The first search after a burst starts still averages the noise
+  before it; on the MTS01 sample it landed 300 Hz off, and with noise the
+  first frame was lost before the estimate settled. Unlocked, the channel
+  stays at 0 Hz.
+
+Head to head, the same noise for both, 2 seeds, frames out of 54:
+
+| Eb/N0 | 9 | 10 | 10.5 | 11 | 11.5 | 12 | 13 | 14 | 16 |
+|---|---|---|---|---|---|---|---|---|---|
+| xng before | 0 | 2 | 7.5 | 18.5 | 29.5 | 44 | 52.5 | 52 | 53 |
+| xng now | 2.5 | 30.5 | 43.5 | 52 | 53 | 54 | 54 | 54 | 54 |
+| auto_rx | 0 | 2 | 11 | 26.5 | 38.5 | 45.5 | 51.5 | 54 | 54 |
+
+Half the frames: xng 10.1 dB (types_sweep), auto_rx about 11.0 dB. Every
+frame xng reported at every point matched the clean decode. The other
+types are unchanged: clean counts as before on all samples; DFM 6.2,
+LMS6 4.45, M10 7.6, M20 7.3 dB. Head to head on the same noise: iMet-4
+16.8 dB vs auto_rx 18.9, iMet-54 6.4 vs 8.7, MRZ 7.9 vs 10.6 (half of
+each one's clean count).
 
 Native Vaisala **RS41** radiosonde decoder (`crates/xng-mode-sonde`):
 wideband IQ → GFSK demod → bit framer → byte-domain decode (de-whitening →
@@ -657,7 +700,8 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
   decoded (no weather).
 - **RS92 positions need GPS orbits** from the network (or a file); with
   none the frames carry serial, frame number, frequency and PTU only.
-- **Not decoded yet:** LMS6 PTU, MTS01 calibrated weather, iMet-54 and
+- **Not decoded yet:** LMS6 PTU, MTS01 humidity (its temperature is the
+  same thermistor estimate auto_rx makes), iMet-54 and
   RS92 auxiliary (ozone) payloads beyond their raw bytes.
 - **M10 humidity** uses the U.P.S.I. sensor's published transfer function
   and moves the reading from the sensor's temperature to the air's; auto_rx

@@ -1,8 +1,11 @@
 //! AAR S-9152 EOT / HOT 2-way telemetry frame parsing.
 //!
-//! GROUND TRUTH (cited): there is **no public formal AAR standard** for this
-//! link; the bit layout below is the reverse-engineered field map shared,
-//! byte-for-byte, by the two independent public decoders:
+//! The standard is AAR S-5701 (MSRP Section K Part I, not public; checked
+//! against a licensed copy in December 2026, see docs/notes/EOT.md). It
+//! agrees with the field map below, first taken from the two public
+//! decoders. S-5701 leaves data bits 31-41 to the manufacturer except the
+//! valve circuit (39) and confirmation (40) bits; the battery charge, spare
+//! and turbine names are PyEOT's. The public decoders:
 //!
 //!   - ereuter/PyEOT      `eot_decoder.py`  (https://github.com/ereuter/PyEOT)
 //!   - russinnes/EOTDecode `eot_decoder.py` (https://github.com/russinnes/EOTDecode)

@@ -410,8 +410,17 @@ center from its levels and the symbol period and phase fitted to all of its
 transitions. With the shared front end alone (running DC removal, tracking
 symbol clock) no frame of the sample passed the CRC: the ~300-bit NUL
 padding before the CRC pulled the DC estimate toward the low tone and the
-clock slipped half a bit. rs1729's thermistor estimate (B = 3000 K) is not
-used: temperature and humidity stay raw under `details.mts01`.
+clock slipped half a bit.
+
+Also our own: CRC repair of a failed frame from its known bits (0x80
+first byte, ASCII top bits, NUL padding) and its weakest bits
+(`mts01::repair`), and a header search on the samples' waveform beside
+the symbol slicer's.
+
+Temperature: the thermistor reading (field 11, kΩ) goes through the
+standard beta equation with the constants rs1729 uses (R0 = 15 kΩ at 0 °C,
+B = 3000 K); our own implementation, `mts01::thermistor_c`. Humidity stays
+raw under `details.mts01`.
 
 Verified:
 - `mts01::tests`: the CRC equals CRC-16/MODBUS on bit-reversed bytes; a text
@@ -420,6 +429,7 @@ Verified:
   removal as the channel decoder, decodes byte for byte.
 - `tests/mts01_frames.rs`: the first 20 frames of the auto_rx
   `mts01_96k_float.bin` sample pass the CRC and fail it with a flipped bit;
+  the first reads 19.4 C, as auto_rx reports;
   serial 10010365, counters 1251.., a frame every 2 s from
   2022-11-10 20:12:27 UTC, 40.9232, 29.3021, 125 m, battery 4.8 V.
 - Full sample (110 s): **54 frames, counters 1251 to 1304 with none
