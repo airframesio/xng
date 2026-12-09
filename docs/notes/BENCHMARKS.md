@@ -71,7 +71,7 @@ Per-mode coverage matrix (✓ = present):
 | VDES | — | ✓ | ✓ | spec (facts) |
 
 Sensitivity targets, where measured: ADS-B ahead of readsb (185 vs 171 unique, at equal quiet-RF CPU); AIS ≥
-AIS-catcher (87 vs its default model's 80, the same 87 as its model 2); HFDL ahead of dumphfdl 1.7.0 on 21931 kHz (38 vs 37 frames, 198 vs 184 summed over the noise sweep) and on 6661 kHz (19 vs 18); VDL2 leads dumpvdl2 on both
+AIS-catcher (87 vs its default model's 80, the same 87 as its model 2 in 60 % of its CPU); HFDL ahead of dumphfdl 1.7.0 on 21931 kHz (38 vs 37 frames, 198 vs 184 summed over the noise sweep) and on 6661 kHz (19 vs 18); VDL2 leads dumpvdl2 on both
 vendored captures; ACARS ahead of acarsdec (18 vs 18 as recorded, 13 vs 7 with +2 dB noise); Iridium IDA
 exceeds gr-iridium (+32%); Aero ahead of JAERO at every noise level on JAERO's own 600 bps and 10.5 kbps
 samples; APRS ahead of Dire Wolf on the WA8LMF TNC test CD (1038 / 1026 vs 1035 / 1020 at its best
@@ -298,13 +298,34 @@ inland, so mostly weak distant base stations: 3669712 and 3669146 sending
 type 4 every 10 s and type 20 every 20 s on both channels), stored as
 96 kS/s cs16 (`bench/data/ais_96k.cs16`). CI fixture floor.
 
-Result (2026-12-08, x86 4 vCPU, `xng decode ... --json`, messages counted
-from the printed NMEA): **87 messages (53 unique payloads), 2.9-3.6 s
-CPU**. AIS-catcher v0.71 (dd40d59) on the same file: default model 12
-80 messages (50 unique) in 1.8 s, all of them also in xng's 87; model 2
-87, the same set as xng's. xng 0.35.8 printed 61 (48 unique) and spent
-28 s (live) to 53 s (max). No false frames on the fixture, on 120 s of
-the sonde capture or on 20 s of quiet 1090 RF decoded as AIS.
+Result (2026-12-09, x86 4 vCPU, `xng decode ... --json`, messages counted
+from the printed NMEA, CPU = user + sys, best of 5 runs taken in turn on
+the same machine): **87 messages (53 unique payloads) in 1.18 s of CPU**
+at max effort (the file default; 0.94 s at live effort). AIS-catcher
+v0.71 (dd40d59) on the same file: model 2 87 messages, the same set as
+xng's, in 1.96 s; default model 12 80 messages (50 unique), all of them
+also in xng's 87, in 2.04 s. So xng decodes the five minutes in 60 % of
+the CPU AIS-catcher model 2 needs, for the same messages. The day
+before, xng took 3.59 s on this machine (34.2 billion instructions under
+callgrind, now 12.3); xng 0.35.8 printed 61 (48 unique) and spent 28 s
+(live) to 53 s (max). No false frames on the fixture, on 120 s of the
+sonde capture or on 20 s of quiet 1090 RF decoded as AIS.
+
+Where the 3.59 s went, and what changed (2026-12-09): a third of it was
+the coherent path hunting its template wherever 16 bits of noise held 3×
+the floor, a fifth the discriminator's arctangent on every sample, a
+fifth the local-phase lanes. All three were mostly working on squelch
+openings that cannot hold a frame: of the 4 250 openings in the five
+minutes, 3 600 lasted under 100 bits (a noise bump plus the 48-bit hang),
+and they were two thirds of the open time. The shortest AIS frame is 200
+bits on the air, so the squelch now looks ahead: the lanes run 200 bits
+behind the input and only inside openings that have lasted that long,
+the coherent path hunts only inside those (from 16 bits before, the
+squelch needs a few bits to open) and the discriminator only runs while
+the squelch is open. The coherent decode also makes its carrier and
+timing estimate once per anchor instead of once per hypothesis (60 per
+anchor), with the branch waveforms as a table instead of a sine and
+cosine per sample.
 
 Three paths run per channel:
 
@@ -318,21 +339,30 @@ Three paths run per channel:
    levels so far, so the NRZI data bit is `b_k == b_{k−2}`. Each of the 5
    sample phases is its own lane (no timing recovery), and a 17-step
    carrier-offset grid (±1200 Hz, 150 Hz steps) gives 85 lanes, each with
-   its own HDLC deframer. Lanes only run while a squelch (8-bit power ≥
-   3.5× floor, 48-bit hang) is open, so an idle channel costs only the
-   power bookkeeping. 85 lanes find random FCS-16 passes in noise (two in
+   its own HDLC deframer. Lanes only run inside squelch openings (8-bit
+   power ≥ 3.5× floor, 48-bit hang) that last at least 200 bits, the
+   shortest frame (they run 200 bits behind the input to know), so an
+   idle channel costs only the power bookkeeping. 85 lanes find random FCS-16 passes in noise (two in
    5 min here, one with message type 41), so a frame must carry ≥ 3× the
    noise floor over its own span (real frames: ≥ 5.2×, noise passes:
    ≤ 2.3×) and a message type 1-27.
-2. **Discriminator demod** (the old streaming path): nearly free, and its
-   DC tracker follows strong bursts beyond the offset grid.
+2. **Discriminator demod** (the old streaming path): nearly free now that
+   it only runs while the squelch is open, and its DC tracker follows
+   strong bursts beyond the offset grid.
 3. **Coherent MLSE** (`coherent.rs`): the weak-signal path for AWGN-like
    bursts, ~1.5 dB below the local-phase demod at the low end of the
    sweep. It now skips anchors inside bursts another path decoded (it
    cancels them once, so a colliding burst still gets a pass, and their
-   MMSIs count as confirmed), hunts only where 16 bits hold ≥ 3× the floor,
-   decodes only anchors whose next 64 bits hold ≥ 3× the floor, and
-   memoizes template metrics across overlapping hunts.
+   MMSIs count as confirmed), hunts only inside the squelch openings the
+   lanes run in and where 16 bits hold ≥ 3× the floor, decodes only
+   anchors whose next 64 bits hold ≥ 3× the floor (after a cancellation
+   too), and memoizes template metrics across overlapping hunts. A hunt
+   picks the highest template peak of its 64-bit span; when that anchor
+   does not decode, the best earlier peak over the threshold gets a
+   turn, because a stretch of a burst's own data can match the template
+   better than its noisy training sequence does (this was hidden while
+   hunts started at random places in the noise before a burst, and it
+   is where the sweep's extra decodes at max effort come from).
 
 What was wrong before: the discriminator's DC tracker is pulled by the
 data inside a burst, so weak bursts arrived with a residual offset the
@@ -355,6 +385,16 @@ Synthetic sweep (`cargo run --release -p xng-mode-ais --example sweep`,
 |---|---|---|---|---|---|---|
 | xng 0.35.8 | 6 | 9 | 27 | 50 | 59 | 72 |
 | this change | 6 | 9 | 34 | 63 | 81 | 89 |
+
+The 2026-12-09 CPU work against the day before, 400 bursts per point
+(`TRIALS=400`; `AIS_LIVE=1` for live effort):
+
+| SNR dB | 4 | 5 | 6 | 7 | 8 | 10 | sum |
+|---|---|---|---|---|---|---|---|
+| max, before | 3 | 42 | 137 | 258 | 362 | 399 | 1201 |
+| max, after | 3 | 44 | 141 | 260 | 366 | 398 | 1212 |
+| live, before | 2 | 33 | 109 | 219 | 350 | 397 | 1110 |
+| live, after | 2 | 33 | 110 | 219 | 350 | 397 | 1111 |
 
 Standing falsifications: a discriminator with five parallel timing lanes
 gets 8 of the 79 located bursts (the offset, not the timing, is what
@@ -775,7 +815,7 @@ Aero still lack vendorable off-air captures, see the Iridium section).
 |---|---|---|
 | adsb | `live` (default for SDR) | 16.6× (before the 2026-12-08 rewrite) |
 | adsb | `max` (default for files) | 5.3× (before the 2026-12-08 rewrite) |
-| ais | full | 8.6× (before 2026-12-08; now ~85× on 4 vCPU x86: 300 s in 3.6 s max, 3.1 s live) |
+| ais | full | 8.6× (before 2026-12-08; since 2026-12-09 ~250× on 4 vCPU x86: 300 s in 1.2 s max, 0.9 s live) |
 | vdl2 | full | 85× |
 | hfdl | full | 283× |
 
