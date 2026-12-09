@@ -48,9 +48,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    # A failed `apt-get update` is not fatal here and in the jobs below: the
+    # runner image also lists third-party repositories (packages.microsoft.com)
+    # that xng needs nothing from and that are unreachable now and then. If
+    # the Ubuntu lists are really stale, the install after it fails.
     - name: Install dependencies
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
         sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
     - uses: Swatinem/rust-cache@v2
       with:
@@ -73,7 +77,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Install dependencies
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
         sudo apt-get install -y --no-install-recommends libsoapysdr-dev protobuf-compiler
     - uses: Swatinem/rust-cache@v2
       with:
@@ -96,7 +100,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Install dependencies
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
         sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
     # Same dependencies as `test`: reuse its cache.
     - uses: Swatinem/rust-cache@v2
@@ -123,7 +127,7 @@ jobs:
     - uses: actions/checkout@v4
     - name: Install dependencies
       run: |
-        sudo apt-get update
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
         sudo apt-get install -y --no-install-recommends libsoapysdr-dev protobuf-compiler
     - uses: Swatinem/rust-cache@v2
       with:
