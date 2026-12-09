@@ -71,20 +71,145 @@ pub fn encode_uplink_block(payload: &[u8]) -> Vec<u8> {
 }
 
 /// Correct one shortened RS block in place. `block` is `data || parity`
-/// of length `data_len + nparity`. Returns the number of corrected symbols,
-/// or `Err` if uncorrectable. The block is mapped to a full 255-symbol
+/// of length `data_len + nparity`; `erasures` are indices into `block` of
+/// octets to treat as unknown. Returns the number of corrected symbols, or
+/// `Err` if uncorrectable. The block is mapped to a full 255-symbol
 /// codeword by virtual zero-fill of the leading `255 - block.len()`
 /// positions (the high-degree pad of a shortened code).
-fn correct_block(block: &mut [u8], data_len: usize, nparity: usize) -> Result<usize, ()> {
+fn correct_block(
+    block: &mut [u8],
+    data_len: usize,
+    nparity: usize,
+    erasures: &[usize],
+) -> Result<usize, ()> {
     let block_len = data_len + nparity;
     debug_assert_eq!(block.len(), block_len);
     let pad = 255 - block_len;
     let mut cw = vec![0u8; 255];
     cw[pad..].copy_from_slice(block);
     let rs = ReedSolomon::new(POLY, nparity, FIRST_ROOT);
-    let n = rs.correct(&mut cw, &[])?;
+    let shifted: Vec<usize> = erasures.iter().map(|&e| e + pad).collect();
+    let n = rs.correct(&mut cw, &shifted)?;
+    // A correction inside the virtual zero pad is a miscorrection.
+    if cw[..pad].iter().any(|&b| b != 0) {
+        return Err(());
+    }
     block.copy_from_slice(&cw[pad..]);
     Ok(n)
+}
+
+/// Parity octets always left to error correction and detection when
+/// erasures are used. An RS block with `e` erasures still corrects
+/// `(nparity - e) / 2` unknown errors; with every parity octet spent on
+/// erasures any word "decodes", so the soft decoder never erases more than
+/// `nparity - ERASURE_RESERVE` octets.
+pub const ERASURE_RESERVE: usize = 10;
+
+/// Soft-decision correction of one block: hard-decision first, then
+/// errors-and-erasures with the `2, 4, 6, …` least reliable octets erased
+/// (`reliability[i]` is the confidence of `block[i]`, lower = worse).
+/// Returns the number of symbols changed.
+pub fn correct_block_soft(
+    block: &mut [u8],
+    reliability: &[f32],
+    data_len: usize,
+    nparity: usize,
+) -> Result<usize, ()> {
+    debug_assert_eq!(block.len(), reliability.len());
+    let original = block.to_vec();
+    if let Ok(n) = correct_block(block, data_len, nparity, &[]) {
+        return Ok(n);
+    }
+    let mut order: Vec<usize> = (0..block.len()).collect();
+    order.sort_by(|&a, &b| reliability[a].total_cmp(&reliability[b]));
+    // Confidence below which an octet counts as doubtful: the block median.
+    let doubtful = reliability[order[block.len() / 2]];
+    let max = nparity.saturating_sub(ERASURE_RESERVE);
+    let mut e = 2;
+    while e <= max {
+        block.copy_from_slice(&original);
+        if correct_block(block, data_len, nparity, &order[..e]).is_ok() {
+            // Second guard against a miscorrection (a wrong codeword that
+            // happens to lie within reach): every octet the decoder changed
+            // outside the erased set must itself have been doubtful. Real
+            // errors sit on weak octets; a miscorrection "fixes" octets
+            // without regard to how strongly they were received.
+            let confident_change = order[e..]
+                .iter()
+                .any(|&i| block[i] != original[i] && reliability[i] > doubtful);
+            if !confident_change {
+                let changed = block.iter().zip(&original).filter(|(a, b)| a != b).count();
+                return Ok(changed);
+            }
+        }
+        e += 2;
+    }
+    block.copy_from_slice(&original);
+    Err(())
+}
+
+/// Soft-decision downlink correction. `block` is the 48 sliced octets (the
+/// long block; a short block is its 30-octet prefix) and `reliability` the
+/// per-octet confidence. The long code is accepted only for a non-zero MDB
+/// type and the short code only for type 0, as the header requires
+/// (DO-282B Table 2-10; dump978 applies the same rule).
+pub fn correct_downlink_soft(block: &[u8], reliability: &[f32]) -> Result<DownlinkCorrection, ()> {
+    if block.len() != DOWNLINK_LONG_BLOCK || reliability.len() != DOWNLINK_LONG_BLOCK {
+        return Err(());
+    }
+    let mut buf = block.to_vec();
+    if let Ok(errors) = correct_block_soft(
+        &mut buf,
+        reliability,
+        DOWNLINK_LONG_DATA,
+        DOWNLINK_LONG_PARITY,
+    ) {
+        if buf[0] >> 3 != 0 {
+            buf.truncate(DOWNLINK_LONG_DATA);
+            return Ok(DownlinkCorrection {
+                payload: buf,
+                errors,
+            });
+        }
+    }
+    let mut buf = block[..DOWNLINK_SHORT_BLOCK].to_vec();
+    let errors = correct_block_soft(
+        &mut buf,
+        &reliability[..DOWNLINK_SHORT_BLOCK],
+        DOWNLINK_SHORT_DATA,
+        DOWNLINK_SHORT_PARITY,
+    )?;
+    if buf[0] >> 3 != 0 {
+        return Err(());
+    }
+    buf.truncate(DOWNLINK_SHORT_DATA);
+    Ok(DownlinkCorrection {
+        payload: buf,
+        errors,
+    })
+}
+
+/// Soft-decision uplink correction: deinterleave the octets *and their
+/// confidences* into the six RS(92,72) blocks, then correct each with
+/// erasures on its own least reliable octets. Returns the 432 data bytes
+/// and the total symbols changed.
+pub fn correct_uplink_soft(frame: &[u8], reliability: &[f32]) -> Result<(Vec<u8>, usize), ()> {
+    if frame.len() != UPLINK_FRAME_BYTES || reliability.len() != UPLINK_FRAME_BYTES {
+        return Err(());
+    }
+    let mut data = Vec::with_capacity(UPLINK_DATA_BYTES);
+    let mut total = 0usize;
+    for b in 0..UPLINK_BLOCKS_PER_FRAME {
+        let mut block = [0u8; UPLINK_BLOCK];
+        let mut rel = [0f32; UPLINK_BLOCK];
+        for i in 0..UPLINK_BLOCK {
+            block[i] = frame[i * UPLINK_BLOCKS_PER_FRAME + b];
+            rel[i] = reliability[i * UPLINK_BLOCKS_PER_FRAME + b];
+        }
+        total += correct_block_soft(&mut block, &rel, UPLINK_BLOCK_DATA, UPLINK_BLOCK_PARITY)?;
+        data.extend_from_slice(&block[..UPLINK_BLOCK_DATA]);
+    }
+    Ok((data, total))
 }
 
 /// Decode result for a downlink frame.
@@ -103,15 +228,21 @@ pub fn correct_downlink(block: &[u8]) -> Result<DownlinkCorrection, ()> {
     match block.len() {
         DOWNLINK_SHORT_BLOCK => {
             let mut buf = block.to_vec();
-            let errors = correct_block(&mut buf, DOWNLINK_SHORT_DATA, DOWNLINK_SHORT_PARITY)?;
+            let errors = correct_block(&mut buf, DOWNLINK_SHORT_DATA, DOWNLINK_SHORT_PARITY, &[])?;
             buf.truncate(DOWNLINK_SHORT_DATA);
-            Ok(DownlinkCorrection { payload: buf, errors })
+            Ok(DownlinkCorrection {
+                payload: buf,
+                errors,
+            })
         }
         DOWNLINK_LONG_BLOCK => {
             let mut buf = block.to_vec();
-            let errors = correct_block(&mut buf, DOWNLINK_LONG_DATA, DOWNLINK_LONG_PARITY)?;
+            let errors = correct_block(&mut buf, DOWNLINK_LONG_DATA, DOWNLINK_LONG_PARITY, &[])?;
             buf.truncate(DOWNLINK_LONG_DATA);
-            Ok(DownlinkCorrection { payload: buf, errors })
+            Ok(DownlinkCorrection {
+                payload: buf,
+                errors,
+            })
         }
         _ => Err(()),
     }
@@ -132,7 +263,7 @@ pub fn correct_uplink(frame: &[u8]) -> Result<(Vec<u8>, usize), ()> {
         for (i, slot) in block.iter_mut().enumerate() {
             *slot = frame[i * UPLINK_BLOCKS_PER_FRAME + b];
         }
-        let n = correct_block(&mut block, UPLINK_BLOCK_DATA, UPLINK_BLOCK_PARITY)?;
+        let n = correct_block(&mut block, UPLINK_BLOCK_DATA, UPLINK_BLOCK_PARITY, &[])?;
         total_errors += n;
         data.extend_from_slice(&block[..UPLINK_BLOCK_DATA]);
     }

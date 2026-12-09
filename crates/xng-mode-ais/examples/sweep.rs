@@ -25,6 +25,13 @@ fn main() {
         seed ^= seed << 17;
         (seed >> 11) as f64 / (1u64 << 53) as f64
     };
+    // SWEEP_VERBOSE=1 lists every trial on stderr (to diff two builds).
+    let verbose = std::env::var("SWEEP_VERBOSE").is_ok();
+    // SWEEP_ONLY=snr,trial decodes just that trial (same noise as in the full run).
+    let only: Option<(f64, u64)> = std::env::var("SWEEP_ONLY").ok().and_then(|v| {
+        let (a, b) = v.split_once(',')?;
+        Some((a.parse().ok()?, b.parse().ok()?))
+    });
     println!("snr_dB  ok/{}", trials);
     for snr_db in [2.0f64, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 10.0] {
         let mut ok = 0;
@@ -53,6 +60,9 @@ fn main() {
             for v in &mut iq {
                 *v += Complex::new(g() * sigma, g() * sigma);
             }
+            if only.is_some_and(|o| o != (snr_db, t)) {
+                continue;
+            }
             let mut dec = AisChannelDecoder::new(96_000.0, 25_000.0, 162_025_000).unwrap();
             dec.set_max_effort(std::env::var("AIS_LIVE").is_err());
             let mut found = false;
@@ -60,6 +70,9 @@ fn main() {
                 if dec.process(c).iter().any(|(f, _)| f.mmsi == want) {
                     found = true;
                 }
+            }
+            if verbose {
+                eprintln!("{snr_db} {t} {}", found as u8);
             }
             ok += found as u32;
         }

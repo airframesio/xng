@@ -16,10 +16,10 @@ cores that share one capture, one message model, one application layer,
 and one set of outputs (including first-class
 [airframes.io](https://airframes.io) feeding).
 
-On off-air benchmark captures xng **beats dumpvdl2 on VDL2 and
-gr-iridium on Iridium**, and decodes **97–99 % of the strongest
-oracles for Mode S, HFDL, and AIS** (readsb, dump1090-fa, dumphfdl,
-AIS-catcher) while finding Mode S frames they miss — see the
+On off-air benchmark captures xng **decodes more than dumpvdl2 on VDL2,
+gr-iridium on Iridium, dumphfdl on HFDL and readsb and dump1090-fa on
+Mode S**, and **matches AIS-catcher's model 2 on AIS in about 60 % of
+its CPU** — see the
 [benchmarks](#benchmarks) below; every count-gated number is enforced
 by a [CI regression gate](bench/) on each pull request.
 
@@ -81,7 +81,7 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 
 | Mode | `--mode` | Decodes | Demod validation | Notes |
 |---|---|---|---|---|
-| UAT 978 MHz (DO-282B) | `uat` | ADS-B downlink (state vector) + FIS-B uplink (DLAC products), RS-FEC | **live off-air** (879 CRC-OK frames, real GA aircraft) + dump978 vectors | [UAT.md](docs/notes/UAT.md) |
+| UAT 978 MHz (DO-282B) | `uat` | ADS-B downlink (state vector) + FIS-B uplink (text products, **NEXRAD blocks, NOTAM/TFR, AIRMET, SIGMET and SUA records with their shapes**), soft-decision RS-FEC with erasures | **about 4 dB more sensitive than dump978-fa** on real frames re-modulated with noise (generated signal, no antenna recording yet); NEXRAD checked against dump978's legacy extractor; dump978 vectors | [UAT.md](docs/notes/UAT.md) |
 | Radiosondes (RS41, DFM-06/09/17, M10, M20, iMet-4, iMet-54, LMS6, MRZ-H1, MTS01, Meisei iMS-100/RS-11G, LMS6-1680) | `sonde` | RS41: de-whiten + RS(255,231) + STATUS/PTU/GPS; DFM: Manchester + Hamming [8,4] + CFG/GPS packets; M10/M20: differential Manchester + checksum; iMet-4: Bell 202 AFSK + CRC-16; iMet-54: UART NRZ + interleaved Hamming [8,4] + CRC-32; LMS6: K=7 Viterbi + RS(255,223) + CRC-16; MRZ-H1: Manchester + CRC-16 with repeat combining; MTS01: NRZ text frames + CRC-16; Meisei: biphase-S + BCH (46,34); LMS6-1680: wide FSK UART + CRC-16 | **real off-air, CI-gated** (RS41 119/119 vs rs1729 `rs41mod`; DFM-09 94 reports; M10 and M20 120/120; iMet-4 119/119; iMet-54 242/242; LMS6 120/120; MRZ-H1 30/30; MTS01 53/54; RS-11G 981 vs auto_rx 584, iMS-100 1019 vs 1035; LMS6-1680 122/122; weak-signal sweep per type in SONDE.md) | [SONDE.md](docs/notes/SONDE.md) |
 | NAVTEX (CCIR 476) | `navtex` | 4-of-7 + FEC-B time diversity + ZCZC framing | **real off-air, CI-gated** (decodes a real USCG message) | [NAVTEX.md](docs/notes/NAVTEX.md) |
 | COSPAS-SARSAT 406 | `sarsat` | first-gen (C/S T.001, BCH) and second-gen (T.018 DSSS, BCH(250,202)) beacons; ELT/EPIRB/PLB ID + position | AMSA compliance kit 114/114; real EPIRB + 2 real SGB bursts decode (bench-gated) | [SARSAT.md](docs/notes/SARSAT.md) |
@@ -90,7 +90,7 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 | DJI DroneID (OcuSync, Wi-Fi element) | `dji-droneid` | OFDM burst search (Zadoff-Chu), QPSK, soft LTE turbo decode; drone + pilot telemetry | **real off-air** DroneSecurity captures 14/14 vs 8/14 for the DroneSecurity receiver; still 10/10 with noise at −8 dB where the reference stops near +10 dB | [DRONEID.md](docs/notes/DRONEID.md) |
 | Drone Remote ID over Wi-Fi (ASTM F3411 / EN 4709-002 beacon, French beacon) | `rid-wifi` | beacon vendor element → Open Drone ID messages; pcap/pcapng, monitor-mode interface (`xng wifi`), or SDR IQ via an 802.11b DSSS 1/2 Mb/s receiver | sample captures match Wireshark frame for frame; SDR demod synthetic (no public IQ) | [RID-WIFI.md](docs/notes/RID-WIFI.md) |
 | Drone Remote ID over Bluetooth (ASTM F3411 / EN 4709-002) | `rid-bt` | Open Drone ID service data in Bluetooth 4 legacy and Bluetooth 5 long range advertisements, from sniffer and host captures (pcap, pcapng, btsnoop; file, pipe or stdin), and Bluetooth 4 legacy from SDR IQ on an advertising channel; CRC-24, cross-channel duplicate folding, loss from the message counter | **real capture, CI-gated** (public long range sample: 244/244 frames, accept/reject and message counts equal `opendroneid-core-c`); Bluetooth 4, host traces and the IQ path synthetic | [RID_BT.md](docs/notes/RID_BT.md) |
-| ATCS (rail, AAR S-5800) | `atcs` | 4800 bd FSK, RS(16,12) FEC, frame + datagram headers, addresses | real recordings decode (CRC-checked) | [ATCS.md](docs/notes/ATCS.md) |
+| ATCS (rail, AAR S-5800) | `atcs` | 4800 bd FSK, RS(16,12) FEC, frame + datagram headers, addresses and railroads, code line controls and indications with bit changes | real recordings decode (CRC-checked) | [ATCS.md](docs/notes/ATCS.md) |
 | APRS / AX.25 | `aprs` | AFSK1200 (Bell 202) + AX.25 UI (callsign/SSID/digis, FCS) + APRS position/**Mic-E**/weather/message/status/object/item/bulletin/query/**telemetry (data + PARM/UNIT/EQNS/BITS definitions)** (uncompressed + Base-91 compressed course/speed/alt, PHG/DFS); **all-region 2m channel cluster** (NA 144.39 / EU 144.80 / AU / JP / … / **ISS 145.825**) in one window; **space-reception tagging + satellite ID** (digipeater callsign + TLE/overhead correlation with `receiver-pos`) | AX.25 2.2 + APRS 1.0.1 spec vectors; **real audio**: WA8LMF TNC test CD 1038 / 1026 packets on tracks 1 / 2 (Dire Wolf 1.7 at its best settings 1035 / 1020, multimon-ng 958 / 533) | [APRS.md](docs/notes/APRS.md) |
 | POCSAG paging | `pocsag` | 2-FSK 512/1200/2400 Bd (all at once) + BCH(31,21) with soft repair + numeric/alpha/tone | ITU-R M.584-2 spec codewords **and real recordings** (multimon-ng's 512/1200/2400 samples: same messages multimon-ng's tests expect) | [POCSAG.md](docs/notes/POCSAG.md) |
 | FLEX paging | `flex` | **auto rate-detect** 1600 (2-FSK) / 3200 / 6400 (4-FSK) from the Sync-1 A-code + FIW/BIW + BCH(31,21) + alpha/numeric/tone, split pages joined, group messages | FLEX-spec words + synthetic AWGN-BER **and real off-air** (6400 4-level US paging capture: detects 6400, recovers real alpha pages; multimon-ng's 1600 P2000 recording: 34 pages, split pages joined, group calls with their members) | [FLEX.md](docs/notes/FLEX.md) |
@@ -148,7 +148,7 @@ hypothesis](docs/notes/BENCHMARKS.md); fenced in CI by
 | Inmarsat Aero 10.5 kbps | JAERO | 366 | **372** | **102 %** (220 vs 0 at σ 2500 noise) |
 | Mode S @2.4 MS/s | readsb | 171 | **185** | **108 %** |
 | Mode S @2 MS/s | dump1090-fa | 162 | **173** | **107 %** |
-| AIS | AIS-catcher v0.71 (default / model 2) | 80 / 87 | **87** | **109 %** / 100 % |
+| AIS | AIS-catcher v0.71 (default / model 2) | 80 / 87 | **87** | **109 %** / 100 %, in 1.18 s of CPU vs 2.04 s / 1.96 s |
 | Radiosonde (RS41) | rs1729 `rs41mod` | 119 | **119** | 100 % |
 | APRS, WA8LMF test CD track 1 / 2 | Dire Wolf 1.7 (`-P A+ -F 3`) | 1035 / 1020 | **1038** / **1026** | **100.3 %** / **100.6 %** |
 | Airband voice (calls found) | RTLSDR-Airband 7.0.1 | 11 of 23 | **23 of 23** | |
@@ -164,8 +164,9 @@ signal than auto_rx too
 CI-gated fixtures also cover NAVTEX (a real USCG message), SARSAT (a real
 EPIRB and two second-generation bursts), VHF DSC (5 of 5 real calls),
 POCSAG, FLEX and EOT recordings, DME, VOR and ILS recordings, BLE, Remote
-ID over Wi-Fi and the false-positive ceilings; UAT is validated on a live
-978 MHz capture (879 CRC-OK frames) but the capture is not vendored. The
+ID over Wi-Fi and the false-positive ceilings; UAT is gated on real frames
+re-modulated with noise (no antenna recording of it is public), where it
+holds about 4 dB more than dump978-fa. The
 drone modes' results and what is still unverified for each are in the
 [benchmark notes](docs/notes/BENCHMARKS.md#drone-and-short-range-modes).
 

@@ -77,42 +77,38 @@ added for them.
 
 ## IQ demodulator (wideband front-end)
 
-`demod.rs` adds the UAT receive front-end and `lib.rs` exposes the wideband
-channel decoder (`UatChannelDecoder`, mirroring the ADS-B interface:
-`new(input_rate)` with offset 0, `process(&[Complex<f32>]) -> Vec<UatFrame>`,
-`level_dbfs()`, and `to_message`). The chain:
+`demod.rs` is the receive front-end and `lib.rs` exposes the wideband
+channel decoder (`UatChannelDecoder`). The design (channel filter, complex
+differential products, per-burst carrier estimate from the sync word, soft
+bits, Reed-Solomon erasures on the least reliable octets) is described in
+`docs/notes/UAT.md`. It was written for this crate; nothing in it is taken
+from dump978, whose demodulator (one phase difference per bit, fixed
+erasure band) was read only to understand what the bench compares against.
 
-- **DDC** — `xng_dsp::Ddc` conditions the 978-centered capture (offset 0) to
-  `CHANNEL_RATE = 2 × 1.041667 MHz` (~2 samples/bit) with a ±625 kHz passband
-  (covers the h≈0.6 CPFSK ±312.5 kHz deviation). An exact-rate capture skips
-  the DDC.
-- **Discriminator** — per-sample `arg(x·conj(prev))` with a slow DC tracker
-  for carrier offset (the same primitive used by `xng-mode-ais`'s GFSK demod;
-  there is no shared FSK primitive, so the pattern is reproduced locally).
-- **Sync hunt** — the buffered discriminator stream is searched at sample
-  resolution over a half-sample timing grid for the 36-bit sync words
-  (downlink `0xEACDDA4E2`, uplink `0x153225B1D`; ≤4 bit errors tolerated).
-  The half-sample grid is what makes 2-samples/bit robust to arbitrary burst
-  arrival phase.
-- **Slice + RS** — at a sync hit the symbol period is known, so message bits
-  are integrate-and-dumped at the matched phase, packed MSB-first, and handed
-  to the existing `decode_frame` (the RS-FEC decode core is unchanged). A
-  downlink burst offers both the long (48 B) block and its short (30 B)
-  prefix; the RS gate validates the correct one. Soft-bit uplink deinterleave
-  is still a possible refinement, but the hard-decision interleave handled by
-  `fec::correct_uplink` already recovers clean uplinks.
+### Demod validation: generated signal, real frames
 
-### Demod validation — self-generated modulate→demod path
+There is no public antenna recording of UAT. `examples/uat_synth.rs`
+re-modulates real frames (dump978's `sample-data.txt.gz`; 51 of them are in
+`tests/data/uat_frames.txt`, see the README there) with fresh parity, a
+random modulation index, carrier offset and timing per burst, nothing but
+a two-bit power ramp ahead of the sync word, noise and 8-bit samples. `bench/uat-compare.sh` runs xng and dump978-fa
+(built at a pinned commit, executed only) on the same file; the numbers are
+in `docs/notes/UAT.md`. The frames are real and both decoders see identical
+bytes, but the channel is a model, and it is labelled as such everywhere it
+is quoted.
 
-`modulate.rs` CPFSK-modulates a **known** with-parity frame into IQ, and the
-`*_synth_iq` tests in `tests/vectors.rs` run that IQ through
-`UatChannelDecoder` and assert the recovered decode equals the
-dump978-pinned known-good fields (short type-0 and long type-1 N5130E). This
-modulate→demod loop is **self-generated** — there is no public UAT IQ oracle
-vector — but the **decode core remains oracle-anchored** by the dump978 JSON
-vectors above; the synthetic tests validate only the new front-end (CPFSK
-discriminator + sync correlation + bit slicing), including a through-DDC run
-at 8 MS/s and an additive-noise run. They are clearly suffixed `_synth_iq`.
+## FIS-B graphical products
+
+`fisb.rs`. NEXRAD global blocks follow dump978's legacy
+`extract_nexrad.c` (GPL-2, removed upstream in 2026 and taken from git
+history); that program was built and run here and its output on the
+fixture frames is `tests/data/nexrad_extract_nexrad.txt`. It reads the
+empty-block bitmap one octet short; xng follows fisb-decode there and so
+prints every block the extractor does, and more. Text/graphic
+overlay records, the segmentation header and the Service Status frame
+follow rand-projects/fisb-decode (BSD-2-Clause-Patent), which was read and
+not run; those decodes are checked only for agreement within real frames
+(`tests/fisb.rs`). No source was copied from either.
 
 ## Scope
 

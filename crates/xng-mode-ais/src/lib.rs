@@ -133,15 +133,18 @@ impl AisChannelDecoder {
         // entries after a generous four slots.
         self.recent.retain(|(_, t)| now - t < 5_200);
 
-        self.bit_buf.clear();
-        self.demod.process(channel, &mut self.bit_buf);
         let mut out = Vec::new();
         // Main path: the local-phase demod (every timing phase × a short
-        // carrier-offset grid). The discriminator path still runs: it is
-        // nearly free and its DC tracker follows strong bursts with
-        // offsets beyond the grid (an uncalibrated dongle).
+        // carrier-offset grid). It also runs the channel squelch the
+        // other two paths work behind. The discriminator path still
+        // runs while the squelch is open: it is nearly free and its DC
+        // tracker follows strong bursts with offsets beyond the grid (an
+        // uncalibrated dongle).
         self.found.clear();
         self.local.process(channel, &mut self.found);
+        self.bit_buf.clear();
+        self.demod
+            .process_gated(channel, self.local.open_runs(), &mut self.bit_buf);
         for &bit in &self.bit_buf {
             if let Some(f) = self.deframer.push_bit(bit) {
                 self.found.push((f, now, now));
@@ -162,7 +165,7 @@ impl AisChannelDecoder {
         // Coherent weak-signal path: independently hunted bursts run
         // through a fresh HDLC deframer (a synthetic opening flag re-arms
         // it, since the coherent decoder starts right after the flag).
-        for bits in self.coherent.process(channel) {
+        for bits in self.coherent.process(channel, self.local.activity()) {
             let mut df = frame::HdlcDeframer::new();
             for &b in &[0u8, 1, 1, 1, 1, 1, 1, 0] {
                 df.push_bit(b);

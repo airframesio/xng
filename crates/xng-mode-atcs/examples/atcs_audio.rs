@@ -35,9 +35,9 @@ fn main() {
         .collect();
     let mut demod = xng_mode_atcs::demod::AudioDemod::new(rate as f32);
     let mut frames_dec = xng_mode_atcs::FrameDecoder::new();
-    let mut levels = Vec::new();
-    demod.process(&audio, &mut levels);
     if args.iter().any(|a| a == "--levels") {
+        let mut levels = Vec::new();
+        demod.process(&audio, &mut levels);
         println!(
             "{}",
             levels
@@ -47,11 +47,19 @@ fn main() {
         );
         return;
     }
-    let frames: Vec<_> = levels
-        .iter()
-        .filter_map(|&l| frames_dec.push(l))
-        .map(xng_mode_atcs::AtcsDecoded::from_frame)
-        .collect();
+    let mut tracker = xng_mode_atcs::IndicationTracker::default();
+    let mut frames = Vec::new();
+    for &a in &audio {
+        demod.push(a, |level| {
+            if let Some(f) = frames_dec.push(level) {
+                frames.push(xng_mode_atcs::AtcsDecoded::from_frame_tracked(
+                    f,
+                    &mut tracker,
+                ));
+            }
+            frames_dec.in_frame()
+        });
+    }
     let good = frames.iter().filter(|d| d.is_message()).count();
     if args.iter().any(|a| a == "--count") {
         println!("{good}");

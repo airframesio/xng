@@ -1,6 +1,6 @@
 [package]
 name = "xng-mode-atcs"
-description = "Native ATCS (rail Advanced Train Control System, Spec-200, 900 MHz 4800 bps FSK) decode core for xng: HDLC/LAPB deframing + Spec-200 packet header / address decode"
+description = "Native ATCS (rail Advanced Train Control System, Spec-200, 900 MHz 4800 bps FSK) decode core for xng: S-5800 radio frames with RS(16,12), datagram headers, addresses, code line controls and indications"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

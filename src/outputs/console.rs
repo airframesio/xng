@@ -548,6 +548,35 @@ pub fn summary(msg: &Message) -> String {
             {
                 s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
             }
+            // FIS-B uplink: name the products it carries, with the radar
+            // block count and the first overlay shape or report line.
+            if let Some(frames) = details.get("info_frames").and_then(|v| v.as_array()) {
+                for p in frames.iter().filter_map(|f| f.get("fisb")) {
+                    let id = p.get("product_id").and_then(|v| v.as_u64()).unwrap_or(0);
+                    s.push_str(&format!(" [{id}"));
+                    if let Some(blocks) = p.pointer("/nexrad/blocks").and_then(|v| v.as_array()) {
+                        s.push_str(&format!(" NEXRAD {} block(s)", blocks.len()));
+                    } else if let Some(g) = p.pointer("/overlay/graphic_records/0") {
+                        let shape = g.get("geometry").and_then(|v| v.as_str()).unwrap_or("shape");
+                        let n = g.get("vertices").and_then(|v| v.as_array()).map_or(0, |v| v.len());
+                        s.push_str(&format!(" {shape} {n} pt"));
+                    } else if let Some(t) = p
+                        .pointer("/overlay/text_records/0/text")
+                        .or_else(|| p.pointer("/reports/0/text"))
+                        .and_then(|v| v.as_str())
+                    {
+                        let line: String = t.lines().next().unwrap_or("").chars().take(60).collect();
+                        s.push_str(&format!(" {line}"));
+                    } else if let Some(seg) = p.get("segment") {
+                        s.push_str(&format!(
+                            " part {}/{}",
+                            seg.get("apdu_number").and_then(|v| v.as_u64()).unwrap_or(0),
+                            seg.get("product_file_length").and_then(|v| v.as_u64()).unwrap_or(0)
+                        ));
+                    }
+                    s.push(']');
+                }
+            }
             s
         }
         MessageBody::Sarsat { kind, details } => {
@@ -682,10 +711,42 @@ pub fn summary(msg: &Message) -> String {
         MessageBody::Atcs { kind, details } => {
             let mut s = format!("ATCS {kind}");
             for (key, label) in [("source", "src"), ("destination", "dst"), ("channel_group", "grp"), ("send_seq", "ps"), ("recv_seq", "pr")] {
-                if let Some(v) = details.get(key) {
+                // Addresses read better with their fields apart.
+                let dotted = details.get(format!("{key}_dotted").as_str()).filter(|v| v.is_string());
+                if let Some(v) = dotted.or_else(|| details.get(key)) {
                     if !v.is_null() {
                         s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
                     }
+                }
+            }
+            if let Some(mark) = ["source_railroad_mark", "destination_railroad_mark"]
+                .iter()
+                .find_map(|k| details.get(*k).and_then(|v| v.as_str()))
+                .filter(|m| !m.is_empty())
+            {
+                s.push_str(&format!(" rr={mark}"));
+            }
+            if let Some(label) = details.get("label").and_then(|v| v.as_str()) {
+                s.push_str(&format!(" label={label}"));
+                // Code line traffic already says what it is in the kind.
+                if let Some(name) = details.get("label_name").and_then(|v| v.as_str()).filter(|_| details.get("code_line").is_none()) {
+                    s.push_str(&format!(" ({name})"));
+                }
+            }
+            if let Some(n) = details.get("message_number") {
+                s.push_str(&format!(" msg={n}"));
+            }
+            if let Some(bytes) = details.get("code_line_bytes").and_then(|v| v.as_str()).filter(|b| !b.is_empty()) {
+                let list = |key: &str| {
+                    details.get(key).and_then(|v| v.as_array()).map(|a| {
+                        a.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(",")
+                    })
+                };
+                s.push_str(&format!(" bits={bytes} set=[{}]", list("bits_set").unwrap_or_default()));
+                match (list("bits_turned_on"), list("bits_turned_off")) {
+                    (Some(on), Some(off)) if on.is_empty() && off.is_empty() => s.push_str(" unchanged"),
+                    (Some(on), Some(off)) => s.push_str(&format!(" on=[{on}] off=[{off}]")),
+                    _ => {}
                 }
             }
             if let Some(t) = details.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {

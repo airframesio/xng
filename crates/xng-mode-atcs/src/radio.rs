@@ -229,6 +229,11 @@ impl FrameDecoder {
         }
     }
 
+    /// True between a frame sync and the end of that frame.
+    pub fn in_frame(&self) -> bool {
+        !matches!(self.state, State::Hunt)
+    }
+
     /// Feed one tone level; returns a frame when one completes.
     pub fn push(&mut self, level: u8) -> Option<RadioFrame> {
         let level = level & 1;

@@ -395,3 +395,13 @@ are pending (sequence numbers run on across TSDUs); applications are tried
 in the frame's direction only (CPDLC, CM, then ADS-C), gated by the AARQ
 AE-qualifier; ADS-C reports, acknowledgements and contract requests carry
 the ADS message as a BIT STRING decoded in a second pass.
+
+## dumpvdl2 JSON feed: burst fields (2026-11)
+
+The dumpvdl2 `decoded:json` output (`src/outputs/dumpvdl2_json.rs`) carries
+`burst_len_octets`, `idx` and `hdr_bits_fixed`. `burst_len_octets` is the
+transmission length from the burst header (already decoded for framing), and
+`hdr_bits_fixed` counts the header bits the existing header FEC corrected (0
+or 1). Which fields are required comes from the public acars_vdlm2_parser
+structs that acars_router decodes every VDL2 message into: `burst_len_octets`
+and `idx` are non-optional there, so a message without them is dropped.

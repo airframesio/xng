@@ -47,6 +47,12 @@ pub struct Vdl2Frame {
     pub freq_skew_hz: f32,
     /// EVM-derived per-burst SNR (dB) from the symbol decision residuals (VDL2-8).
     pub snr_db: f32,
+    /// Burst transmission length (header-defined), octets.
+    pub burst_len_octets: usize,
+    /// Burst header bits corrected by the header FEC.
+    pub hdr_bits_fixed: u8,
+    /// Channel noise-floor estimate at the burst (dBFS).
+    pub noise_dbfs: f32,
 }
 
 /// Decodes the content of AVLC frames (ACARS, ATN) and keeps the X.25,
@@ -136,6 +142,9 @@ impl AvlcDecoder {
             rs_corrected: 0,
             freq_skew_hz: 0.0,
             snr_db: 0.0,
+            burst_len_octets: 0,
+            hdr_bits_fixed: 0,
+            noise_dbfs: 0.0,
         }
     }
 }
@@ -234,6 +243,9 @@ impl ChannelBack {
                 f.rs_corrected = burst.rs_corrected;
                 f.freq_skew_hz = burst.freq_skew_hz;
                 f.snr_db = burst.snr_db;
+                f.burst_len_octets = burst.tl_bits.div_ceil(8);
+                f.hdr_bits_fixed = burst.hdr_bits_fixed;
+                f.noise_dbfs = burst.noise_dbfs;
                 out.push(f);
             }
         }
@@ -707,10 +719,19 @@ pub fn to_message(
             let mut core = b.core.clone();
             core.link = Some(serde_json::json!({
                 "src": f.avlc.src, "dst": f.avlc.dst, "control": f.avlc.control,
+                "burst_len_octets": f.burst_len_octets,
+                "hdr_bits_fixed": f.hdr_bits_fixed,
             }));
             (MessageBody::Acars(core), b.crc_ok, Some(b.parity_errors))
         }
-        None => (avlc_body(&f.avlc, f.atn.as_ref()), true, None),
+        None => {
+            let mut body = avlc_body(&f.avlc, f.atn.as_ref());
+            if let MessageBody::Vdl2 { details, .. } = &mut body {
+                details["burst_len_octets"] = serde_json::json!(f.burst_len_octets);
+                details["hdr_bits_fixed"] = serde_json::json!(f.hdr_bits_fixed);
+            }
+            (body, true, None)
+        }
     };
     Message {
         mode: Mode::Vdl2,
@@ -719,6 +740,7 @@ pub fn to_message(
         signal: SignalQuality {
             rssi_db: Some(level_dbfs),
             snr_db: Some(f.snr_db),
+            noise_db: Some(f.noise_dbfs),
             freq_skew_hz: Some(f.freq_skew_hz),
             ..Default::default()
         },
