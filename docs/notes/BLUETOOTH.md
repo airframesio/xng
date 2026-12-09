@@ -155,6 +155,26 @@ whitening seeds; each gives one UAP that satisfies the HEC, and a payload
 CRC (or an FHS parity check) confirms the right pair. A piconet is reported
 as `verified` once a CRC has confirmed its UAP.
 
+## Drones flown over Bluetooth
+
+Small drones such as the Parrot Mambo are flown over a Bluetooth LE
+connection and keep advertising a device name that carries the model
+(`Mambo_675393`). When an advertising packet's name matches the drone maker
+table (`xng_types::drone_maker`, shared with the Wi-Fi decoder), the `ble`
+mode sends a drone message beside the usual Bluetooth one: `protocol`
+`ble_drone`, `kind` `sighting`, `id` the advertiser address, with
+`manufacturer`, `model`, `matched_by: name` and a `confidence`. One per
+address and channel every 5 seconds, from IQ only (`xng ble-sniff` tags the
+packet `drone_vendor` but does not add the sighting yet).
+
+Checked off air on the Tampere University recording
+`Parrot_mambo_control_2G` (doi:10.5281/zenodo.4264467, CC BY 4.0), cut to
+4 MS/s around each advertising channel: 16 of 16 packets pass CRC on each of
+2402, 2426 and 2480 MHz and the drone is reported as Parrot Mambo on all
+three. The real packet is the fixture in `tests/drone_name.rs`. A device
+name can be set by anyone and LE addresses are usually random, so this is a
+sighting with a confidence, not proof.
+
 ## Reference decoders
 
 Projects that receive or parse the same signals, and how each was used.

@@ -35,3 +35,19 @@ facts came from the sources below; no decoder code was copied.
 - The SDR route is checked against the file route message for message
   (`sdr_path_recovers_the_same_messages_synth_iq`); see xng-wifi's
   PROVENANCE.md for the limits of that loopback.
+
+## Drone access points named from beacons
+
+`xng_types::drone_maker` (used here as `maker`) was written for this
+project. No code or table was copied.
+
+- Rows marked `seen` (`DISCO-`, `Mambo_`, `CGO3P_`) come from beacons this
+  crate's SDR receiver decoded with a good FCS from the Tampere University
+  recordings (doi:10.5281/zenodo.4264467, CC BY 4.0). The three beacons in
+  `tests/data/drone_ap_beacons.hex` are from those recordings.
+- The other SSID prefixes are the default network names the makers'
+  products are publicly documented to use. They were written from memory
+  and have not been checked against a capture.
+- Address blocks: `a0:14:3d` was seen on the Disco. The other Parrot and DJI
+  blocks are from memory of the IEEE registry and were not checked against
+  the registry file in this work.
