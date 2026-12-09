@@ -38,15 +38,22 @@ def sh(*args):
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
 
-def run_xng(path, rate, center):
-    return json.loads(sh(BENCH, "run", path, str(rate), str(center)))
+def fmt_of(path, fmt=None):
+    return (fmt or path.rsplit(".", 1)[-1]).lower()
 
 
-def run_baseline(path, rate, center):
-    if not path.endswith(".cf32"):
+def run_xng(path, rate, center, fmt=None):
+    env = dict(os.environ, DRONELINK_FORMAT=fmt_of(path, fmt))
+    return json.loads(subprocess.run([BENCH, "run", path, str(rate), str(center)], check=True, capture_output=True,
+                                     text=True, env=env).stdout)
+
+
+def run_baseline(path, rate, center, fmt=None):
+    if fmt_of(path, fmt) not in ("cf32", "cs16"):
         return None
     try:
-        return json.loads(sh(sys.executable, os.path.join(HERE, "baseline.py"), path, str(rate), str(center)))
+        return json.loads(sh(sys.executable, os.path.join(HERE, "baseline.py"), path, str(rate), str(center),
+                             fmt_of(path, fmt)))
     except (subprocess.CalledProcessError, FileNotFoundError):
         return None
 
@@ -118,14 +125,18 @@ def main():
         with open(manifest) as f:
             lines = [l for l in f if l.strip() and not l.startswith("#")]
         if manifest.endswith(".jsonl"):
-            caps = [(c["file"], c["rate"], c["center"], str(c.get("expect") or "none")) for c in map(json.loads, lines)]
+            caps = [(c["file"], c["rate"], c["center"], str(c.get("expect") or "none"), c.get("format"))
+                    for c in map(json.loads, lines)]
         else:
-            caps = [[c.strip() for c in line[:4]] for line in csv.reader(lines)]
-        for path, rate, center, fam in caps:
+            caps = [[c.strip() for c in line[:4]] + [None] for line in csv.reader(lines)]
+        for path, rate, center, fam, fmt in caps:
             path = path if os.path.isabs(path) else os.path.join(base_dir, path)
+            if not os.path.exists(path):
+                print(f"skipped, not on disk: {path}", file=sys.stderr)
+                continue
             expect = None if fam.lower() in ("none", "") else fam
-            x = run_xng(path, float(rate), float(center))
-            b = run_baseline(path, float(rate), float(center))
+            x = run_xng(path, float(rate), float(center), fmt)
+            b = run_baseline(path, float(rate), float(center), fmt)
             r = {"capture": os.path.basename(path), "what": "recorded", "snr_db": None, "rate": float(rate),
                  "seconds": x["seconds"], **score(expect, x, b)}
             rows.append(r)

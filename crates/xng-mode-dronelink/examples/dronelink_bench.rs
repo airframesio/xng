@@ -13,6 +13,8 @@
 use num_complex::Complex;
 use std::io::{BufWriter, Read, Write};
 use xng_mode_dronelink::modulate::{Hopper, Scene, Waveform};
+use xng_mode_dronelink::classify::TrackerConfig;
+use xng_mode_dronelink::features::ExtractorConfig;
 use xng_mode_dronelink::{DroneLinkDecoder, LinkEvent};
 
 const NOISE: f64 = 1e-4;
@@ -141,14 +143,25 @@ fn sim(a: &[String]) {
 fn run(a: &[String]) {
     let rate: f64 = a[3].parse().unwrap();
     let center: u64 = a[4].parse::<f64>().unwrap() as u64;
-    let ext = a[2].rsplit('.').next().unwrap_or("cf32").to_ascii_lowercase();
+    // Sample format: DRONELINK_FORMAT, else the file extension.
+    let ext = std::env::var("DRONELINK_FORMAT")
+        .unwrap_or_else(|_| a[2].rsplit('.').next().unwrap_or("cf32").to_string())
+        .to_ascii_lowercase();
     let bytes_per = match ext.as_str() {
         "cs16" => 4,
         "cs8" | "cu8" => 2,
         _ => 8,
     };
     let mut f = std::fs::File::open(&a[2]).unwrap();
-    let mut d = DroneLinkDecoder::new(rate, center).unwrap();
+    // A link is reported after two evaluations in a row, one second apart.
+    // A recording shorter than that is evaluated three times over its length
+    // so the same rule can be met.
+    let length_s = f.metadata().map(|m| m.len() as f64 / bytes_per as f64 / rate).unwrap_or(f64::MAX);
+    let mut tr = TrackerConfig::default();
+    if length_s < 4.0 * tr.interval_s {
+        tr.interval_s = (length_s / 3.0).max(0.1);
+    }
+    let mut d = DroneLinkDecoder::with_config(rate, center, ExtractorConfig::default(), tr).unwrap();
     let mut buf = vec![0u8; bytes_per * (1 << 18)];
     let mut iq: Vec<Complex<f32>> = Vec::with_capacity(1 << 18);
     let mut bursts = Vec::new();

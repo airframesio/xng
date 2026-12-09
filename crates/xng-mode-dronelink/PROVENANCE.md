@@ -39,9 +39,18 @@ for what each does. Only their documentation was read.
 from the method those READMEs describe. It is not any of those tools and
 contains none of their code.
 
-## Verification posture: synthetic, no off-air capture yet
+## Verification posture: mostly synthetic, one off-air set
 
-Every test and benchmark number comes from `modulate.rs`: signals with the
-documented shape and random payload, in white noise. No real drone link has
-been through this detector. `bench/dronelink/run.py --corpus` runs it over
-recorded captures when they are available.
+Tests and the synthetic benchmark come from `modulate.rs`: signals with the
+documented shape and random payload, in white noise.
+
+Off air, the detector has been run on the Tampere University recordings
+(doi:10.5281/zenodo.4264467, CC BY 4.0; ten drones in an anechoic chamber).
+Three things in `classify.rs` are measurements from those recordings, not
+from any document: the DJI Lightbridge frame (14 ms; 9.5 MHz video bursts of
+10 ms; 1.2 MHz control bursts), the DJI OcuSync control uplink (two 0.5 ms,
+1.1 MHz bursts per 10 ms) and Wi-Fi in a 5 MHz channel on the DJI Mavic Mini
+(78.125 kHz subcarrier spacing). Each rests on one to five aircraft of one
+generation, at chamber signal levels. The control-link families of the table
+(ExpressLRS, Crossfire, FrSky, FlySky, Spektrum) have still never been
+checked against a recording.

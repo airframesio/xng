@@ -35,9 +35,16 @@ part when it is absent. One capture per line; `expect` is the family slug, or
 {"file": "mini3_2437.cs16", "format": "cs16", "rate": 20000000, "center": 2437000000, "expect": "dji-ocusync"}
 ```
 
-Nothing is there yet: this mode has no off-air recording, and everything the
-tests and the benchmark use is generated at run time, so there is no file to
-move.
+`format` (`cf32`, `cs16`, `cs8`, `cu8`) overrides the file extension, and a
+row whose file is not on disk is skipped.
+
+The manifest lists the Tampere University recordings (19 files, 8.6 GB,
+CC BY 4.0, doi:10.5281/zenodo.4264467). They are not stored in the corpus
+repository; fetch them with
+
+```bash
+XNG_CORPUS=../xng-corpus python3 bench/dronelink/fetch_tampere.py
+```
 
 `--corpus` takes a manifest anywhere else, either that JSON lines form or a
 CSV, one capture per line:
@@ -52,8 +59,8 @@ office_wifi.cu8, 2400000,  2437000000, none
 Formats by extension: `cf32`, `cs16`, `cs8` (HackRF), `cu8` (RTL-SDR).
 Families are the slugs of `xng_mode_dronelink::classify::family`.
 
-Public sets worth converting to raw IQ for this (none is in the repository;
-they are large and under their own licences): DroneDetect V2 (BladeRF,
+Other public sets worth converting to raw IQ for this (large, under their
+own licences, not fetched yet): DroneDetect V2 (BladeRF,
 60 MS/s, 2.4375 GHz), RFUAV (USRP, 100 MS/s), DRFF-R2 (USRP, 100 MS/s, DJI
 OcuSync 2/3/4 at 5.745 GHz, CC BY 4.0), the "noisy drone RF" set of
 arXiv:2406.18624 (14 MS/s). DroneRF and CardRF are not complex IQ at RF and

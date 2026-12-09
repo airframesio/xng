@@ -109,8 +109,10 @@ The burst extractor is a library (`BurstExtractor::process` returns
 
 ## Limits
 
-- **Not verified off air.** Every number below is from synthetic signals with
-  the documented shape. No real drone has been through it yet.
+- **Barely verified off air.** One public set of chamber recordings (DJI
+  Lightbridge, OcuSync and Wi-Fi drones) has been through it; see the
+  benchmark below. The ExpressLRS, Crossfire, FrSky, FlySky and Spektrum
+  rows have only seen synthetic signals.
 - Only ExpressLRS has a published airtime table. Crossfire, FrSky, FlySky and
   Spektrum are matched on clock, width and band, with lower confidence; two
   systems with the same frame clock cannot be told apart.
@@ -162,7 +164,65 @@ from the method the monitors above document; it is not one of those tools,
 which take a radio rather than a file. Recorded captures are scored the same
 way with `--corpus`.
 
-Last run (`bench/dronelink/results.json`), 69 synthetic captures:
+Last run (`bench/dronelink/results.json`): 69 synthetic captures and 19
+off-air recordings.
+
+### Off-air recordings
+
+The Tampere University set (Vuorenmaa, Marin, Heino, Turunen, Riihonen,
+"Radio-Frequency Control and Video Signal Recordings of Drones", Zenodo,
+doi:10.5281/zenodo.4264467, CC BY 4.0): ten drones with their controllers in
+an anechoic chamber, 16-bit IQ, 120 MS/s for 1 s at 2.44 GHz and 200 MS/s for
+0.5 s at 5.8 GHz. `bench/dronelink/fetch_tampere.py` fetches it (8.6 GB) into
+`$XNG_CORPUS/iq/drone-link/tampere/`.
+
+| Recording | Link on air | xng | baseline |
+|---|---|---|---|
+| DJI Inspire 2, Matrice 100, Matrice 210, Phantom 4, Phantom 4 Pro Plus (11 files, 2.4 and 5.8 GHz) | Lightbridge | `dji-lightbridge`, video and control side, in all 11 | alarm (VIDEO_DIGITAL) in all 11 |
+| DJI Mavic Pro | OcuSync | `dji-ocusync`, video (18 MHz, 15 kHz spacing) and control side | no alarm |
+| DJI Mavic Mini | Wi-Fi in a 5 MHz channel | `wifi`, 5 MHz channel | no alarm |
+| Parrot Disco, Parrot Mambo video | ordinary Wi-Fi | nothing (rejected as Wi-Fi, by design) | no alarm |
+| Parrot Mambo control | Bluetooth Low Energy | nothing | no alarm |
+| Yuneec Typhoon H (3 files) | Yuneec control and video | nothing (no rule) | no alarm |
+
+xng named the link in 13 of 19 recordings; the baseline alarmed on 11 and
+names none. One recording (Inspire 2 at 2.4 GHz) also gave a second,
+unexplained report: 0.3 ms bursts on a 3.5 ms clock as `fhss-control`.
+
+Read this with care too:
+
+- The Lightbridge rules (9.5 MHz video bursts of 10 ms on a 14 ms frame,
+  1.2 MHz control bursts on the same frame), the OcuSync control row (two
+  0.5 ms bursts per 10 ms) and the 5 MHz Wi-Fi rule were written from these
+  recordings. They were not known before, so the 13 are a fit to this set,
+  not a blind test. Only the OcuSync video detection (15 kHz spacing) was in
+  place beforehand, and it worked on the first real signal once the
+  extractor fixes below were in.
+- An anechoic chamber with the controller beside the receiver gives 45 to
+  60 dB of signal. Nothing here says how the rules hold at range or among
+  other traffic.
+- Each recording is 0.5 or 1 s, shorter than the two one-second
+  evaluations the live mode needs, so the benchmark evaluates such a file
+  three times over its length.
+- 120 and 200 MS/s run at 0.15 to 0.3 times real time on four cores. These
+  files are for scoring, not a rate the mode can follow live.
+
+What the recordings changed in the detector:
+
+- A strong transmitter's skirts (spectral regrowth 30 dB down, 40 MHz wide)
+  were read as part of the signal and swallowed the control hops beside it.
+  Bins more than 25 dB under a frame's peak now count only where they stand
+  8 dB out of their surroundings.
+- Control links were named ExpressLRS when their bursts merely sat on a
+  multiple of an ExpressLRS clock (the OcuSync and Lightbridge uplinks did).
+  A table row now needs at least 40 % of its packet slots filled, scaled for
+  the part of the band the capture sees.
+- The receiver's DC offset made hundreds of weak bursts at the capture
+  centre; those are dropped.
+- A wide link's id came from the mean centre of its bursts and flipped
+  between two values, which blocked confirmation; it now uses the median.
+
+### Synthetic captures
 
 | | xng | baseline |
 |---|---|---|
@@ -185,4 +245,5 @@ Read this with care. The signals are synthetic, and the detector was
 developed against the same generator that wrote them, so the table shows
 that the method is consistent, not how it does on real drones. The baseline
 is our reading of a documented method, not a run of any reference tool.
-Off-air recordings through `--corpus` are the test that counts.
+More recordings, at range and of the families with no recording yet
+(ExpressLRS, Crossfire, FrSky, FlySky, Spektrum), are the test that counts.

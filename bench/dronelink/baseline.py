@@ -18,7 +18,7 @@ It only watches the bands those tools watch (433, 868, 915 MHz, 1.2, 2.4,
 5.2 and 5.8 GHz). It gives the benchmark a yardstick for what block-level
 energy features can and cannot tell apart; it names no link family.
 
-usage: baseline.py <in.cf32> <rate> <center_hz>   -> one JSON object
+usage: baseline.py <in> <rate> <center_hz> [cf32|cs16]   -> one JSON object
 """
 import json
 import sys
@@ -68,13 +68,18 @@ def classify(block, rate, nfft=1024):
 
 def main():
     path, rate, center = sys.argv[1], float(sys.argv[2]), float(sys.argv[3])
+    fmt = sys.argv[4] if len(sys.argv) > 4 else "cf32"
     watched = any(lo <= center <= hi for lo, hi in BANDS)
     n = int(rate * 0.04)
     classes, alarm_at, run = [], None, 0
     with open(path, "rb") as f:
         i = 0
         while True:
-            block = np.fromfile(f, dtype=np.complex64, count=n)
+            if fmt == "cs16":
+                raw = np.fromfile(f, dtype="<i2", count=2 * n).astype(np.float32) / 32768
+                block = raw[0::2][: len(raw) // 2] + 1j * raw[1::2]
+            else:
+                block = np.fromfile(f, dtype=np.complex64, count=n)
             if len(block) < n:
                 break
             c = classify(block, rate) if watched else "NONE"

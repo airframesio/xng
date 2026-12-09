@@ -126,6 +126,8 @@ impl DroneLinkDecoder {
 pub fn family_name(family: &str) -> &'static str {
     match family {
         classify::family::DJI_OCUSYNC => "DJI OcuSync",
+        classify::family::DJI_LIGHTBRIDGE => "DJI Lightbridge",
+        classify::family::WIFI => "Wi-Fi drone link",
         classify::family::ELRS => "ExpressLRS",
         classify::family::CROSSFIRE => "TBS Crossfire",
         classify::family::FRSKY => "FrSky",

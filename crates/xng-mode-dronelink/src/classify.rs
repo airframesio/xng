@@ -23,6 +23,10 @@ use std::collections::{HashMap, VecDeque};
 /// Link family slugs (shared with the RF fingerprinting mode).
 pub mod family {
     pub const DJI_OCUSYNC: &str = "dji-ocusync";
+    pub const DJI_LIGHTBRIDGE: &str = "dji-lightbridge";
+    /// A drone link built on Wi-Fi that ordinary Wi-Fi traffic cannot be
+    /// mistaken for (5 MHz channels).
+    pub const WIFI: &str = "wifi";
     pub const ELRS: &str = "elrs";
     pub const CROSSFIRE: &str = "crossfire";
     pub const FRSKY: &str = "frsky";
@@ -100,8 +104,12 @@ const fn rc(
     }
 }
 
+/// Share of a link's packet slots that must hold a burst (ExpressLRS at its
+/// densest telemetry ratio leaves every second slot to the receiver).
+const MIN_SLOT_FILL: f64 = 0.4;
+
 /// Known control links. See `docs/notes/DRONELINK.md` for the sources.
-pub const RC_LINKS: [RcLink; 21] = [
+pub const RC_LINKS: [RcLink; 23] = [
     // ExpressLRS 2.4 GHz (SX128x; LoRa at 812.5 kHz, FLRC, FSK).
     rc(family::ELRS, "1000 Hz FLRC", "flrc", false, 1000.0, 388.8, 0.6e6, 2.4e6),
     rc(family::ELRS, "500 Hz FLRC", "flrc", false, 2000.0, 388.8, 0.6e6, 2.4e6),
@@ -128,6 +136,13 @@ pub const RC_LINKS: [RcLink; 21] = [
     // Spektrum DSMX (CYRF6936 DSSS): each frame sent twice, 11 or 22 ms.
     RcLink { per_period: 2, ..rc(family::SPEKTRUM, "DSMX 11 ms", "dsss", false, 11000.0, 0.0, 0.5e6, 2.2e6) },
     RcLink { per_period: 2, ..rc(family::SPEKTRUM, "DSMX 22 ms", "dsss", false, 22000.0, 0.0, 0.5e6, 2.2e6) },
+    // DJI OcuSync control uplink as measured off air (Mavic Pro, Tampere
+    // recordings): two 0.5 ms, 1.1 MHz bursts per 10 ms, 4 and 6 ms apart.
+    RcLink { per_period: 2, ..rc(family::DJI_OCUSYNC, "control uplink", "fhss", false, 10000.0, 510.0, 0.9e6, 1.6e6) },
+    // DJI Lightbridge 2 control uplink as measured off air (Inspire 2,
+    // Matrice 100 and 210, Tampere recordings): one 1.2 MHz burst of about
+    // 3 ms per 14 ms frame.
+    rc(family::DJI_LIGHTBRIDGE, "control uplink", "fhss", false, 14000.0, 0.0, 0.9e6, 1.6e6),
     // FlySky AFHDS (first generation), 1.46 ms frames.
     rc(family::FLYSKY, "AFHDS 1.46 ms", "gfsk", false, 1460.0, 0.0, 0.2e6, 1.1e6),
 ];
@@ -549,11 +564,67 @@ pub fn classify_wide(g: &[&BurstFeatures], capture_hz: f64, rate: f64, span_s: f
         return Verdict::Unknown;
     };
     let mhz = (s.bw / 1e6).round();
-    let at = ((capture_hz + s.center) / 1e6).round();
+    // The id names the channel by the typical centre: one burst that ran
+    // into a neighbour must not rename the link.
+    let mut mids: Vec<f64> = g.iter().map(|b| b.center_offset_hz).collect();
+    mids.sort_by(|a, b| a.total_cmp(b));
+    let at = ((capture_hz + mids[mids.len() / 2]) / 1e6).round();
     let id_tail = if s.clipped { format!("wide@{at}") } else { format!("{mhz}mhz@{at}") };
+    // DJI Lightbridge 2 video as measured off air: a 9.5 MHz burst of 10 ms
+    // in every 14 ms frame.
+    if !band.sub_ghz && (8.5e6..=10.5e6).contains(&s.bw) && (8.5e-3..=11.5e-3).contains(&s.dur) && s.n >= 6 {
+        let mut starts: Vec<f64> = g.iter().map(|b| b.t_start_s).collect();
+        starts.sort_by(|a, b| a.total_cmp(b));
+        let (on_clock, _) = fold(&starts, 14e-3, 0.5e-3);
+            if on_clock >= 0.8 {
+            let mut r = report(
+                &s,
+                capture_hz,
+                band,
+                family::DJI_LIGHTBRIDGE,
+                if s.n >= 20 { 0.8 } else { 0.7 },
+                "ofdm",
+                Some(format!("{mhz} MHz video")),
+                id_tail,
+                format!(
+                    "{:.1} MHz bursts of {:.1} ms, {:.0}% of them on a 14 ms frame clock, in the {} band",
+                    s.bw / 1e6,
+                    s.dur * 1e3,
+                    on_clock * 100.0,
+                    band.name
+                ),
+            );
+            r.period_ms = Some(14.0);
+            return Verdict::Link(Box::new(r));
+        }
+    }
     if let Some((lag, share, corr)) = cp_summary(g) {
         if share >= 0.5 {
             let spacing = 1.0 / lag;
+            // 802.11 in a 5 MHz channel (quarter rate: 78.125 kHz spacing in
+            // about 4.1 MHz). Access points and phones do not use it at
+            // 2.4 or 5 GHz; Wi-Fi based drone links do (seen off air on the
+            // DJI Mavic Mini).
+            if (spacing - 78_125.0).abs() < 100.0 && (3.6e6..=5.2e6).contains(&s.bw) && !s.clipped {
+                let mut r = report(
+                    &s,
+                    capture_hz,
+                    band,
+                    family::WIFI,
+                    if share >= 0.8 { 0.65 } else { 0.55 },
+                    "ofdm",
+                    Some("5 MHz channel".into()),
+                    id_tail,
+                    format!(
+                        "Wi-Fi OFDM in a 5 MHz channel (78.125 kHz subcarrier spacing, cyclic prefix in {:.0}% of bursts), which ordinary Wi-Fi does not use in the {} band",
+                        share * 100.0,
+                        band.name
+                    ),
+                );
+                r.subcarrier_spacing_hz = Some(78_125.0);
+                r.cp_corr = Some((corr as f64 * 1000.0).round() / 1000.0);
+                return Verdict::Link(Box::new(r));
+            }
             if spacing > 70_000.0 {
                 return Verdict::Wifi;
             }
@@ -730,6 +801,14 @@ pub fn classify_narrow(g: &[&BurstFeatures], capture_hz: f64, rate: f64, hop_s: 
         let (f1, f2) = fold(&starts, l.period_s, tol.min(l.period_s / 6.0));
         let share = if l.per_period == 2 { if f2 >= 0.25 { f1 + f2 } else { 0.0 } } else { f1 };
         if share < 0.7 {
+            continue;
+        }
+        // A control link sends in nearly every slot of its clock. A slower
+        // hopper whose bursts happen to sit on a multiple of this clock
+        // leaves most slots empty. Hops outside the capture are allowed for.
+        let slots = (starts[starts.len() - 1] - starts[0]) / l.period_s * l.per_period as f64 + 1.0;
+        let visible = (rate / (band.hi_hz - band.lo_hz) as f64).min(1.0);
+        if (share as f64 * s.n as f64) < MIN_SLOT_FILL * visible * slots {
             continue;
         }
         // A link with period P also folds at P/2, P/3...: prefer the row

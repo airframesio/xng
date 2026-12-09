@@ -118,6 +118,18 @@ const QUARTILE_TO_MEAN: f32 = 0.63;
 const SMOOTH_HOPS: usize = 4;
 /// Hops without an occupied run before a burst is closed.
 const GAP_HOPS: u64 = 3;
+/// Bins this far under the strongest bin of a frame are a skirt unless they
+/// stand out locally.
+const SKIRT_DB: f32 = 25.0;
+/// Width of the window on each side that the surroundings of a bin are read from.
+const SKIRT_WINDOW_HZ: f64 = 1.5e6;
+/// Gap between a bin and the windows its surroundings are read from.
+const SKIRT_GUARD_HZ: f64 = 1.0e6;
+/// A bin on a skirt counts when it is this far over the level beside it.
+const SKIRT_CONTRAST_DB: f32 = 8.0;
+/// Bursts across the capture centre weaker and narrower than this are dropped.
+const DC_MIN_SNR_DB: f64 = 8.0;
+const DC_MAX_BANDWIDTH_HZ: f64 = 1.0e6;
 /// How fast the noise floor may rise, dB per second.
 const FLOOR_RISE_DB_PER_S: f64 = 2.0;
 /// Whole band occupied this long: the floor is re-read (a gain change).
@@ -164,6 +176,9 @@ pub struct BurstExtractor {
     quant: Vec<f32>,
     coarse_bins: usize,
     floor: f32,
+    /// Scratch: lowest level near each bin.
+    env: Vec<f32>,
+    cum: Vec<f64>,
     full_band_hops: u64,
     active: Vec<Active>,
     /// Ring of recent IQ for the cyclic-prefix test.
@@ -215,6 +230,8 @@ impl BurstExtractor {
             quant: Vec::with_capacity(n),
             coarse_bins,
             floor: 0.0,
+            env: Vec::new(),
+            cum: Vec::new(),
             full_band_hops: 0,
             active: Vec::new(),
             ring: vec![Complex::new(0.0, 0.0); ring_len],
@@ -366,6 +383,42 @@ impl BurstExtractor {
                 self.mask[k..k + c].iter_mut().for_each(|b| *b = true);
             }
             k += c;
+        }
+        // A strong transmitter lifts its own skirts (spectral regrowth, the
+        // window's sidelobes) far over the noise floor. Bins more than
+        // `SKIRT_DB` under the frame's strongest bin count only where they
+        // stand out of their surroundings, so a skirt is not read as part
+        // of the signal while a hop that lands on it still is.
+        let peak = self.smooth.iter().copied().fold(0.0f32, f32::max);
+        let skirt = peak * 10f32.powf(-SKIRT_DB / 10.0);
+        if skirt > fine {
+            let w = ((SKIRT_WINDOW_HZ / self.bin_hz()) as usize).max(4);
+            let stand_out = 10f32.powf(SKIRT_CONTRAST_DB / 10.0);
+            self.env.clear();
+            self.env.resize(n, 0.0);
+            // Mean level of a window on each side, a guard away; the lower
+            // of the two is what the skirt is at this bin.
+            let g = ((SKIRT_GUARD_HZ / self.bin_hz()) as usize).max(2);
+            self.cum.clear();
+            self.cum.push(0.0f64);
+            for k in 0..n {
+                let last = self.cum[k];
+                self.cum.push(last + self.smooth[k] as f64);
+            }
+            for k in 0..n {
+                let left = if k >= g + w { Some((self.cum[k - g] - self.cum[k - g - w]) / w as f64) } else { None };
+                let right = if k + g + w < n { Some((self.cum[k + g + w + 1] - self.cum[k + g + 1]) / w as f64) } else { None };
+                self.env[k] = match (left, right) {
+                    (Some(l), Some(r)) => l.min(r),
+                    (Some(v), None) | (None, Some(v)) => v,
+                    (None, None) => 0.0,
+                } as f32;
+            }
+            for k in 0..n {
+                if self.mask[k] && self.smooth[k] < skirt && self.smooth[k] < self.env[k].max(self.floor) * stand_out {
+                    self.mask[k] = false;
+                }
+            }
         }
         // Runs of occupied bins, bridging gaps of up to two bins.
         let mut runs: Vec<(usize, usize)> = Vec::new();
@@ -555,6 +608,12 @@ impl BurstExtractor {
         let noise = floor as f64 * bins;
         let snr = 10.0 * (sig / noise).max(1e-6).log10();
         let power = 10.0 * (sig / n as f64).max(1e-20).log10();
+        // A weak, narrow burst that sits on the centre of the capture is the
+        // receiver's own DC offset and LO leakage.
+        let dc = n / 2;
+        if lo <= dc + 2 && hi + 2 >= dc && snr < DC_MIN_SNR_DB && bandwidth < DC_MAX_BANDWIDTH_HZ {
+            return;
+        }
         let flatness = if cnt > 0 && ari > 0.0 {
             ((geo / cnt as f64).exp() / (ari / cnt as f64)) as f32
         } else {
