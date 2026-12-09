@@ -1,6 +1,7 @@
 //! FANET corpus tests.
 //!
-//! `tests/data/fanet_corpus.jsonl` comes from `examples/gen_fanet_corpus.py`,
+//! `tests/data/fanet_fixture.jsonl` (a slice of the corpus kept in
+//! airframesio/xng-corpus) comes from `examples/gen_fanet_corpus.py`,
 //! an encoder written from the specification in another language. Each line
 //! carries a frame and the values it holds; the decoder must report every
 //! one of them. The same frames then go over the air: modulated as FANET
@@ -20,9 +21,8 @@ struct Entry {
     expect: Value,
 }
 
-fn corpus() -> Vec<Entry> {
-    include_str!("data/fanet_corpus.jsonl")
-        .lines()
+fn parse(text: &str) -> Vec<Entry> {
+    text.lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let v: Value = serde_json::from_str(l).unwrap();
@@ -35,6 +35,26 @@ fn corpus() -> Vec<Entry> {
             }
         })
         .collect()
+}
+
+/// The slice of the corpus kept in the crate: the first frames of each
+/// kind, enough for CI to check every decoder path.
+fn corpus() -> Vec<Entry> {
+    parse(include_str!("data/fanet_fixture.jsonl"))
+}
+
+/// The whole corpus, from a clone of airframesio/xng-corpus named by
+/// `XNG_CORPUS`. `None` (and the test is skipped) when it is not there.
+fn full_corpus() -> Option<Vec<Entry>> {
+    let root = std::env::var_os("XNG_CORPUS")?;
+    let path = std::path::Path::new(&root).join("frames/fanet/fanet_corpus.jsonl");
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Some(parse(&text)),
+        Err(e) => {
+            eprintln!("skipped: {}: {e}", path.display());
+            None
+        }
+    }
 }
 
 /// Every expected key must be present with the same value (numbers to
@@ -54,7 +74,6 @@ fn check(e: &Entry, kind: &str, got: &Value) {
 #[test]
 fn corpus_frames_decode_to_their_values() {
     let c = corpus();
-    assert!(c.len() >= 170, "corpus has {} frames", c.len());
     let mut kinds = std::collections::BTreeMap::new();
     for e in &c {
         let d = fanet::decode(&e.frame).unwrap_or_else(|| panic!("{}: not decoded", e.id));
@@ -63,6 +82,30 @@ fn corpus_frames_decode_to_their_values() {
     }
     for k in ["tracking", "ground_tracking", "name", "message", "service", "thermal", "hw_info", "landmarks"] {
         assert!(kinds.contains_key(k), "no {k} frames in the corpus");
+    }
+}
+
+/// The whole corpus from xng-corpus: every value, then every frame over
+/// the air. Skipped without `XNG_CORPUS`.
+#[test]
+fn full_corpus_from_xng_corpus() {
+    let Some(c) = full_corpus() else {
+        eprintln!("skipped: set XNG_CORPUS to a clone of airframesio/xng-corpus");
+        return;
+    };
+    assert!(c.len() >= 170, "corpus has {} frames", c.len());
+    for e in &c {
+        let d = fanet::decode(&e.frame).unwrap_or_else(|| panic!("{}: not decoded", e.id));
+        check(e, &d.kind, &d.details);
+    }
+    let frames: Vec<&[u8]> = c.iter().map(|e| e.frame.as_slice()).collect();
+    let x = capture(&frames, 250e3, 2e6, 300e3, 5.0, 1, 0x5EED_0001);
+    let mut dec = LoraChannelDecoder::new(Mode::Fanet, 2e6, 300e3, 868.2e6).unwrap();
+    let got = run(&mut dec, &x);
+    assert_eq!(got.len(), c.len(), "decoded {} of {} frames", got.len(), c.len());
+    for (e, g) in c.iter().zip(&got) {
+        assert_eq!(g.lora.payload, e.frame, "{}", e.id);
+        check(e, &g.kind, &g.details);
     }
 }
 
@@ -169,7 +212,9 @@ fn corpus_over_the_air_us_all_coding_rates() {
 /// docs/notes/FANET.md), so a regression shows up.
 #[test]
 fn sensitivity_near_the_sx1276_limit() {
-    let c = corpus();
+    // The published figures are for the whole corpus; the fixture gives
+    // the same floors on fewer frames.
+    let c = full_corpus().unwrap_or_else(corpus);
     let frames: Vec<&[u8]> = c.iter().map(|e| e.frame.as_slice()).collect();
     let rate = |snr: f64| {
         let x = capture(&frames, 250e3, 500e3, 0.0, snr, 1, 0x5EED_0100);

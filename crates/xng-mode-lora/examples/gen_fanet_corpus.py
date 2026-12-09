@@ -11,9 +11,16 @@ Encoding follows the rounding the reference firmware documents (scale bits
 set above the unscaled range, values rounded to the nearest step).
 
 Output: one JSON object per line: {"id", "hex", "kind", "expect"}.
-Run:  python3 gen_fanet_corpus.py > ../tests/data/fanet_corpus.jsonl
+
+The whole corpus belongs in airframesio/xng-corpus, and the crate keeps
+only a small slice of it (the first frames of each kind) so that CI still
+checks the decoder:
+
+  python3 gen_fanet_corpus.py > $XNG_CORPUS/frames/fanet/fanet_corpus.jsonl
+  python3 gen_fanet_corpus.py --fixture > ../tests/data/fanet_fixture.jsonl
 """
 import json
+import sys
 import random
 import struct
 
@@ -247,6 +254,16 @@ for i, ((manu, dev), name) in enumerate(sorted(DEVICES.items())):
 p, la, lo = pos(46.6863, 7.8632)
 emit("landmark-text", "landmarks", header(5, 0x01, 0x0123), bytes([0x20, 0x01]) + p + b"Seil!\x00",
      {"ttl_min": 30, "subtype": "text", "layer": "warning", "lat": la, "lon": lo, "text": "Seil!"})
+
+if "--fixture" in sys.argv[1:]:
+    # The first frames of each kind, in corpus order.
+    seen = {}
+    kept = []
+    for o in out:
+        seen[o["kind"]] = seen.get(o["kind"], 0) + 1
+        if seen[o["kind"]] <= 8:
+            kept.append(o)
+    out = kept
 
 for o in out:
     print(json.dumps(o, ensure_ascii=False, sort_keys=True))

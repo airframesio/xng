@@ -120,8 +120,15 @@ names.
 
 ## Corpus testing
 
-- `crates/xng-mode-lora/tests/data/fanet_corpus.jsonl`: 175 frames with the
-  values each one carries. It is written by
+- The corpus is 175 frames with the values each one carries. Like every
+  xng corpus it lives in **airframesio/xng-corpus**, at
+  `frames/fanet/fanet_corpus.jsonl` (with a `manifest.jsonl` and a
+  `SOURCES.md`). The crate keeps a 54-frame slice,
+  `crates/xng-mode-lora/tests/data/fanet_fixture.jsonl` (the first eight
+  frames of each kind), so CI checks every decoder path without the
+  corpus repo. With `XNG_CORPUS=/path/to/xng-corpus` set, `cargo test -p
+  xng-mode-lora --test fanet_corpus` also runs the whole corpus; without
+  it that test is skipped. The corpus is written by
   `examples/gen_fanet_corpus.py`, an encoder made from the specification in
   Python that shares nothing with the Rust decoder. It covers the scale
   bits at their edges, all ground states, every combination of weather
@@ -137,6 +144,9 @@ names.
   | In-band SNR | 0 dB | -5 dB | -7.5 dB | -9 dB |
   | --- | --- | --- | --- | --- |
   | Frames decoded | 100 % | 100 % | 88 % | 30 % |
+
+  These are for the whole corpus. On the 54-frame fixture alone the
+  -7.5 dB figure is 93 %.
 
   -7.5 dB is the SX1276's stated limit at SF7. A rough calculation for an
   ideal receiver gives about 97 % there and 45 % at -9 dB, which puts xng
