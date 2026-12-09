@@ -3,8 +3,8 @@ name: Docker Image
 # Each platform is built on a runner of its own architecture (arm64 and
 # armv7 on GitHub's arm64 runners), in parallel, and the three images are
 # then joined under one multi-arch tag. Under QEMU on one amd64 runner this
-# build took 2-3 h; now only armv7 is emulated, and only on the occasional
-# arm64 runner that cannot run 32-bit code itself.
+# build took 2-3 h. Nothing is compiled under emulation now: the Dockerfile
+# cross-compiles armv7, and only its last short steps run 32-bit ARM code.
 #
 # Compiled layers are kept in a registry cache (ghcr.io/airframesio/xng-buildcache,
 # one tag per platform), so a build after a source-only change recompiles xng
@@ -43,8 +43,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    # Minutes when native; the emulated armv7 fallback can take far longer.
-    timeout-minutes: 180
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -55,10 +54,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-      # Most of GitHub's arm64 runners run 32-bit ARM code themselves, but not
-      # all of them: on one that cannot, the armv7 build stops with "exec
-      # format error". Only there is QEMU set up (before Buildx, which reads
-      # the platforms when it starts), and the build is then emulated and slow.
+      # The armv7 image's final stage installs packages and starts xng, which
+      # runs 32-bit ARM code. Many of GitHub's arm64 runners can do that
+      # themselves, but not all: on one that cannot, those steps stop with
+      # "exec format error". Only there is QEMU set up (before Buildx, which
+      # reads the platforms when it starts). The compile is a cross-compile
+      # either way, so emulation costs a minute or two, not the build.
       - name: Can this runner run 32-bit ARM?
         id: arm32
         if: matrix.slug == 'armv7'
@@ -66,7 +67,7 @@ jobs:
           if docker run --rm --platform linux/arm/v7 busybox:stable true; then
             echo "native=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::warning::This runner cannot run 32-bit ARM code; building armv7 under QEMU."
+            echo "This runner cannot run 32-bit ARM code; using QEMU for the image's final stage."
             echo "native=false" >> "$GITHUB_OUTPUT"
           fi
       - name: Set up QEMU (armv7 fallback)
