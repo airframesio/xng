@@ -131,7 +131,7 @@ fn matches_the_reference_decoder() {
     let local = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/oracle/corpus.jsonl").to_string();
     let candidates: Vec<String> = std::env::var("XNG_CORPUS")
         .ok()
-        .map(|root| format!("{root}/drone/odid/corpus.jsonl"))
+        .map(|root| format!("{root}/iq/odid/corpus.jsonl"))
         .into_iter()
         .chain([local])
         .collect();

@@ -30,6 +30,6 @@ The generator is deterministic (fixed seed), so the file is reproducible.
 Last generated 2026-12-08 against opendroneid-core-c `9af94af`: 760 cases,
 SHA-256 `a04d5844ff998f027ec37fd396fa86beee89fb9263c2c8ca7b6710cffe0b8ee7`,
 no differences. The durable copy belongs in `airframesio/xng-corpus` at
-`drone/odid/corpus.jsonl`; the test reads it from there when `XNG_CORPUS`
+`iq/odid/corpus.jsonl`; the test reads it from there when `XNG_CORPUS`
 is set.
 Without the file the test prints that it was skipped and passes.
