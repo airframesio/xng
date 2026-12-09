@@ -31,6 +31,7 @@ use xng_mode_vdes::VdesChannelDecoder;
 use xng_mode_sarsat::SarsatChannelDecoder;
 use xng_mode_sonde::SondeChannelDecoder;
 use xng_mode_time::TimeChannelDecoder;
+use xng_mode_ble5::Ble5ChannelDecoder;
 use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
@@ -428,6 +429,8 @@ pub(crate) enum ModeChannel {
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
+    /// Bluetooth 5 extended advertising / LE Coded PHY on one LE channel.
+    Ble5(Box<Ble5ChannelDecoder>),
     /// BLE advertising channel (LE 1M).
     Ble(Box<BleChannelDecoder>),
     /// Bluetooth Classic (BR) channel: access codes, headers, FHS.
@@ -572,6 +575,8 @@ impl ModeChannel {
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
             }
+            // Bluetooth 5: `freq` picks the LE channel (2402..2480 MHz).
+            Mode::Ble5 => Ok(Self::Ble5(Box::new(Ble5ChannelDecoder::new(sample_rate, offset, freq as f64)?))),
             // BLE: the channel frequency selects the whitening sequence.
             Mode::Ble => Ok(Self::Ble(Box::new(BleChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::BtClassic => Ok(Self::BtClassic(Box::new(ClassicChannelDecoder::new(sample_rate, offset, freq)?))),
@@ -631,6 +636,7 @@ impl ModeChannel {
             Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
             Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
             Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
@@ -666,6 +672,7 @@ impl ModeChannel {
             Self::Vdes(_) => xng_mode_vdes::CHANNEL_RATE,
             Self::Time(_) => xng_mode_time::CHANNEL_RATE,
             Self::Lora(d) => d.channel_rate(),
+            Self::Ble5(d) => d.channel_rate(),
             Self::Ble(d) => d.channel_rate(),
             Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
@@ -711,6 +718,7 @@ impl ModeChannel {
             Self::Vdes(d) => d.level_dbfs(),
             Self::Time(d) => d.level_dbfs(),
             Self::Lora(d) => d.level_dbfs(),
+            Self::Ble5(d) => d.level_dbfs(),
             Self::Ble(d) => d.level_dbfs(),
             Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
@@ -941,12 +949,15 @@ impl ModeChannel {
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
                 let seen = decoded.len() as u64;
+                let crc_ok = decoded.iter().filter(|d| d.frame.packet_crc_ok).count() as u64;
                 let level = dec.level_dbfs();
+                // Idle frames from the base count as seen, not as messages.
                 let msgs = decoded
                     .iter()
+                    .filter(|d| d.is_message())
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                (msgs, seen, crc_ok)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);
@@ -970,16 +981,21 @@ impl ModeChannel {
             }
             Self::Eot(dec) => {
                 let frames = dec.process(iq);
-                let seen = frames.len() as u64;
+                let commands = dec.take_commands();
+                let seen = (frames.len() + commands.len()) as u64;
                 let level = dec.level_dbfs();
-                // The receive frequency picks the link direction: ~452.9375 MHz
-                // carries HOT→EOT commands ("hot"); ~457.9375 MHz carries
-                // EOT→HOT telemetry ("eot").
-                let is_hot = (freq as i64 - 452_937_500).abs() < (freq as i64 - 457_937_500).abs();
-                let msgs = frames
+                // The 144-bit telemetry layout is only sent by the rear unit
+                // (EOT -> HOT); the head end's commands (HOT -> EOT, S-5701)
+                // have their own layout.
+                let mut msgs: Vec<Message> = frames
                     .iter()
-                    .map(|f| xng_mode_eot::to_message(f, freq, level, is_hot, prov.clone()))
+                    .map(|f| xng_mode_eot::to_message(f, freq, level, false, prov.clone()))
                     .collect();
+                msgs.extend(
+                    commands
+                        .iter()
+                        .map(|c| xng_mode_eot::command_to_message(c, freq, level, prov.clone())),
+                );
                 (msgs, seen, seen)
             }
             Self::Flex(dec) => {
@@ -1063,6 +1079,18 @@ impl ModeChannel {
                         std::iter::once(xng_mode_lora::to_message(f, freq, level, prov.clone()))
                             .chain(xng_mode_lora::to_drone_message(f, freq, level, prov.clone()))
                     })
+                    .collect();
+                (msgs, seen, ok)
+            }
+            Self::Ble5(dec) => {
+                let bad_before = dec.crc_failures;
+                let reports = dec.process(iq);
+                let ok = reports.len() as u64;
+                let seen = ok + (dec.crc_failures - bad_before);
+                let now = chrono::Utc::now();
+                let msgs = reports
+                    .iter()
+                    .map(|r| xng_mode_ble5::to_message(r, now, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
             }
@@ -1174,7 +1202,8 @@ impl ModeChannel {
 
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
-    /// and an ident still being keyed, a sonde frame cut short.
+    /// and an ident still being keyed, a sonde frame cut short, a navaid's
+    /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
         if let Self::AirbandSet(set) = self {
             let results = set.finish(|k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
@@ -1210,6 +1239,16 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::Navaid(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_navaid::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let obs: Vec<_> = dec.finish().into_iter().collect();
+            let ok = obs.iter().filter(|o| o.status != xng_mode_navaid::NavaidStatus::NoSignal).count() as u64;
+            let msgs = obs.iter().map(|o| xng_mode_navaid::to_message(o, freq, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
             return;
         }
         if let Self::Flex(dec) = self {

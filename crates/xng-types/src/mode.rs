@@ -60,6 +60,9 @@ pub enum Mode {
     Meshtastic,
     /// MeshCore LoRa mesh packets (sync word 0x12).
     MeshCore,
+    /// Bluetooth 5 extended advertising and LE Coded PHY ("long range"),
+    /// including broadcast Remote ID over Bluetooth 5 (2.4 GHz).
+    Ble5,
     /// FANET (Flying Ad-hoc Network): LoRa tracking, names, messages and
     /// weather from paragliders, UAVs and ground stations (sync word 0xF1).
     Fanet,
@@ -113,6 +116,7 @@ impl Mode {
             Mode::Airband => "airband",
             Mode::Meshtastic => "meshtastic",
             Mode::MeshCore => "meshcore",
+            Mode::Ble5 => "ble5",
             Mode::Fanet => "fanet",
             Mode::Dme => "dme",
             Mode::Vor => "vor",
@@ -152,6 +156,7 @@ impl Mode {
             Mode::Airband,
             Mode::Meshtastic,
             Mode::MeshCore,
+            Mode::Ble5,
             Mode::Fanet,
             Mode::Dme,
             Mode::Vor,
@@ -198,6 +203,7 @@ impl std::str::FromStr for Mode {
             "airband" | "voice" | "atc" => Ok(Mode::Airband),
             "meshtastic" | "mesh" => Ok(Mode::Meshtastic),
             "meshcore" => Ok(Mode::MeshCore),
+            "ble5" | "bt5" | "ble-lr" | "ble-coded" | "ble-ext" => Ok(Mode::Ble5),
             "fanet" | "fanet+" | "fanet-plus" => Ok(Mode::Fanet),
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
