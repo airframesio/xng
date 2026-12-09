@@ -15,11 +15,11 @@
 //!
 //! The 33 parity bits are the remainder of the information polynomial
 //! (first-sent bit = highest power) times x^33, divided by the generator
-//! 0x37CD0EB67, with no mask. The spec does not say in which order the
-//! remainder goes out. The EOT -> HOT check (`bch.rs`, confirmed on real
-//! packets) works out to the remainder sent lowest power first, so that is
-//! the order tried first; the other order is also accepted until a real HOT
-//! recording settles it.
+//! 0x37CD0EB67, with no mask, sent lowest power first: the standard sends
+//! the BCH code LSB first, the same as the EOT -> HOT check
+//! (`bch.rs`), and every command in two off-air HOT recordings (91 of 91)
+//! used that order. The other order is not accepted: it would double the
+//! words that pass.
 //!
 //! Decoding: each of the three copies is checked (and repaired up to two bit
 //! errors), then a bitwise majority of the three. The first good one wins.
@@ -69,10 +69,6 @@ pub struct HotCommand {
     pub corrected: u32,
     /// Whether that copy's odd parity bit was right.
     pub parity_ok: bool,
-    /// True when the parity went out highest power first (the order the
-    /// spec does not fix; false is the expected one).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub parity_msb_first: bool,
 }
 
 fn info_value(info: &[u8]) -> u64 {
@@ -100,33 +96,24 @@ pub fn encode(info: &[u8]) -> Vec<u8> {
     out
 }
 
-fn received_parity(word: &[u8], msb_first: bool) -> u64 {
-    (0..PARITY_BITS).fold(0u64, |v, k| {
-        let bit = word[INFO_BITS + k] as u64 & 1;
-        if msb_first {
-            v | bit << (PARITY_BITS - 1 - k)
-        } else {
-            v | bit << k
-        }
-    })
+fn received_parity(word: &[u8]) -> u64 {
+    (0..PARITY_BITS).fold(0u64, |v, k| v | (word[INFO_BITS + k] as u64 & 1) << k)
 }
 
-fn syndrome(word: &[u8], msb_first: bool) -> u64 {
-    remainder(&word[..INFO_BITS]) ^ received_parity(word, msb_first)
+fn syndrome(word: &[u8]) -> u64 {
+    remainder(&word[..INFO_BITS]) ^ received_parity(word)
 }
 
-/// Syndromes of every one- and two-bit error, for each parity order.
-fn table(msb_first: bool) -> &'static HashMap<u64, (u8, u8)> {
-    static LSB: OnceLock<HashMap<u64, (u8, u8)>> = OnceLock::new();
-    static MSB: OnceLock<HashMap<u64, (u8, u8)>> = OnceLock::new();
-    let cell = if msb_first { &MSB } else { &LSB };
-    cell.get_or_init(|| {
+/// Syndromes of every one- and two-bit error.
+fn table() -> &'static HashMap<u64, (u8, u8)> {
+    static TABLE: OnceLock<HashMap<u64, (u8, u8)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
         let zero = vec![0u8; CODE_BITS];
         let single: Vec<u64> = (0..CODE_BITS)
             .map(|i| {
                 let mut w = zero.clone();
                 w[i] = 1;
-                syndrome(&w, msb_first)
+                syndrome(&w)
             })
             .collect();
         let mut t = HashMap::new();
@@ -141,28 +128,22 @@ fn table(msb_first: bool) -> &'static HashMap<u64, (u8, u8)> {
 }
 
 /// Check and repair (up to two bit errors) a 63-bit codeword. Returns the
-/// bits flipped and the parity order that matched.
-pub fn repair(word: &mut [u8]) -> Option<(u32, bool)> {
+/// bits flipped.
+pub fn repair(word: &mut [u8]) -> Option<u32> {
     if word.len() != CODE_BITS {
         return None;
     }
-    for msb_first in [false, true] {
-        if syndrome(word, msb_first) == 0 {
-            return Some((0, msb_first));
-        }
+    let s = syndrome(word);
+    if s == 0 {
+        return Some(0);
     }
-    for msb_first in [false, true] {
-        let s = syndrome(word, msb_first);
-        if let Some(&(i, j)) = table(msb_first).get(&s) {
-            word[i as usize] ^= 1;
-            if j == u8::MAX {
-                return Some((1, msb_first));
-            }
-            word[j as usize] ^= 1;
-            return Some((2, msb_first));
-        }
+    let &(i, j) = table().get(&s)?;
+    word[i as usize] ^= 1;
+    if j == u8::MAX {
+        return Some(1);
     }
-    None
+    word[j as usize] ^= 1;
+    Some(2)
 }
 
 fn field_lsb_first(bits: &[u8]) -> u32 {
@@ -177,8 +158,8 @@ fn command_text(c: u8) -> &'static str {
     }
 }
 
-/// A repaired codeword: bits, bits flipped, parity order, odd parity good.
-type Repaired = (Vec<u8>, u32, bool, bool);
+/// A repaired codeword: bits, bits flipped, odd parity good.
+type Repaired = (Vec<u8>, u32, bool);
 
 /// Decode the [`BODY_BITS`] bits that follow the frame sync.
 pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
@@ -190,7 +171,7 @@ pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
     for b in &blocks {
         let mut w = b[..CODE_BITS].to_vec();
         let parity_ok = b.iter().map(|&x| x as u32).sum::<u32>() % 2 == 1;
-        repaired.push(repair(&mut w).map(|(n, msb)| (w, n, msb, parity_ok)));
+        repaired.push(repair(&mut w).map(|n| (w, n, parity_ok)));
     }
     let copies_ok = repaired.iter().filter(|r| r.is_some()).count() as u8;
     let mut best = repaired.into_iter().flatten().min_by_key(|r| r.1);
@@ -199,12 +180,12 @@ pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
             .map(|i| (blocks.iter().map(|b| b[i] as u32).sum::<u32>() >= 2) as u8)
             .collect();
         let parity_ok = vote.iter().map(|&x| x as u32).sum::<u32>() % 2 == 1;
-        if let Some((n, msb)) = repair(&mut vote[..CODE_BITS]) {
+        if let Some(n) = repair(&mut vote[..CODE_BITS]) {
             vote.truncate(CODE_BITS);
-            best = Some((vote, n, msb, parity_ok));
+            best = Some((vote, n, parity_ok));
         }
     }
-    let (w, corrected, parity_msb_first, parity_ok) = best?;
+    let (w, corrected, parity_ok) = best?;
     let message_type = field_lsb_first(&w[2..5]) as u8;
     let command = field_lsb_first(&w[22..30]) as u8;
     Some(HotCommand {
@@ -216,7 +197,6 @@ pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
         copies_ok,
         corrected,
         parity_ok,
-        parity_msb_first,
     })
 }
 
@@ -268,7 +248,6 @@ mod tests {
         assert_eq!(c.message_type, 0);
         assert_eq!(c.copies_ok, 3);
         assert!(c.parity_ok);
-        assert!(!c.parity_msb_first);
     }
 
     #[test]
@@ -303,12 +282,14 @@ mod tests {
     }
 
     #[test]
-    fn accepts_msb_first_parity_and_rejects_noise() {
+    fn rejects_msb_first_parity_and_noise() {
+        // The check bits sent highest power first are not a codeword (and
+        // are more than two bits from one).
         let info = info_bits(777, CMD_STATUS_REQUEST);
         let r = remainder(&info);
         let mut w = info.clone();
         w.extend((0..PARITY_BITS).map(|k| (r >> (PARITY_BITS - 1 - k) & 1) as u8));
-        assert_eq!(repair(&mut w.clone()), Some((0, true)));
+        assert_eq!(repair(&mut w.clone()), None);
 
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut hits = 0;

@@ -213,10 +213,10 @@ external reference; the off-air recording is.
 - **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
   S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
   units. The battery charge, spare and turbine names follow PyEOT.
-- **HOT commands checked on synthetic IQ only.** No real HOT -> EOT
-  recording yet. The parity bit order is not stated in S-5701, so both
-  orders are accepted (`parity_msb_first` shows up in the JSON if the
-  unexpected one matched).
+- **HOT check-bit order.** The standard sends the 33 check bits LSB
+  first, and only that order is accepted. All 91 commands
+  decoded from two off-air HOT recordings (not public) used it; accepting
+  both orders doubled the noise words that pass.
 - **No position output.** EOT carries no fix.
 
 ## S-5701 check (2026-12-09)
