@@ -34,6 +34,10 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // Drone links: the middle of the 2.4 GHz band, as wide as the radio
         // goes (20 MS/s shows a whole 10 MHz video link and its hopping).
         Mode::DroneLink => (20_000_000.0, k(&[2_440_000])),
+        // Analog FPV: the detector takes the whole capture; 20 MS/s shows a
+        // 5.8 GHz transmitter whole. Fat Shark 4 is the nominal centre; the
+        // session scans the band from there when asked (`--fpv-scan`).
+        Mode::Fpv => (20_000_000.0, k(&[5_800_000])),
         Mode::StdC => (2_400_000.0, k(&[1_537_100, 1_537_700, 1_541_450])),
         // Simplex ring-alert + primary messaging channels.
         Mode::Iridium => (2_400_000.0, k(&[1_626_271, 1_626_437, 1_626_104])),
@@ -169,7 +173,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat | Mode::DroneLink => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::DroneLink | Mode::Fpv => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -201,7 +205,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat | Mode::DroneLink => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::DroneLink | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,
@@ -742,6 +746,7 @@ pub(crate) fn scan_group(
         max_ppm: None,
         // Surveys score the plan channels one by one.
         sonde: crate::sonde_scan::SondeScanSettings { scan: false, ..Default::default() },
+        fpv: Default::default(),
         airband: Default::default(),
         outputs: runtime::OutputConfig {
             console: crate::outputs::console::ConsoleFormat::Pretty,

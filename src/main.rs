@@ -34,7 +34,8 @@ struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
-    /// glideslope), ble (advertising on 2402/2426/2480 MHz), bt-classic,
+    /// glideslope), fpv (analog FPV video transmitter detection),
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
     /// ble5 (Bluetooth 5 extended advertising and long range)
     /// or drone-link (encrypted drone control and video links, found by signal)
     #[arg(short, long, default_value = "acars")]
@@ -114,6 +115,20 @@ struct TuneOpts {
     /// Sonde: band to scan, lo-hi in MHz (default 400-406)
     #[arg(long)]
     sonde_band: Option<String>,
+    /// FPV: scan these band groups by retuning the radio (comma separated:
+    /// 5g8 = bands A/B/E/F/R, 5g8x = H, 5g3 = D/U/O/L, 1g2, all). Without
+    /// it the session watches the tuned centre only
+    #[arg(long, value_delimiter = ',')]
+    fpv_scan: Vec<String>,
+    /// FPV: detection threshold over the noise floor in dB (default 5)
+    #[arg(long)]
+    fpv_threshold: Option<f32>,
+    /// FPV: report only carriers whose video line sync was confirmed
+    #[arg(long)]
+    fpv_confirmed_only: bool,
+    /// FPV: milliseconds analysed per decision and per scan hop (default 40)
+    #[arg(long)]
+    fpv_dwell_ms: Option<f64>,
     /// Bluetooth 5: decode only LE Coded (long range) packets, skipping
     /// extended advertising on LE 1M and LE 2M (less CPU per channel)
     #[arg(long)]
@@ -155,6 +170,17 @@ impl TuneOpts {
             }
         }
         xng_mode_lora::set_config(cfg);
+    }
+
+    /// The FPV detection settings these flags describe.
+    fn fpv(&self) -> xng::fpv_scan::FpvSettings {
+        xng::fpv_scan::FpvSettings {
+            scan: self.fpv_scan.clone(),
+            threshold_db: self.fpv_threshold,
+            confirmed_only: self.fpv_confirmed_only,
+            dwell_ms: self.fpv_dwell_ms,
+            settle_ms: None,
+        }
     }
 
     /// The sonde scanning settings these flags describe.
@@ -750,6 +776,7 @@ fn main() -> anyhow::Result<()> {
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Max),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
                 },
             )
@@ -873,6 +900,7 @@ fn main() -> anyhow::Result<()> {
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: Default::default(),
                     outputs: runtime::OutputConfig {
                         console: ConsoleFormat::Pretty,
@@ -1121,6 +1149,7 @@ fn listen(
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
         },
     )
