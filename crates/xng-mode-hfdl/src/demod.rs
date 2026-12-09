@@ -156,8 +156,15 @@ struct RepGate {
 /// and falls off linearly over +-847 samples. 0.10-0.20 decode the same
 /// frames on the off-air sweep; 0.15 halves the correlator calls of 0.10.
 const REP_GATE: f64 = 0.15;
-/// How far the 127-symbol repetition must exceed the 63-symbol one.
-const REP_CONTRAST: f64 = 0.08;
+/// How far the 127-symbol repetition must exceed the 63-symbol one (a
+/// steady tone repeats at every lag, a preamble only at 127 symbols).
+/// 0.08 halved the hunt CPU but lost a weak 21928 kHz burst; 0 keeps it.
+const REP_CONTRAST: f64 = 0.0;
+/// The A correlator runs on every 4th sample that passes the gate: its
+/// peak is about a symbol (6.7 samples) wide, and the peak search after a
+/// crossing finds the exact start. 4 decodes the same frames as 1 at
+/// about 70% of the 6-channel CPU; 5 and 6 start losing weak frames.
+const HUNT_DEC: u64 = 4;
 
 impl RepGate {
     fn metric(&mut self, buf: &[Complex<f32>], start_abs: u64, n: u64) -> Option<f64> {
@@ -299,6 +306,68 @@ impl HfdlDemod {
 
     /// Coherent correlation against a ±1 sequence with rotation `theta`
     /// per symbol from `pos`. Returns the complex correlation.
+    /// Joint A1+A2 coherent search over timing and carrier. The hunt's
+    /// differential estimate of the per-symbol rotation is unreliable on
+    /// weak or faded bursts (seen 1.78 rad/symbol on a burst whose real
+    /// offset was ~0.07), and the coherent M1/T checks and the A1->A2
+    /// refinement in `finish` (which aliases at 2*pi/127) cannot recover
+    /// from it. A1 and A2 are the same 127 chips back to back, so their
+    /// 254 symbols are one coherent reference: maximize its magnitude over
+    /// +-3 samples and +-0.26 rad/symbol (+-75 Hz), coarse then fine.
+    fn coarse_refine(&self, pos: f64, theta0: f32) -> (f64, f32) {
+        let a = fec::bits_of(fec::A_BITS);
+        let mut z = [Complex::new(0.0f32, 0.0); 254];
+        // Magnitude of the 254-symbol sum rotated by th per symbol.
+        let score = |z: &[Complex<f32>; 254], th: f32| -> f32 {
+            let step = Complex::from_polar(1.0, -th);
+            let mut ph = Complex::new(1.0f32, 0.0);
+            let mut acc = Complex::new(0.0f32, 0.0);
+            for v in z.iter() {
+                acc += v * ph;
+                ph *= step;
+            }
+            acc.norm()
+        };
+        let fill = |z: &mut [Complex<f32>; 254], p: f64| -> bool {
+            for (j, zj) in z.iter_mut().enumerate() {
+                match self.sample(p + j as f64 * self.sps) {
+                    Some(v) => *zj = if a[j % 127] == 1 { -v } else { v },
+                    None => return false,
+                }
+            }
+            true
+        };
+        // Coarse carrier at the hunt's timing: 0.02 rad/symbol steps (the
+        // main lobe half-width is 2*pi/254 = 0.025).
+        if !fill(&mut z, pos) {
+            return (pos, theta0);
+        }
+        let mut coarse = (0.0f32, 0.0f32);
+        for k in -13..=13 {
+            let th = k as f32 * 0.02;
+            let v = score(&z, th);
+            if v > coarse.0 {
+                coarse = (v, th);
+            }
+        }
+        // Then timing and fine carrier together around it.
+        let mut best = (0.0f32, pos, coarse.1);
+        for i in -3..=3 {
+            let p = pos + i as f64;
+            if !fill(&mut z, p) {
+                continue;
+            }
+            for k in -2..=2 {
+                let th = coarse.1 + k as f32 * 0.005;
+                let v = score(&z, th);
+                if v > best.0 {
+                    best = (v, p, th);
+                }
+            }
+        }
+        (best.1, best.2)
+    }
+
     fn coherent(&self, pos: f64, bits: &[u8], theta: f32) -> Option<Complex<f32>> {
         self.coherent_with_energy(pos, bits, theta).map(|(c, _)| c)
     }
@@ -462,6 +531,9 @@ impl HfdlDemod {
             match rep {
                 Some(m) if m >= REP_GATE && m >= half + REP_CONTRAST => {}
                 _ => continue,
+            }
+            if n % HUNT_DEC != 0 {
+                continue;
             }
             if let Some((metric, theta)) = self.a_diff_correlate(pos) {
                 if metric > CORR_A1 {
@@ -746,7 +818,7 @@ impl HfdlDemod {
                     }
                     None => break,
                 },
-                State::Collect { a1_pos, theta, mut needed_syms } => {
+                State::Collect { mut a1_pos, mut theta, mut needed_syms } => {
                     // Detect M1 once the preamble region is buffered.
                     if needed_syms.is_none() {
                         // Through the 135 preamble T symbols (validation below).
@@ -756,8 +828,11 @@ impl HfdlDemod {
                             break;
                         }
                         let m = fec::bits_of(fec::M_BITS);
+                        (a1_pos, theta) = self.coarse_refine(a1_pos, theta);
                         let m1_pos = a1_pos + 254.0 * self.sps;
                         let mut best: Option<(f32, Setting)> = None;
+                        #[cfg(feature = "demod-debug")]
+                        eprintln!("DBG ref: a1 {a1_pos:.1} theta {theta:.4}");
                         for s in &SETTINGS {
                             let bits: Vec<u8> =
                                 (0..127).map(|j| m[(s.m1_shift + j) % 127]).collect();

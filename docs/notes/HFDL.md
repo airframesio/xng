@@ -108,9 +108,12 @@ resets align with burst ends.
    filed under the wrong channel in multi-channel runs).
 1. **Hunt** — a repetition gate (`RepGate`: A1 and A2 are the same 127
    chips, so a 127-symbol window correlates with the next one whatever the
-   carrier offset; O(1) sliding sums, gate `REP_GATE = 0.15`), then
+   carrier offset; O(1) sliding sums, gate `REP_GATE = 0.15`, and the
+   127-symbol repetition must be at least the 63-symbol one, which a
+   steady tone fails), then
    differential correlation against the 127-chip A sequence
-   (`a_diff_correlate`, CFO-immune; gate `CORR_A1 = 0.3`). A crossing is
+   (`a_diff_correlate`, CFO-immune; gate `CORR_A1 = 0.3`), run on every
+   4th gated sample (`HUNT_DEC`; its peak is a symbol wide). A crossing is
    not taken as the A1 start: the highest peak over the next 120 symbols
    is (short of A2; a peak that is really A2 steps back 127 symbols).
    Locking on the first crossing (rising edge or a sidelobe) failed M1 and
@@ -125,6 +128,14 @@ resets align with burst ends.
    The minimum-cost grid point gives timing and per-symbol CFO jointly —
    no 2π/127-per-symbol aliasing (the same coherent sync that recovered
    the VDL2 XID bursts). Replaced the earlier quarter-sample search.
+2b. **Coarse timing/carrier search** (`coarse_refine`) — before M1, A1
+   and A2 (254 symbols, one coherent reference) are correlated over
+   ±0.26 rad/symbol (±75 Hz) in 0.02 steps, then ±3 samples × ±0.01
+   rad/symbol. The differential rotation from the hunt is unreliable on
+   weak or faded bursts (1.78 rad/symbol on a 5 dB burst whose real offset
+   was ~0.07), and the M1/T checks and the A1→A2 refinement (aliases at
+   2π/127) could not recover from it. This brought the six-channel run
+   from 50 to 52 frames (dumphfdl 51) and the noise sweep from 190 to 198.
 3. **M1 shift** matched against all 8 cyclic shifts (energy-normalized,
    scale-invariant metric; accepted at `M1_GATE = 0.2`, or at `M1_WEAK =
    0.15` when the 135 preamble T symbols also match, `T_GATE = 0.10`) →
