@@ -12,6 +12,14 @@ This research was written before most of the work it proposed. It is kept
 as the record of the gap analysis; it is **not** the current state. Read it
 with these corrections:
 
+- **Also in v0.36.0, outside the mode list:** more ACARS position and
+  weather-request bodies decoded (PR 270), a narrower VDL2 channelizer
+  passband that lifts multi-channel VDL2 (PR 225), a cheaper wide
+  channelizer and Airspy sample path (PRs 223, 224), RTL-SDR streams that
+  start on first read so several dongles no longer log a startup overflow
+  (PR 336), two crash fixes on malformed input (PR 375) and dashboard
+  output escaping (PR 376). Numbers are in
+  [docs/notes/BENCHMARKS.md](docs/notes/BENCHMARKS.md).
 - **Current feature list:** the "Supported modes" tables in
   [README.md](README.md). Many leaves marked ❌ or ⚠️ below have since been
   built (ACARS text bodies such as OOOI, positions, weather, loadsheets and

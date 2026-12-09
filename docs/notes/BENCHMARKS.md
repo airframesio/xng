@@ -216,6 +216,14 @@ asset). Head-to-head on that fixture: **xng 13 vs dumpvdl2 2.6.0 12** (same
 ZK-NNB / C8274F→2138B7 traffic) — xng leads by one, confirming the parity
 generalizes across a second antenna/RF path. CI floor 10 (`vdl2_offair2`).
 
+Multi-channel VDL2 from a wide capture (v0.36.0, PR 225): the channelizer
+passband for VDL2 was narrowed from 10.5 kHz to 7.5 kHz. On a 5 minute
+Airspy R2 recording at 10 MS/s the same file went from **166 to 190 VDL2
+frames**, and the synthetic sweep shows about 1 dB better sensitivity (66%
+to 96% decoded at 19 dB). This is xng against its own previous build, not a
+head-to-head, and it applies only when VDL2 shares a wide capture. The
+single-channel path and both bench fixtures above are unchanged.
+
 ## HFDL
 
 Capture: the 21931 kHz sigidwiki capture. CI floor 52 session frames
@@ -713,6 +721,23 @@ Bluetooth LE) are named from their frames by `rid-wifi` and `ble` instead
 (PR 377): Parrot Disco, Parrot Mambo (video and control) and the Yuneec
 CGO3+ camera.
 
+## ACARS message content (v0.36.0)
+
+PR 270 added decoders for message bodies that were previously passed
+through as text: label 16 position reports, label 32 and 17 `P,` CSV
+positions (with wind, SAT and TAS), H1 `*POS` reports, MIAM v1 Ack PDUs and
+label 5U weather requests. Counted on a sample of production Airframes
+traffic (not a comparison against another decoder):
+
+| body | decoded before | decoded now | of |
+|---|---|---|---|
+| label 16 position | 0 | 1,650 | 2,416 |
+| label 32 position | 0 | 1,632 | 2,489 |
+| H1 `*POS` | 0 | 316 | 331 |
+| label 5U weather request | 0 | 507 | 747 |
+
+The PR estimates roughly 90k more positions a day across the network.
+
 ## Synthetic demod validation (round 5/6)
 
 These are **not** off-air benchmark runs and carry no real-IQ frame counts.
@@ -792,6 +817,22 @@ widest channel allows). Both front ends produce byte-identical decodes (a
 `cargo test` asserts it); the choice is purely CPU. The same `xng-dsp`
 front ends are intended for VDL2/AIS/Aero/STD-C next (all use the same
 per-channel offset DDC today).
+
+### Wide captures (v0.36.0)
+
+Two changes cut the cost of running narrowband modes from a wide capture.
+Both are xng against its own previous build.
+
+- **2x channelizer bin count (PR 223).** The channelizer now picks an
+  FFT-friendly bin count and no longer caps at 256 bins. The 16-channel US
+  ACARS plan dropped from 32.08% to 9.37% of a core at 8 MS/s and from
+  45.19% to 11.98% at 10 MS/s. Wide ACARS plans at 12.5 to 20 MS/s, which
+  failed to build a channelizer before, now run.
+- **Airspy R2/Mini sample conversion (PR 224).** The raw-sample conversion
+  moved from libairspy into Rust (79-tap halfband) and costs about a fifth
+  of what it did at 10 MS/s: 16.7% to 3.2% of a core on an i5-8500T, 7.2%
+  to 1.6% on an M3 Max. Tested on an R2; the Mini uses the same path but was
+  not tested.
 
 ## Live-capture authenticity: phantom frames and ICAO confirmation
 
