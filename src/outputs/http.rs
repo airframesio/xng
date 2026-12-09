@@ -381,7 +381,9 @@ fn bluetooth_update(d: &mut Dash, mode: xng_types::Mode, kind: &str, details: &V
     }
     // A piconet first known by LAP is re-keyed once its UAP is recovered.
     if classic && kind == "piconet" {
-        if let (Some(lap), Some(_)) = (st("lap"), st("uap")) {
+        // The LAP comes off the air: only a 6-hex-digit one names a key.
+        let lap = st("lap").filter(|l| l.len() == 6 && l.bytes().all(|b| b.is_ascii_hexdigit()));
+        if let (Some(lap), Some(_)) = (lap, st("uap")) {
             if let Some(old) = d.bt_devices.remove(&format!("classic:??:??:??:{}:{}:{}", &lap[0..2], &lap[2..4], &lap[4..6])) {
                 d.bt_devices.entry(format!("{proto}:{id}")).or_insert(old);
             }
@@ -462,7 +464,7 @@ fn mesh_update(d: &mut Dash, proto: &str, kind: &str, details: &Value) {
     let id = if proto == "meshtastic" {
         st("from").map(str::to_string)
     } else if kind == "advert" {
-        st("public_key").map(|k| k[..8.min(k.len())].to_string())
+        st("public_key").map(|k| k.chars().take(8).collect::<String>())
     } else if let Some(name) = st("sender") {
         // Channel text names its sender; match the advert that named it
         // (an advertised node, never another provisional "~name" entry).
@@ -2337,6 +2339,16 @@ mod tests {
         assert_eq!(p["msgs"], 2);
         assert_eq!(p["uap"], "4E");
         assert_eq!(p["packets"], 9);
+    }
+
+    #[test]
+    fn malformed_classic_lap_does_not_panic() {
+        let mut d = Dash::default();
+        let sig = xng_types::SignalQuality::default();
+        for lap in ["5F", "", "\u{e9}\u{e9}\u{e9}", "5F2A1C9", "zz2A1C"] {
+            bluetooth_update(&mut d, Mode::BtClassic, "piconet", &json!({ "lap": lap, "uap": "4E", "bd_addr": "??:??:4E:5F:2A:1C" }), &sig);
+        }
+        assert_eq!(d.bt_devices.len(), 1);
     }
 
     #[test]
