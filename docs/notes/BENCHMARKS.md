@@ -72,6 +72,7 @@ exceeds gr-iridium (+32%).
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
 | UAT 978 | 879 CRC-OK | (live; no oracle on this capture) | live 50 s, KSMF (not vendored) | — |
 | ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
+| Airband voice | 23/23 calls, 98% of airtime | RTLSDR-Airband 7.0.1 11/23, 54% | SDRangel airband.zip, London, 3 MS/s | floor 15 / ceiling 18 / quiet 0 (1 MS/s cut) |
 
 ## ADS-B / Mode S
 
@@ -274,6 +275,59 @@ fldigi-derived CCIR-476/FEC-B oracle (and the YaND output in the bundled
 screenshot). This exercises the narrow-passband DDC fix — at 62.5 kS/s the old
 final-stage filter buried the ±85 Hz FSK (0 frames); the fix recovers 29 frames.
 CI floor 25.
+
+## Airband voice (AM)
+
+Capture: SDRangel's public `airband.zip` IQ sample (sdrangel.org/iq-files,
+no license stated), 45.5 s of London-area airband recorded 2021-12-16
+14:38:30 UTC, 3 MS/s s16 WAV centered 119.5 MHz (`auxi` chunk), so
+118.2-120.75 MHz is usable. Seven channels carry traffic (118.500, 118.700,
+118.825, 118.955, 120.400, 120.525, 120.625; 118.955 is an offset carrier,
++5 kHz off the 118.950 slot). Saved in xng-corpus `iq/airband/`.
+
+**Reference.** There is no decoder oracle for voice, so the reference is the
+carrier itself: for each channel the strongest ~92 Hz FFT bin within ±1.2 kHz
+of the channel against the median of guard bins 5.5-6.5 kHz out, every 10 ms,
+median-smoothed over 90 ms, on above 12 dB and off below 9.5 dB, gaps under
+150 ms merged, calls under 300 ms dropped. That finds 20 calls; three fainter
+carriers (118.700 at 0-0.9 s and 6.0-9.0 s, 500 Hz low; 120.625 at 22.8-24.85 s)
+were added by eye from an 11.7 Hz spectrogram, for 23 calls and 83 s of
+airtime. 13 are strong (carrier 25 dB or more over the bin noise). A call is
+found when the detector's transmissions cover at least half of it. Four empty
+channels (118.400, 119.100, 120.200, 120.700) count every open as false.
+
+**Results** (same 11 channels, defaults, the cu8 copy of the file for both):
+
+| | calls found | strong found | airtime covered | false opens |
+|---|---|---|---|---|
+| xng before this work | 8 / 23 | 8 / 13 | 37% | 0 |
+| RTLSDR-Airband 7.0.1 (file input) | 11 / 23 | 11 / 13 | 54% | 0 |
+| xng with the carrier squelch | **23 / 23** | **13 / 13** | **98%** | 0 |
+
+RTLSDR-Airband was run on the MacBook Pro (`type = "file"`, which reads cu8
+only, `speedup_factor = 1`); its timing comes from its file names (1 s
+resolution, fitted to the strong calls), so only detection and coverage are
+compared. It missed every weak call, the call on the air when the file
+starts on 118.825, and split the 14 s weak call on 120.625 into five files.
+CPU: xng 1.7 s user on 4 x86 vCPUs for 11 channels (0.04x real time), up from
+1.3 s before the carrier detector; RTLSDR-Airband 2.6 s on an M2 Max.
+
+What changed in xng (see `docs/notes/AIRBAND.md`):
+
+- the **carrier squelch** (`crates/xng-mode-airband/src/carrier.rs`): a
+  steady line in a 31 Hz FFT bin opens the squelch even when the 8 kHz
+  channel power is under the threshold (11 of the misses);
+- calls still open at the **end of a recording** are closed and reported (4);
+- the call already on the air at start opens from its carrier (2);
+- a **reply inside the hang time** from another transmitter (another carrier
+  offset) is split into its own transmission.
+
+CI gate: `bench/data/airband_1m_118750.cu8` (release asset), the same
+recording cut to 1 MS/s cu8 at 118.75 MHz, channels 118.500/118.700/118.825/
+118.955 hold 15 reference calls: xng opens 16 transmissions (floor 15,
+ceiling 18; one faint call is heard in two parts), xng without the carrier
+squelch 6, RTLSDR-Airband 6 of the 15 on the full file. 118.400/118.600/
+119.050/119.150 must open nothing (`airband_quiet_max` 0).
 
 ## UAT (978 MHz)
 

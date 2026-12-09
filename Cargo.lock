@@ -4875,6 +4875,7 @@ version = "0.35.8"
 dependencies = [
  "chrono",
  "num-complex",
+ "rustfft",
  "serde",
  "serde_json",
  "xng-dsp",

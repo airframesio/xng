@@ -13,6 +13,7 @@ fixtures and fails if any count drops below its baseline
 | `data/acars_100k.cs16` | ACARS (POA): Opflasher off-air capture, the single active POA channel at 131.500 MHz downconverted 3.0 MS/s → 100 kS/s cs16 (real Korean Air HL8537 traffic). Gated on **CRC-OK** frames only (`count_crc`) | [release asset](https://github.com/airframesio/xng/releases/tag/bench-fixtures-v1) |
 | `data/sonde_96k.cf32` | Radiosonde (RS41): the projecthorus/radiosonde_auto_rx decoder-performance sample (serial N3920808, Adelaide AU, 2019-02-10), 96 kS/s cf32, 120 s. **Oracle-anchored: 119/119 frames vs rs1729/RS `rs41mod`** | [release asset](https://github.com/airframesio/xng/releases/tag/bench-fixtures-v1) (88 MB) |
 | `data/navtex_62500.cs16` | NAVTEX (SITOR-B): SDRplay official `navtex.zip` IQ demo (USCG, 2020-09-04), 62.5 kS/s cs16, center 516 kHz / channel 518 kHz. Exercises the narrow-passband DDC; decodes the real USCG message (matches the fldigi/YaND ground truth) | [release asset](https://github.com/airframesio/xng/releases/tag/bench-fixtures-v1) (74 MB) |
+| `data/airband_1m_118750.cu8` | Airband voice (AM): SDRangel's public `airband.zip` IQ sample (London, 2021-12-16, 3 MS/s at 119.5 MHz) cut to 1 MS/s cu8 at 118.75 MHz, 45.5 s. Channels 118.500/118.700/118.825/118.955 hold 15 calls by a carrier-level reference; gates `airband_offair` (floor), `airband_offair_max` and `airband_quiet_max` (four empty channels open nothing). Method in `docs/notes/BENCHMARKS.md` | [release asset](https://github.com/airframesio/xng/releases/tag/bench-fixtures-v1) (91 MB) |
 | `data/sarsat_37500.cs16` | COSPAS-SARSAT 406 EPIRB: a real off-air first-generation burst (sigidwiki `Epirbsignal.zip`), 37.5 kS/s cs16, ~0.5 s, channel 406.028 MHz at +1.4 kHz. Decodes 1 frame (National Location PLB, one PDF-2 bit corrected); gate `sarsat_epirb` | vendored |
 | `data/sgb/sgb_{normal,selftest}_153600.cs8` | COSPAS-SARSAT second-generation (T.018 DSSS) beacons: two real bursts recorded by F4MLV (the dec406 test recordings), cut from 2.4576 MS/s to 153.6 kS/s cs8 around 406.050 MHz. Both decode bit-exact with dec406's published messages; gate `sarsat_sgb` | vendored |
 | `data/dsc_vhf_24000.cs8` | VHF DSC channel 70: five real off-air calls (UK south coast, RTL-SDR; FM audio from the MIT `vhf-dsc` samples) FM-modulated onto 24 kS/s cs8 at 156.525 MHz, then 6.5 s of empty channel. All 5 decode with good ECC, the empty channel decodes nothing; gates `dsc_vhf` and the ceiling `dsc_vhf_max` | vendored |
@@ -31,7 +32,7 @@ each folder with a `manifest.jsonl` (format, rate, center, channels,
 checksum, gate) and a `SOURCES.md` (origin, license, attribution). That
 repo is the durable copy and the place to add new captures, including
 modes that have none yet (UAT, APRS, DSC, POCSAG, FLEX, EOT, ATCS, ADS-L,
-VDES, time, airband).
+VDES, time).
 
 To run the bench from a local clone of it instead of the release assets:
 
