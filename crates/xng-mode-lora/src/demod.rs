@@ -311,7 +311,12 @@ impl Demodulator {
             match &mut self.state {
                 State::Search => {}
                 State::Align { start } => *start -= keep_from,
-                State::Frame(fs) => fs.data_start -= keep_from as f64,
+                State::Frame(fs) => {
+                    fs.data_start -= keep_from as f64;
+                    if let Some(alt) = &mut fs.alt_start {
+                        *alt -= keep_from as f64;
+                    }
+                }
             }
         }
     }
@@ -395,9 +400,10 @@ impl Demodulator {
             }
             acc
         };
-        // Downchirps advance the opposite way, so conjugate theirs.
+        // Both directions are dechirped and carrier-corrected the same way
+        // in `window`, so a carrier residual advances both alike.
         let carrier = |coarse: f64, ups: &[Peak], dns: &[Peak]| -> f64 {
-            let acc = advance(ups) + advance(dns).conj();
+            let acc = advance(ups) + advance(dns);
             if acc.norm() == 0.0 {
                 return coarse;
             }
