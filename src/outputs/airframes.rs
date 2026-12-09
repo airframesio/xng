@@ -188,6 +188,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Fpv => None,
         // Bluetooth sightings are shown locally and go out over asf-2.0.
         Mode::Ble | Mode::BtClassic | Mode::Ble5 => None,
+        // Analog video reports go out over asf-2.0 only; pictures stay local.
+        Mode::AnalogVideo => None,
         Mode::Extern => None,
     }
 }
