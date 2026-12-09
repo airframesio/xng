@@ -255,4 +255,19 @@ fi
 ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
 check ble_offair "$ble"
 
+# Navaids (release assets): real VOR, localizer and DME recordings. VOR KLO
+# and ARL and the 110.70 localizer are voracious' off-air AM fixtures (MIT)
+# rebuilt as IQ; the DME is 12 s of the Colmenar CNR reply channel (Daniel
+# Estevez, CC BY 4.0). Radial within 2 degrees of voracious' readings, DDM
+# within 0.010 of the envelope's own tones, the idents, and a DME pair rate
+# that multipath echoes no longer inflate (it read 2900/s before the gate).
+# Sources and checks: bench/navaid/offair_check.py, docs/notes/NAVAID.md.
+while read -r name value; do
+  case "$name" in
+    skip) echo "skip: navaid fixture $value not present (release asset)" ;;
+    *_max) check_max "$name" "$value" ;;
+    *) check "$name" "$value" ;;
+  esac
+done < <(python3 bench/navaid/offair_check.py "$XNG" bench/data)
+
 exit $fail

@@ -21,7 +21,9 @@
 //! [`modulate`] (CVOR and DVOR at every radial, localizers and glideslopes at
 //! known DDM, two-frequency systems, frequency errors, AWGN sweeps) and
 //! benchmarked against voracious, vortrack and dumpils on identical IQ (see
-//! `docs/notes/NAVAID.md`). No off-air capture is in the corpus yet.
+//! `docs/notes/NAVAID.md`), and on real VOR and localizer signals rebuilt from
+//! voracious' off-air detector output (bench-gated; NAVAID.md, "Off-air
+//! recordings").
 
 pub mod carrier;
 pub mod catalog;
@@ -69,6 +71,8 @@ const SAME_CARRIER_HZ: f64 = 60.0;
 const FEED_BLOCK: usize = 2_400;
 /// After this long on the air with nothing decoded, report "no ident".
 const NO_IDENT_AFTER_S: f64 = 60.0;
+/// Shortest tail [`NavaidChannelDecoder::finish`] reports (s).
+const MIN_FINAL_REPORT_S: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -402,6 +406,17 @@ impl NavaidChannelDecoder {
             self.chan = chan;
         }
         out
+    }
+
+    /// End of stream: report the samples since the last report when they
+    /// span at least [`MIN_FINAL_REPORT_S`] and a carrier is tracked, so a
+    /// recording shorter than the report interval still yields a reading.
+    pub fn finish(&mut self) -> Option<NavaidObservation> {
+        if self.chains.is_empty() || (self.since_report as f64) < MIN_FINAL_REPORT_S * CHANNEL_RATE
+        {
+            return None;
+        }
+        Some(self.report())
     }
 
     /// Sample count at which the next carrier search is due.
