@@ -29,9 +29,9 @@
 //! we reproduce):
 //!
 //! ```text
-//!   [11:13]  chaining bits          (2 bits; exact meaning undocumented*)
+//!   [11:13]  chaining bits          (2 bits; 11 = single block*)
 //!   [13:15]  battery condition      (2 bits, reversed): 11 OK, 10 Low,
-//!                                    01 Very Low, 00 Not Monitored
+//!                                    01 Dead, 00 Not Monitored
 //!   [15:18]  message type           (3 bits): 111 => status/arm message
 //!   [18:35]  unit address           (17 bits, reversed) -> integer
 //!   [35:42]  brake pipe pressure    (7 bits, reversed) -> psig integer
@@ -47,12 +47,16 @@
 //!   [55]     marker light status    (1 bit)
 //! ```
 //!
-//! (*) bits 11..13 fall inside the BCH-protected data block but neither cited
-//! decoder names them; we surface them raw as `chaining` and note the gap.
+//! (*) The standard defines them: the MSB flags the first block of a
+//! message and the LSB the last, so 11 is a message of one block (every
+//! frame seen off air), and a chain of three is 10, 00, 01. Like every
+//! other field they are sent LSB first: `packet[11]` is the last-block flag.
 //!
 //! Spare and battery charge follow the two-way message table of later
 //! revisions of the standard: the spare bit comes first, then a 7-bit
-//! percent of battery charge used. PyEOT and EOTDecode read the charge one bit early
+//! percent of battery charge used. The initial standard left these eight
+//! bits to the manufacturer; the revisions define them, and say the field
+//! may no longer carry a transmission count. PyEOT and EOTDecode read the charge one bit early
 //! (`[42:49]`) and the spare after it. Off air, `packet[42]` was never set
 //! in 561 BCH-exact frames from 22 units; read as the charge LSB, that would
 //! make every charge value even.
@@ -87,7 +91,7 @@ fn battery_condition_text(code: u8) -> &'static str {
     match code {
         0b11 => "OK",
         0b10 => "Low",
-        0b01 => "Very Low",
+        0b01 => "Dead",
         0b00 => "Not Monitored",
         _ => "Unknown",
     }
@@ -98,7 +102,8 @@ fn battery_condition_text(code: u8) -> &'static str {
 pub struct EotFrame {
     /// Whether the BCH(63,45) ciphered check verified over the data block.
     pub bch_ok: bool,
-    /// 2 chaining bits (`packet[11:13]`); raw, meaning undocumented publicly.
+    /// 2 chaining bits (`packet[11:13]`, LSB first): MSB = first block, LSB
+    /// = last block; 11 for a message of one block.
     pub chaining: u8,
     /// Battery condition code (2 bits) and its decoded text.
     pub battery_condition: u8,
@@ -161,8 +166,8 @@ pub fn parse_packet(packet: &[u8]) -> Option<EotFrame> {
     let received_check = &packet[DATA_END..PACKET_BITS]; // 18 bits
     let bch_ok = bch::verify(data_block, received_check);
 
-    // Chaining bits are stored as-is (no documented LSB/MSB convention).
-    let chaining = (packet[11] << 1) | packet[12];
+    // Chaining is sent LSB first like every field.
+    let chaining = field_rev(packet, 11, 13) as u8;
 
     let battery_condition = field_rev(packet, 13, 15) as u8;
     let message_type = field_rev(packet, 15, 18) as u8;
