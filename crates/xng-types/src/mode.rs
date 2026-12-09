@@ -89,6 +89,10 @@ pub enum Mode {
     /// Bluetooth Classic (BR/EDR) baseband: piconet access codes (LAP),
     /// packet headers, UAP recovery and inquiry-response FHS packets.
     BtClassic,
+    /// Analog video (PAL / NTSC composite on an FM or AM carrier, as sent
+    /// by analog FPV drone video transmitters): lock, signal details and the
+    /// live picture.
+    AnalogVideo,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -130,6 +134,7 @@ impl Mode {
             Mode::Fpv => "fpv",
             Mode::Ble => "ble",
             Mode::BtClassic => "bt-classic",
+            Mode::AnalogVideo => "analog-video",
             Mode::Extern => "extern",
         }
     }
@@ -171,6 +176,7 @@ impl Mode {
             Mode::Fpv,
             Mode::Ble,
             Mode::BtClassic,
+            Mode::AnalogVideo,
         ]
     }
 }
@@ -224,6 +230,7 @@ impl std::str::FromStr for Mode {
             "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
                 Ok(Mode::BtClassic)
             }
+            "analog-video" | "analogvideo" | "atv" | "video" | "fpv-video" => Ok(Mode::AnalogVideo),
             other => Err(format!("unknown mode: {other}")),
         }
     }

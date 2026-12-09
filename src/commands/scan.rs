@@ -122,6 +122,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // piconet in range a little at a time. These three lie in the gap
         // between Wi-Fi channels 1 and 6 and fit one 4 MS/s capture.
         Mode::BtClassic => (4_000_000.0, k(&[2_424_000, 2_425_000, 2_426_000])),
+        // An analog FPV transmitter is 15-20 MHz wide; F4 (5800 MHz) is the
+        // usual default channel.
+        Mode::AnalogVideo => (20_000_000.0, k(&[5_800_000])),
         _ => (2_400_000.0, vec![]),
     }
 }
@@ -173,7 +176,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -205,7 +208,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,
