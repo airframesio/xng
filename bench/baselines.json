@@ -18,6 +18,7 @@
   "sonde_rs92_offair": 115,
   "sonde_weak_7db": 105,
   "navtex_offair": 25,
+  "ble_offair": 3,
   "sarsat_epirb": 1,
   "sarsat_sgb": 2,
   "dsc_vhf": 5,

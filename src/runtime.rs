@@ -19,6 +19,7 @@ use xng_mode_stdc::StdcChannelDecoder;
 use xng_mode_vdl2::{Vdl2ChannelDecoder, Vdl2MultiChannelDecoder};
 // New-mode decode cores (IQ demod + ChannelDecoder + to_message per crate).
 use xng_mode_adsl::AdslChannelDecoder;
+use xng_mode_bluetooth::{BleChannelDecoder, ClassicChannelDecoder};
 use xng_mode_atcs::AtcsChannelDecoder;
 use xng_mode_aprs::AprsChannelDecoder;
 use xng_mode_dsc::DscChannelDecoder;
@@ -425,6 +426,10 @@ pub(crate) enum ModeChannel {
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
+    /// BLE advertising channel (LE 1M).
+    Ble(Box<BleChannelDecoder>),
+    /// Bluetooth Classic (BR) channel: access codes, headers, FHS.
+    BtClassic(Box<ClassicChannelDecoder>),
     /// DME / TACAN ground transponder (receive only).
     Dme(Box<DmeChannelDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
@@ -557,6 +562,9 @@ impl ModeChannel {
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
             }
+            // BLE: the channel frequency selects the whitening sequence.
+            Mode::Ble => Ok(Self::Ble(Box::new(BleChannelDecoder::new(sample_rate, offset, freq)?))),
+            Mode::BtClassic => Ok(Self::BtClassic(Box::new(ClassicChannelDecoder::new(sample_rate, offset, freq)?))),
             // VOR: any channel; ILS: localizer or glideslope by frequency.
             Mode::Vor => Ok(Self::Navaid(Box::new(NavaidChannelDecoder::new(NavaidKind::Vor, sample_rate, offset)?))),
             Mode::Ils => {
@@ -610,6 +618,7 @@ impl ModeChannel {
             Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
+            Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
             Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
             _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
         }
@@ -641,6 +650,8 @@ impl ModeChannel {
             Self::Vdes(_) => xng_mode_vdes::CHANNEL_RATE,
             Self::Time(_) => xng_mode_time::CHANNEL_RATE,
             Self::Lora(d) => d.channel_rate(),
+            Self::Ble(d) => d.channel_rate(),
+            Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
@@ -683,6 +694,8 @@ impl ModeChannel {
             Self::Vdes(d) => d.level_dbfs(),
             Self::Time(d) => d.level_dbfs(),
             Self::Lora(d) => d.level_dbfs(),
+            Self::Ble(d) => d.level_dbfs(),
+            Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
@@ -979,6 +992,28 @@ impl ModeChannel {
                     .map(|f| xng_mode_time::to_message(f, freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
+            }
+            Self::Ble(dec) => {
+                let seen_before = dec.frames_seen;
+                let frames = dec.process(iq);
+                let noise = dec.noise_dbfs();
+                let msgs: Vec<Message> = frames
+                    .iter()
+                    .map(|f| xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()))
+                    .collect();
+                (msgs, dec.frames_seen - seen_before, frames.len() as u64)
+            }
+            Self::BtClassic(dec) => {
+                // "Seen" counts access codes of any LAP; "ok" the sightings
+                // that passed confirmation and were reported.
+                let seen_before = dec.frames_seen;
+                let sightings = dec.process(iq);
+                let noise = dec.noise_dbfs();
+                let msgs: Vec<Message> = sightings
+                    .iter()
+                    .map(|s| xng_mode_bluetooth::classic_to_message(s, freq, noise, prov.clone()))
+                    .collect();
+                (msgs, dec.frames_seen - seen_before, sightings.len() as u64)
             }
             Self::Lora(dec) => {
                 let bad_before = dec.crc_failures;
