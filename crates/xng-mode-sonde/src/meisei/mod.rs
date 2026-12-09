@@ -322,6 +322,10 @@ pub struct MeiseiDecoder {
     time_ref: Option<(u16, NaiveTime)>,
     /// Latest fix: counter, latitude, longitude, altitude and speed.
     last_fix: Option<(u16, f64, f64, f64, f64)>,
+    /// Course and climb rate of the last fix (climb: RS-11G only).
+    /// The last fix whose blocks all came through as sent: counter,
+    /// altitude, speed, course and climb rate as sent.
+    last_sure: Option<(u16, f64, Option<f64>, Option<f64>, Option<f64>)>,
     /// Latest date the sonde sent.
     date: Option<NaiveDate>,
     /// GPS time of the frame that sent `date`, to roll it over midnight.
@@ -368,6 +372,7 @@ impl MeiseiDecoder {
             cfg_seen: [None; 64],
             time_ref: None,
             last_fix: None,
+            last_sure: None,
             date: None,
             date_at: None,
             last_report: None,
@@ -488,6 +493,7 @@ impl MeiseiDecoder {
             self.cfg_seen = [None; 64];
             self.time_ref = None;
             self.last_fix = None;
+            self.last_sure = None;
             self.date = None;
             self.date_at = None;
             self.f_ref = None;
@@ -709,9 +715,44 @@ impl MeiseiDecoder {
                 && gps
                     .speed_ms
                     .is_some_and(|v| (v - speed).abs() <= 10.0 * dt + 5.0);
-            if !follows {
+            // Course and climb rate share a block the checks above do not
+            // cover (RS-11G bytes 16..20): a wrong correction there once
+            // gave a 55 m/s climb between two 4.3 m/s fixes. They are
+            // compared with the last fix taken as sent, so that one wrong
+            // value let through does not turn the right ones after it away.
+            let sure_ref = self.last_sure.and_then(|(c, alt, speed, course, climb)| {
+                let dt = cnt_diff(cnt, c) as f64 / 2.0;
+                (0.0..=60.0)
+                    .contains(&dt)
+                    .then_some((dt, alt, speed, course, climb))
+            });
+            // Horizontal velocity as a vector: a balloon's wind changes
+            // slowly, so a fix 13 s on with the course 84 degrees off
+            // (once seen at 14 dB) did not follow. GPS speed itself swings
+            // by a few m/s from second to second in a jet stream.
+            let course_ok = match (sure_ref, gps.course_deg, gps.speed_ms) {
+                (Some((dt, _, Some(v0), Some(a), _)), Some(b), Some(v)) => {
+                    let (a, b) = (a.to_radians(), b.to_radians());
+                    let dn = v * b.cos() - v0 * a.cos();
+                    let de = v * b.sin() - v0 * a.sin();
+                    dn.hypot(de) <= 1.0 * dt + 5.0 + 0.15 * v0.max(v)
+                }
+                _ => true,
+            };
+            // Climb rate, and the altitude it predicts.
+            let climb_ok = match (sure_ref, gps.climb_ms) {
+                (Some((dt, alt0, _, _, Some(a))), Some(b)) => {
+                    (b - a).abs() <= 1.0 * dt + 4.0
+                        && (gps.alt_m - alt0 - a * dt).abs() <= 1.5 * dt + 15.0
+                }
+                _ => true,
+            };
+            if !follows || !course_ok || !climb_ok {
                 return None;
             }
+        }
+        if all_sure {
+            self.last_sure = Some((cnt, gps.alt_m, gps.speed_ms, gps.course_deg, gps.climb_ms));
         }
         let mut gps = gps;
         if gps.climb_ms.is_none() {
