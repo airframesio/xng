@@ -119,7 +119,9 @@ pub fn parse_fiw(fiw_word: u32) -> Fiw {
         + ((fiw >> 12) & 0xF)
         + ((fiw >> 16) & 0xF)
         + ((fiw >> 20) & 0x1);
-    let checksum_ok = (sum & 0xF) == 0xF;
+    // FLEX numbers cycles 0..=14 (15 per hour); a 15 is never sent, so a
+    // FIW carrying one is corrupt even when its nibbles sum right.
+    let checksum_ok = (sum & 0xF) == 0xF && cycle <= 14;
     Fiw {
         cycle,
         frame,
@@ -333,6 +335,17 @@ mod tests {
         // A corrupted frame number must break the checksum.
         let bad = parse_fiw(fiw ^ (1 << 8));
         assert!(!bad.checksum_ok);
+    }
+
+    #[test]
+    fn fiw_with_cycle_15_is_rejected() {
+        // cycle 15, frame 0; pick the checksum nibble so the sum is 0xF.
+        let body = 15u32 << 4;
+        let partial = ((body >> 4) & 0xF) + ((body >> 8) & 0xF) + ((body >> 12) & 0xF) + ((body >> 16) & 0xF);
+        let ck = (0xF + 16 * 4 - partial) & 0xF;
+        let parsed = parse_fiw(body | ck);
+        assert_eq!(parsed.cycle, 15);
+        assert!(!parsed.checksum_ok);
     }
 
     /// BIW offsets against a spec-constructed word: address offset = (bits8..9)+1,
