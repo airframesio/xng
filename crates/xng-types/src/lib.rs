@@ -6,6 +6,7 @@
 //! always preserved alongside decoded fields so downstream consumers can
 //! re-decode with newer logic.
 
+pub mod drone;
 pub mod message;
 pub mod mode;
 pub mod source;

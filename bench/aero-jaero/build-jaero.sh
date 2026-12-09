@@ -30,8 +30,8 @@ CONFIG += console c++14 release
 TARGET = jaero-harness
 DEFINES += _USE_MATH_DEFINES QCUSTOMPLOT_USE_LIBRARY JAERO_VERSION=\\\\\\"bench\\\\\\"
 INCLUDEPATH += $J $WORK/JFFT /usr/local/include /usr/local/include/libacars-2
-SOURCES += main.cpp $J/mskdemodulator.cpp $J/oqpskdemodulator.cpp $J/coarsefreqestimate.cpp $J/DSP.cpp $J/fftwrapper.cpp $J/fftrwrapper.cpp aerol_instr.cpp $J/jconvolutionalcodec.cpp $J/databasetext.cpp $J/arincparse.cpp $J/gui_classes/qspectrumdisplay.cpp $WORK/JFFT/jfft.cpp
-HEADERS += $J/jconvolutionalcodec.h $J/fftwrapper.h $J/fftrwrapper.h $J/mskdemodulator.h $J/oqpskdemodulator.h $J/coarsefreqestimate.h $J/aerol.h $J/databasetext.h $J/arincparse.h $J/gui_classes/qspectrumdisplay.h $J/DSP.h
+SOURCES += main.cpp $J/mskdemodulator.cpp $J/oqpskdemodulator.cpp $J/burstmskdemodulator.cpp $J/burstoqpskdemodulator.cpp $J/coarsefreqestimate.cpp $J/DSP.cpp $J/fftwrapper.cpp $J/fftrwrapper.cpp aerol_instr.cpp $J/jconvolutionalcodec.cpp $J/databasetext.cpp $J/arincparse.cpp $J/gui_classes/qspectrumdisplay.cpp $WORK/JFFT/jfft.cpp
+HEADERS += $J/jconvolutionalcodec.h $J/fftwrapper.h $J/fftrwrapper.h $J/mskdemodulator.h $J/oqpskdemodulator.h $J/burstmskdemodulator.h $J/burstoqpskdemodulator.h $J/coarsefreqestimate.h $J/aerol.h $J/databasetext.h $J/arincparse.h $J/gui_classes/qspectrumdisplay.h $J/DSP.h
 LIBS += -L/usr/local/lib -lcorrect -l${QCP:-qcustomplot} -lacars-2
 PRO
 qmake harness.pro >/dev/null

@@ -1,0 +1,14 @@
+[package]
+name = "xng-odid"
+description = "Open Drone ID (ASTM F3411 / ASD-STAN prEN 4709-002) message layer for xng: Basic ID, Location, Authentication, Self-ID, System, Operator ID and message packs, per-transmitter aggregation, and the normalized drone message"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+xng-types = { workspace = true }

@@ -1,5 +1,7 @@
 // Headless benchmark harness around JAERO's own demodulators + AeroL (MIT).
 // Reads mono s16le 48 kHz PCM from a file, prints one line per valid ACARS item.
+// A 4th argument "burst" uses JAERO's C-band burst demodulators (1200 bps MSK,
+// 10.5 kbps OQPSK) with AeroL in burst mode.
 #include <QCoreApplication>
 #include <QFile>
 #include <QBuffer>
@@ -7,6 +9,8 @@
 #include <cstdio>
 #include "mskdemodulator.h"
 #include "oqpskdemodulator.h"
+#include "burstmskdemodulator.h"
+#include "burstoqpskdemodulator.h"
 #include "aerol.h"
 
 class Sink : public QObject {
@@ -25,7 +29,7 @@ public slots:
 
 int main(int argc,char**argv){
     QCoreApplication app(argc,argv);
-    if(argc<4){fprintf(stderr,"usage: %s file.s16 bitrate freq_center\n",argv[0]);return 1;}
+    if(argc<4){fprintf(stderr,"usage: %s file.s16 bitrate freq_center [burst]\n",argv[0]);return 1;}
     QFile f(argv[1]); f.open(QIODevice::ReadOnly); QByteArray pcm=f.readAll();
     double fb=atof(argv[2]); double fc=atof(argv[3]);
     AeroL *aerol=new AeroL(&app);
@@ -34,7 +38,25 @@ int main(int argc,char**argv){
     Sink sink;
     QObject::connect(aerol,SIGNAL(ACARSsignal(ACARSItem&)),&sink,SLOT(acars(ACARSItem&)));
     QIODevice *dev;
-    if(fb<=1200){
+    bool burst=argc>4&&QString(argv[4])=="burst";
+    if(burst&&fb<=1200){
+        BurstMskDemodulator *d=new BurstMskDemodulator(&app);
+        BurstMskDemodulator::Settings s; s.fb=fb; s.Fs=48000; s.symbolspercycle=16; s.freq_center=fc; s.lockingbw=fb*1.5;
+        d->setSettings(s); d->ConnectSinkDevice(aerol);
+        QObject::connect(d,SIGNAL(processDemodulatedSoftBits(QVector<short>)),aerol,SLOT(processDemodulatedSoftBits(QVector<short>)));
+        QObject::connect(d,SIGNAL(SignalStatus(bool)),aerol,SLOT(SignalStatusSlot(bool)));
+        QObject::connect(aerol,SIGNAL(DataCarrierDetect(bool)),d,SLOT(DCDstatSlot(bool)));
+        aerol->setSettings(fb,true);
+        d->start(); dev=d;
+    } else if(burst){
+        BurstOqpskDemodulator *d=new BurstOqpskDemodulator(&app);
+        BurstOqpskDemodulator::Settings s; s.fb=fb; s.Fs=48000; s.freq_center=fc; s.lockingbw=10500;
+        d->setSettings(s); d->ConnectSinkDevice(aerol);
+        QObject::connect(d,SIGNAL(processDemodulatedSoftBits(QVector<short>)),aerol,SLOT(processDemodulatedSoftBits(QVector<short>)));
+        QObject::connect(d,SIGNAL(SignalStatus(bool)),aerol,SLOT(SignalStatusSlot(bool)));
+        aerol->setSettings(fb,true);
+        d->start(); dev=d;
+    } else if(fb<=1200){
         MskDemodulator *d=new MskDemodulator(&app);
         MskDemodulator::Settings s; s.fb=fb; s.Fs=48000; s.symbolspercycle=12; s.freq_center=fc; s.lockingbw=fb*1.5;
         d->setSettings(s); d->ConnectSinkDevice(aerol);
