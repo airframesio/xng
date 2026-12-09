@@ -103,7 +103,10 @@ def fetch_member(url, main, member, dst, keep_bytes):
             os.remove(part + ".m")
         if small:
             # libarchive writes zeros for these tiny compressed members.
-            subprocess.run(["unar", "-q", "-f", "-o", td, part], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            try:
+                subprocess.run(["unar", "-q", "-f", "-o", td, part], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+            except FileNotFoundError:  # no unar: the sidecar is optional
+                pass
         else:
             subprocess.run(["bsdtar", "-xf", part, "-C", td], stderr=subprocess.DEVNULL, check=False)
         os.remove(part)

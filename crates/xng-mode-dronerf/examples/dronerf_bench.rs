@@ -5,6 +5,7 @@
 //! dronerf_bench run      <in.cf32> <rate> <center_hz> [seconds] [--all] [--db profiles.json]
 //! dronerf_bench enroll   <name> <variant> <make> <model> <source> <in.cf32> <rate> <center_hz> [seconds]
 //! dronerf_bench classify <profiles.json> <in.cf32> <rate> [seconds] [noise_db] [skip_seconds]
+//! dronerf_bench noise    <in.cf32> <rate> <seconds> <noise_db> <out.cf32>
 //! dronerf_bench slice    <in.cf32> <rate> <start_s> <duration_s> <offset_hz> <decimation> <out.cs8>
 //! ```
 //!
@@ -116,6 +117,14 @@ fn main() {
                 "{}",
                 serde_json::json!({"seen": em.iter().take(3).collect::<Vec<_>>(), "emitters": em.len(), "max_snr_db": if snr.is_finite() { Some(snr) } else { None }, "ranking": rank.iter().take(5).collect::<Vec<_>>()})
             );
+        }
+        Some("noise") => {
+            // The exact noisy input `classify` sees, for a reference tool.
+            let fs: f64 = a[3].parse().unwrap();
+            let mut iq = read_cf32(&a[2], 0, (fs * secs(&a, 4, 0.5)) as usize);
+            add_noise(&mut iq, a[5].parse().unwrap());
+            let bytes: Vec<u8> = iq.iter().flat_map(|s| [s.re.to_le_bytes(), s.im.to_le_bytes()]).flatten().collect();
+            std::fs::write(&a[6], &bytes).unwrap();
         }
         Some("slice") => {
             let fs: f64 = a[3].parse().unwrap();

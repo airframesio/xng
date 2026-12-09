@@ -11,6 +11,7 @@ Identification of real drones and controllers from RF alone, on the
 | `devices.json` | make and model for each RFUAV device name |
 | `run.py` | enrols the first-second excerpts, identifies the others, with optional added noise; writes `results.json` |
 | `corpus.py` | writes the xng-corpus manifest and sources file for the excerpts |
+| `rfuav_ref.py` | reference run: RFUAV's own published models (five DJI classes) on the same files and the same noise, using a clone of their repository as a black box |
 | `results.json` | the last recorded run |
 
 ```bash
