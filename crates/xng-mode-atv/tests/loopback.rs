@@ -330,3 +330,40 @@ fn dropped_samples_do_not_lose_the_lock() {
     let f = r.frames.last().expect("a picture");
     assert!(psnr(&f.luma(), &card.luma()) > 20.0, "the picture is whole again");
 }
+
+#[test]
+fn messages_name_the_fpv_channel() {
+    let card = test_pattern(Standard::Ntsc);
+    let mut cfg = SimConfig::new(Standard::Ntsc, 10.0e6);
+    cfg.duration_s = 0.14;
+    cfg.carrier_offset_hz = -0.9e6;
+    let r = run(&simulate(&cfg, &card), 10.0e6);
+    let ev = AtvEvent::Lock(r.locks[0].clone());
+    let prov = xng_types::Provenance {
+        station: xng_types::StationIdentity::new("TEST"),
+        app: xng_types::AppInfo::xng(),
+        sdr: None,
+        channel: None,
+    };
+    let details = |freq: u64| {
+        let m = xng_mode_atv::to_message(&ev, freq, prov.clone()).unwrap();
+        match m.body {
+            xng_types::MessageBody::Drone { protocol, kind, details } => {
+                assert_eq!(protocol, "analog-video");
+                assert_eq!(kind, "video_lock");
+                details
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    // Names come from the channel plans shared with the FPV detector.
+    let d = details(5_800_000_000);
+    assert_eq!(d["channel_label"], "F4");
+    assert_eq!(d["band"], "F");
+    assert_eq!(d["channel"], 4);
+    assert_eq!(d["id"], "5800000000");
+    assert_eq!(d["video_url"], "/video?f=5800000000");
+    assert_eq!(details(5_925_000_000)["channel_label"], "E7");
+    // Off the channel plans: reported without a channel name.
+    assert!(details(1_090_000_000).get("channel_label").is_none());
+}
