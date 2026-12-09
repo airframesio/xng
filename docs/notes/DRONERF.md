@@ -185,8 +185,11 @@ noise hurts (see the table above).
   folder of cf32 files, so they can be added when someone has them.
 - **Noise.** Identification holds until added noise reaches the capture's
   own power and falls beyond that. A burst must still stand 6 dB over the
-  floor in single spectrogram cells to be found; averaging cells would
-  find wide OFDM downlinks several dB lower.
+  floor in single spectrogram cells to be found. Finding wide bursts by
+  averaging cells was tried: it found them several dB lower but they could
+  not be told apart at that level, and the totals did not improve (43, 37,
+  27 and 14 of 45 against 42, 40, 26 and 15 down the test column), so it is
+  not in.
 - **Speed.** One thread runs at about half real time on 100 MS/s, and
   faster than real time at 20 MS/s.
 
@@ -197,7 +200,8 @@ noise hurts (see the table above).
   offset, ramp shape, I/Q imbalance) need several units of one model.
 - Run `bench/dronerf/rfuav_ref.py` (RFUAV's published DJI models) for a
   head-to-head; find or train a 37-device reference.
-- Burst finding on averaged spectrogram cells for weak wide signals.
+- Below 0 dB the limit is telling OFDM links apart, not finding them: pool
+  the cyclic-prefix correlation over all bursts of an emitter.
 - 5.8 GHz analog and digital FPV video is covered by the FPV and
   analog-video modes; this mode reports what it sees there as
   `ofdm-video` or `unknown`.
