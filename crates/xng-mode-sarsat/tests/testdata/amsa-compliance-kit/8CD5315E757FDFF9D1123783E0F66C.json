@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"8CD5315E757FDFF9D1123783E0F66C",
+"hexId":"19AA62BCEAFFBFF",
+"countryCode":205,
+"protocolType":"Aircraft Operator",
+"aircraftOperator":"NHV",
+"aircraftSerialNumber":117,
+"errorCorrectingCode1":"001110100010001001000",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true,
+"errorCorrectingCode2":"011001101100"}

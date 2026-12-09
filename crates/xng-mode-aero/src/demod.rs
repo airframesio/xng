@@ -7,8 +7,10 @@
 //! differential step — validated against JAERO's off-air 600 bps
 //! recording (UW appears in true polarity at 1200-bit frame spacing).
 //! This is simpler than JAERO's coherent OQPSK-decomposition demod at a
-//! sensitivity cost of a couple of dB (see PROVENANCE.md); the soft
-//! outputs feed the Viterbi.
+//! sensitivity cost of a couple of dB (see PROVENANCE.md). The continuous
+//! P channel now uses the coherent [`crate::msk::CoherentMsk`]; this
+//! discriminator remains the first pass of the C-band burst path, which
+//! needs instant acquisition on short bursts.
 
 use num_complex::Complex;
 use xng_dsp::{lowpass_taps, Fir};

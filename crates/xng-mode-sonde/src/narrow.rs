@@ -383,6 +383,85 @@ impl ToneDetector {
     }
 }
 
+/// [`ToneDetector`] for tones that wander: each side correlates with
+/// several frequencies and keeps the strongest. LMS6-1680's tones move
+/// over 20 kHz (they sag toward the carrier during runs of one bit), more
+/// than one symbol's correlator tolerates. Each correlation is a sliding
+/// sum, so the cost does not grow with the symbol length.
+pub struct ToneBank {
+    len: usize,
+    pos: usize,
+    /// Per frequency: rotation per sample, current phasor, the last
+    /// symbol's rotated samples (high and low tone) and their sums.
+    step: Vec<Complex<f64>>,
+    phasor: Vec<Complex<f64>>,
+    hi_ring: Vec<Vec<Complex<f64>>>,
+    lo_ring: Vec<Vec<Complex<f64>>>,
+    hi: Vec<Complex<f64>>,
+    lo: Vec<Complex<f64>>,
+    /// Samples since the sums were last added up afresh.
+    since: usize,
+}
+
+/// The sliding sums are added up afresh this often (rounding drift).
+const BANK_REFRESH: usize = 1 << 14;
+
+impl ToneBank {
+    pub fn new(rate: f64, devs_hz: &[f64], baud: f64) -> Self {
+        let len = ((rate / baud).round() as usize).max(2);
+        let n = devs_hz.len();
+        let zero = Complex::new(0.0, 0.0);
+        Self {
+            len,
+            pos: 0,
+            step: devs_hz
+                .iter()
+                .map(|&dev| Complex::from_polar(1.0, -TAU * dev / rate))
+                .collect(),
+            phasor: vec![Complex::new(1.0, 0.0); n],
+            hi_ring: vec![vec![zero; len]; n],
+            lo_ring: vec![vec![zero; len]; n],
+            hi: vec![zero; n],
+            lo: vec![zero; n],
+            since: 0,
+        }
+    }
+
+    /// As [`ToneDetector::process`], each side its strongest frequency.
+    pub fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<f32>) {
+        for &x in input {
+            let x = Complex::new(x.re as f64, x.im as f64);
+            let (mut hi, mut lo) = (0f64, 0f64);
+            for f in 0..self.step.len() {
+                let p = self.phasor[f];
+                let (h, l) = (x * p, x * p.conj());
+                self.hi[f] += h - self.hi_ring[f][self.pos];
+                self.lo[f] += l - self.lo_ring[f][self.pos];
+                self.hi_ring[f][self.pos] = h;
+                self.lo_ring[f][self.pos] = l;
+                self.phasor[f] = p * self.step[f];
+                hi = hi.max(self.hi[f].norm_sqr());
+                lo = lo.max(self.lo[f].norm_sqr());
+            }
+            self.pos += 1;
+            if self.pos == self.len {
+                self.pos = 0;
+            }
+            self.since += 1;
+            if self.since == BANK_REFRESH {
+                self.since = 0;
+                for f in 0..self.step.len() {
+                    let p = self.phasor[f];
+                    self.phasor[f] = p / p.norm();
+                    self.hi[f] = self.hi_ring[f].iter().sum();
+                    self.lo[f] = self.lo_ring[f].iter().sum();
+                }
+            }
+            out.push((hi.sqrt() - lo.sqrt()) as f32);
+        }
+    }
+}
+
 /// Mixes the channel by the tracked carrier.
 pub struct Mixer {
     rate: f64,
@@ -473,6 +552,38 @@ mod tests {
         mag.sort_by(|a, b| a.total_cmp(b));
         let typical = mag[mag.len() / 2];
         assert!((typical - want).abs() < 0.25 * want, "{typical} vs {want}");
+    }
+
+    #[test]
+    fn tone_bank_follows_a_wandering_tone() {
+        // Tones that sag from 60 to 44 kHz within a run, as LMS6-1680's do.
+        let rate = 192_000.0;
+        let baud = 9_616.0;
+        let sps = rate / baud;
+        let bits = [1, 1, 1, 1, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1];
+        let (mut phase, mut iq) = (0f64, Vec::new());
+        let mut run = 0usize;
+        let mut prev = -1;
+        for (n, &b) in bits.iter().enumerate() {
+            run = if b == prev { run + 1 } else { 0 };
+            prev = b;
+            let dev = 60_000.0 - 4_000.0 * run.min(4) as f64;
+            let f = if b == 1 { dev } else { -dev };
+            let end = ((n + 1) as f64 * sps).round() as usize;
+            while iq.len() < end {
+                phase += TAU * f / rate;
+                iq.push(Complex::from_polar(1.0f32, phase as f32));
+            }
+        }
+        let devs = [42_000.0, 48_000.0, 54_000.0, 60_000.0];
+        let mut bank = ToneBank::new(rate, &devs, baud);
+        let mut out = Vec::new();
+        bank.process(&iq, &mut out);
+        for (n, &b) in bits.iter().enumerate() {
+            // The window covers exactly bit n at its last sample.
+            let v = out[((n + 1) as f64 * sps).round() as usize - 1];
+            assert_eq!(v > 0.0, b == 1, "bit {n}: {v}");
+        }
     }
 
     #[test]

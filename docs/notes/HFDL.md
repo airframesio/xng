@@ -8,7 +8,12 @@ facts from ICAO Annex 10 Vol III Part I Ch. 11 (free PDF, ffac.ch) plus
 dumphfdl 1.7.0 source read **for wire layouts only — all code re-derived**
 per docs/REFERENCES.md. See PROVENANCE.md.
 
-On the full sigidwiki 21931 kHz Riverhead capture xng decodes 36 events
+2026-12-08 (feature/hfdl-beat-dumphfdl): on the same capture xng
+decodes 37 frames like dumphfdl 1.7.0 and more with added noise (sum over
++0/+3/+6/+9/+12/+15 dB: 190 vs 184) at about half dumphfdl's CPU; data
+soft decisions use Euclidean distance (amplitude included).
+
+Earlier: on the full sigidwiki 21931 kHz Riverhead capture xng decoded 36 events
 vs dumphfdl 1.7.0's 37 (97%; the residual single frame is the weakest
 4–5 dB / 300 bps burst, a sensitivity tail, not a convention bug — the
 frame-exact diff shows the data LPDUs match the oracle one-for-one). The
@@ -96,11 +101,26 @@ resets align with burst ends.
 
 ## Receive demod (`demod.rs`)
 
-1. **Hunt** — energy gate (asymmetric noise-floor tracker, fall-fast/
-   rise-slow so a sweep can't raise the gate above a burst), then
+0. **Channel selectivity** — a 51-tap 1.7 kHz lowpass after the DDC (and
+   on the direct 12 kS/s path). The DDC's decimation filter only guards
+   against aliasing, so without it the demod saw +-6 kHz of noise and the
+   neighbouring channels (21934 kHz bursts were decoded on 21931 and
+   filed under the wrong channel in multi-channel runs).
+1. **Hunt** — a repetition gate (`RepGate`: A1 and A2 are the same 127
+   chips, so a 127-symbol window correlates with the next one whatever the
+   carrier offset; O(1) sliding sums, gate `REP_GATE = 0.15`, and the
+   127-symbol repetition must be at least the 63-symbol one, which a
+   steady tone fails), then
    differential correlation against the 127-chip A sequence
-   (`a_diff_correlate`, CFO-immune; gate `CORR_A1 = 0.4`). The
-   differential metric also yields the per-symbol carrier rotation.
+   (`a_diff_correlate`, CFO-immune; gate `CORR_A1 = 0.3`), run on every
+   4th gated sample (`HUNT_DEC`; its peak is a symbol wide). A crossing is
+   not taken as the A1 start: the highest peak over the next 120 symbols
+   is (short of A2; a peak that is really A2 steps back 127 symbols).
+   Locking on the first crossing (rising edge or a sidelobe) failed M1 and
+   lost strong bursts. A lock that does not decode never skips the burst
+   length, only 64 samples. The differential metric also yields the
+   per-symbol carrier rotation. (The old per-sample energy gate passed
+   nearly every sample: the correlator was 90% of the CPU.)
 2. **Coherent A1 joint fit** (`a1_fit`) — over a symbol-denominated fine
    timing grid (±0.6 symbol, 0.25-sample step), the 127 known BPSK chip
    phases (signs removed, differential rotation pre-subtracted) are
@@ -108,8 +128,18 @@ resets align with burst ends.
    The minimum-cost grid point gives timing and per-symbol CFO jointly —
    no 2π/127-per-symbol aliasing (the same coherent sync that recovered
    the VDL2 XID bursts). Replaced the earlier quarter-sample search.
+2b. **Coarse timing/carrier search** (`coarse_refine`) — before M1, A1
+   and A2 (254 symbols, one coherent reference) are correlated over
+   ±0.26 rad/symbol (±75 Hz) in 0.02 steps, then ±3 samples × ±0.01
+   rad/symbol. The differential rotation from the hunt is unreliable on
+   weak or faded bursts (1.78 rad/symbol on a 5 dB burst whose real offset
+   was ~0.07), and the M1/T checks and the A1→A2 refinement (aliases at
+   2π/127) could not recover from it. This brought the six-channel run
+   from 50 to 52 frames (dumphfdl 51) and the noise sweep from 190 to 198.
 3. **M1 shift** matched against all 8 cyclic shifts (energy-normalized,
-   scale-invariant metric; gate `CORR_M1 = 0.4`) → rate/slot setting.
+   scale-invariant metric; accepted at `M1_GATE = 0.2`, or at `M1_WEAK =
+   0.15` when the 135 preamble T symbols also match, `T_GATE = 0.10`) →
+   rate/slot setting.
 4. **Carrier** — A1→A2 coherent phases (127 symbols apart) refine the
    per-symbol rotation; coherent-correlation sign resolves the global π.
 5. **Equalize + track** — a **symbol-spaced 7-tap LMS feed-forward

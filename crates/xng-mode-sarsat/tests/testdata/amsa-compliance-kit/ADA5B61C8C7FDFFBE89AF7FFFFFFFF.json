@@ -1,0 +1,11 @@
+{"messageType":"Standard Location (Long)",
+"hexData":"ADA5B61C8C7FDFFBE89AF7FFFFFFFF",
+"hexId":"5B4B6C3918FFBFF",
+"countryCode":730,
+"protocolType":"Aircraft Operator",
+"aircraftOperator":"FAC",
+"aircraftSerialNumber":140,
+"errorCorrectingCode1":"011111010001001101011",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true,
+"isLongMessageDefault":true}

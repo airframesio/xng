@@ -4774,6 +4774,7 @@ dependencies = [
  "xng-mode-ais",
  "xng-mode-aprs",
  "xng-mode-atcs",
+ "xng-mode-bluetooth",
  "xng-mode-dme",
  "xng-mode-dsc",
  "xng-mode-eot",
@@ -4791,6 +4792,7 @@ dependencies = [
  "xng-mode-uat",
  "xng-mode-vdes",
  "xng-mode-vdl2",
+ "xng-odid",
  "xng-proto",
  "xng-sdr",
  "xng-types",
@@ -4906,6 +4908,18 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-atcs"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-bluetooth"
 version = "0.35.8"
 dependencies = [
  "chrono",
@@ -5054,6 +5068,7 @@ version = "0.35.8"
 dependencies = [
  "chrono",
  "num-complex",
+ "rustfft",
  "serde",
  "serde_json",
  "xng-dsp",
@@ -5132,6 +5147,16 @@ dependencies = [
  "xng-acars",
  "xng-dsp",
  "xng-sdr",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-odid"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
  "xng-types",
 ]
 
