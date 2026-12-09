@@ -22,6 +22,8 @@
   "rid_wifi_pcap": 42,
   "rid_wifi_sdr_m2db": 20,
   "ble_offair": 3,
+  "uat_synth_5db": 350,
+  "uat_noise_max": 0,
   "sarsat_epirb": 1,
   "sarsat_sgb": 2,
   "dsc_vhf": 5,

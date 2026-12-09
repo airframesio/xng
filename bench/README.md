@@ -62,6 +62,13 @@ The DJI DroneID recordings are kept in the corpus repo under
 without it, `fetch-droneid.sh` fetches the public ones from upstream; see
 [docs/notes/DRONEID.md](../docs/notes/DRONEID.md).
 
+`uat-compare.sh` runs xng and dump978-fa (built at a pinned commit) on the
+same 978 MHz file and counts correct and false frames over a noise sweep.
+No antenna recording of UAT is public, so the file is generated from real
+frames by `crates/xng-mode-uat/examples/uat_synth.rs`; `run.sh` gates the
+5 dB point (`uat_synth_5db`) and a noise-only ceiling (`uat_noise_max`).
+Give the script a `.cu8` path to compare on a recording of your own.
+
 `cpu.sh` measures decode speed (×-realtime) per mode on the same
 fixtures. Aero, STD-C, and Iridium are fenced separately: their
 vendored `tests/data` fixtures assert exact decode results in

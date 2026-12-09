@@ -81,7 +81,7 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 
 | Mode | `--mode` | Decodes | Demod validation | Notes |
 |---|---|---|---|---|
-| UAT 978 MHz (DO-282B) | `uat` | ADS-B downlink (state vector) + FIS-B uplink (DLAC products), RS-FEC | **live off-air** (879 CRC-OK frames, real GA aircraft) + dump978 vectors | [UAT.md](docs/notes/UAT.md) |
+| UAT 978 MHz (DO-282B) | `uat` | ADS-B downlink (state vector) + FIS-B uplink (text products, **NEXRAD blocks, NOTAM/TFR, AIRMET, SIGMET and SUA records with their shapes**), soft-decision RS-FEC with erasures | **about 4 dB more sensitive than dump978-fa** on real frames re-modulated with noise (generated signal, no antenna recording yet); NEXRAD checked against dump978's legacy extractor; dump978 vectors | [UAT.md](docs/notes/UAT.md) |
 | Radiosondes (RS41, DFM-06/09/17, M10, M20, iMet-4, iMet-54, LMS6, MRZ-H1, MTS01, Meisei iMS-100/RS-11G, LMS6-1680) | `sonde` | RS41: de-whiten + RS(255,231) + STATUS/PTU/GPS; DFM: Manchester + Hamming [8,4] + CFG/GPS packets; M10/M20: differential Manchester + checksum; iMet-4: Bell 202 AFSK + CRC-16; iMet-54: UART NRZ + interleaved Hamming [8,4] + CRC-32; LMS6: K=7 Viterbi + RS(255,223) + CRC-16; MRZ-H1: Manchester + CRC-16 with repeat combining; MTS01: NRZ text frames + CRC-16; Meisei: biphase-S + BCH (46,34); LMS6-1680: wide FSK UART + CRC-16 | **real off-air, CI-gated** (RS41 119/119 vs rs1729 `rs41mod`; DFM-09 94 reports; M10 and M20 120/120; iMet-4 119/119; iMet-54 242/242; LMS6 120/120; MRZ-H1 30/30; MTS01 53/54; RS-11G 981 vs auto_rx 584, iMS-100 1019 vs 1035; LMS6-1680 122/122; weak-signal sweep per type in SONDE.md) | [SONDE.md](docs/notes/SONDE.md) |
 | NAVTEX (CCIR 476) | `navtex` | 4-of-7 + FEC-B time diversity + ZCZC framing | **real off-air, CI-gated** (decodes a real USCG message) | [NAVTEX.md](docs/notes/NAVTEX.md) |
 | COSPAS-SARSAT 406 | `sarsat` | first-gen (C/S T.001, BCH) and second-gen (T.018 DSSS, BCH(250,202)) beacons; ELT/EPIRB/PLB ID + position | AMSA compliance kit 114/114; real EPIRB + 2 real SGB bursts decode (bench-gated) | [SARSAT.md](docs/notes/SARSAT.md) |
@@ -164,8 +164,9 @@ signal than auto_rx too
 CI-gated fixtures also cover NAVTEX (a real USCG message), SARSAT (a real
 EPIRB and two second-generation bursts), VHF DSC (5 of 5 real calls),
 POCSAG, FLEX and EOT recordings, DME, VOR and ILS recordings, BLE, Remote
-ID over Wi-Fi and the false-positive ceilings; UAT is validated on a live
-978 MHz capture (879 CRC-OK frames) but the capture is not vendored. The
+ID over Wi-Fi and the false-positive ceilings; UAT is gated on real frames
+re-modulated with noise (no antenna recording of it is public), where it
+holds about 4 dB more than dump978-fa. The
 drone modes' results and what is still unverified for each are in the
 [benchmark notes](docs/notes/BENCHMARKS.md#drone-and-short-range-modes).
 

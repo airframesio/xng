@@ -32,6 +32,7 @@ pub mod demod;
 pub mod dlac;
 pub mod downlink;
 pub mod fec;
+pub mod fisb;
 pub mod modulate;
 pub mod uplink;
 
@@ -60,6 +61,8 @@ pub struct UatFrame {
     /// With-parity octets as sliced off-air (the RS codeword / interleaved
     /// uplink frame).
     pub wire_bytes: Vec<u8>,
+    /// The corrected payload, parity stripped (18, 34 or 432 bytes).
+    pub payload: Vec<u8>,
     pub level_dbfs: f32,
 }
 
@@ -103,9 +106,18 @@ impl UatChannelDecoder {
         let ddc = if (input_rate - CHANNEL_RATE).abs() < 1e-6 {
             None
         } else {
-            Some(Ddc::new(input_rate, CHANNEL_RATE, 0.0, CHANNEL_PASSBAND_HZ)?)
+            Some(Ddc::new(
+                input_rate,
+                CHANNEL_RATE,
+                0.0,
+                CHANNEL_PASSBAND_HZ,
+            )?)
         };
-        Ok(Self { ddc, demod: demod::FskDemod::new(), channel_buf: Vec::new() })
+        Ok(Self {
+            ddc,
+            demod: demod::FskDemod::new(),
+            channel_buf: Vec::new(),
+        })
     }
 
     /// Feed wideband IQ; return the UAT frames whose RS-FEC validated.
@@ -119,33 +131,14 @@ impl UatChannelDecoder {
             None => input,
         };
         let mut out = Vec::new();
-        for burst in self.demod.process(channel) {
-            // A downlink burst is sliced at the long length; the short
-            // block is its 30-byte prefix. Try the length the header
-            // implies first, then fall back — the RS gate validates.
-            let candidates: [&[u8]; 2] = if burst.downlink {
-                [&burst.bytes, demod::short_prefix(&burst.bytes)]
-            } else {
-                [&burst.bytes, &burst.bytes]
-            };
-            let mut seen_short = false;
-            for cand in candidates {
-                // Skip the duplicate uplink candidate.
-                if !burst.downlink && seen_short {
-                    break;
+        self.demod
+            .process(channel, |burst| match decode_burst(burst) {
+                Some(frame) => {
+                    out.push(frame);
+                    true
                 }
-                seen_short = true;
-                if let Ok((message, errors)) = decode_frame(cand) {
-                    out.push(UatFrame {
-                        message,
-                        errors,
-                        wire_bytes: cand.to_vec(),
-                        level_dbfs: burst.level_dbfs,
-                    });
-                    break;
-                }
-            }
-        }
+                None => false,
+            });
         out
     }
 
@@ -163,15 +156,68 @@ pub fn to_message(f: &UatFrame, frequency_hz: u64, source: Provenance) -> Messag
         mode: Mode::Uat,
         timestamp: Utc::now(),
         frequency_hz,
-        signal: SignalQuality { rssi_db: Some(f.level_dbfs), ..Default::default() },
+        signal: SignalQuality {
+            rssi_db: Some(f.level_dbfs),
+            ..Default::default()
+        },
         decode: DecodeQuality {
             crc_ok: true,
             fec_corrected: Some(f.errors as u32),
             errors: None,
         },
-        body: MessageBody::Uat { kind: f.kind().to_string(), details: f.details() },
+        body: MessageBody::Uat {
+            kind: f.kind().to_string(),
+            details: f.details(),
+        },
         raw: Some(f.wire_bytes.clone()),
         source,
+    }
+}
+
+/// Run the soft-decision RS gate on a sliced burst and decode the payload.
+///
+/// An all-zero block is a valid RS codeword, and it is exactly what a bare
+/// carrier slices to, so an all-zero payload is refused: no real frame is
+/// one (address 000000 with a zero state vector, or an uplink with no
+/// header).
+fn decode_burst(burst: &demod::Burst) -> Option<UatFrame> {
+    let frame = decode_burst_inner(burst)?;
+    if frame.payload.iter().all(|&b| b == 0) {
+        return None;
+    }
+    Some(frame)
+}
+
+fn decode_burst_inner(burst: &demod::Burst) -> Option<UatFrame> {
+    if burst.downlink {
+        let bytes = burst.bytes(fec::DOWNLINK_LONG_BLOCK);
+        let rel = burst.reliability(fec::DOWNLINK_LONG_BLOCK);
+        let c = fec::correct_downlink_soft(&bytes, &rel).ok()?;
+        let msg = UatDownlink::decode(&c.payload).ok()?;
+        let wire = if c.payload.len() == fec::DOWNLINK_SHORT_DATA {
+            bytes[..fec::DOWNLINK_SHORT_BLOCK].to_vec()
+        } else {
+            bytes
+        };
+        Some(UatFrame {
+            message: UatMessage::Downlink(Box::new(msg)),
+            errors: c.errors,
+            wire_bytes: wire,
+            payload: c.payload,
+            level_dbfs: burst.level_dbfs,
+        })
+    } else {
+        let bytes = burst.bytes(fec::UPLINK_FRAME_BYTES);
+        let rel = burst.reliability(fec::UPLINK_FRAME_BYTES);
+        let (data, errors) = fec::correct_uplink_soft(&bytes, &rel).ok()?;
+        let msg = UatUplink::decode(&data).ok()?;
+        Some(UatFrame {
+            message: UatMessage::Uplink(Box::new(msg)),
+            errors,
+            wire_bytes: bytes,
+            payload: data,
+            level_dbfs: burst.level_dbfs,
+        })
     }
 }
 

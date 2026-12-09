@@ -5,6 +5,7 @@
 //! (`uat_decode_uplink_mdb` / `uat_decode_info_frame`).
 
 use crate::dlac::{self, TextReport};
+use crate::fisb::{self, Nexrad, Overlay, ServiceStatusEntry};
 use serde::Serialize;
 
 /// Maximum information frames dump978 will parse from one uplink MDB.
@@ -53,6 +54,29 @@ pub struct FisbProduct {
     /// Decoded text reports, present for DLAC-text products.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<SerReport>,
+    /// Segmentation header, present when the S flag is set: this APDU is
+    /// one piece of a larger product file, and its payload is not decoded
+    /// on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub segment: Option<Segment>,
+    /// Decoded radar mosaic blocks (products 63, 64).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nexrad: Option<Nexrad>,
+    /// Decoded text / graphic overlay records (NOTAM-TFR, AIRMET, SIGMET,
+    /// SUA, G-AIRMET, CWA: products 8, 11–17).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub overlay: Option<Overlay>,
+}
+
+/// Where a segmented APDU sits in its product file (DO-358; layout as in
+/// fisb-decode `decodeApduHeader`).
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Segment {
+    pub product_file_id: u32,
+    /// Number of APDUs in the product file.
+    pub product_file_length: u32,
+    /// 1-based index of this APDU.
+    pub apdu_number: u32,
 }
 
 /// Serializable form of a [`TextReport`].
@@ -69,7 +93,12 @@ pub struct SerReport {
 
 impl From<TextReport> for SerReport {
     fn from(t: TextReport) -> Self {
-        SerReport { report_type: t.report_type, location: t.location, time: t.time, text: t.text }
+        SerReport {
+            report_type: t.report_type,
+            location: t.location,
+            time: t.time,
+            text: t.text,
+        }
     }
 }
 
@@ -81,6 +110,9 @@ pub struct InfoFrame {
     pub frame_type: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fisb: Option<FisbProduct>,
+    /// Aircraft the station is serving TIS-B/ADS-R traffic to (type 15).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub service_status: Vec<ServiceStatusEntry>,
     /// Raw frame payload when not parsed as FIS-B.
     #[serde(skip)]
     pub data: Vec<u8>,
@@ -128,8 +160,7 @@ impl UatUplink {
             let app = &mdb[8..8 + APP_DATA_LEN];
             let mut pos = 0usize;
             while info_frames.len() < MAX_INFO_FRAMES && pos + 2 <= app.len() {
-                let length =
-                    (((app[pos] as usize) << 1) | ((app[pos + 1] as usize) >> 7)) & 0x1ff;
+                let length = (((app[pos] as usize) << 1) | ((app[pos + 1] as usize) >> 7)) & 0x1ff;
                 let frame_type = (app[pos + 1] & 0x0f) as u32;
                 if pos + length + 2 > app.len() {
                     break; // overrun
@@ -139,13 +170,28 @@ impl UatUplink {
                 }
                 let data = app[pos + 2..pos + 2 + length].to_vec();
                 let fisb = parse_fisb(frame_type, &data);
-                info_frames.push(InfoFrame { length, frame_type, fisb, data });
+                let service_status = if frame_type == 15 {
+                    fisb::decode_service_status(&data)
+                } else {
+                    Vec::new()
+                };
+                info_frames.push(InfoFrame {
+                    length,
+                    frame_type,
+                    fisb,
+                    service_status,
+                    data,
+                });
                 pos += length + 2;
             }
         }
 
         Ok(UatUplink {
-            site: UplinkSite { lat, lon, position_valid },
+            site: UplinkSite {
+                lat,
+                lon,
+                position_valid,
+            },
             utc_coupled,
             app_data_valid,
             slot_id,
@@ -212,7 +258,44 @@ fn parse_fisb(frame_type: u32, data: &[u8]) -> Option<FisbProduct> {
     let product_id = (((data[0] & 0x1f) as u32) << 6) | ((data[1] >> 2) as u32);
     let s_flag = (data[1] & 0x02) != 0;
 
+    // With the S flag, 28 bits of segmentation header follow the time
+    // (product file id 10, file length 9, APDU number 9), then the payload
+    // resumes on the next octet. Only the two time layouts DO-358 ground
+    // stations send (hours:minutes, with or without month/day) are read.
+    let mut segment = None;
+    let mut payload_start = payload_start;
+    if s_flag && matches!(t_opt, 0 | 2) {
+        let bit0 = if t_opt == 0 { 28 } else { 37 };
+        let field = |off: usize, n: usize| -> Option<u32> {
+            let mut v = 0u32;
+            for i in bit0 + off..bit0 + off + n {
+                v = (v << 1) | ((data.get(i / 8)? >> (7 - i % 8)) & 1) as u32;
+            }
+            Some(v)
+        };
+        segment = Some(Segment {
+            product_file_id: field(0, 10)?,
+            product_file_length: field(10, 9)?,
+            apdu_number: field(19, 9)?,
+        });
+        payload_start = (bit0 + 28).div_ceil(8);
+        if payload_start > data.len() {
+            return None;
+        }
+    }
+
     let payload = data[payload_start..].to_vec();
+    let whole = !s_flag;
+    let nexrad = if whole && matches!(product_id, 63 | 64) {
+        fisb::decode_nexrad(product_id, &payload)
+    } else {
+        None
+    };
+    let overlay = if whole && fisb::is_overlay_product(product_id) {
+        fisb::decode_overlay(product_id, &payload)
+    } else {
+        None
+    };
     let reports = if dlac::is_dlac_text(product_id) {
         dlac::split_text_reports(&dlac::decode_dlac(&payload))
             .into_iter()
@@ -232,5 +315,8 @@ fn parse_fisb(frame_type: u32, data: &[u8]) -> Option<FisbProduct> {
         time,
         data: payload,
         reports,
+        segment,
+        nexrad,
+        overlay,
     })
 }
