@@ -1,0 +1,16 @@
+[package]
+name = "xng-mode-fpv"
+description = "Analog FPV video transmitter detector for xng: wideband occupancy, FM-video line-rate confirmation (PAL/NTSC), 5.8 GHz and 1.2 GHz channel plans and band scanning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+num-complex = { workspace = true }
+rustfft = { workspace = true }
+xng-types = { workspace = true }
