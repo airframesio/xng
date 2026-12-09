@@ -25,6 +25,16 @@ target/release/examples/bt_corpus synth /tmp/bt --snr 12 --repeat 50
 xng decode /tmp/bt_ble37.cs8 -m ble -r 4000000 -c 2402M --channels 2402
 ```
 
+## Where the corpus lives
+
+Only two small files are in this repository (the crate's `tests/data`, 65 KB),
+so CI still checks a real signal. The full set belongs in
+**airframesio/xng-corpus** under `iq/bluetooth/` with its `manifest.jsonl`
+and `SOURCES.md`: the whole off-air recording and the generated corpora at
+30 dB and 12 dB with their truth files. With a clone at `$XNG_CORPUS`,
+`run.sh` checks every file against the floor in the manifest
+(`corpus_gate.py`); without one the step is skipped.
+
 `bench/run.sh` gates the off-air capture (`ble_offair` in
 `baselines.json`). Results and open gaps are in
 `docs/notes/BLUETOOTH.md`.
