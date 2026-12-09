@@ -936,11 +936,12 @@ impl ModeChannel {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = frames
+                let msgs: Vec<Message> = frames
                     .iter()
                     .map(|f| xng_mode_flex::to_message(f, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
             Self::Vdes(dec) => {
                 let frames = dec.process(iq);
@@ -1126,6 +1127,19 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::Flex(dec) = self {
+            // Pages still waiting for a fragment when the recording ended.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_flex::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let frames = dec.flush();
+            let seen = frames.len() as u64;
+            let msgs: Vec<Message> =
+                frames.iter().map(|f| xng_mode_flex::to_message(f, freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
             return;
         }
         if let Self::Pocsag(dec) = self {

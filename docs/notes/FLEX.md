@@ -31,14 +31,40 @@ paging, 51 s, `FLEX_1600_2fsk_P2000_proef_alarm.flac`; xng-corpus
 layout of xng's own synthetic modulator, while real 2-level FLEX has the
 same layout as 4-level (dotting, FIW, Sync 2, then the column-interleaved
 88-word block). The live 1600 lane now sends its bits (1 as the top level,
-0 as the bottom) through the symbol path, and decodes **36** pages,
-including 4 of the 6 alphanumeric pages multimon-ng's FLEX_NEXT test
-lists (`TESTOPROEP MOB`, `B2 Eindhoven Rit: 105012`, and the
-`Test: Proefalarm ...` page on 1400521 and, cut short, 1400141). Not yet
-done, so behind multimon-ng's FLEX_NEXT here: **fragment reassembly**
-(eight of the 36 are halves of a long message sent across two frames),
-group (tagged) messages and instruction words. The fixed-rate
-`decode_bits` path and its synthetic tests keep the old layout.
+0 as the bottom) through the symbol path.
+
+It now gives **34** pages and every alphanumeric line multimon-ng's
+FLEX_NEXT test expects (7 of 7, including the joined page and the group
+call):
+
+- **Split pages are joined.** The first word an alpha vector points at is
+  the message header: 10-bit fragment check (bits 0..=9), continued flag
+  (bit 10), fragment number (bits 11..=12: 3 on the first or only fragment,
+  then 0, 1, 2, ...) and message number (bits 13..=18). Only the first
+  fragment carries the signature character, so a continuation's first word
+  is three text characters (the old decoder dropped one, e.g. `Pr` +
+  `efalarm`). The fragment check is the ones' complement of the sum of the
+  message words' bytes (21-bit words as 8 + 8 + 5 bits, the check field
+  taken as zero); found from the recording, it holds on all 42 alpha
+  bodies in it. `FlexChannelDecoder` holds a continued page per capcode and
+  appends the next fragment; the joined page carries `fragments`, and a
+  page whose tail never comes (4 frames, about 7.5 s, or end of input via
+  `flush()`) is emitted with `incomplete` and `crc_ok` false. The eight
+  pages split across two frames are now whole.
+- **Group messages are read.** A short instruction vector (type 1,
+  instruction 0 in bits 7..=9) assigns a pager temporary address slot
+  bits 17..=20 for the group message in frame bits 10..=16. Temporary
+  addresses `0x1F7800..=0x1F780F` decode as one-word capcodes
+  2029568..=2029583. The decoder collects the pagers assigned to a slot and
+  puts them in the group message's `group`, with `temp_address`; the
+  instructions themselves are not emitted. Both P2000 group calls decode
+  (slot 4 in frame 40 for 1420033 and 1420999, slot 15 in frame 44).
+- **Short pages pass.** A page whose fragment check matches skips the
+  6-character minimum of the garble gate, so `test` (capcode 1120103)
+  comes through.
+
+The fixed-rate `decode_bits` path and its synthetic tests keep the old
+layout.
 
 ## Rates & auto-detection (1600 / 3200 / 6400)
 

@@ -184,7 +184,8 @@ fi
 # audio (`-f audio` FM-modulates them onto IQ). POCSAG: multimon-ng's three
 # test samples (512 / 1200 / 2400 bps, originally sigidwiki), one message each,
 # matching multimon-ng's expected output. FLEX: multimon-ng's P2000 1600 bps
-# 2-level sample (37 pages). EOT: PyEOT's demo recording, three BCH-clean
+# 2-level sample: 34 pages, split pages joined, the two group calls with
+# their member pagers. EOT: PyEOT's demo recording, three BCH-clean
 # end-of-train packets.
 paging_present=1
 for f in pocsag_512_22050.wav pocsag_1200_22050.wav pocsag_2400_22050.wav \

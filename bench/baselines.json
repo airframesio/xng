@@ -25,7 +25,7 @@
   "adsb_quiet_max": 4,
   "pocsag_offair": 3,
   "pocsag_offair_max": 3,
-  "flex_p2000": 35,
+  "flex_p2000": 34,
   "eot_offair": 3,
   "eot_offair_max": 3
 }
