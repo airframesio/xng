@@ -45,6 +45,8 @@ export const MODES: ModeMeta[] = [
   { id: "meshtastic", name: "Meshtastic", what: "LoRa mesh messages and node positions", family: "ground" },
   { id: "meshcore", name: "MeshCore", what: "LoRa mesh adverts and channel messages", family: "ground" },
   { id: "fanet", name: "FANET", what: "Paraglider, UAV and weather station tracking over LoRa", family: "air" },
+  { id: "ble", name: "Bluetooth LE", what: "Advertising devices, beacons, trackers and drone Remote ID carriers", family: "ground" },
+  { id: "bt-classic", name: "Bluetooth Classic", what: "Piconets, inquiry scans and inquiry responses", family: "ground" },
 ];
 
 const BY_ID = new Map(MODES.map((m) => [m.id, m]));

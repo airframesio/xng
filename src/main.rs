@@ -33,8 +33,8 @@ struct Cli {
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
-    /// vdes, time, dme, meshtastic, meshcore, fanet, vor, or ils (localizer and
-    /// glideslope)
+    /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
+    /// glideslope), ble (advertising on 2402/2426/2480 MHz) or bt-classic
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -516,7 +516,7 @@ enum Command {
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
         /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot,
-        /// flex, vdes, time, meshtastic, meshcore, fanet
+        /// flex, vdes, time, meshtastic, meshcore, fanet, ble, bt-classic
         #[arg(short, long, default_value = "acars")]
         mode: String,
         /// Capture sample rate in Hz (the mode's plan default when omitted)

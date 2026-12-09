@@ -2298,6 +2298,7 @@ const MODE_COLORS = {
   acars: '#e0af68', vdl2: '#7aa2f7', hfdl: '#bb9af7', adsb: '#7dcfff',
   modes: '#7dcfff', ais: '#9ece6a', aero: '#f7768e', stdc: '#ff9e64',
   iridium: '#73daca', meshtastic: '#67ea94', meshcore: '#f7768e', fanet: '#e0af68', vor: '#bb9af7', ils: '#ff9e64',
+  ble: '#5b9dff', 'bt-classic': '#9d7cd8',
 };
 const modeColor = m => MODE_COLORS[m] || '#9aa5ce';
 
@@ -2365,7 +2366,22 @@ const planeIcon = (a) => {
     AIRCRAFT_SET.aircraftIconSvg(key, altColor(a.alt), altStroke(a.alt)).replace('width="32" height="32"', `width="${px}" height="${px}"`) + '</div>',
     iconSize: [px, px], iconAnchor: [px / 2, px / 2], popupAnchor: [0, -px / 2 - 4] });
 };
-// Radiosondes (balloon icon) and ADS-L light aircraft get set icons too.
+// Radiosondes (balloon icon) and ADS-L aircraft get set icons too. ADS-L
+// reports its own aircraft category, so a glider, a helicopter and a drone
+// each get their shape, turned to the ground track.
+const ADSL_ICON = { light_fixed_wing: 'light', small_to_heavy_fixed_wing: 'regional', light_rotorcraft: 'helicopter',
+  heavy_rotorcraft: 'helicopter', glider: 'glider', lighter_than_air: 'balloon', ultralight: 'ultralight',
+  paraglider: 'ultralight', hang_glider: 'ultralight', paramotor: 'ultralight', skydiver: 'ultralight',
+  evtol_uam: 'evtol', gyrocopter: 'gyroplane', uas_open: 'drone', uas_specific: 'drone', uas_certified: 'uav',
+  model_plane: 'uav' };
+const ADSL_LABEL = { none: 'aircraft', light_fixed_wing: 'light aircraft', small_to_heavy_fixed_wing: 'aircraft',
+  light_rotorcraft: 'helicopter', heavy_rotorcraft: 'heavy helicopter', glider: 'glider', lighter_than_air: 'balloon / airship',
+  ultralight: 'ultralight', paraglider: 'paraglider', hang_glider: 'hang glider', paramotor: 'paramotor',
+  skydiver: 'skydiver', evtol_uam: 'eVTOL', gyrocopter: 'gyrocopter', uas_open: 'drone (open)',
+  uas_specific: 'drone (specific)', uas_certified: 'drone (certified)', model_plane: 'model plane' };
+const adslLabel = (b) => ADSL_LABEL[b.category] || 'aircraft';
+const adslEmergency = (b) => b.emergency && b.emergency !== 'undefined' && b.emergency !== 'no_emergency'
+  ? String(b.emergency).replace(/_/g, ' ') : null;
 // FANET says what is flying (or standing): pick the matching set icon.
 const FANET_ICON = { paraglider: 'ultralight', hangglider: 'ultralight', balloon: 'hot-air-balloon', glider: 'glider',
   powered_aircraft: 'light', helicopter: 'helicopter', uav: 'drone' };
@@ -2383,10 +2399,13 @@ const beaconIcon = (b) => {
     return L.divIcon({ className: '', html: `<div style="width:${px}px;height:${px}px;transform:rotate(${Number(b.course) || 0}deg)">${svg.replace('width="32" height="32"', `width="${px}" height="${px}"`)}</div>`,
       iconSize: [px, px], iconAnchor: [px / 2, px / 2], popupAnchor: [0, -px / 2 - 4] });
   }
-  const key = b.mode === 'sonde' ? 'balloon' : 'light';
-  const px = b.mode === 'sonde' ? 22 : 18;
-  const svg = b.mode === 'sonde' ? AIRCRAFT_SET.aircraftIconSvg(key) : AIRCRAFT_SET.aircraftIconSvg(key, altColor(mToFt(b.alt)), altStroke(mToFt(b.alt)));
-  return L.divIcon({ className: '', html: `<div style="width:${px}px;height:${px}px">${svg.replace('width="32" height="32"', `width="${px}" height="${px}"`)}</div>`,
+  const sonde = b.mode === 'sonde';
+  const key = sonde ? 'balloon' : (ADSL_ICON[b.category] || 'light');
+  const px = sonde ? 22 : 20;
+  const svg = sonde || key === 'balloon' ? AIRCRAFT_SET.aircraftIconSvg(key)
+    : AIRCRAFT_SET.aircraftIconSvg(key, adslEmergency(b) ? '#f7768e' : altColor(mToFt(b.alt)), altStroke(mToFt(b.alt)));
+  const turn = !sonde && key !== 'balloon' && b.course != null ? `transform:rotate(${Math.round(b.course)}deg)` : '';
+  return L.divIcon({ className: '', html: `<div style="width:${px}px;height:${px}px;${turn}">${svg.replace('width="32" height="32"', `width="${px}" height="${px}"`)}</div>`,
     iconSize: [px, px], iconAnchor: [px / 2, px / 2], popupAnchor: [0, -px / 2 - 4] });
 };
 // Vessel icons: the Airframes marine set (airframesio/assets marine/,
@@ -3163,24 +3182,31 @@ function render() {
       if (stale) { stale.layer.removeLayer(stale.marker); markers.delete('b' + b.mode + ':' + b.id); }
       continue;
     }
-    const label = escapeHtml(fanet ? fanetLabel(b) : String(b.id || b.mode || ''));
     const sonde = b.mode === 'sonde';
-    const moving = sonde || fanet;
+    const adsl = b.mode === 'ads-l';
+    const moving = sonde || adsl || fanet;
+    const reg = adsl && b.info && b.info.registration;
+    const label = escapeHtml(fanet ? fanetLabel(b) : String(reg || b.id || b.mode || ''));
+    const st = adsl && b.status;
+    const list = (v) => Array.isArray(v) && v.length ? escapeHtml(v.join(', ').replace(/_/g, ' ')) : null;
     const wx = (fanet && b.weather) || {};
     const num = (v, d, unit) => v != null ? Number(v).toFixed(d) + unit : null;
     const popup = entityPopup('', label, [
+      ['EMERGENCY', adsl && adslEmergency(b) ? escapeHtml(adslEmergency(b)) : null],
       ['mode', escapeHtml(String(b.mode || ''))],
-      ['id', escapeHtml(String(b.id || ''))],
+      ['id', escapeHtml(String(b.id || '')) + (adsl && b.addr_type ? ` (${escapeHtml(String(b.addr_type))})` : '')],
       ['name', fanet && b.name ? escapeHtml(String(b.name)) : null],
-      ['type', sonde && (b.subtype || b.kind) ? escapeHtml(String(b.subtype || b.kind).toUpperCase()) : null],
+      ['type', sonde && (b.subtype || b.kind) ? escapeHtml(String(b.subtype || b.kind).toUpperCase()) : adsl ? escapeHtml(adslLabel(b)) : null],
       ['type', fanet && b.subtype ? escapeHtml(String(b.subtype).replace(/_/g, ' ')) : null],
+      ...(adsl && b.info ? Object.entries(b.info).map(([k, v]) => [escapeHtml(k.replace(/_/g, ' ')), escapeHtml(String(v))]) : []),
+      ['state', adsl && b.state && b.state !== 'undefined' ? escapeHtml(String(b.state).replace(/_/g, ' ')) : null],
       ['state', fanet && b.ground ? escapeHtml(String(b.ground).replace(/_/g, ' ')) : null],
       ['DISTRESS', fanet && b.distress ? 'yes' : null],
       ['maker', fanet && b.manufacturer ? escapeHtml(String(b.manufacturer)) : null],
       ['device', fanet && b.device_type ? escapeHtml(String(b.device_type)) : null],
       ['ICAO', fanet && b.icao ? escapeHtml(String(b.icao)) : null],
-      ['frequency', moving && b.freq_hz ? (b.freq_hz / 1e6).toFixed(3) + ' MHz' : null],
-      ['altitude', b.alt != null ? fmtAlt(mToFt(b.alt), true) : null],
+      ['frequency', moving && b.freq_hz ? (b.freq_hz / 1e6).toFixed(3) + ' MHz' + (adsl && b.band ? ` (${escapeHtml(String(b.band).toUpperCase())}-band)` : '') : null],
+      ['altitude', b.alt != null ? fmtAlt(mToFt(b.alt), true) + (adsl ? ' HAE' : '') : null],
       ['climb', moving && b.climb_ms != null ? (b.climb_ms > 0 ? '+' : '') + Number(b.climb_ms).toFixed(1) + ' m/s' : null],
       ['speed', moving && b.speed_ms != null ? Math.round(b.speed_ms * 3.6) + ' km/h' + (b.course != null ? ' @ ' + Math.round(b.course) + '°' : '') : null],
       ['temperature', num(wx.temperature_c, 1, ' °C')],
@@ -3192,8 +3218,15 @@ function render() {
       ['gateway', fanet && b.gateway ? 'internet gateway' : null],
       ['last text', fanet && b.text ? escapeHtml(String(b.text).slice(0, 80)) : null],
       ['SNR', fanet && b.snr != null ? escapeHtml(String(b.snr)) + ' dB' : null],
-      ['satellites', sonde ? b.sats : null],
-      ['battery', sonde && b.battery_v != null ? Number(b.battery_v).toFixed(1) + ' V' : null],
+      ['position quality', adsl && b.nic && b.nic !== 'unknown' ? escapeHtml(String(b.nic)) + (b.hacc && b.hacc !== 'unknown' ? ', accuracy ' + escapeHtml(String(b.hacc)) : '') : null],
+      ['signal', adsl && b.rssi != null ? Number(b.rssi).toFixed(0) + ' dBFS' + (b.snr != null ? ', SNR ' + Number(b.snr).toFixed(0) + ' dB' : '') : null],
+      ['relayed', adsl && b.via ? 'uplink from ' + escapeHtml(String(b.via)) : adsl && b.relay ? 'yes' : null],
+      ['receives', st ? list(st.receives) : null],
+      ['transmits', st ? list(st.transmits) : null],
+      ['ADS-L receive', st ? `M ${escapeHtml(String(st.m_band_receive))}, LDR ${escapeHtml(String(st.o_band_ldr_receive))}, HDR ${escapeHtml(String(st.o_band_hdr_receive))}` : null],
+      ['transponder', st && st.transponder && st.transponder !== 'none' ? escapeHtml(String(st.transponder).replace(/_/g, ' ')) : null],
+      ['satellites', sonde || adsl ? b.sats : null],
+      ['battery', (sonde || adsl) && b.battery_v != null ? Number(b.battery_v).toFixed(1) + ' V' : null],
       ['frame', sonde ? b.frame : null],
       ['msgs', b.msgs],
       ['seen', `${fmtAge(s.now - b.seen)} ago`],
@@ -3326,21 +3359,26 @@ function render() {
   }
   for (const b of (s.beacons || [])) {
     const fanet = b.mode === 'fanet';
+    const adsl = b.mode === 'ads-l';
     const emoji = fanet ? fanetEmoji(b) : (BEACON_EMOJI[b.mode] || '📡');
     const ids = String(b.id || '');
-    const shown = fanet ? fanetLabel(b) : ids;
+    // ADS-L says what is flying and how fast: show that, not just the mode.
+    const reg = adsl && b.info && b.info.registration ? String(b.info.registration) : '';
+    const shown = fanet ? fanetLabel(b) : (reg || ids);
     // FANET rows say what the device is and how it moves.
-    const what = fanet ? String(b.ground || b.subtype || 'fanet').replace(/_/g, ' ') : String(b.mode || '');
+    const type = fanet ? String(b.ground || b.subtype || 'fanet').replace(/_/g, ' ')
+      : adsl ? 'ads-l ' + adslLabel(b) : String(b.mode || '');
+    const kt = adsl && b.speed_ms != null ? Math.round(b.speed_ms * 1.943844) : undefined;
     const kmh = fanet && b.speed_ms != null ? Math.round(b.speed_ms * 3.6) : '';
     const climb = fanet && b.climb_ms != null ? (b.climb_ms > 0 ? '+' : '') + Number(b.climb_ms).toFixed(1) : '';
     const wx = (fanet && b.weather) || {};
     const wind = wx.wind_speed_kmh != null ? `${Math.round(wx.wind_heading_deg || 0)}° ${Number(wx.wind_speed_kmh).toFixed(0)} km/h` : '';
     ents.push({
       k: 'b' + b.mode + ':' + b.id, id: ids, type: 'beacon', fanet, lat: b.lat ?? null, lon: b.lon ?? null, srcs: [], expandable: false,
-      color: '#e0af68', name: `${ic(emoji)}${escapeHtml(shown)}`, seen: b.seen,
-      sv: { id: shown, flight: '', icao: '', reg: '', type: what, alt: mToFt(b.alt), kt: undefined, msgs: b.msgs, seen: b.seen || 0 },
-      cols: ['', '', '', escapeHtml(what), fmtAlt(mToFt(b.alt), true), '', b.msgs ?? ''],
-      f: { id: escapeHtml(ids), type: escapeHtml(what), alt: fmtAlt(mToFt(b.alt), true), msgs: b.msgs ?? '',
+      color: adsl && adslEmergency(b) ? '#f7768e' : '#e0af68', name: `${ic(emoji)}${escapeHtml(shown)}`, seen: b.seen,
+      sv: { id: fanet ? shown : ids, flight: '', icao: '', reg, type, alt: mToFt(b.alt), kt, msgs: b.msgs, seen: b.seen || 0 },
+      cols: ['', '', escapeHtml(reg), escapeHtml(type), fmtAlt(mToFt(b.alt), true), kt ?? '', b.msgs ?? ''],
+      f: { id: escapeHtml(ids), reg: escapeHtml(reg), type: escapeHtml(type), alt: fmtAlt(mToFt(b.alt), true), kt: kt ?? '', msgs: b.msgs ?? '',
         name: escapeHtml(String(b.name || '')), maker: escapeHtml(String(b.manufacturer || '')), kmh, climb,
         wind: escapeHtml(wind), temp: wx.temperature_c != null ? Number(wx.temperature_c).toFixed(1) : '',
         snr: b.snr ?? '', text: escapeHtml(String(b.text || '').slice(0, 60)) },
@@ -3402,6 +3440,27 @@ function render() {
       cols: ['', '', net, escapeHtml(String(n.hw || '')), fmtAlt(mToFt(n.alt), true), '', n.msgs ?? ''],
       f: { net, node: escapeHtml(String(n.id || '')), hw: escapeHtml(String(n.hw || '')), batt: n.batt ?? '', snr: n.snr ?? '', hops: n.hops ?? '',
         text: escapeHtml(txt.slice(0, 48)), msgs: n.msgs ?? '' },
+    });
+  }
+  // Bluetooth: BLE advertisers by address, Classic piconets by LAP / address.
+  for (const b of (s.bt_devices || [])) {
+    const ble = b.proto === 'ble';
+    const net = ble ? 'BLE' : 'Classic';
+    const tags = (b.tags || []).map(String);
+    const drone = tags.includes('drone') || tags.includes('drone_vendor') || tags.includes('aircraft');
+    const nm = String(b.name || b.id || '');
+    const addrType = ble ? String(b.addr_type || '').replace(/_/g, ' ') : (b.uap ? 'LAP + UAP' : (String(b.id).includes('?') ? 'LAP only' : 'full address'));
+    const what = [b.vendor, b.class].filter(Boolean).map(String).join(' · ');
+    const svc = (b.services || []).map(String).join(', ');
+    ents.push({
+      k: 'bt' + b.proto + ':' + b.id, id: nm, type: 'bluetooth', lat: null, lon: null, srcs: [], expandable: false,
+      color: drone ? '#ff9e64' : (ble ? '#5b9dff' : '#9d7cd8'),
+      name: `${ic(drone ? '🛸' : 'ᛒ')}${escapeHtml(nm)}`, seen: b.seen,
+      sv: { id: nm, flight: '', icao: '', reg: net, type: what, alt: undefined, kt: undefined, msgs: b.msgs, seen: b.seen || 0 },
+      cols: ['', '', net, escapeHtml(what), '', '', b.msgs ?? ''],
+      f: { net, addr: escapeHtml(String(b.id || '')), addrtype: escapeHtml(addrType), vendor: escapeHtml(what),
+        last: escapeHtml(String(b.packet_type || b.kind || '').replace(/_/g, ' ')), ch: b.channel ?? '', rssi: b.rssi ?? '',
+        tags: escapeHtml(tags.join(', ')), svc: escapeHtml(svc.slice(0, 60)), msgs: b.msgs ?? '' },
     });
   }
   for (const n of (s.navaids || [])) {
@@ -3471,6 +3530,8 @@ function render() {
       cols: [['proto', 'proto'], ['capcode', 'capcode', 1], ['function', 'fn', 1], ['baud', 'baud', 1], ['text', 'text'], ['msgs', 'msgs', 1]] },
     { key: 'mesh', label: '📶 Mesh', types: ['mesh'],
       cols: [['net', 'network'], ['node', 'node'], ['hw', 'type'], ['batt', 'batt %', 1], ['snr', 'snr', 1], ['hops', 'hops', 1], ['text', 'last text'], ['msgs', 'msgs', 1]] },
+    { key: 'bluetooth', label: 'ᛒ Bluetooth', types: ['bluetooth'],
+      cols: [['net', 'radio'], ['addr', 'address'], ['addrtype', 'address type'], ['vendor', 'vendor / class'], ['last', 'last'], ['ch', 'ch', 1], ['rssi', 'rssi dB', 1], ['tags', 'tags'], ['svc', 'services'], ['msgs', 'msgs', 1]] },
     { key: 'navaids', label: '🧭 Navaids', types: ['navaid'],
       cols: [['freq', 'MHz', 1], ['kind', 'type'], ['status', 'status'], ['reading', 'radial / DDM'], ['spread', 'spread'], ['cn0', 'C/N0 dB-Hz', 1], ['msgs', 'msgs', 1]] },
     { key: 'time', label: '🕰️ Time', types: ['time'],

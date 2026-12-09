@@ -632,16 +632,50 @@ pub fn summary(msg: &Message) -> String {
             s
         }
         MessageBody::AdsL { kind, details } => {
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str());
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
             let mut s = format!("ADS-L {kind}");
-            for (key, label) in [("address", "addr"), ("aircraft_type", "type"), ("ground_speed", "gs"), ("track", "trk"), ("altitude", "alt")] {
-                if let Some(v) = details.get(key) {
-                    s.push_str(&format!(" {label}={v}"));
-                }
+            if let Some(a) = text("address") {
+                s.push_str(&format!(" {}:{a}", text("address_type").unwrap_or("?")));
             }
-            if let (Some(lat), Some(lon)) =
-                (details.get("lat").and_then(|v| v.as_f64()), details.get("lon").and_then(|v| v.as_f64()))
-            {
+            if let Some(c) = text("aircraft_category") {
+                s.push_str(&format!(" {c}"));
+            }
+            if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
                 s.push_str(&format!(" pos={lat:.4},{lon:.4}"));
+            }
+            if let Some(v) = num("alt_hae_m") {
+                s.push_str(&format!(" alt={v:.0}m"));
+            }
+            if let Some(v) = num("ground_speed_mps") {
+                s.push_str(&format!(" gs={v:.1}m/s"));
+            }
+            if let Some(v) = num("track_deg") {
+                s.push_str(&format!(" trk={v:.0}"));
+            }
+            if let Some(v) = num("vertical_rate_mps") {
+                s.push_str(&format!(" vs={v:+.1}m/s"));
+            }
+            if let Some(e) = text("emergency").filter(|e| !matches!(*e, "undefined" | "no_emergency")) {
+                s.push_str(&format!(" EMERGENCY={e}"));
+            }
+            if let Some(st) = text("uplink_station") {
+                s.push_str(&format!(" via={st}"));
+            }
+            // Status: what the device can hear.
+            if let Some(m) = text("m_band_receive") {
+                s.push_str(&format!(
+                    " rx m={m} ldr={} hdr={} v{}",
+                    text("o_band_ldr_receive").unwrap_or("?"),
+                    text("o_band_hdr_receive").unwrap_or("?"),
+                    details.get("max_protocol_version").and_then(|v| v.as_u64()).unwrap_or(0),
+                ));
+            }
+            if let (Some(k), Some(v)) = (text("info_key"), text("info_value")) {
+                s.push_str(&format!(" {k}={v:?}"));
+            }
+            if let Some(b) = text("band") {
+                s.push_str(&format!(" [{b}]"));
             }
             s
         }
@@ -820,6 +854,7 @@ pub fn summary(msg: &Message) -> String {
         MessageBody::Fanet { kind, details } => fanet_summary(kind, details),
         MessageBody::Dme { kind, details } => dme_summary(kind, details),
         MessageBody::Navaid { kind, ident, details } => navaid_summary(kind, ident.as_deref(), details),
+        MessageBody::Bluetooth { kind, details } => bluetooth_summary(msg.mode, kind, details),
         MessageBody::Undecoded => format!("FRAME ({} raw bytes)", msg.raw.as_ref().map_or(0, |r| r.len())),
     }
 }
@@ -907,6 +942,56 @@ fn navaid_summary(kind: &str, ident: Option<&str>, d: &serde_json::Value) -> Str
     }
     if let Some(st) = d.get("status").and_then(|v| v.as_str()) {
         s.push_str(&format!(" [{}]", st.replace('_', " ")));
+    }
+    s
+}
+
+/// "BLE adv_ind C4:11:22:33:44:55 (random static) "Tag" [Apple] ch37 #tracker"
+/// "BT piconet LAP 5F2A1C UAP 4E DM1 lt_addr 1"
+fn bluetooth_summary(mode: xng_types::Mode, kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    if mode == xng_types::Mode::BtClassic {
+        let mut s = format!("BT {kind}");
+        if let Some(a) = st("bd_addr") {
+            s.push_str(&format!(" {a}"));
+        } else if let Some(lap) = st("lap") {
+            s.push_str(&format!(" LAP {lap}"));
+            if let Some(uap) = st("uap") {
+                s.push_str(&format!(" UAP {uap}"));
+            }
+        }
+        if let Some(t) = st("packet_type") {
+            s.push_str(&format!(" {t}"));
+        }
+        if let Some(c) = d.get("class_of_device").and_then(|c| c.get("major")).and_then(|v| v.as_str()) {
+            s.push_str(&format!(" ({c})"));
+        }
+        if let Some(n) = st("name") {
+            s.push_str(&format!(" \"{n}\""));
+        }
+        return s;
+    }
+    let mut s = format!("BLE {kind}");
+    if let Some(a) = st("address") {
+        s.push_str(&format!(" {a}"));
+    }
+    if let Some(t) = st("address_type") {
+        s.push_str(&format!(" ({})", t.replace('_', " ")));
+    }
+    if let Some(a) = st("advertiser_address").or_else(|| st("target_address")) {
+        s.push_str(&format!(" > {a}"));
+    }
+    if let Some(n) = st("name") {
+        s.push_str(&format!(" \"{n}\""));
+    }
+    if let Some(v) = st("vendor") {
+        s.push_str(&format!(" [{v}]"));
+    }
+    if let Some(c) = d.get("channel").and_then(|v| v.as_u64()) {
+        s.push_str(&format!(" ch{c}"));
+    }
+    for t in d.get("tags").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|t| t.as_str()) {
+        s.push_str(&format!(" #{t}"));
     }
     s
 }

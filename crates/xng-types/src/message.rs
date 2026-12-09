@@ -310,6 +310,15 @@ pub enum MessageBody {
         kind: String,
         details: serde_json::Value,
     },
+    /// Bluetooth sighting. For BLE, `kind` = advertising PDU type (`adv_ind`,
+    /// `scan_rsp`, …) and `details` = address, address type and the decoded
+    /// advertising data. For Classic, `kind` = `inquiry` / `piconet` / `fhs`
+    /// and `details` = LAP, recovered UAP and packet-header fields (see
+    /// `xng_mode_bluetooth`).
+    Bluetooth {
+        kind: String,
+        details: serde_json::Value,
+    },
     Undecoded,
 }
 

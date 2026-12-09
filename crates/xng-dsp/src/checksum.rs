@@ -13,18 +13,28 @@ use crc::{Crc, CRC_16_IBM_SDLC, CRC_16_KERMIT, CRC_16_IBM_3740};
 /// an address leaves remainder 0; address-overlaid frames leave the
 /// interrogator/aircraft address as the remainder.
 pub fn mode_s_crc(data: &[u8]) -> u32 {
-    const POLY: u32 = 0xFF_F409;
+    // Byte-at-a-time table (the ADS-B demod checks every candidate).
+    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        const POLY: u32 = 0xFF_F409;
+        let mut t = [0u32; 256];
+        for (b, e) in t.iter_mut().enumerate() {
+            let mut crc = (b as u32) << 16;
+            for _ in 0..8 {
+                crc <<= 1;
+                if crc & 0x100_0000 != 0 {
+                    crc ^= POLY;
+                }
+            }
+            *e = crc & 0xFF_FFFF;
+        }
+        t
+    });
     let mut crc: u32 = 0;
     for &b in data {
-        crc ^= (b as u32) << 16;
-        for _ in 0..8 {
-            crc <<= 1;
-            if crc & 0x100_0000 != 0 {
-                crc ^= POLY;
-            }
-        }
+        crc = ((crc << 8) & 0xFF_FFFF) ^ table[(((crc >> 16) as u8) ^ b) as usize];
     }
-    crc & 0xFF_FFFF
+    crc
 }
 
 pub const ACARS_CRC: Crc<u16> = Crc::<u16>::new(&CRC_16_KERMIT);
@@ -71,6 +81,37 @@ mod tests {
         assert_eq!(acars_crc(&[0xCB, 0x37]), 0x6B3E);
         // Verification residue: CRC over message + BCS bytes (low first) == 0
         assert_eq!(acars_crc(&[0xCB, 0x37, 0x3E, 0x6B]), 0x0000);
+    }
+
+    #[test]
+    fn mode_s_crc_table_matches_bitwise() {
+        fn bitwise(data: &[u8]) -> u32 {
+            let mut crc: u32 = 0;
+            for &b in data {
+                crc ^= (b as u32) << 16;
+                for _ in 0..8 {
+                    crc <<= 1;
+                    if crc & 0x100_0000 != 0 {
+                        crc ^= 0xFF_F409;
+                    }
+                }
+            }
+            crc & 0xFF_FFFF
+        }
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for len in 0..20 {
+            for _ in 0..50 {
+                let data: Vec<u8> = (0..len)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x as u8
+                    })
+                    .collect();
+                assert_eq!(mode_s_crc(&data), bitwise(&data));
+            }
+        }
     }
 
     #[test]
