@@ -41,6 +41,7 @@ pub mod address;
 pub mod demod;
 pub mod frame;
 pub mod modulate;
+pub mod radio;
 pub mod spec200;
 
 use chrono::Utc;
@@ -50,6 +51,7 @@ use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQua
 
 pub use address::{AddressType, AtcsAddress};
 pub use frame::{AtcsFrame, HdlcDeframer};
+pub use radio::{FrameSync, RadioFrame};
 pub use spec200::{decode_packet, Spec200Packet};
 
 /// Internal demod sample rate: 5 samples per bit at 4800 bd.
@@ -84,8 +86,11 @@ pub struct AtcsChannelDecoder {
     ddc: Option<Ddc>,
     demod: demod::FskDemod,
     deframer: HdlcDeframer,
+    sync: FrameSync,
     channel_buf: Vec<Complex<f32>>,
     bit_buf: Vec<u8>,
+    level_buf: Vec<u8>,
+    radio_frames: Vec<RadioFrame>,
 }
 
 impl AtcsChannelDecoder {
@@ -108,8 +113,11 @@ impl AtcsChannelDecoder {
             ddc,
             demod: demod::FskDemod::new(),
             deframer: HdlcDeframer::new(),
+            sync: FrameSync::new(),
             channel_buf: Vec::new(),
             bit_buf: Vec::new(),
+            level_buf: Vec::new(),
+            radio_frames: Vec::new(),
         })
     }
 
@@ -126,7 +134,13 @@ impl AtcsChannelDecoder {
         };
 
         self.bit_buf.clear();
-        self.demod.process(channel, &mut self.bit_buf);
+        self.level_buf.clear();
+        self.demod.process_levels(channel, &mut self.level_buf, &mut self.bit_buf);
+        for &l in &self.level_buf {
+            if let Some(f) = self.sync.push(l) {
+                self.radio_frames.push(f);
+            }
+        }
 
         let mut out = Vec::new();
         for &bit in &self.bit_buf {
@@ -137,6 +151,12 @@ impl AtcsChannelDecoder {
             }
         }
         out
+    }
+
+    /// Real on-air radio frames synchronized since the last call (coded;
+    /// see [`radio`]). They are counted as seen, not emitted as messages.
+    pub fn take_radio_frames(&mut self) -> Vec<RadioFrame> {
+        std::mem::take(&mut self.radio_frames)
     }
 
     /// Smoothed channel power level in dBFS.

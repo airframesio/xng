@@ -906,13 +906,16 @@ impl ModeChannel {
             }
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
-                let seen = decoded.len() as u64;
+                // Real on-air bursts synchronize but stay coded until the
+                // S-5800 radio coding is known: count them as seen only.
+                let radio = dec.take_radio_frames().len() as u64;
+                let seen = decoded.len() as u64 + radio;
                 let level = dec.level_dbfs();
                 let msgs = decoded
                     .iter()
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                (msgs, seen, decoded.len() as u64)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);
