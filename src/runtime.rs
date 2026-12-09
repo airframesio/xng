@@ -1138,6 +1138,13 @@ impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
     /// and an ident still being keyed, a sonde frame cut short.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        if let Self::AirbandSet(set) = self {
+            let results = set.finish(|k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
+            for (_k, freq, level, msgs, seen, ok) in results {
+                out.push(ChannelOut { freq, level, msgs, seen, ok });
+            }
+            return;
+        }
         if let Self::Sonde(dec) = self {
             let freq = freqs[0];
             let prov = base.for_channel(base_index, freq, xng_mode_sonde::CHANNEL_RATE);

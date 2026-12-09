@@ -8,9 +8,12 @@ and `src/outputs/atc_feed.rs` (runtime, outputs, ATC feeder). Clean-room:
 RTLSDR-Airband and airband-hub (both GPL) were read for the feature list
 only; see `crates/xng-mode-airband/PROVENANCE.md`.
 
-**Status:** end to end on synthetic IQ (unit and integration tests), feeding
-verified against `aggregator-atc --dev` over QUIC and TLS/TCP. No off-air
-airband capture is vendored yet.
+**Status:** measured on real off-air IQ (SDRangel's public London airband
+sample, 7 active channels, 23 calls): xng opens on all 23 and covers 98% of
+their airtime with no false opens, where RTLSDR-Airband 7.0.1 finds 11 (54%)
+on the same file; details and method in `docs/notes/BENCHMARKS.md`
+("Airband voice"), CI gate `airband_offair`. Feeding verified against
+`aggregator-atc --dev` over QUIC and TLS/TCP.
 
 ## Signal chain (per channel)
 
@@ -51,6 +54,34 @@ Measured on 10 ms blocks of channel power.
   eventually closes.
 - `manual:<dBFS>`: a fixed open level.
 - `off`: always open (continuous audio).
+
+- **Carrier squelch** (AM with `auto`, on by default; `carrier-squelch =
+  false` / `--carrier-squelch false` turns it off). An AM call keeps a
+  steady carrier, a single spectral line: every 10 ms a 512-point FFT of the
+  channel (32 ms, 31 Hz bins, smoothed over a few frames, falls followed at
+  once) finds the strongest bin inside the filter (400 Hz in from its edge)
+  and compares it with the median bin (the noise now) and with that bin's own
+  background (down fast, up over 60 s in dB, so a birdie or stuck carrier
+  fades out like the power floor). 11 dB over both, the peak within two bins
+  of the last frame's, and the newest frame alone 3 dB over, is a carrier
+  (kept down to 8 dB). That is about 24 dB more sensitive than the power
+  test over 8 kHz, and it does not dip between words. A carrier counts as
+  signal for opening (after `open-ms` plus 100 ms, so a stretched impulse
+  cannot open; the wait is kept as pre-roll) and keeps the squelch from
+  closing; the power floor only creeps up under it at the open rate. The
+  background starts at the median, so a call already on the air when the
+  receiver starts opens too. On the London sample this found 11 calls the
+  power test missed, some with a carrier 3 dB under the noise in the channel
+  (hissy, but speech is there).
+- **Replies inside the hang time.** Each transmitter's carrier sits at its
+  own small offset. When the carrier comes back after a gap of 30 ms or more
+  more than 60 Hz away from where the open call's carrier was, the call ends
+  where its carrier did and the reply starts as its own transmission
+  (`tx_end` + `tx_start`, its own recording). The same station keying again
+  within the hang time stays one call.
+- **End of input.** `decode` closes every channel still open when the file
+  ends, so a call running to the end of a recording is reported and its
+  recording finished.
 
 Close threshold = open threshold − 3 dB (hysteresis). `open-ms` (200 ms) is
 how long a signal must last before opening; the blocks that waited are kept
@@ -371,6 +402,9 @@ tables. See `contrib/station.airband.example.toml`.
   frequencies spread wider than its bandwidth). xng covers a band by
   channelizing one wide capture instead; hopping needs retune support in
   the SDR sources.
+- More off-air captures: the London sample is 45 s from one site. A long
+  US capture (RTL-SDR at 2.4 MS/s, a busy TRACON) would test birdies, NFM
+  and hours of noise for false opens.
 - An ARTCC (en-route centre) recording in the ATC speech corpus; the
   corpus has tower and departure audio only.
 - US-trained ATC model: SkyControl was trained on European audio; a
