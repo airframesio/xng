@@ -125,12 +125,26 @@ pub fn format_dumpvdl2(msg: &Message, station: Option<&str>) -> Option<Value> {
 /// The `{vdl2: {...}}` envelope around an `avlc` object.
 fn envelope(msg: &Message, avlc: Value, station: Option<&str>) -> Value {
     // Envelope. app name/ver are hardcoded to the dumpvdl2 wire identity (not
-    // xng's) so the ingest recognizes the producer. Gap fields dumpvdl2 emits
-    // but xng doesn't track (burst_len_octets / hdr_bits_fixed / idx) are
-    // omitted rather than faked. `sig_level`, `noise_level` and `freq_skew`
-    // are always present: the Airframes ingest's model requires all three and
-    // rejects the whole message when one is missing.
+    // xng's) so the ingest recognizes the producer. `sig_level`,
+    // `noise_level` and `freq_skew` are always present: the Airframes
+    // ingest's model requires all three and rejects the whole message when
+    // one is missing. `burst_len_octets` and `idx` are required by the
+    // acars_vdlm2_parser structs acars_router decodes into, so they are
+    // always present too (`burst_len_octets` from the burst header,
+    // `hdr_bits_fixed` from the header FEC).
     let ts = msg.timestamp;
+    let link = match &msg.body {
+        MessageBody::Acars(core) => core.link.as_ref(),
+        MessageBody::Vdl2 { details, .. } => Some(details),
+        _ => None,
+    };
+    let burst_len = link
+        .and_then(|l| l.get("burst_len_octets"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let hdr_fixed = link
+        .and_then(|l| l.get("hdr_bits_fixed"))
+        .and_then(Value::as_u64);
     let (sig_level, noise_level, freq_skew) = signal_levels(msg);
     let mut vdl2 = json!({
         "app": { "name": "dumpvdl2", "ver": "2.6.0" },
@@ -140,8 +154,13 @@ fn envelope(msg: &Message, avlc: Value, station: Option<&str>) -> Value {
         "sig_level": sig_level,
         "noise_level": noise_level,
         "freq_skew": freq_skew,
+        "burst_len_octets": burst_len,
+        "idx": msg.source.channel.as_ref().map_or(0, |c| c.index),
         "avlc": avlc,
     });
+    if let Some(h) = hdr_fixed {
+        vdl2["hdr_bits_fixed"] = json!(h);
+    }
     if let Some(st) = station {
         vdl2["station"] = json!(st);
     }
