@@ -48,6 +48,10 @@ pub(crate) fn env_f32(key: &str, default: f32) -> f32 {
 /// Preamble tone length to search across (long preamble = 64 symbols).
 const PRE_SYMS: f64 = 64.0;
 
+/// A sync search result: (correlation, start, residual-CFO slope, access
+/// code, sync word).
+type SyncPeak = (f32, f64, f32, &'static [u8; 24], &'static [u8; 28]);
+
 /// One demodulated burst: bits (beginning at the access code) and the
 /// measured carrier offset within the channel.
 pub struct DemodBurst {
@@ -191,6 +195,14 @@ impl IridiumDemod {
     /// measured noise.
     pub fn seed_noise(&mut self, noise: f32) {
         self.noise = noise.max(1e-12);
+    }
+
+    /// Search only the per-frame CFO estimate, without the residual-CFO
+    /// grid around it: about a third less work per burst, at the cost of
+    /// the few frames whose CFO estimate is off. Used when a live decoder
+    /// falls behind (see `IridiumWideband::set_shed_load`).
+    pub fn set_coarse_cfo(&mut self) {
+        self.cfo_refine = 0;
     }
 
     fn sample(&self, abs_pos: f64) -> Option<Complex<f32>> {
@@ -676,6 +688,166 @@ impl IridiumDemod {
         }
     }
 
+    /// Best sync-word peak over the candidate starts `search_lo, search_lo + 1,
+    /// ... < hi` (full resolution, no gate), searched jointly with the
+    /// residual-CFO slopes in `db_grid`: returns (corr, start, db, access,
+    /// sync). For each candidate, sync word and slope this is the normalized
+    /// coherent correlation |Σ s_k·e^(-i(e_k + θ·k))| / Σ|s_k| of the `n_corr`
+    /// symbols from `off0`, sampled with [`Self::sample`]'s interpolation.
+    ///
+    /// This was most of xng's Iridium CPU (a 2.5 MS/s capture with 600
+    /// bursts/s decoded at 0.06x real time on one core), so it is computed
+    /// as a set of correlations instead of candidate by candidate: the
+    /// candidates step by whole samples, so with a whole number of samples
+    /// per symbol they all share one interpolation fraction and the
+    /// interpolated samples, their amplitudes and the rotations are computed
+    /// once; each correlation then runs over contiguous memory. Every sum
+    /// still adds the same terms in the same order, so the result is
+    /// bit-identical to the direct loop ([`Self::sync_search_direct`], which
+    /// also handles a fractional samples-per-symbol).
+    #[allow(clippy::too_many_arguments)]
+    fn sync_search(
+        &self,
+        search_lo: f64,
+        hi: f64,
+        theta: f32,
+        db_grid: &[f32],
+        off0: usize,
+        n_corr: usize,
+        syncs: &[(&'static [u8; 28], &'static [u8; 24]); 2],
+    ) -> Option<SyncPeak> {
+        // Candidate starts exactly as the direct loop steps them.
+        let mut cands = Vec::new();
+        let mut o = search_lo;
+        while o < hi {
+            cands.push(o);
+            o += 1.0;
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        let base = search_lo.floor();
+        let frac = (search_lo - base) as f32;
+        let sps_whole = self.sps.fract() == 0.0 && self.sps >= 1.0;
+        // Every tap must land where the shared-fraction layout puts it,
+        // with the very same interpolation `sample` would do.
+        let step = self.sps as usize;
+        // `sample(rel)` reads buf[floor(rel)] and buf[floor(rel) + 1] with
+        // weight `(rel - floor(rel)) as f32`. With d = rel - (base + j +
+        // tap offset), 0 <= d < 1 means floor(rel) is that index and d is the
+        // very fraction `sample` computes, so `d as f32 == frac` proves the
+        // shared layout reads the same samples with the same weights.
+        let fast = sps_whole && self.start_abs == 0.0 && search_lo >= 0.0 && {
+            let mut ok = true;
+            for k in 0..n_corr {
+                let c = (off0 + k) as f64 * self.sps;
+                let ko = (off0 + k) * step;
+                for (j, &o) in cands.iter().enumerate() {
+                    let d = (o + c) - (base + (j + ko) as f64);
+                    ok &= d >= 0.0 && d < 1.0 && d as f32 == frac;
+                }
+            }
+            ok
+        };
+        if !fast {
+            return self.sync_search_direct(&cands, theta, db_grid, off0, n_corr, syncs);
+        }
+        let base = base as usize;
+        let n = cands.len();
+        let koff: Vec<usize> = (0..n_corr).map(|k| (off0 + k) * step).collect();
+        let reach = n + koff[n_corr - 1];
+        // `sample` returns None from the first index whose successor is
+        // past the buffer; candidates that read one are skipped.
+        let avail = self.buf.len().saturating_sub(base + 1).min(reach);
+        let x: Vec<Complex<f32>> =
+            (0..avail).map(|i| self.buf[base + i] * (1.0 - frac) + self.buf[base + i + 1] * frac).collect();
+        let n_ok = avail.saturating_sub(koff[n_corr - 1]).min(n);
+        if n_ok == 0 {
+            return None;
+        }
+        let amp: Vec<f32> = x.iter().map(|s| s.norm()).collect();
+        let mut mag = vec![0.0f32; n_ok];
+        for &ko in &koff {
+            for (m, a) in mag.iter_mut().zip(&amp[ko..ko + n_ok]) {
+                *m += *a;
+            }
+        }
+        // corr[c][j] for combination c = (sync, db) in the direct loop's order.
+        let mut corrs: Vec<Vec<f32>> = Vec::with_capacity(syncs.len() * db_grid.len());
+        let mut acc = vec![Complex::new(0.0f32, 0.0); n_ok];
+        for (sync, _) in syncs {
+            for &db in db_grid {
+                let th = theta + db;
+                acc.fill(Complex::new(0.0, 0.0));
+                for (k, &ko) in koff.iter().enumerate() {
+                    let e = sync[off0 + k] as f32 * PI / 2.0;
+                    let r = Complex::from_polar(1.0, -e - th * (off0 + k) as f32);
+                    for (a, s) in acc.iter_mut().zip(&x[ko..ko + n_ok]) {
+                        *a += *s * r;
+                    }
+                }
+                corrs.push(acc.iter().zip(&mag).map(|(a, &m)| a.norm() / m).collect());
+            }
+        }
+        // Scan in the direct loop's order (candidate, sync, slope) with its
+        // strict `>`, so ties go to the same candidate.
+        let mut best: Option<SyncPeak> = None;
+        for j in 0..n_ok {
+            if mag[j] <= 1e-12 {
+                continue;
+            }
+            for (si, (sync, access)) in syncs.iter().enumerate() {
+                for (di, &db) in db_grid.iter().enumerate() {
+                    let corr = corrs[si * db_grid.len() + di][j];
+                    if best.map(|(c, ..)| corr > c).unwrap_or(true) {
+                        best = Some((corr, cands[j], db, *access, *sync));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// [`Self::sync_search`] one candidate at a time (the reference form).
+    #[allow(clippy::too_many_arguments)]
+    fn sync_search_direct(
+        &self,
+        cands: &[f64],
+        theta: f32,
+        db_grid: &[f32],
+        off0: usize,
+        n_corr: usize,
+        syncs: &[(&'static [u8; 28], &'static [u8; 24]); 2],
+    ) -> Option<SyncPeak> {
+        let mut best: Option<SyncPeak> = None;
+        for &o in cands {
+            for (sync, access) in syncs {
+                for &db in db_grid {
+                    let th = theta + db;
+                    let mut acc = Complex::new(0.0f32, 0.0);
+                    let mut mag = 0.0f32;
+                    let mut ok = true;
+                    for k in 0..n_corr {
+                        let Some(s) = self.sample(o + (off0 + k) as f64 * self.sps) else {
+                            ok = false;
+                            break;
+                        };
+                        let e = sync[off0 + k] as f32 * PI / 2.0;
+                        acc += s * Complex::from_polar(1.0, -e - th * (off0 + k) as f32);
+                        mag += s.norm();
+                    }
+                    if ok && mag > 1e-12 {
+                        let corr = acc.norm() / mag;
+                        if best.map(|(c, ..)| corr > c).unwrap_or(true) {
+                            best = Some((corr, o, db, *access, *sync));
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
     /// gr-iridium `burst_downmix` acquisition with `handle_multiple_frames_per_burst`
     /// (the iridium-extractor default): decode **every** frame in one detected
     /// burst window, not just the first — Iridium TDMA packs several time-slot
@@ -717,6 +889,7 @@ impl IridiumDemod {
             [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 2, 0, 0, 2];
         const SYNC_UL: [u8; 28] =
             [2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, 0, 0, 0, 2, 0, 0, 2, 0, 2, 2];
+        const SYNCS: [(&[u8; 28], &[u8; 24]); 2] = [(&SYNC_DL, ACCESS_DL), (&SYNC_UL, ACCESS_UL)];
         let n_corr = if self.sync_corr { 28usize } else { 12 };
         let off0 = if self.sync_corr { 0usize } else { 16 };
         let end = self.buf.len() as f64;
@@ -756,34 +929,7 @@ impl IridiumDemod {
             // Best sync peak in [search_lo, hi] (full resolution, no gate). When
             // cfo_refine>0, the residual-CFO slope `db` is searched jointly with
             // timing and carried to the demod (best = corr, o, db, access, sync).
-            let mut best: Option<(f32, f64, f32, &'static [u8; 24], &'static [u8; 28])> = None;
-            let mut o = search_lo;
-            while o < hi {
-                for (sync, access) in [(&SYNC_DL, ACCESS_DL), (&SYNC_UL, ACCESS_UL)] {
-                    for &db in &db_grid {
-                        let th = theta + db;
-                        let mut acc = Complex::new(0.0f32, 0.0);
-                        let mut mag = 0.0f32;
-                        let mut ok = true;
-                        for k in 0..n_corr {
-                            let Some(s) = self.sample(o + (off0 + k) as f64 * self.sps) else {
-                                ok = false;
-                                break;
-                            };
-                            let e = sync[off0 + k] as f32 * PI / 2.0;
-                            acc += s * Complex::from_polar(1.0, -e - th * (off0 + k) as f32);
-                            mag += s.norm();
-                        }
-                        if ok && mag > 1e-12 {
-                            let corr = acc.norm() / mag;
-                            if best.map(|(c, ..)| corr > c).unwrap_or(true) {
-                                best = Some((corr, o, db, access, sync));
-                            }
-                        }
-                    }
-                }
-                o += 1.0;
-            }
+            let best = self.sync_search(search_lo, hi, theta, &db_grid, off0, n_corr, &SYNCS);
             let Some((_, o, db, access, sync)) = best else { break };
             let theta_eff = theta + db;
             let uw_pos = o + 16.0 * self.sps;
@@ -817,4 +963,59 @@ impl IridiumDemod {
     pub fn level_dbfs(&self) -> f32 {
         10.0 * self.level.max(1e-12).log10()
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The correlation form of the sync search picks exactly what the
+    /// candidate-by-candidate form picks: noise, a weak tone, odd fractional
+    /// starts, windows that run off the end of the buffer.
+    #[test]
+    fn sync_search_matches_direct() {
+        const SYNC_DL: [u8; 28] =
+            [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 2, 2, 2, 0, 0, 0, 2, 0, 0, 2];
+        const SYNC_UL: [u8; 28] =
+            [2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 0, 2, 2, 0, 0, 0, 2, 0, 0, 2, 0, 2, 2];
+        let syncs: [(&'static [u8; 28], &'static [u8; 24]); 2] = [(&SYNC_DL, ACCESS_DL), (&SYNC_UL, ACCESS_UL)];
+        let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..40 {
+            let mut d = IridiumDemod::new(CHANNEL_RATE_TEST);
+            let len = 2000 + (next() * 3000.0) as usize;
+            d.buf = (0..len)
+                .map(|i| {
+                    let tone = if case % 3 == 0 { Complex::from_polar(0.3, i as f32 * 0.07) } else { Complex::new(0.0, 0.0) };
+                    tone + Complex::new(next() as f32 - 0.5, next() as f32 - 0.5)
+                })
+                .collect();
+            d.start_abs = 0.0;
+            let search_lo = next() * len as f64 * 0.8;
+            let hi = (search_lo + (PRE_SYMS + 20.0) * d.sps).min(len as f64);
+            let theta = (next() as f32 - 0.5) * 0.5;
+            let grid: Vec<f32> = (-2..=2).map(|i| i as f32 * 0.08).collect();
+            for (off0, n_corr) in [(0usize, 28usize), (16, 12)] {
+                let mut cands = Vec::new();
+                let mut o = search_lo;
+                while o < hi {
+                    cands.push(o);
+                    o += 1.0;
+                }
+                let fast = d.sync_search(search_lo, hi, theta, &grid, off0, n_corr, &syncs);
+                let direct = d.sync_search_direct(&cands, theta, &grid, off0, n_corr, &syncs);
+                let key = |b: Option<SyncPeak>| {
+                    b.map(|(c, o, db, a, s)| (c.to_bits(), o.to_bits(), db.to_bits(), a.as_ptr(), s.as_ptr()))
+                };
+                assert_eq!(key(fast), key(direct), "case {case}, off0 {off0}");
+            }
+        }
+    }
+
+    const CHANNEL_RATE_TEST: f64 = 250_000.0;
 }
