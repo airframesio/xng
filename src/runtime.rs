@@ -1201,10 +1201,12 @@ impl ModeChannel {
                 let seen_before = dec.frames_seen;
                 let frames = dec.process(iq);
                 let noise = dec.noise_dbfs();
-                let msgs: Vec<Message> = frames
-                    .iter()
-                    .map(|f| xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()))
-                    .collect();
+                let mut msgs: Vec<Message> = Vec::with_capacity(frames.len());
+                for f in &frames {
+                    msgs.push(xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()));
+                    // A drone flown over Bluetooth, named by what it advertises.
+                    msgs.extend(dec.drone_sighting(f, freq, noise, prov.clone()));
+                }
                 (msgs, dec.frames_seen - seen_before, frames.len() as u64)
             }
             Self::BtClassic(dec) => {

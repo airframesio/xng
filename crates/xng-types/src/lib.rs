@@ -7,6 +7,7 @@
 //! re-decode with newer logic.
 
 pub mod drone;
+pub mod drone_maker;
 pub mod message;
 pub mod mode;
 pub mod source;

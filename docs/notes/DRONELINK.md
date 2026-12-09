@@ -199,6 +199,15 @@ the network name (Parrot's access points announce the model). That is a job
 for the Wi-Fi and Bluetooth decoders, which read frames; this mode's part is
 to recognise the traffic as Wi-Fi or Bluetooth and stay quiet.
 
+Those decoders now do it. Cut down to one Wi-Fi channel at 20 MS/s, `rid-wifi`
+reports the Parrot Disco, the Parrot Mambo's video link and the Typhoon H's
+camera as `wifi_drone` sightings from their beacons, and `ble` reports the
+Mambo's control link as a `ble_drone` sighting from its advertised name
+(RID-WIFI.md and BLUETOOTH.md have the numbers). Between the three modes all
+19 recordings are named; `drone-link` on its own still names 15, because it
+does not yet hand the Wi-Fi and Bluetooth traffic it sets aside to those
+decoders. A capture has to be re-run in the other mode today.
+
 Read this with care too:
 
 - The Lightbridge rules (9.5 MHz video bursts of 10 ms on a 14 ms frame,

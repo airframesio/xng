@@ -174,6 +174,55 @@ which none of the receivers above offer as far as their documentation
 shows. The receivers that were not run here (marked above) have not been
 compared on live traffic, and xng does not yet do OFDM from an SDR.
 
+## Wi-Fi drones without Remote ID
+
+Many consumer drones and their cameras are plain Wi-Fi access points and
+send no Remote ID. Their radio signal is standard 802.11, the same as a home
+router, so the encrypted-link detector (`drone-link`) cannot tell them
+apart. The beacon can: these products announce a network name that carries
+the model (`DISCO-012756`, `Mambo_675393`, `CGO3P_721AB4`), and some use an
+address block registered to the maker.
+
+When a beacon or probe response carries no Remote ID element, the decoder
+looks its SSID and BSSID up in a small table (`xng_types::drone_maker`) and
+reports a match as a drone message:
+
+| Field | Value |
+|---|---|
+| `protocol`, `kind` | `wifi_drone`, `sighting` |
+| `id` | the BSSID |
+| `manufacturer`, `model` | from the table, e.g. `Parrot`, `Disco` |
+| `matched_by` | `ssid`, `oui` or `ssid+oui` |
+| `confidence` | 0.95 name and address block agree; 0.8 name seen off air; 0.65 name known but not checked here; 0.5 address block alone |
+| `link` | SSID, BSSID, channel, as for Remote ID |
+
+One sighting per BSSID every 5 seconds. It works on every input (pcap,
+monitor interface, SDR) and shows in the dashboard's Drones view like any
+other drone, without a position.
+
+A network name is whatever its owner typed, and a Parrot address block is
+also on Parrot car kits, so this is a sighting with a confidence, not proof.
+Phones and routers match nothing.
+
+Checked on three off-air recordings (Tampere University,
+doi:10.5281/zenodo.4264467, CC BY 4.0, resampled from 120 and 200 MS/s to
+20 MS/s around the Wi-Fi channel):
+
+| Recording | Channel, PHY | Frames with FCS ok | Reported as |
+|---|---|---|---|
+| Parrot Disco | 6, OFDM | 558 of 858 | Parrot Disco, 0.95 |
+| Parrot Mambo video | 1, DSSS | 1627 of 1645 | Parrot Mambo, 0.8 |
+| Yuneec Typhoon H at 5.7 GHz | 136, OFDM | 208 of 208 | Yuneec CGO3+ camera, 0.8 |
+
+One beacon from each is kept in `tests/data/drone_ap_beacons.hex`. These are
+also the first real signals through the SDR receive path: until now the DSSS
+and OFDM receivers had only seen their own loopback. The table rows for
+other models (Bebop, Anafi, Tello, Spark and so on) are names the makers are
+publicly known to use and have not been checked against a recording.
+
+The fourth recording, Parrot Mambo control, is a Bluetooth LE link; the
+`ble` mode names it the same way (see BLUETOOTH.md).
+
 ## Limits and follow-ups
 
 - Live capture is Linux only (macOS and Windows: pipe `tcpdump`/`dumpcap`

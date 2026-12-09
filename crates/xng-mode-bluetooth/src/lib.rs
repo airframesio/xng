@@ -108,6 +108,8 @@ pub struct BleChannelDecoder {
     channel: u8,
     /// Packets whose access address matched, CRC good or bad.
     pub frames_seen: u64,
+    /// Channel-rate sample index of the last drone sighting per address.
+    drone_seen: std::collections::HashMap<[u8; 6], u64>,
 }
 
 impl BleChannelDecoder {
@@ -132,7 +134,7 @@ impl BleChannelDecoder {
         }
         let tuner = ChannelTuner::new(input_rate, freq_offset_hz)?;
         let demod = BleDemod::new(tuner.sps(), channel);
-        Ok(Self { tuner, demod, channel, frames_seen: 0 })
+        Ok(Self { tuner, demod, channel, frames_seen: 0, drone_seen: Default::default() })
     }
 
     pub fn channel(&self) -> u8 {
@@ -154,6 +156,31 @@ impl BleChannelDecoder {
     /// Enable or disable CRC-guided repair of one or two weak bits.
     pub fn set_repair(&mut self, on: bool) {
         self.demod.repair = on;
+    }
+
+    /// A drone sighting for `f`, when it advertises a drone maker's device
+    /// name (see [`ble_drone_sighting`]) and this address was not reported
+    /// on this channel in the last [`DRONE_REPORT_S`] seconds.
+    pub fn drone_sighting(
+        &mut self,
+        f: &BleFrame,
+        frequency_hz: u64,
+        noise_dbfs: Option<f32>,
+        source: Provenance,
+    ) -> Option<Message> {
+        let addr = f.report.adv_addr?;
+        let msg = ble_drone_sighting(&f.report, frequency_hz, frame_signal(f, noise_dbfs), source)?;
+        let hold = (DRONE_REPORT_S * self.tuner.rate) as u64;
+        if let Some(&last) = self.drone_seen.get(&addr) {
+            if f.sample_index >= last && f.sample_index - last < hold {
+                return None;
+            }
+        }
+        if self.drone_seen.len() > 1024 {
+            self.drone_seen.clear();
+        }
+        self.drone_seen.insert(addr, f.sample_index);
+        Some(msg)
     }
 
     /// Feed capture IQ; returns the packets whose CRC verified.
@@ -210,15 +237,87 @@ pub fn ble_report_to_message(
     }
 }
 
-/// Normalized message for a BLE packet decoded from IQ.
-pub fn ble_to_message(f: &BleFrame, frequency_hz: u64, noise_dbfs: Option<f32>, source: Provenance) -> Message {
-    let signal = SignalQuality {
+/// `protocol` of the drone sightings made from Bluetooth device names.
+pub const PROTOCOL_BLE_DRONE: &str = "ble_drone";
+/// Seconds between repeated sightings of one address on one channel.
+pub const DRONE_REPORT_S: f64 = 5.0;
+
+/// A drone sighting for an advertising report whose device name is one a
+/// drone maker uses (`Mambo_675393`): the drone model in
+/// `xng_types::drone_maker`. Small drones flown over a Bluetooth LE
+/// connection carry no Remote ID and their radio signal is ordinary
+/// Bluetooth, so the advertised name is what tells them from a headset. A
+/// name can be set by anyone: this is a sighting with a confidence, not
+/// proof. `None` for every other report.
+pub fn ble_drone_sighting(
+    report: &AdvReport,
+    frequency_hz: u64,
+    signal: SignalQuality,
+    source: Provenance,
+) -> Option<Message> {
+    if !report.crc_ok {
+        return None;
+    }
+    let addr = report.adv_addr?;
+    let name = ble::ad::local_name(&report.adv_data)?;
+    let m = xng_types::drone_maker::identify_name(&name)?;
+    let id = ble::format_addr(&addr).to_ascii_lowercase();
+    let product = match m.model {
+        Some(model) => format!("{} {}", m.manufacturer, model),
+        None => format!("{} device", m.manufacturer),
+    };
+    let mut d = serde_json::Map::new();
+    d.insert("id".into(), id.clone().into());
+    d.insert("transport".into(), "bt_legacy".into());
+    d.insert("sender".into(), id.into());
+    d.insert("description".into(), format!("{product} (Bluetooth name {name})").into());
+    d.insert("manufacturer".into(), m.manufacturer.into());
+    if let Some(model) = m.model {
+        d.insert("model".into(), model.into());
+    }
+    d.insert("matched_by".into(), m.matched_by.into());
+    d.insert("confidence".into(), m.confidence.into());
+    d.insert("emergency".into(), false.into());
+    d.insert(
+        "link".into(),
+        serde_json::json!({
+            "name": name,
+            "channel": report.channel,
+            "pdu_type": report.pdu_type.as_str(),
+            "address_type": report.adv_addr_type.map(|t| t.as_str()),
+        }),
+    );
+    Some(Message {
+        mode: Mode::Ble,
+        timestamp: Utc::now(),
+        frequency_hz,
+        signal,
+        decode: DecodeQuality { crc_ok: true, fec_corrected: None, errors: None },
+        body: MessageBody::Drone {
+            protocol: PROTOCOL_BLE_DRONE.to_string(),
+            kind: "sighting".to_string(),
+            details: serde_json::Value::Object(d),
+        },
+        // The packet itself goes out as the Bluetooth message; a second
+        // copy of its bytes here would be dropped as a duplicate frame.
+        raw: None,
+        source,
+    })
+}
+
+fn frame_signal(f: &BleFrame, noise_dbfs: Option<f32>) -> SignalQuality {
+    SignalQuality {
         rssi_db: f.report.rssi_db,
         snr_db: f.snr_db,
         noise_db: noise_dbfs,
         freq_skew_hz: Some(f.freq_offset_hz),
         ..Default::default()
-    };
+    }
+}
+
+/// Normalized message for a BLE packet decoded from IQ.
+pub fn ble_to_message(f: &BleFrame, frequency_hz: u64, noise_dbfs: Option<f32>, source: Provenance) -> Message {
+    let signal = frame_signal(f, noise_dbfs);
     let fec = (f.repaired_bits > 0).then_some(f.repaired_bits as u32);
     ble_report_to_message(&f.report, frequency_hz, signal, fec, source)
 }
