@@ -66,14 +66,14 @@ fn main() {
             } else {
                 let fr = &f.frame;
                 println!(
-                    "unit {} pressure {} psig motion {} marker {} turbine {} battery {} {}% type {} bch {} fixed {}",
+                    "unit {} pressure {} psig motion {} marker {} turbine {} battery {} charge used {} type {} bch {} fixed {}",
                     fr.unit_addr,
                     fr.pressure_psi,
                     fr.motion,
                     fr.marker_light,
                     fr.turbine,
                     fr.battery_condition_text,
-                    fr.battery_charge_pct,
+                    fr.battery_charge_used,
                     fr.message_type,
                     fr.bch_ok,
                     f.corrected

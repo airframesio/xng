@@ -1694,7 +1694,7 @@ fn update(d: &mut Dash, m: &Message) {
                     ("pressure_psi", "pressure"),
                     ("motion", "motion"),
                     ("marker_light", "marker"),
-                    ("battery_charge_pct", "batt"),
+                    ("battery_charge_used", "charge_used"),
                 ] {
                     if let Some(v) = details.get(k) {
                         o.insert(dk.into(), v.clone());

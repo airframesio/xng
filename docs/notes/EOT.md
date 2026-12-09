@@ -129,8 +129,8 @@ original slice LSB-first — reproduced here by `field_rev`.
 | `[15:18]` | message type | 3 bits; `0b111` ⇒ status/arm message |
 | `[18:35]` | unit address | 17 bits, reversed → integer (the device's programmed ID) |
 | `[35:42]` | brake-pipe pressure | 7 bits, reversed → psig integer |
-| `[42:49]` | battery charge | 7 bits, reversed → `raw/127·100` percent (rounded) |
-| `[49]` | spare | 1 bit |
+| `[42]` | spare | 1 bit (two-way units) |
+| `[43:50]` | battery charge used | 7 bits, reversed → percent of charge used: 0-100, 101-127 invalid data (two-way units) |
 | `[50]` | valve circuit / disconnect | 1 bit |
 | `[51]` | conf / arm indicator | 1 bit; with message type `0b111`: 0 Arming, 1 Armed |
 | `[52]` | turbine (charger running) | 1 bit |
@@ -210,6 +210,15 @@ external reference; the off-air recording is.
 - **One public recording.** PyEOT's three bursts are clean; more off-air
   EOT and any HOT recording would widen the check (SIGIDWIKI has an MP3
   that the cloud build host cannot fetch).
+- **Two-way spare and battery charge.** Later revisions of the standard
+  define data bit 31 as spare and bits 32-38 as the percent of battery
+  charge used (101-127 mean invalid data). PyEOT and EOTDecode
+  read the charge from bits 31-37 and a spare at 38, and so did xng
+  before December 2026. Off air, bit 31 was never set in 561 BCH-exact
+  frames from 22 units (all charge values even under the old reading);
+  bit 38 was set in 10. PyEOT's `demo3eot.wav` reads 90, 105 and 116, so
+  two of its three units report invalid data, or are one-way units, whose
+  bits these are not.
 - **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
   S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
   units. The battery charge, spare and turbine names follow PyEOT.

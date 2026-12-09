@@ -47,7 +47,7 @@ fn build_spec_packet(
     message_type: u8,
     unit_addr: u32,
     pressure: u8,
-    battery_charge_raw: u8,
+    battery_charge_used: u8,
     spare: u8,
     valve: u8,
     conf: u8,
@@ -67,9 +67,9 @@ fn build_spec_packet(
     set_field(&mut p, 15, 18, message_type as u32);
     set_field(&mut p, 18, 35, unit_addr);
     set_field(&mut p, 35, 42, pressure as u32);
-    set_field(&mut p, 42, 49, battery_charge_raw as u32);
+    p[42] = spare;
+    set_field(&mut p, 43, 50, battery_charge_used as u32);
     // Single status bits.
-    p[49] = spare;
     p[50] = valve;
     p[51] = conf;
     p[52] = turbine;
@@ -96,7 +96,7 @@ fn decodes_spec_field_map_and_bch() {
         0b000, // message type
         unit,  // unit address
         75,    // brake pipe pressure (psig)
-        96,    // battery charge raw (96/127 ~ 75.6% -> 76)
+        64,    // battery charge used, percent
         0,     // spare
         1,     // valve circuit
         0,     // conf indicator
@@ -119,7 +119,7 @@ fn decodes_spec_field_map_and_bch() {
     assert_eq!(f.message_type, 0b000);
     assert_eq!(f.unit_addr, unit);
     assert_eq!(f.pressure_psi, 75);
-    assert_eq!(f.battery_charge_pct, 76); // round(96/127*100)
+    assert_eq!(f.battery_charge_used, 64);
     assert_eq!(f.spare, 0);
     assert_eq!(f.valve_circuit, 1);
     assert_eq!(f.turbine, 1);
@@ -128,6 +128,33 @@ fn decodes_spec_field_map_and_bch() {
     assert_eq!(f.marker_light, 1);
     // arm_status only present for message type 0b111.
     assert_eq!(f.arm_status, None);
+}
+
+#[test]
+fn spare_comes_before_charge_used() {
+    // Later revisions: data bit 31 (packet[42]) is the spare, data bits 32-38
+    // (packet[43:50]) the charge used, LSB first.
+    let mut p = build_spec_packet(0b11, 0b11, 0, 4242, 80, 0, 0, 0, 0, 0, 0, 0, 0);
+    p[43] = 1;
+    p[49] = 1;
+    let check = bch::ciphered_check(&p[frame::DATA_START..frame::DATA_END]);
+    p[frame::DATA_END..].copy_from_slice(&check);
+    let f = frame::parse_packet(&p).unwrap();
+    assert!(f.bch_ok);
+    assert_eq!((f.spare, f.battery_charge_used), (0, 65));
+
+    let mut p = build_spec_packet(0b11, 0b11, 0, 4242, 80, 0, 0, 0, 0, 0, 0, 0, 0);
+    p[42] = 1;
+    let check = bch::ciphered_check(&p[frame::DATA_START..frame::DATA_END]);
+    p[frame::DATA_END..].copy_from_slice(&check);
+    let f = frame::parse_packet(&p).unwrap();
+    assert_eq!((f.spare, f.battery_charge_used), (1, 0));
+
+    for used in [1, 50, 100, 127] {
+        let p = build_spec_packet(0b11, 0b11, 0, 4242, 80, used, 0, 0, 0, 0, 0, 0, 0);
+        let f = frame::parse_packet(&p).unwrap();
+        assert_eq!((f.spare, f.battery_charge_used), (0, used));
+    }
 }
 
 #[test]
