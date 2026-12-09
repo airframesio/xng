@@ -724,15 +724,36 @@ const LBAND_LEVEL_ALPHA: f32 = 1e-3;
 const NGP_SEARCH_HZ: f64 = 60_000.0;
 const NGP_MIN_SPLIT_HZ: f64 = 6_000.0;
 const NGP_CUTOFF_HZ: f64 = 18_000.0;
+/// LMS6-1680 tone path: carrier search either side of the channel center,
+/// the closest its tones come (their peaks are about 97 kHz apart), and
+/// the tone offsets correlated (each tone wanders between about 42 and
+/// 63 kHz from the carrier).
+const L1680_SEARCH_HZ: f64 = 75_000.0;
+const L1680_MIN_SPLIT_HZ: f64 = 40_000.0;
+const L1680_DEVS_HZ: [f64; 9] = [
+    39_000.0, 42_000.0, 45_000.0, 48_000.0, 51_000.0, 54_000.0, 57_000.0, 60_000.0, 63_000.0,
+];
 
 /// The 1680 MHz types: LMS6-1680 (a wide channel, FM discriminator and
-/// symbol slicer) and RS92-NGP (the tracked carrier mixed to 0 Hz,
+/// symbol slicer, and a tone bank on the tracked carrier) and RS92-NGP (the tracked carrier mixed to 0 Hz,
 /// filtered to its signal, then a discriminator).
 struct LBand {
     ddc: Ddc,
     disc: fsk::Discriminator,
     slicer: fsk::SymbolSlicer,
     lms1680: lms6::l1680::L1680Decoder,
+    /// LMS6-1680 again from a tone bank on the carrier-tracked channel:
+    /// with tones 97 kHz apart the discriminator sees noise from the whole
+    /// 180 kHz channel, the bank only from one symbol's bandwidth around
+    /// each tone (3 dB less signal needed on the bench).
+    l_tracker: narrow::CarrierTracker,
+    l_mixer: narrow::Mixer,
+    l_tones: narrow::ToneBank,
+    l_slicer: fsk::SymbolSlicer,
+    lms1680t: lms6::l1680::L1680Decoder,
+    /// Frame numbers reported lately, so a frame both paths read is
+    /// reported once.
+    l_recent: std::collections::VecDeque<Option<u32>>,
     ngp_tracker: narrow::CarrierTracker,
     ngp_mixer: narrow::Mixer,
     ngp_fir: narrow::Fir,
@@ -763,6 +784,16 @@ impl LBand {
             disc: fsk::Discriminator::new(),
             slicer: fsk::SymbolSlicer::new(LBAND_RATE, lms6::l1680::BAUD),
             lms1680: lms6::l1680::L1680Decoder::new(),
+            l_tracker: narrow::CarrierTracker::with_search(
+                LBAND_RATE,
+                L1680_SEARCH_HZ,
+                L1680_MIN_SPLIT_HZ,
+            ),
+            l_mixer: narrow::Mixer::new(LBAND_RATE),
+            l_tones: narrow::ToneBank::new(LBAND_RATE, &L1680_DEVS_HZ, lms6::l1680::BAUD),
+            l_slicer: fsk::SymbolSlicer::new(LBAND_RATE, lms6::l1680::BAUD),
+            lms1680t: lms6::l1680::L1680Decoder::new(),
+            l_recent: std::collections::VecDeque::new(),
             ngp_tracker: narrow::CarrierTracker::with_search(
                 LBAND_RATE,
                 NGP_SEARCH_HZ,
@@ -791,12 +822,30 @@ impl LBand {
         self.disc.process(&self.iq, &mut self.freq);
         self.soft.clear();
         self.slicer.process(&self.freq, &mut self.soft);
-        let mut out: Vec<SondeFrame> = self
-            .lms1680
-            .process(&self.soft)
-            .into_iter()
-            .map(SondeFrame::Report)
-            .collect();
+        let mut reports = self.lms1680.process(&self.soft);
+
+        self.mixed.clear();
+        for &x in &self.iq {
+            self.l_tracker.push(x);
+            self.l_mixer.set(self.l_tracker.carrier_hz());
+            self.mixed.push(self.l_mixer.mix(x));
+        }
+        self.freq.clear();
+        self.l_tones.process(&self.mixed, &mut self.freq);
+        self.soft.clear();
+        self.l_slicer.process_peak(&self.freq, &mut self.soft);
+        reports.extend(self.lms1680t.process(&self.soft));
+        let mut out = Vec::new();
+        for r in reports {
+            if r.frame_num.is_some() && self.l_recent.contains(&r.frame_num) {
+                continue;
+            }
+            if self.l_recent.len() == 16 {
+                self.l_recent.pop_front();
+            }
+            self.l_recent.push_back(r.frame_num);
+            out.push(SondeFrame::Report(r));
+        }
 
         self.mixed.clear();
         // The estimate applies from the next sample on, whatever the

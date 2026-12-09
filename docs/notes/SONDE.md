@@ -111,6 +111,18 @@ and runs only the 1680 MHz types. Its GPS fields sit where the LMS6-403
 frame has them; the full serial comes from the status subframe, so the
 first report of a reception may have none.
 
+The discriminator sees the noise of the whole ±90 kHz channel, so
+LMS6-1680 also runs through a tone bank (`narrow::ToneBank`) on the
+tracked carrier (`CarrierTracker::with_search`, ±75 kHz, tones at least
+40 kHz apart): each side correlates one symbol with nine frequencies from
+39 to 63 kHz off the carrier and keeps the strongest, because the tones
+wander (each sags from about 63 to 42 kHz during a run of one bit), far
+more than one 9616 bit/s symbol's correlator tolerates. The correlations
+are sliding sums, so the bank costs about 1% of a core. Frames both paths
+read are reported once (by frame number). On the auto_rx-method sweep (the
+500 kS/s sample, 2 seeds, Eb/N0 at 9616 bit/s), half the subframes decode
+at 13.3 dB, against 16.3 dB with the discriminator alone; no wrong frame.
+
 RS92-NGP runs on the same 1680 MHz channel. It sends the RS92-SGP frame
 with a wider deviation (auto_rx gives it a 28 kHz FM bandwidth against
 12 kHz for the SGP) and drifts more, so its path follows the carrier up to
