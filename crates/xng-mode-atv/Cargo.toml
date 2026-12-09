@@ -13,3 +13,5 @@ serde_json = { workspace = true }
 chrono = { workspace = true }
 num-complex = { workspace = true }
 xng-types = { workspace = true }
+# Channel names (band and number) shared with the FPV detector.
+xng-mode-fpv = { workspace = true }
