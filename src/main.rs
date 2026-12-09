@@ -34,7 +34,9 @@ struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
-    /// glideslope), ble (advertising on 2402/2426/2480 MHz), bt-classic
+    /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel),
+    /// fpv (analog FPV video transmitter detection),
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic
     /// or ble5 (Bluetooth 5 extended advertising and long range);
     /// rid-bt (drone Remote ID over Bluetooth) listens on a Bluetooth
     /// advertising channel (2402, 2426 or 2480 MHz at 2 MS/s or more), and
@@ -117,6 +119,20 @@ struct TuneOpts {
     /// Sonde: band to scan, lo-hi in MHz (default 400-406)
     #[arg(long)]
     sonde_band: Option<String>,
+    /// FPV: scan these band groups by retuning the radio (comma separated:
+    /// 5g8 = bands A/B/E/F/R, 5g8x = H, 5g3 = D/U/O/L, 1g2, all). Without
+    /// it the session watches the tuned centre only
+    #[arg(long, value_delimiter = ',')]
+    fpv_scan: Vec<String>,
+    /// FPV: detection threshold over the noise floor in dB (default 5)
+    #[arg(long)]
+    fpv_threshold: Option<f32>,
+    /// FPV: report only carriers whose video line sync was confirmed
+    #[arg(long)]
+    fpv_confirmed_only: bool,
+    /// FPV: milliseconds analysed per decision and per scan hop (default 40)
+    #[arg(long)]
+    fpv_dwell_ms: Option<f64>,
     /// Bluetooth 5: decode only LE Coded (long range) packets, skipping
     /// extended advertising on LE 1M and LE 2M (less CPU per channel)
     #[arg(long)]
@@ -158,6 +174,17 @@ impl TuneOpts {
             }
         }
         xng_mode_lora::set_config(cfg);
+    }
+
+    /// The FPV detection settings these flags describe.
+    fn fpv(&self) -> xng::fpv_scan::FpvSettings {
+        xng::fpv_scan::FpvSettings {
+            scan: self.fpv_scan.clone(),
+            threshold_db: self.fpv_threshold,
+            confirmed_only: self.fpv_confirmed_only,
+            dwell_ms: self.fpv_dwell_ms,
+            settle_ms: None,
+        }
     }
 
     /// The sonde scanning settings these flags describe.
@@ -519,6 +546,37 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Decode drone Remote ID from Wi-Fi frames: a pcap/pcapng capture or a
+    /// live monitor-mode interface (for an SDR use `listen --mode rid-wifi`)
+    Wifi {
+        /// Capture file to decode (pcap or pcapng, radiotap or bare
+        /// 802.11); "-" reads a pcap stream from stdin, e.g. from
+        /// `tcpdump -I -i en0 -w -`
+        #[arg(long, conflicts_with = "iface")]
+        pcap: Option<PathBuf>,
+        /// Wi-Fi interface already in monitor mode (Linux), e.g. wlan1
+        #[arg(long)]
+        iface: Option<String>,
+        /// Channels to hop across (default: 6 most of the time, plus 1, 11
+        /// and the 5 GHz channels drones use)
+        #[arg(long, value_delimiter = ',')]
+        channels: Vec<u16>,
+        /// Milliseconds to stay on each channel while hopping
+        #[arg(long, default_value_t = 300)]
+        dwell_ms: u64,
+        /// Do not change channel; listen where the interface already is
+        #[arg(long)]
+        no_hop: bool,
+        /// Report every beacon, including unchanged repeats (by default a
+        /// repeat of the same content is reported at most once a second)
+        #[arg(long)]
+        all_frames: bool,
+        /// Replay a capture file at its recorded pace instead of at once
+        #[arg(long)]
+        realtime: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+    },
     /// Decode Bluetooth LE advertising from a hardware sniffer's packet
     /// capture instead of an SDR: extended advertising and long range
     /// (including drone Remote ID) as `ble5`, Bluetooth 4 advertising as
@@ -760,6 +818,7 @@ fn main() -> anyhow::Result<()> {
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Max),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
                 },
             )
@@ -792,6 +851,22 @@ fn main() -> anyhow::Result<()> {
             }
             outputs.airframes = Some(router);
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
+        }
+        Command::Wifi { pcap, iface, channels, dwell_ms, no_hop, all_frames, realtime, output } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::wifi::run(
+                commands::wifi::WifiOpts {
+                    pcap,
+                    iface,
+                    channels,
+                    dwell: std::time::Duration::from_millis(dwell_ms.max(20)),
+                    no_hop,
+                    all_frames,
+                    realtime,
+                },
+                station_ident,
+                outputs,
+            )
         }
         Command::BleSniff { pcap, bt5_only, output, command } => {
             let (outputs, station_ident) = output.build()?;
@@ -883,6 +958,7 @@ fn main() -> anyhow::Result<()> {
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: Default::default(),
                     outputs: runtime::OutputConfig {
                         console: ConsoleFormat::Pretty,
@@ -1131,6 +1207,7 @@ fn listen(
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
                     sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
         },
     )

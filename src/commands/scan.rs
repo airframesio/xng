@@ -31,6 +31,10 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // picks A/B, the core pair); 8 MS/s and up holds all four.
         Mode::Ais => (2_400_000.0, k(&[156_775, 156_825, 161_975, 162_025])),
         Mode::Adsb => (2_000_000.0, k(&[1_090_000])),
+        // Analog FPV: the detector takes the whole capture; 20 MS/s shows a
+        // 5.8 GHz transmitter whole. Fat Shark 4 is the nominal centre; the
+        // session scans the band from there when asked (`--fpv-scan`).
+        Mode::Fpv => (20_000_000.0, k(&[5_800_000])),
         Mode::StdC => (2_400_000.0, k(&[1_537_100, 1_537_700, 1_541_450])),
         // Simplex ring-alert + primary messaging channels.
         Mode::Iridium => (2_400_000.0, k(&[1_626_271, 1_626_437, 1_626_104])),
@@ -52,6 +56,9 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         ),
         // UAT 978 MHz is wideband like ADS-B (whole capture, single center).
         Mode::Uat => (2_400_000.0, k(&[978_000])),
+        // Wi-Fi channel 6, where beacon Remote ID is normally sent. Needs a
+        // 20 MS/s SDR (HackRF, bladeRF, USRP, LimeSDR, Pluto with care).
+        Mode::RidWifi => (20_000_000.0, k(&[2_437_000])),
         // COSPAS-SARSAT 406 MHz first-generation channels, plus 406.050
         // where second-generation (DSSS) beacons transmit.
         Mode::Sarsat => (2_400_000.0, k(&[406_025, 406_028, 406_037, 406_050])),
@@ -135,6 +142,7 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         // Primary ring-alert channel.
         Mode::Iridium => k(&[1_626_271]),
         Mode::Uat => k(&[978_000]),
+        Mode::RidWifi => k(&[2_437_000]),
         Mode::Sarsat => k(&[406_025]),
         Mode::Dsc => vec![2_187_500],
         Mode::Navtex => vec![518_000],
@@ -165,7 +173,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -197,7 +205,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,
@@ -738,6 +746,7 @@ pub(crate) fn scan_group(
         max_ppm: None,
         // Surveys score the plan channels one by one.
         sonde: crate::sonde_scan::SondeScanSettings { scan: false, ..Default::default() },
+        fpv: Default::default(),
         airband: Default::default(),
         outputs: runtime::OutputConfig {
             console: crate::outputs::console::ConsoleFormat::Pretty,

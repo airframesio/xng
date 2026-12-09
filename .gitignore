@@ -9,6 +9,7 @@ bench/data/sonde_96k.cf32
 bench/data/navtex_62500.cs16
 bench/data/acars_100k.cs16
 bench/data/vdl2_opflasher_105k.cs16
+bench/data/fpv_ntsc_e7_5925MHz_10Msps.cf32
 bench/data/airband_1m_118750.cu8
 .gstack/
 
