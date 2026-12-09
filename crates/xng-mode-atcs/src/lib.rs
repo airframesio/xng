@@ -10,16 +10,21 @@
 //!   (16,12) block code ([`rs`]), the frame header and both CRCs.
 //! * [`spec200`]: the datagram header (sequence numbers, channel group,
 //!   destination and source addresses) and its user data.
-//! * [`address`]: ATCS address types and railroad numbers.
+//! * [`address`]: ATCS address types, field layouts and railroad numbers
+//!   ([`railroads`]).
+//! * [`app`]: the application message in the user data: message number,
+//!   label, and the code line controls, indications and recalls, with the
+//!   bits that changed since a control point's last indication.
 //!
-//! The application messages inside the user data (codeline controls and
-//! indications, locomotive messages) are surfaced as raw bytes plus any
-//! printable text; they are not decoded further.
+//! Messages with other labels (locomotive, network management, vendor
+//! ones) carry their label number, raw data and any printable text.
 
 pub mod address;
+pub mod app;
 pub mod demod;
 pub mod modulate;
 pub mod radio;
+pub mod railroads;
 pub mod rs;
 pub mod spec200;
 
@@ -30,6 +35,7 @@ use xng_dsp::Ddc;
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 pub use address::{AddressType, AtcsAddress};
+pub use app::{decode_app, AppMessage, CodeLine, IndicationChange, IndicationTracker, Label};
 pub use radio::{FrameDecoder, RadioFrame};
 pub use spec200::{decode_datagram, Datagram};
 
@@ -54,6 +60,12 @@ pub(crate) mod hex_bytes {
 pub struct AtcsDecoded {
     pub frame: RadioFrame,
     pub datagram: Option<Datagram>,
+    /// The application message of a data datagram.
+    pub app: Option<AppMessage>,
+    /// For a code line indication: what changed since the last one from
+    /// the same source. `None` for the first one heard, and when the frame
+    /// did not go through an [`IndicationTracker`].
+    pub change: Option<IndicationChange>,
 }
 
 impl AtcsDecoded {
@@ -63,7 +75,30 @@ impl AtcsDecoded {
         } else {
             None
         };
-        Self { frame, datagram }
+        let app = datagram
+            .as_ref()
+            .filter(|g| g.kind == "data")
+            .and_then(|g| decode_app(&g.user_data));
+        Self {
+            frame,
+            datagram,
+            app,
+            change: None,
+        }
+    }
+
+    /// Like [`Self::from_frame`], and compares a code line indication
+    /// with the last one from the same source.
+    pub fn from_frame_tracked(frame: RadioFrame, tracker: &mut IndicationTracker) -> Self {
+        let mut d = Self::from_frame(frame);
+        let source = d.datagram.as_ref().and_then(|g| g.source.as_ref());
+        let code_line = d.app.as_ref().and_then(|a| a.code_line.as_ref());
+        if let (Some(src), Some(c)) = (source, code_line) {
+            if c.kind == "indication" {
+                d.change = tracker.update(&src.digits, &c.bits_set);
+            }
+        }
+        d
     }
 
     /// True for a frame worth emitting: CRC-good and not an idle frame.
@@ -78,8 +113,8 @@ pub struct AtcsChannelDecoder {
     ddc: Option<Ddc>,
     demod: demod::FskDemod,
     frames: FrameDecoder,
+    tracker: IndicationTracker,
     channel_buf: Vec<Complex<f32>>,
-    level_buf: Vec<u8>,
 }
 
 impl AtcsChannelDecoder {
@@ -101,8 +136,8 @@ impl AtcsChannelDecoder {
             ddc,
             demod: demod::FskDemod::new(),
             frames: FrameDecoder::new(),
+            tracker: IndicationTracker::default(),
             channel_buf: Vec::new(),
-            level_buf: Vec::new(),
         })
     }
 
@@ -117,13 +152,16 @@ impl AtcsChannelDecoder {
             }
             None => input,
         };
-        self.level_buf.clear();
-        self.demod.process_levels(channel, &mut self.level_buf);
-        self.level_buf
-            .iter()
-            .filter_map(|&l| self.frames.push(l))
-            .map(AtcsDecoded::from_frame)
-            .collect()
+        let mut out = Vec::new();
+        for &x in channel {
+            if let Some(l) = self.demod.push(x) {
+                if let Some(f) = self.frames.push(l) {
+                    out.push(AtcsDecoded::from_frame_tracked(f, &mut self.tracker));
+                }
+                self.demod.set_in_frame(self.frames.in_frame());
+            }
+        }
+        out
     }
 
     /// Smoothed channel power level in dBFS.
@@ -132,8 +170,12 @@ impl AtcsChannelDecoder {
     }
 }
 
-/// Message kind: the datagram kind, else "frame".
+/// Message kind: "control", "indication" or "recall" for code line
+/// traffic, else the datagram kind ("data", "ack", ...), else "frame".
 fn kind(d: &AtcsDecoded) -> String {
+    if let Some(c) = d.app.as_ref().and_then(|a| a.code_line.as_ref()) {
+        return c.kind.to_string();
+    }
     d.datagram
         .as_ref()
         .map(|g| g.kind.to_string())
@@ -168,8 +210,48 @@ pub fn details(d: &AtcsDecoded) -> serde_json::Value {
                     obj.insert(format!("{key}_type"), json!(a.addr_type.label()));
                     obj.insert(format!("{key}_railroad"), json!(a.railroad));
                     obj.insert(key.to_string(), json!(a.digits));
+                    obj.insert(format!("{key}_dotted"), json!(a.dotted()));
+                    if let Some((mark, name)) = a.railroad_name() {
+                        obj.insert(format!("{key}_railroad_mark"), json!(mark));
+                        obj.insert(format!("{key}_railroad_name"), json!(name));
+                    }
+                    for (field, value) in [
+                        ("line", a.line.map(u32::from)),
+                        ("group", a.group.map(u32::from)),
+                        ("node", a.node),
+                        ("subnode", a.subnode.map(u32::from)),
+                        ("device", a.device.map(u32::from)),
+                        ("vehicle", a.vehicle),
+                    ] {
+                        if let Some(value) = value {
+                            obj.insert(format!("{key}_{field}"), json!(value));
+                        }
+                    }
                 }
             }
+        }
+    }
+    if let (Some(obj), Some(a)) = (v.as_object_mut(), &d.app) {
+        obj.insert("message_number".into(), json!(a.message_number));
+        obj.insert("part".into(), json!(a.part));
+        obj.insert("parts".into(), json!(a.parts));
+        obj.insert("label".into(), json!(a.label.to_string()));
+        if let Some(name) = a.label.name() {
+            obj.insert("label_name".into(), json!(name));
+        }
+        if let Some(ver) = a.version {
+            obj.insert("version".into(), json!(ver));
+        }
+        if let Some(c) = &a.code_line {
+            let hex: String = c.bytes.iter().map(|b| format!("{b:02x}")).collect();
+            obj.insert("code_line".into(), json!(c.kind));
+            obj.insert("code_line_bytes".into(), json!(hex));
+            obj.insert("bit_count".into(), json!(c.bit_count));
+            obj.insert("bits_set".into(), json!(c.bits_set));
+        }
+        if let Some(ch) = &d.change {
+            obj.insert("bits_turned_on".into(), json!(ch.turned_on));
+            obj.insert("bits_turned_off".into(), json!(ch.turned_off));
         }
     }
     v

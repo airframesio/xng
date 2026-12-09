@@ -1,31 +1,21 @@
-//! ATCS address decode (AAR Spec-200).
+//! ATCS address decode.
 //!
-//! An ATCS address is a string of BCD digits. The **first digit** is the
-//! user-group / direction identifier; the **next three digits** are the
-//! AAR-assigned railroad number; the remaining digits are the
-//! railroad-internal routing — a line / codeline / territory field and a
-//! node (serial MCP) field.
+//! An ATCS address is a string of BCD digits. The first digit is the
+//! address type, the next three the AAR railroad number
+//! ([`crate::railroads`]). The rest depends on the type; the layouts below
+//! are the ones in the public Siemens manuals (COM-00-97-10 appendix A.2,
+//! COM-00-94-03 appendix A.1):
 //!
-//! User-group identifiers (AAR Standard Manual of ATCS; ATCS Monitor
-//! address documentation):
+//! | Type | Digits | Layout | Fields |
+//! |---|---|---|---|
+//! | 1 locomotive | 12 | `1.RRR.VVVVVV.DD` | vehicle number, device on board |
+//! | 2 office | 10 | `2.RRR.NN.DDDD` | office unit (node), application (device) |
+//! | 3 wireline / base | 10 | `3.RRR.NN.DDDD` | node, base device |
+//! | 5 wayside (older, ARES) | 10 | `5.RRR.NN.LL.GG` | node, code line, group |
+//! | 7 wayside | 14 | `7.RRR.LLL.GGG.SS.DD` | code line, group (location), subnode, device |
 //!
-//! | Digit | Meaning                                     |
-//! |-------|---------------------------------------------|
-//! | 0     | Network applications (ground network)       |
-//! | 1     | Locomotive applications                      |
-//! | 2     | Host applications (office / dispatch)        |
-//! | 3     | Wayside equipment — wireline connected       |
-//! | 4     | Other mobiles                                |
-//! | 5     | Wayside equipment — RF connected (field MCP) |
-//!
-//! The exact line/node split is railroad- and address-type-specific
-//! (e.g. type-7 random-access uses `T-RRR-CC-AAA`: 3-digit codeline +
-//! 3-digit serial node; type-5 MCP uses `T-RRR-XX-AAAA`: 2-digit
-//! extension + 4-digit serial node). Rather than fabricate a single
-//! unverifiable split, this decoder exposes the verbatim digit string and
-//! the two externally-fixed fields — type and railroad — plus the
-//! remaining routing digits, and offers a best-effort line/node split for
-//! the two documented type formats.
+//! A 10-digit type 7 address is read as `7.RRR.LLL.GGG`. Other lengths
+//! keep their digits after the railroad number unsplit.
 
 use serde::Serialize;
 
@@ -98,16 +88,21 @@ pub struct AtcsAddress {
     pub addr_type: AddressType,
     /// AAR-assigned railroad number (digits 2..4), e.g. 802 for UPRR.
     pub railroad: u16,
-    /// The routing digits after the railroad number (line/territory + node),
-    /// verbatim. Empty if the address is only type + railroad.
+    /// The digits after the railroad number, verbatim. Empty if the
+    /// address is only type + railroad.
     pub routing: String,
-    /// Best-effort line / codeline / territory field, for the two
-    /// documented address-type formats (type 5: 2-digit extension;
-    /// type 7: 3-digit codeline). `None` when the format is not one of
-    /// those documented splits.
+    /// Code line or region number (wayside types 5 and 7).
     pub line: Option<u16>,
-    /// Best-effort node / serial-MCP field, paired with `line`.
+    /// Group: the control point or location on the code line (types 5, 7).
+    pub group: Option<u16>,
+    /// Node: office unit (type 2), base or routing region (types 3, 5).
     pub node: Option<u32>,
+    /// Equipment at the location (type 7; 01 is its office radio).
+    pub subnode: Option<u8>,
+    /// Device or application (types 1, 2, 3, 7).
+    pub device: Option<u16>,
+    /// Locomotive number (type 1).
+    pub vehicle: Option<u32>,
 }
 
 impl AtcsAddress {
@@ -134,37 +129,78 @@ impl AtcsAddress {
             String::new()
         };
 
-        // Documented line/node splits by leading digit and total length.
-        let (line, node) = split_line_node(addr_type, &routing);
-
-        Some(AtcsAddress {
+        let mut a = AtcsAddress {
             digits: digits.to_string(),
             addr_type,
             railroad,
             routing,
-            line,
-            node,
-        })
+            line: None,
+            group: None,
+            node: None,
+            subnode: None,
+            device: None,
+            vehicle: None,
+        };
+        let r = a.routing.clone();
+        let num = |range: std::ops::Range<usize>| r[range].parse::<u32>().ok();
+        match (addr_type, r.len()) {
+            (AddressType::Locomotive, 8) => {
+                a.vehicle = num(0..6);
+                a.device = num(6..8).map(|v| v as u16);
+            }
+            (AddressType::Host | AddressType::WaysideWireline, 6) => {
+                a.node = num(0..2);
+                a.device = num(2..6).map(|v| v as u16);
+            }
+            (AddressType::WaysideRf, 6) => {
+                a.node = num(0..2);
+                a.line = num(2..4).map(|v| v as u16);
+                a.group = num(4..6).map(|v| v as u16);
+            }
+            (AddressType::Other(7), 6 | 10) => {
+                a.line = num(0..3).map(|v| v as u16);
+                a.group = num(3..6).map(|v| v as u16);
+                if r.len() == 10 {
+                    a.subnode = num(6..8).map(|v| v as u8);
+                    a.device = num(8..10).map(|v| v as u16);
+                }
+            }
+            _ => {}
+        }
+        Some(a)
     }
-}
 
-/// Apply the documented `T-RRR-XX-AAAA` (type 5) and `T-RRR-CC-AAA`
-/// (type 7) splits to the routing digits. Other formats return `None`s.
-fn split_line_node(addr_type: AddressType, routing: &str) -> (Option<u16>, Option<u32>) {
-    match addr_type {
-        // Type 5 MCP: 2-digit extension/line + 4-digit serial node.
-        AddressType::WaysideRf if routing.len() == 6 => {
-            let line = routing[0..2].parse::<u16>().ok();
-            let node = routing[2..6].parse::<u32>().ok();
-            (line, node)
+    /// The address with dots between its fields, e.g.
+    /// `7.802.675.038.02.02`; unsplit layouts keep the tail together.
+    pub fn dotted(&self) -> String {
+        let d = &self.digits;
+        if d.len() < 4 {
+            return d.clone();
         }
-        // Type "7" random-access (Other(7)): 3-digit codeline + 3-digit node.
-        AddressType::Other(7) if routing.len() == 6 => {
-            let line = routing[0..3].parse::<u16>().ok();
-            let node = routing[3..6].parse::<u32>().ok();
-            (line, node)
+        let cuts: &[usize] = match (self.addr_type, self.routing.len()) {
+            (AddressType::Locomotive, 8) => &[6],
+            (AddressType::Host | AddressType::WaysideWireline, 6) => &[2],
+            (AddressType::WaysideRf, 6) => &[2, 4],
+            (AddressType::Other(7), 6) => &[3],
+            (AddressType::Other(7), 10) => &[3, 6, 8],
+            _ => &[],
+        };
+        let mut out = format!("{}.{}", &d[..1], &d[1..4]);
+        let mut at = 0;
+        for &c in cuts.iter().chain(std::iter::once(&self.routing.len())) {
+            if c > at {
+                out.push('.');
+                out.push_str(&self.routing[at..c]);
+            }
+            at = c;
         }
-        _ => (None, None),
+        out
+    }
+
+    /// Reporting mark and name of the railroad, when the number is in the
+    /// AAR list.
+    pub fn railroad_name(&self) -> Option<(&'static str, &'static str)> {
+        crate::railroads::lookup(self.railroad)
     }
 }
 
@@ -184,13 +220,15 @@ mod tests {
         assert!(!a.addr_type.is_field());
         assert_eq!(a.railroad, 125);
         assert_eq!(a.routing, "385538");
+        assert_eq!((a.node, a.device), (Some(38), Some(5538)));
+        assert_eq!(a.dotted(), "2.125.38.5538");
     }
 
     /// Anchored to the same sigidwiki.com sample:
     ///   "Wayside Device - RF: 5125013826"  (a field MCP address)
     /// Leading digit 5 = Wayside-RF (field MCP); railroad = 125 (the same
-    /// railroad as the dispatch peer above); the documented type-5 split
-    /// gives a 2-digit line + 4-digit node.
+    /// railroad as the dispatch peer above); type 5 is node, code line,
+    /// group.
     #[test]
     fn wayside_rf_address_from_sigidwiki_sample() {
         let a = AtcsAddress::parse("5125013826").unwrap();
@@ -199,9 +237,8 @@ mod tests {
         assert!(!a.addr_type.is_ground());
         assert_eq!(a.railroad, 125);
         assert_eq!(a.routing, "013826");
-        // Type-5 T-RRR-XX-AAAA split: XX=01, AAAA=3826.
-        assert_eq!(a.line, Some(1));
-        assert_eq!(a.node, Some(3826));
+        assert_eq!((a.node, a.line, a.group), (Some(1), Some(38), Some(26)));
+        assert_eq!(a.dotted(), "5.125.01.38.26");
     }
 
     /// The user-group identifier table (AAR Standard Manual of ATCS).
@@ -216,16 +253,37 @@ mod tests {
         assert_eq!(AddressType::from_digit(7), AddressType::Other(7));
     }
 
-    /// Type-7 random-access format T-RRR-CC-AAA: 3-digit codeline + 3-digit
-    /// serial node (ATCS Monitor documented format).
+    /// The Siemens manuals' example: CP Rail, code line 8, control point
+    /// 1, equipment 03, device 02.
     #[test]
-    fn type7_random_access_split() {
-        // 7-802-005-003 = railroad 802, codeline 005, node 003.
-        let a = AtcsAddress::parse("7802005003").unwrap();
+    fn type7_wayside_split() {
+        let a = AtcsAddress::parse("71050080010302").unwrap();
         assert_eq!(a.addr_type, AddressType::Other(7));
-        assert_eq!(a.railroad, 802);
-        assert_eq!(a.line, Some(5));
-        assert_eq!(a.node, Some(3));
+        assert_eq!(a.railroad, 105);
+        assert_eq!((a.line, a.group), (Some(8), Some(1)));
+        assert_eq!((a.subnode, a.device), (Some(3), Some(2)));
+        assert_eq!(a.dotted(), "7.105.008.001.03.02");
+        assert_eq!(a.railroad_name().unwrap().0, "CP");
+        // Ten digits: code line and group only.
+        let a = AtcsAddress::parse("7802005003").unwrap();
+        assert_eq!((a.line, a.group, a.subnode), (Some(5), Some(3), None));
+        assert_eq!(a.dotted(), "7.802.005.003");
+    }
+
+    /// The source of the real Atcssample1 frames and the 10-digit
+    /// locomotive address of the real ATCSspec200 frames (not the 12-digit
+    /// layout, so its tail stays unsplit).
+    #[test]
+    fn real_recording_addresses() {
+        let a = AtcsAddress::parse("78026750380202").unwrap();
+        assert_eq!(a.dotted(), "7.802.675.038.02.02");
+        assert_eq!(a.railroad_name().unwrap().0, "UP");
+        let l = AtcsAddress::parse("1802211701").unwrap();
+        assert_eq!((l.vehicle, l.device), (None, None));
+        assert_eq!(l.dotted(), "1.802.211701");
+        let l = AtcsAddress::parse("180200211701").unwrap();
+        assert_eq!((l.vehicle, l.device), (Some(2117), Some(1)));
+        assert_eq!(l.dotted(), "1.802.002117.01");
     }
 
     #[test]

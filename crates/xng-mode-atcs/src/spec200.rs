@@ -50,7 +50,7 @@ pub struct Datagram {
     pub direction: &'static str,
     #[serde(with = "crate::hex_bytes")]
     pub facilities: Vec<u8>,
-    /// User data (vendor codeline / application message), undecoded.
+    /// User data: the application message ([`crate::app`]), as sent.
     #[serde(with = "crate::hex_bytes")]
     pub user_data: Vec<u8>,
     /// Printable ASCII found in the user data (runs of 4+ characters),
