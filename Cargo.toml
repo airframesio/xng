@@ -58,6 +58,7 @@ xng-mode-vdes = { path = "crates/xng-mode-vdes" }
 xng-mode-time = { path = "crates/xng-mode-time" }
 xng-mode-airband = { path = "crates/xng-mode-airband" }
 xng-mode-lora = { path = "crates/xng-mode-lora" }
+xng-mode-ble5 = { path = "crates/xng-mode-ble5" }
 xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
 xng-wifi = { path = "crates/xng-wifi" }
@@ -158,6 +159,7 @@ xng-mode-flex.workspace = true
 xng-mode-vdes.workspace = true
 xng-mode-time.workspace = true
 xng-mode-lora.workspace = true
+xng-mode-ble5.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
 xng-mode-bluetooth.workspace = true

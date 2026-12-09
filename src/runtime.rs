@@ -31,6 +31,7 @@ use xng_mode_vdes::VdesChannelDecoder;
 use xng_mode_sarsat::SarsatChannelDecoder;
 use xng_mode_sonde::SondeChannelDecoder;
 use xng_mode_time::TimeChannelDecoder;
+use xng_mode_ble5::Ble5ChannelDecoder;
 use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
@@ -428,6 +429,8 @@ pub(crate) enum ModeChannel {
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
+    /// Bluetooth 5 extended advertising / LE Coded PHY on one LE channel.
+    Ble5(Box<Ble5ChannelDecoder>),
     /// BLE advertising channel (LE 1M).
     Ble(Box<BleChannelDecoder>),
     /// Bluetooth Classic (BR) channel: access codes, headers, FHS.
@@ -580,6 +583,8 @@ impl ModeChannel {
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
             }
+            // Bluetooth 5: `freq` picks the LE channel (2402..2480 MHz).
+            Mode::Ble5 => Ok(Self::Ble5(Box::new(Ble5ChannelDecoder::new(sample_rate, offset, freq as f64)?))),
             // BLE: the channel frequency selects the whitening sequence.
             Mode::Ble => Ok(Self::Ble(Box::new(BleChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::BtClassic => Ok(Self::BtClassic(Box::new(ClassicChannelDecoder::new(sample_rate, offset, freq)?))),
@@ -638,6 +643,7 @@ impl ModeChannel {
             Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
             Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
             Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
@@ -673,6 +679,7 @@ impl ModeChannel {
             Self::Vdes(_) => xng_mode_vdes::CHANNEL_RATE,
             Self::Time(_) => xng_mode_time::CHANNEL_RATE,
             Self::Lora(d) => d.channel_rate(),
+            Self::Ble5(d) => d.channel_rate(),
             Self::Ble(d) => d.channel_rate(),
             Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
@@ -718,6 +725,7 @@ impl ModeChannel {
             Self::Vdes(d) => d.level_dbfs(),
             Self::Time(d) => d.level_dbfs(),
             Self::Lora(d) => d.level_dbfs(),
+            Self::Ble5(d) => d.level_dbfs(),
             Self::Ble(d) => d.level_dbfs(),
             Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
@@ -1073,6 +1081,18 @@ impl ModeChannel {
                         std::iter::once(xng_mode_lora::to_message(f, freq, level, prov.clone()))
                             .chain(xng_mode_lora::to_drone_message(f, freq, level, prov.clone()))
                     })
+                    .collect();
+                (msgs, seen, ok)
+            }
+            Self::Ble5(dec) => {
+                let bad_before = dec.crc_failures;
+                let reports = dec.process(iq);
+                let ok = reports.len() as u64;
+                let seen = ok + (dec.crc_failures - bad_before);
+                let now = chrono::Utc::now();
+                let msgs = reports
+                    .iter()
+                    .map(|r| xng_mode_ble5::to_message(r, now, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
             }
