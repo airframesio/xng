@@ -34,7 +34,8 @@ struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
-    /// glideslope), fpv (analog FPV video transmitter detection),
+    /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel),
+    /// fpv (analog FPV video transmitter detection),
     /// ble (advertising on 2402/2426/2480 MHz), bt-classic
     /// or ble5 (Bluetooth 5 extended advertising and long range)
     #[arg(short, long, default_value = "acars")]
@@ -541,6 +542,37 @@ enum Command {
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Decode drone Remote ID from Wi-Fi frames: a pcap/pcapng capture or a
+    /// live monitor-mode interface (for an SDR use `listen --mode rid-wifi`)
+    Wifi {
+        /// Capture file to decode (pcap or pcapng, radiotap or bare
+        /// 802.11); "-" reads a pcap stream from stdin, e.g. from
+        /// `tcpdump -I -i en0 -w -`
+        #[arg(long, conflicts_with = "iface")]
+        pcap: Option<PathBuf>,
+        /// Wi-Fi interface already in monitor mode (Linux), e.g. wlan1
+        #[arg(long)]
+        iface: Option<String>,
+        /// Channels to hop across (default: 6 most of the time, plus 1, 11
+        /// and the 5 GHz channels drones use)
+        #[arg(long, value_delimiter = ',')]
+        channels: Vec<u16>,
+        /// Milliseconds to stay on each channel while hopping
+        #[arg(long, default_value_t = 300)]
+        dwell_ms: u64,
+        /// Do not change channel; listen where the interface already is
+        #[arg(long)]
+        no_hop: bool,
+        /// Report every beacon, including unchanged repeats (by default a
+        /// repeat of the same content is reported at most once a second)
+        #[arg(long)]
+        all_frames: bool,
+        /// Replay a capture file at its recorded pace instead of at once
+        #[arg(long)]
+        realtime: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+    },
     /// Decode Bluetooth LE advertising from a hardware sniffer's packet
     /// capture instead of an SDR: extended advertising and long range
     /// (including drone Remote ID) as `ble5`, Bluetooth 4 advertising as
@@ -808,6 +840,22 @@ fn main() -> anyhow::Result<()> {
             }
             outputs.airframes = Some(router);
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
+        }
+        Command::Wifi { pcap, iface, channels, dwell_ms, no_hop, all_frames, realtime, output } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::wifi::run(
+                commands::wifi::WifiOpts {
+                    pcap,
+                    iface,
+                    channels,
+                    dwell: std::time::Duration::from_millis(dwell_ms.max(20)),
+                    no_hop,
+                    all_frames,
+                    realtime,
+                },
+                station_ident,
+                outputs,
+            )
         }
         Command::BleSniff { pcap, bt5_only, output, command } => {
             let (outputs, station_ident) = output.build()?;
