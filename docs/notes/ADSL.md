@@ -206,3 +206,17 @@ recording exists yet (see Known limits).
 - **FIS-B application data and Remote Identification** are passed through
   undecoded (the latter has no defined content yet).
 - **OGN flight and GNSS diagnostic records** are passed through as hex.
+
+## FANET on ADS-L channels
+
+An `ads-l` channel at 868.2 MHz (Europe) or 920.8 MHz (Americas, Australia)
+also runs a LoRa receiver for FANET (sync word 0xF1, SF7, 250 kHz in Europe,
+500 kHz at 920.8 MHz; `xng_mode_lora::fanet_decoder`). FANET frames come out
+as ADS-L messages with `protocol: "fanet"` and a `lora` block. Decoded
+payload types: tracking, name, message, service (gateway, temperature, wind,
+humidity, pressure, state of charge), ground tracking, thermal and hardware
+info; landmarks are kept as hex. Written from the public Skytraxx FANET
+protocol description (`crates/xng-mode-lora/src/fanet.rs`), no code copied.
+Tests: unit tests in `fanet.rs` and `tests/fanet_loopback.rs` (both bands
+through the channel decoder). Not yet checked against a real FANET
+recording.

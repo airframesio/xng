@@ -218,3 +218,36 @@ fn decodes_from_wideband_capture() {
     }
     assert!(events.iter().any(|e| e.kind == "acars" && e.acars.as_ref().unwrap().crc_ok));
 }
+
+/// Weak-signal floor: a 1200 bps squitter at about -2.8 dB SNR (the
+/// sensitivity example's amp 0.85 row). The demod before the repetition
+/// gate, selectivity filter and Euclidean soft decisions decoded about
+/// half of these; it now decodes all of them in the example's 40 trials.
+#[test]
+fn weak_squitter_minus_3db() {
+    let spdu = pdu::build_spdu(7, 1234, 52);
+    let s = &SETTINGS[2];
+    let burst = modulate(&burst_symbols(&spdu, s), CHANNEL_RATE, 1440.0, 0.5);
+    let amp = 0.85f32;
+    let mut ok = 0;
+    let trials = 10u64;
+    for trial in 0..trials {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 3000];
+        iq.extend(burst.iter().copied());
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 3000]);
+        let mut noise = Noise(0x517c_c1b7_2722_0a95u64.wrapping_mul(trial + 1) | 1);
+        for x in &mut iq {
+            *x += Complex::new(noise.next() * amp, noise.next() * amp);
+        }
+        let mut dec = HfdlChannelDecoder::new(CHANNEL_RATE, 0.0).unwrap();
+        let got = iq.chunks(8192).any(|c| {
+            dec.process(c)
+                .iter()
+                .any(|e| e.kind == "squitter" && e.details["frame_index"] == 1234)
+        });
+        if got {
+            ok += 1;
+        }
+    }
+    assert!(ok >= 9, "decoded {ok}/{trials} weak squitters");
+}

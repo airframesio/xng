@@ -20,7 +20,8 @@
 //!   both sent bit-No.1-first per ITU-R M.584-2 §2.1/§2.2, with full Table 3
 //!   numeric special characters and alpha continuation across codewords), idle
 //!   handling. Spec-anchored.
-//! - [`demod`] — 2-FSK NRZ frequency-discriminator demod + preamble/sync hunt.
+//! - [`demod`] — 2-FSK NRZ frequency-discriminator demod (clipped, matched
+//!   filter, clock steered on the filtered signal) + soft bit values.
 //! - [`modulate`] — waveform synthesis used ONLY by the synthetic
 //!   modulate→AWGN→demod BER test.
 //!
@@ -30,15 +31,14 @@
 //! a configured baud, hunts the preamble + sync codeword, then BCH-corrects and
 //! decodes each batch into [`PocsagFrame`]s. [`to_message`] normalizes those
 //! into the [`xng_types`] bus form. The baud may be fixed (512/1200/2400) or
-//! **auto-detected** ([`PocsagChannelDecoder::new_auto`]): all three rates are
-//! demodulated in parallel and the one that aligns the sync codeword is locked,
-//! so a single session decodes any POCSAG rate.
+//! all three at once ([`PocsagChannelDecoder::new_auto`]), which is what the
+//! runtime uses.
 //!
 //! VERIFICATION: the DECODE/framing core (BCH, codeword layout, text tables) is
 //! validated against hand-constructed, spec-cited codewords — NOT against the
-//! modulator. The DEMOD front end is validated by a synthetic
-//! modulate→complex-AWGN→demod BER measurement (see `demod_ber_synth_iq`),
-//! reported as synthetic; no off-air IQ is available.
+//! modulator. The DEMOD front end is checked on the multimon-ng test
+//! recordings (512/1200/2400 bit/s; bench gate `pocsag_offair`, notes in
+//! docs/notes/POCSAG.md) and by synthetic modulate→complex-AWGN→demod runs.
 
 pub mod bch;
 pub mod demod;
@@ -64,13 +64,6 @@ pub const CHANNEL_PASSBAND_HZ: f64 = 7_500.0;
 /// Maximum bit errors tolerated when matching the 32-bit frame-sync codeword.
 const SYNC_MAX_ERR: u32 = 2;
 
-/// Minimum [`BaudLane::lock_score`] before auto-detect commits to a baud:
-/// sync aligned (+1) plus at least 4 BCH-valid following codewords. A real
-/// batch scores up to 17 (sync + 16 codewords); a wrong-baud lane that matched
-/// the sync pattern by chance scores ~1, so this threshold gives a wide margin
-/// against false locks while still committing within a single batch.
-const AUTO_LOCK_MIN_SCORE: u32 = 5;
-
 /// One fully decoded POCSAG message extracted from a batch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PocsagFrame {
@@ -86,6 +79,9 @@ pub struct PocsagFrame {
     pub text: String,
     /// Number of BCH-corrected bit errors across the codewords of this message.
     pub fec_corrected: u32,
+    /// Message codewords BCH could not correct (kept as received; the text
+    /// may hold wrong characters there).
+    pub damaged: u32,
     /// The raw 32-bit codewords (address + message) this frame decoded from,
     /// big-endian bytes, for re-decoding / provenance.
     pub raw: Vec<u8>,
@@ -113,84 +109,285 @@ impl PocsagKind {
     }
 }
 
-/// Decode all batches found in a recovered, sync-aligned bit history.
+/// Decode every batch in a recovered bit history (any polarity) in one go.
 ///
-/// `bits` must be the raw demod bit stream (any polarity); this function finds
-/// the sync codeword, fixes polarity, then reads consecutive batches. Each
-/// address codeword opens a message; following message codewords (until the
-/// next address/idle/sync or end of data) form its body, decoded as numeric
-/// and alphanumeric — the [`PocsagKind`] is chosen by the function code (3 =
-/// alphanumeric per common convention) with a numeric fallback.
-///
-/// Returns one [`PocsagFrame`] per address codeword that carried information.
+/// Runs the same streaming batch reader the channel decoder uses: hunt the
+/// frame-sync codeword, check that the batch behind it is real, then read
+/// batch after batch while the sync keeps coming, carrying messages across
+/// batch boundaries.
 pub fn decode_bits(bits: &[u8], baud: u32) -> Vec<PocsagFrame> {
-    let mut out = Vec::new();
-    let mut search_from = 0usize;
-    while let Some((sync_off, inverted)) = demod::find_sync(&bits[search_from..], SYNC_MAX_ERR) {
-        let batch_start = search_from + sync_off + 32; // first codeword after sync
-        let frames = decode_batch(bits, batch_start, inverted, baud);
-        out.extend(frames.frames);
-        // Continue scanning after this batch's 16 codewords (or wherever data
-        // ran out) for a subsequent batch.
-        let advance = (sync_off + 32 + frame::CODEWORDS_PER_BATCH * 32).max(32);
-        if search_from + advance >= bits.len() {
-            break;
-        }
-        search_from += advance;
-    }
+    let mut r = BatchReader::new(baud);
+    let mut out = r.push(bits);
+    out.extend(r.flush());
     out
 }
 
-struct BatchResult {
-    frames: Vec<PocsagFrame>,
+/// Fewest codewords (of 16) that must be BCH-valid with at most one corrected
+/// bit before a newly found sync is believed. A random 32-bit word is that
+/// close to a codeword about 1.6% of the time, so a chance sync match in noise
+/// (or on a wrong-baud lane) practically never passes, while a real batch
+/// passes even with a few damaged codewords.
+const BATCH_MIN_GOOD: usize = 6;
+
+/// Least reliable bits of a codeword the soft repair may flip.
+const CHASE_BITS: usize = 6;
+
+/// Streaming POCSAG batch reader over a demodulated bit stream at one baud.
+///
+/// States: hunting for the sync codeword (either polarity), or locked with a
+/// polarity and the bit position of the next codeword. A batch is read only
+/// once all 16 of its codewords have arrived, so messages are reported once,
+/// whole. After each batch the next sync is expected right behind it; when it
+/// is missing the reader goes back to hunting. The message being built stays
+/// open across batches and closes on an idle codeword, the next address, loss
+/// of sync or [`flush`](Self::flush).
+pub struct BatchReader {
+    baud: u32,
+    bits: Vec<u8>,
+    /// Soft value per bit (same index as `bits`); empty when the caller only
+    /// has hard bits.
+    soft: Vec<f32>,
+    /// Next bit index to examine.
+    pos: usize,
+    /// Locked polarity; `None` while hunting.
+    locked: Option<bool>,
+    cur: Option<MsgBuilder>,
+    batches: u64,
+    /// A batch was just read: its successor's sync word comes next.
+    expect_sync: bool,
 }
 
-/// Decode the (up to) 16 codewords of one batch starting at bit `start`.
-fn decode_batch(bits: &[u8], start: usize, inverted: bool, baud: u32) -> BatchResult {
-    let mut frames = Vec::new();
-    // Accumulator for the message currently being built.
-    let mut cur: Option<MsgBuilder> = None;
+impl BatchReader {
+    /// Reader for a lane demodulated at `baud`.
+    pub fn new(baud: u32) -> Self {
+        Self {
+            baud,
+            bits: Vec::new(),
+            soft: Vec::new(),
+            pos: 0,
+            locked: None,
+            cur: None,
+            batches: 0,
+            expect_sync: false,
+        }
+    }
 
-    for idx in 0..frame::CODEWORDS_PER_BATCH {
-        let pos = start + idx * 32;
-        let Some(mut w) = demod::word_at(bits, pos) else {
-            break;
-        };
-        if inverted {
+    /// Batches decoded so far.
+    pub fn batches(&self) -> u64 {
+        self.batches
+    }
+
+    /// Append demodulated bits; returns the messages completed by them.
+    pub fn push(&mut self, new_bits: &[u8]) -> Vec<PocsagFrame> {
+        self.push_soft(new_bits, &[])
+    }
+
+    /// Append demodulated bits with their soft values (sign = decision,
+    /// magnitude = confidence; pass `&[]` for hard bits only). Soft values let
+    /// a codeword with more errors than BCH corrects be repaired by also
+    /// flipping its least reliable bits.
+    pub fn push_soft(&mut self, new_bits: &[u8], soft: &[f32]) -> Vec<PocsagFrame> {
+        if soft.len() == new_bits.len() && self.soft.len() == self.bits.len() {
+            self.soft.extend_from_slice(soft);
+        } else {
+            self.soft.clear();
+        }
+        self.bits.extend_from_slice(new_bits);
+        let mut out = Vec::new();
+        let batch_bits = frame::CODEWORDS_PER_BATCH * 32;
+        loop {
+            match self.locked {
+                None => {
+                    // Hunt: need a sync word and its whole batch behind it.
+                    if self.pos + 32 + batch_bits > self.bits.len() {
+                        break;
+                    }
+                    let end = self.bits.len() - 32 - batch_bits;
+                    let mut found = None;
+                    for off in self.pos..=end {
+                        let w = demod::word_at(&self.bits, off).unwrap();
+                        let inv = if (w ^ bch::SYNC_CODEWORD).count_ones() <= SYNC_MAX_ERR {
+                            false
+                        } else if (!w ^ bch::SYNC_CODEWORD).count_ones() <= SYNC_MAX_ERR {
+                            true
+                        } else {
+                            continue;
+                        };
+                        if self.batch_looks_real(off + 32, inv) {
+                            found = Some((off, inv));
+                            break;
+                        }
+                    }
+                    match found {
+                        Some((off, inv)) => {
+                            self.locked = Some(inv);
+                            self.pos = off + 32;
+                        }
+                        None => {
+                            self.pos = end + 1;
+                            break;
+                        }
+                    }
+                }
+                Some(inv) if self.expect_sync => {
+                    // The next batch's sync should follow at once.
+                    if self.pos + 32 > self.bits.len() {
+                        break;
+                    }
+                    self.expect_sync = false;
+                    self.check_next_sync(inv, &mut out);
+                }
+                Some(inv) => {
+                    if self.pos + batch_bits > self.bits.len() {
+                        break;
+                    }
+                    self.read_batch(self.pos, inv, &mut out);
+                    self.batches += 1;
+                    self.pos += batch_bits;
+                    self.expect_sync = true;
+                }
+            }
+        }
+        // Keep the bit history short: everything before `pos` is consumed.
+        let keep_from = self.pos.saturating_sub(64);
+        if keep_from > 8192 {
+            self.bits.drain(..keep_from);
+            if !self.soft.is_empty() {
+                self.soft.drain(..keep_from);
+            }
+            self.pos -= keep_from;
+        }
+        out
+    }
+
+    /// End of input: read the codewords of a batch cut short by the end of
+    /// the recording, then close any message still open.
+    pub fn flush(&mut self) -> Vec<PocsagFrame> {
+        let mut out = Vec::new();
+        if let (Some(inv), false) = (self.locked, self.expect_sync) {
+            let whole =
+                (self.bits.len().saturating_sub(self.pos) / 32).min(frame::CODEWORDS_PER_BATCH);
+            if whole > 0 {
+                self.read_codewords(self.pos, whole, inv, &mut out);
+                self.pos += whole * 32;
+            }
+        }
+        out.extend(self.cur.take().map(|b| b.finish()));
+        out
+    }
+
+    fn check_next_sync(&mut self, inv: bool, out: &mut Vec<PocsagFrame>) {
+        let mut w = demod::word_at(&self.bits, self.pos).unwrap();
+        if inv {
             w = !w;
         }
-        // BCH-correct the codeword; skip ones we can't validate.
-        let (cw, corrected) = match bch::correct(w) {
-            Some(v) => v,
-            None => continue,
-        };
-        let frame_position = (idx / 2) as u8; // 2 codewords per frame, 8 frames
-        match frame::classify(cw, frame_position) {
-            Codeword::Address { capcode, function } => {
-                // Close out any in-progress message first.
-                if let Some(b) = cur.take() {
-                    frames.push(b.finish());
-                }
-                cur = Some(MsgBuilder::new(capcode, function, baud, corrected));
+        if (w ^ bch::SYNC_CODEWORD).count_ones() <= SYNC_MAX_ERR {
+            self.pos += 32;
+        } else {
+            // Transmission over (or sync lost): close the message and hunt.
+            if let Some(b) = self.cur.take() {
+                out.push(b.finish());
             }
-            Codeword::Message { payload20 } => {
-                if let Some(b) = cur.as_mut() {
-                    b.push_payload(payload20, corrected);
+            self.locked = None;
+        }
+    }
+
+    fn batch_looks_real(&self, start: usize, inv: bool) -> bool {
+        let good = (0..frame::CODEWORDS_PER_BATCH)
+            .filter(|i| {
+                let mut w = demod::word_at(&self.bits, start + i * 32).unwrap();
+                if inv {
+                    w = !w;
                 }
-                // Message codewords with no preceding address are orphaned and
-                // dropped (cannot attribute them to a capcode).
+                matches!(bch::correct(w), Some((_, e)) if e <= 1)
+            })
+            .count();
+        good >= BATCH_MIN_GOOD
+    }
+
+    /// Soft repair of a codeword BCH alone could not correct: flip one or two
+    /// of its [`CHASE_BITS`] least reliable bits, then let BCH correct at most
+    /// one more. Three errors at most in all, so a codeword is only accepted
+    /// when the bits it changes were the doubtful ones.
+    fn chase(&self, at: usize, w: u32) -> Option<(u32, u32)> {
+        if self.soft.len() != self.bits.len() || at + 32 > self.soft.len() {
+            return None;
+        }
+        let mut order: Vec<usize> = (0..32).collect();
+        order.sort_by(|&a, &b| self.soft[at + a].abs().total_cmp(&self.soft[at + b].abs()));
+        let weak: Vec<u32> = order[..CHASE_BITS]
+            .iter()
+            .map(|&i| 1u32 << (31 - i))
+            .collect();
+        let mut best: Option<(u32, u32)> = None;
+        for i in 0..CHASE_BITS {
+            for j in i..CHASE_BITS {
+                let flip = if i == j { weak[i] } else { weak[i] | weak[j] };
+                let n = flip.count_ones();
+                if let Some((cw, e)) = bch::correct(w ^ flip) {
+                    if e <= 1 && best.is_none_or(|(_, b)| n + e < b) {
+                        best = Some((cw, n + e));
+                    }
+                }
             }
-            Codeword::Idle => {
-                if let Some(b) = cur.take() {
-                    frames.push(b.finish());
+        }
+        best
+    }
+
+    fn read_batch(&mut self, start: usize, inv: bool, out: &mut Vec<PocsagFrame>) {
+        self.read_codewords(start, frame::CODEWORDS_PER_BATCH, inv, out);
+    }
+
+    fn read_codewords(
+        &mut self,
+        start: usize,
+        count: usize,
+        inv: bool,
+        out: &mut Vec<PocsagFrame>,
+    ) {
+        for idx in 0..count {
+            let mut w = demod::word_at(&self.bits, start + idx * 32).unwrap();
+            if inv {
+                w = !w;
+            }
+            let frame_position = (idx / 2) as u8;
+            let Some((cw, corrected)) = bch::correct(w).or_else(|| self.chase(start + idx * 32, w))
+            else {
+                // Uncorrectable. Inside a message, keep its 20 payload bits as
+                // received (best effort, so the text keeps its length and the
+                // rest of the message stays aligned) and mark the message.
+                if let Some(b) = self.cur.as_mut() {
+                    if w >> 31 == 1 {
+                        b.push_damaged((w >> 11) & 0xF_FFFF);
+                    } else {
+                        // A damaged codeword that looks like an address: the
+                        // message most likely ended; close it.
+                        out.push(self.cur.take().unwrap().finish());
+                    }
+                }
+                continue;
+            };
+            match frame::classify(cw, frame_position) {
+                Codeword::Address { capcode, function } => {
+                    if let Some(b) = self.cur.take() {
+                        out.push(b.finish());
+                    }
+                    self.cur = Some(MsgBuilder::new(capcode, function, self.baud, corrected));
+                }
+                Codeword::Message { payload20 } => {
+                    if let Some(b) = self.cur.as_mut() {
+                        b.push_payload(payload20, corrected);
+                    }
+                    // Message codewords with no address are orphans: dropped.
+                }
+                Codeword::Idle => {
+                    if let Some(b) = self.cur.take() {
+                        out.push(b.finish());
+                    }
                 }
             }
         }
     }
-    if let Some(b) = cur.take() {
-        frames.push(b.finish());
-    }
-    BatchResult { frames }
 }
 
 /// Accumulates one message: address fields + concatenated message payloads.
@@ -200,6 +397,7 @@ struct MsgBuilder {
     baud: u32,
     payloads: Vec<u32>,
     fec_corrected: u32,
+    damaged: u32,
     raw_words: Vec<u32>,
 }
 
@@ -212,6 +410,7 @@ impl MsgBuilder {
             baud,
             payloads: Vec::new(),
             fec_corrected: addr_corrected,
+            damaged: 0,
             raw_words: vec![addr_word],
         }
     }
@@ -224,8 +423,18 @@ impl MsgBuilder {
         self.fec_corrected += corrected;
     }
 
+    fn push_damaged(&mut self, payload20: u32) {
+        self.raw_words.push((1 << 31) | (payload20 << 11));
+        self.payloads.push(payload20);
+        self.damaged += 1;
+    }
+
     fn finish(self) -> PocsagFrame {
-        let raw = self.raw_words.iter().flat_map(|w| w.to_be_bytes()).collect();
+        let raw = self
+            .raw_words
+            .iter()
+            .flat_map(|w| w.to_be_bytes())
+            .collect();
         if self.payloads.is_empty() {
             return PocsagFrame {
                 capcode: self.capcode,
@@ -234,19 +443,12 @@ impl MsgBuilder {
                 kind: PocsagKind::Tone,
                 text: String::new(),
                 fec_corrected: self.fec_corrected,
+                damaged: self.damaged,
                 raw,
             };
         }
         let bits = frame::message_bits(&self.payloads);
-        // Function code 3 conventionally selects alphanumeric; others numeric.
-        // We decode both and pick by function, which is the operator-signalled
-        // class (the spec leaves the numeric/alpha choice to the function bits /
-        // paging plan; 3 = alphanumeric is the de-facto convention).
-        let (kind, text) = if self.function == 3 {
-            (PocsagKind::Alpha, frame::decode_alpha(&bits))
-        } else {
-            (PocsagKind::Numeric, frame::decode_numeric(&bits))
-        };
+        let (kind, text) = frame::choose_text(&bits, self.function);
         PocsagFrame {
             capcode: self.capcode,
             function: self.function,
@@ -254,106 +456,59 @@ impl MsgBuilder {
             kind,
             text,
             fec_corrected: self.fec_corrected,
+            damaged: self.damaged,
             raw,
         }
     }
 }
 
-/// One demod "lane": an FSK demod for a single candidate baud, its recovered
-/// bit history, and the scan cursor over that history. Used both for a
-/// fixed-baud decoder (one lane) and for auto-detect (one lane per candidate
-/// baud, run in parallel until one locks the sync codeword).
+/// One demod lane: an FSK demod at one baud and its batch reader.
 struct BaudLane {
     baud: u32,
     demod: demod::FskDemod,
+    reader: BatchReader,
     bits: Vec<u8>,
-    /// Bit index already scanned for batches (so growing the buffer re-emits
-    /// nothing already reported).
-    scanned_to: usize,
 }
 
 impl BaudLane {
     fn new(baud: u32) -> Self {
-        Self { baud, demod: demod::FskDemod::new(baud as f64), bits: Vec::new(), scanned_to: 0 }
-    }
-
-    /// Demod a chunk of channel IQ into this lane's bit history.
-    fn feed(&mut self, channel: &[Complex<f32>]) {
-        self.demod.process(channel, &mut self.bits);
-    }
-
-    /// Auto-detect lock score for this lane: `0` if the frame-sync codeword has
-    /// never aligned, otherwise `1 +` the number of BCH-valid/-correctable
-    /// codewords in the batch immediately following the first sync. A demod
-    /// running at the *wrong* baud yields near-random bits, so even if a 32-bit
-    /// window happens to match the sync pattern within [`SYNC_MAX_ERR`] errors,
-    /// the following codewords almost never pass BCH(31,21,2) — the correct baud
-    /// scores far higher, making the lock robust against sync false positives.
-    fn lock_score(&self) -> u32 {
-        let Some((off, inverted)) = demod::find_sync(&self.bits, SYNC_MAX_ERR) else {
-            return 0;
-        };
-        let mut score = 1u32;
-        let start = off + 32;
-        for idx in 0..frame::CODEWORDS_PER_BATCH {
-            let pos = start + idx * 32;
-            let Some(mut w) = demod::word_at(&self.bits, pos) else { break };
-            if inverted {
-                w = !w;
-            }
-            if bch::correct(w).is_some() {
-                score += 1;
-            }
+        Self {
+            baud,
+            demod: demod::FskDemod::new(baud as f64),
+            reader: BatchReader::new(baud),
+            bits: Vec::new(),
         }
-        score
     }
 
-    /// Decode any newly available batches from this lane, advancing the scan
-    /// cursor. Returns frames (still un-deduped).
-    fn decode_new(&mut self) -> Vec<PocsagFrame> {
-        let start = self.scanned_to.saturating_sub(32 + frame::CODEWORDS_PER_BATCH * 32);
-        let decoded = decode_bits(&self.bits[start..], self.baud);
-        self.scanned_to = self.bits.len();
-        decoded
+    fn feed(&mut self, channel: &[Complex<f32>]) -> Vec<PocsagFrame> {
+        self.bits.clear();
+        self.demod.process(channel, &mut self.bits);
+        let soft = self.demod.take_soft();
+        self.reader.push_soft(&self.bits, &soft)
     }
-}
-
-/// Baud-selection strategy for [`PocsagChannelDecoder`].
-enum BaudMode {
-    /// A single fixed baud (the classic `new(..)` path).
-    Fixed(BaudLane),
-    /// Auto-detect: race all three candidate bauds until one locks the sync
-    /// codeword, then commit to it for the rest of the session.
-    Auto {
-        /// Candidate lanes, still being raced (empty once `locked` is set).
-        candidates: Vec<BaudLane>,
-        /// The committed lane once a baud has locked.
-        locked: Option<BaudLane>,
-    },
 }
 
 /// Decodes one POCSAG channel out of a wideband capture.
 ///
 /// Mirrors the NAVTEX [`xng_mode_navtex::NavtexChannelDecoder`] contract: owns
 /// an internal [`Ddc`] that mixes by `freq_offset_hz` and decimates the capture
-/// to [`CHANNEL_RATE`], runs the FSK demod at the configured baud, and emits
-/// [`PocsagFrame`]s as complete batches are recovered.
+/// to [`CHANNEL_RATE`], runs the FSK demod and emits [`PocsagFrame`]s as
+/// messages complete.
 ///
-/// Two modes:
-/// - **Fixed baud** ([`PocsagChannelDecoder::new`] with `baud` ∈
-///   {512, 1200, 2400}): one demod at the given rate, as before.
+/// - **Fixed baud** ([`PocsagChannelDecoder::new`] with `baud` in
+///   {512, 1200, 2400}): one demod at that rate.
 /// - **Auto baud** ([`PocsagChannelDecoder::new_auto`], or `new(.., 0)`): all
-///   three bauds are demodulated in parallel off the *same* channel IQ (the
-///   shared [`CHANNEL_RATE`] is an integer-bit multiple of every baud, so one
-///   DDC serves all). Whichever lane first aligns the frame-sync codeword
-///   `0x7CD215D8` is committed for the rest of the session — so a single
-///   decoder handles any POCSAG rate without being told it in advance.
+///   three rates are demodulated all the time off the same channel IQ (the
+///   shared [`CHANNEL_RATE`] is a whole number of samples per bit for each).
+///   Many paging networks send 512 and 1200 (or 1200 and 2400) bit/s
+///   transmissions on one frequency, so no rate is ever locked out; a lane only
+///   reports after it finds a sync codeword followed by a believable batch.
 pub struct PocsagChannelDecoder {
     ddc: Option<Ddc>,
-    mode: BaudMode,
+    lanes: Vec<BaudLane>,
     channel_buf: Vec<Complex<f32>>,
-    /// Dedup keys for messages already emitted.
-    seen: Vec<String>,
+    /// Lane index that most recently decoded a batch.
+    last: Option<usize>,
 }
 
 impl PocsagChannelDecoder {
@@ -367,27 +522,29 @@ impl PocsagChannelDecoder {
             return Self::new_auto(input_rate, freq_offset_hz);
         }
         if !demod::BAUDS.contains(&(baud as f64)) {
-            return Err(format!("unsupported POCSAG baud {baud}; use 512/1200/2400 or 0 for auto"));
+            return Err(format!(
+                "unsupported POCSAG baud {baud}; use 512/1200/2400 or 0 for auto"
+            ));
         }
         Ok(Self {
             ddc: Self::make_ddc(input_rate, freq_offset_hz)?,
-            mode: BaudMode::Fixed(BaudLane::new(baud)),
+            lanes: vec![BaudLane::new(baud)],
             channel_buf: Vec::new(),
-            seen: Vec::new(),
+            last: None,
         })
     }
 
-    /// Auto-detect the POCSAG baud (512 / 1200 / 2400) from the received signal:
-    /// every candidate rate is demodulated in parallel and the one whose bit
-    /// history aligns the frame-sync codeword is locked for the session. Use
-    /// this when the rate of the channel is unknown.
+    /// Decode every POCSAG rate (512 / 1200 / 2400) at once. Use this when the
+    /// rate of the channel is unknown or mixed.
     pub fn new_auto(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
-        let candidates = demod::BAUDS.iter().map(|&b| BaudLane::new(b as u32)).collect();
         Ok(Self {
             ddc: Self::make_ddc(input_rate, freq_offset_hz)?,
-            mode: BaudMode::Auto { candidates, locked: None },
+            lanes: demod::BAUDS
+                .iter()
+                .map(|&b| BaudLane::new(b as u32))
+                .collect(),
             channel_buf: Vec::new(),
-            seen: Vec::new(),
+            last: None,
         })
     }
 
@@ -395,24 +552,26 @@ impl PocsagChannelDecoder {
         if (input_rate - CHANNEL_RATE).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             Ok(None)
         } else {
-            Ok(Some(Ddc::new(input_rate, CHANNEL_RATE, freq_offset_hz, CHANNEL_PASSBAND_HZ)?))
+            Ok(Some(Ddc::new(
+                input_rate,
+                CHANNEL_RATE,
+                freq_offset_hz,
+                CHANNEL_PASSBAND_HZ,
+            )?))
         }
     }
 
-    /// The baud currently in use: the fixed rate, or the locked auto-detected
-    /// rate, or `None` if auto-detect has not yet committed to a baud.
+    /// The baud in use: the fixed rate, or in auto mode the rate that most
+    /// recently decoded a batch (`None` until one has).
     pub fn baud(&self) -> Option<u32> {
-        match &self.mode {
-            BaudMode::Fixed(lane) => Some(lane.baud),
-            BaudMode::Auto { locked: Some(lane), .. } => Some(lane.baud),
-            BaudMode::Auto { .. } => None,
+        if self.lanes.len() == 1 {
+            return Some(self.lanes[0].baud);
         }
+        self.last.map(|i| self.lanes[i].baud)
     }
 
-    /// Feed capture IQ; returns newly completed POCSAG frames.
+    /// Feed capture IQ; returns newly completed POCSAG messages.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<PocsagFrame> {
-        // DDC once; every lane shares the same channel IQ (CHANNEL_RATE is an
-        // integer-bit multiple of all three bauds).
         let channel: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
                 self.channel_buf.clear();
@@ -421,68 +580,29 @@ impl PocsagChannelDecoder {
             }
             None => input,
         };
-
-        let decoded = match &mut self.mode {
-            BaudMode::Fixed(lane) => {
-                lane.feed(channel);
-                lane.decode_new()
-            }
-            BaudMode::Auto { candidates, locked } => {
-                if let Some(lane) = locked {
-                    lane.feed(channel);
-                    lane.decode_new()
-                } else {
-                    // Race: feed every candidate, then lock the highest-scoring
-                    // lane once it clears the threshold. Score = sync aligned +
-                    // BCH-valid following codewords, so the true baud wins over a
-                    // chance sync match on a wrong-baud (near-random) lane.
-                    for lane in candidates.iter_mut() {
-                        lane.feed(channel);
-                    }
-                    let best = candidates
-                        .iter()
-                        .enumerate()
-                        .map(|(i, l)| (i, l.lock_score()))
-                        .max_by_key(|&(_, s)| s);
-                    if let Some((idx, score)) = best {
-                        if score >= AUTO_LOCK_MIN_SCORE {
-                            let mut lane = candidates.swap_remove(idx);
-                            candidates.clear(); // drop the losing lanes
-                            let frames = lane.decode_new();
-                            *locked = Some(lane);
-                            frames
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        Vec::new()
-                    }
-                }
-            }
-        };
-
         let mut out = Vec::new();
-        for f in decoded {
-            let key = format!("{}|{}|{}|{}", f.capcode, f.function, f.kind.as_str(), f.text);
-            if !self.seen.contains(&key) {
-                self.seen.push(key);
-                out.push(f);
+        for (i, lane) in self.lanes.iter_mut().enumerate() {
+            let before = lane.reader.batches();
+            out.extend(lane.feed(channel));
+            if lane.reader.batches() > before {
+                self.last = Some(i);
             }
         }
         out
     }
 
-    /// Smoothed channel power level in dBFS. During auto-detect (before lock)
-    /// this reflects the first candidate lane's estimate; once a baud is fixed
-    /// or locked it is that lane's level.
+    /// Close messages still open at the end of a recording.
+    pub fn flush(&mut self) -> Vec<PocsagFrame> {
+        self.lanes
+            .iter_mut()
+            .flat_map(|l| l.reader.flush())
+            .collect()
+    }
+
+    /// Smoothed channel power level in dBFS.
     pub fn level_dbfs(&self) -> f32 {
-        match &self.mode {
-            BaudMode::Fixed(lane) => lane.demod.level_dbfs(),
-            BaudMode::Auto { locked: Some(lane), .. } => lane.demod.level_dbfs(),
-            BaudMode::Auto { candidates, .. } => {
-                candidates.first().map(|l| l.demod.level_dbfs()).unwrap_or(f32::NEG_INFINITY)
-            }
-        }
+        let i = self.last.unwrap_or(0);
+        self.lanes[i].demod.level_dbfs()
     }
 }
 
@@ -490,8 +610,9 @@ impl PocsagChannelDecoder {
 ///
 /// `kind` is the message class (`numeric` / `alpha` / `tone`); `details` is a
 /// JSON object with `capcode`, `function`, `baud`, and `text`. `decode.crc_ok`
-/// is true (every emitted codeword passed BCH+parity, possibly after
-/// correction); `fec_corrected` carries the total bits flipped by BCH.
+/// is true when every codeword passed BCH+parity (possibly after correction)
+/// and false when some message codeword could not be corrected (`damaged`);
+/// `fec_corrected` carries the total bits flipped by BCH.
 pub fn to_message(
     f: &PocsagFrame,
     frequency_hz: u64,
@@ -503,18 +624,25 @@ pub fn to_message(
         "function": f.function,
         "baud": f.baud,
         "text": f.text,
+        "damaged": f.damaged,
     });
     Message {
         mode: Mode::Pocsag,
         timestamp: Utc::now(),
         frequency_hz,
-        signal: SignalQuality { rssi_db: Some(level_dbfs), ..Default::default() },
+        signal: SignalQuality {
+            rssi_db: Some(level_dbfs),
+            ..Default::default()
+        },
         decode: DecodeQuality {
-            crc_ok: true,
+            crc_ok: f.damaged == 0,
             fec_corrected: Some(f.fec_corrected),
             errors: None,
         },
-        body: MessageBody::Pocsag { kind: f.kind.as_str().to_string(), details },
+        body: MessageBody::Pocsag {
+            kind: f.kind.as_str().to_string(),
+            details,
+        },
         raw: Some(f.raw.clone()),
         source,
     }
@@ -528,7 +656,11 @@ mod tests {
     fn channel_rate_is_integer_bit_multiple_for_all_bauds() {
         for &baud in &demod::BAUDS {
             let spb = CHANNEL_RATE / baud;
-            assert_eq!(spb.fract(), 0.0, "{baud} Bd → {spb} samples/bit not integer");
+            assert_eq!(
+                spb.fract(),
+                0.0,
+                "{baud} Bd → {spb} samples/bit not integer"
+            );
         }
         // Output rate must carry the two-sided passband (Nyquist).
         assert!(CHANNEL_RATE >= 2.0 * CHANNEL_PASSBAND_HZ);
@@ -544,7 +676,10 @@ mod tests {
         let capcode = 1_234_568u32; // low 3 bits select frame position 0
         let function = 3u8; // alphanumeric
         let frame_position = (capcode & 0x7) as u8;
-        assert_eq!(frame_position, 0, "test fixture: capcode must land in frame 0");
+        assert_eq!(
+            frame_position, 0,
+            "test fixture: capcode must land in frame 0"
+        );
         let addr_data = ((capcode >> 3) << 2) | function as u32;
         let addr_cw = bch::encode(addr_data);
 
@@ -673,6 +808,7 @@ mod tests {
             kind: PocsagKind::Alpha,
             text: "TEST".into(),
             fec_corrected: 1,
+            damaged: 0,
             raw: vec![0xDE, 0xAD],
         };
         let source = Provenance {
@@ -742,9 +878,9 @@ mod tests {
         let mut dec = PocsagChannelDecoder::new(CHANNEL_RATE, 800.0, baud).unwrap();
         let frames = dec.process(&noisy);
         assert!(
-            frames.iter().any(|f| f.capcode == capcode
-                && f.kind == PocsagKind::Alpha
-                && f.text == "PAGE"),
+            frames
+                .iter()
+                .any(|f| f.capcode == capcode && f.kind == PocsagKind::Alpha && f.text == "PAGE"),
             "synthetic AWGN demod @ {snr_db} dB SNR failed to recover the page; got {frames:?}"
         );
     }
@@ -901,7 +1037,10 @@ mod tests {
         let mut dec = PocsagChannelDecoder::new_auto(CHANNEL_RATE, 0.0).unwrap();
         let frames = dec.process(&noise);
         assert_eq!(dec.baud(), None, "auto-detect false-locked on pure noise");
-        assert!(frames.is_empty(), "auto-detect emitted frames from pure noise: {frames:?}");
+        assert!(
+            frames.is_empty(),
+            "auto-detect emitted frames from pure noise: {frames:?}"
+        );
     }
 
     /// `new(.., 0)` is the documented alias for `new_auto`: it must route to the
@@ -909,7 +1048,11 @@ mod tests {
     #[test]
     fn new_with_zero_baud_selects_auto() {
         let dec = PocsagChannelDecoder::new(CHANNEL_RATE, 0.0, 0).unwrap();
-        assert_eq!(dec.baud(), None, "baud 0 must select auto-detect (no fixed baud)");
+        assert_eq!(
+            dec.baud(),
+            None,
+            "baud 0 must select auto-detect (no fixed baud)"
+        );
         // A fixed-baud decoder reports its baud immediately.
         let fixed = PocsagChannelDecoder::new(CHANNEL_RATE, 0.0, 1200).unwrap();
         assert_eq!(fixed.baud(), Some(1200));

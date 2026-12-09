@@ -153,6 +153,46 @@ pub fn decode_alpha(bits: &[u8]) -> String {
     out
 }
 
+/// Pick how to show a message: numeric or alphanumeric.
+///
+/// The spec leaves the choice to the paging plan; the function bits are only a
+/// convention (3 = alphanumeric on most networks), and real networks break it:
+/// the multimon-ng 2400 bit/s sample sends `+++TIME=...` time-sync text with
+/// function 1. So both readings are made and the more believable one wins:
+///
+/// - function 3: alphanumeric, unless that text is not printable while the
+///   numeric reading is clean;
+/// - other functions: numeric when the numeric reading is clean (digits,
+///   space, `-`, and at most a few of the spare `U [ ] .` characters), else
+///   alphanumeric when that text is printable, else numeric.
+pub fn choose_text(bits: &[u8], function: u8) -> (crate::PocsagKind, String) {
+    use crate::PocsagKind::{Alpha, Numeric};
+    let num = decode_numeric(bits);
+    let alpha = decode_alpha(bits);
+    let num_clean = {
+        let odd = num
+            .chars()
+            .filter(|c| !c.is_ascii_digit() && *c != ' ' && *c != '-')
+            .count();
+        !num.trim().is_empty() && odd * 8 <= num.len()
+    };
+    let alpha_ok = !alpha.is_empty()
+        && alpha
+            .chars()
+            .all(|c| (' '..='~').contains(&c) || matches!(c, '\n' | '\r' | '\t'))
+        && alpha.chars().any(|c| c.is_ascii_alphanumeric());
+    let use_alpha = if function == 3 {
+        alpha_ok || !num_clean
+    } else {
+        !num_clean && alpha_ok
+    };
+    if use_alpha {
+        (Alpha, alpha)
+    } else {
+        (Numeric, num.trim_end().to_string())
+    }
+}
+
 /// Concatenate the 20-bit payloads of a sequence of message codewords into one
 /// MSB-first bit vector (for [`decode_numeric`] / [`decode_alpha`]).
 pub fn message_bits(payloads: &[u32]) -> Vec<u8> {
@@ -185,7 +225,10 @@ mod tests {
         let cw = bch::encode(data21);
         assert!(bch::is_valid(cw));
         match classify(cw, frame_position) {
-            Codeword::Address { capcode: c, function: f } => {
+            Codeword::Address {
+                capcode: c,
+                function: f,
+            } => {
                 assert_eq!(c, capcode, "capcode mismatch");
                 assert_eq!(f, function, "function mismatch");
             }

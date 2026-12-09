@@ -7,7 +7,7 @@
 //!   - ereuter/PyEOT      `eot_decoder.py`  (https://github.com/ereuter/PyEOT)
 //!   - russinnes/EOTDecode `eot_decoder.py` (https://github.com/russinnes/EOTDecode)
 //!
-//! Both decoders model a 74-bit "packet" after Manchester decode + bit sync:
+//! Both decoders model a 74-bit "packet" after the bit sync:
 //!
 //! ```text
 //!   packet[ 0:11]  frame sync word  = 11100010010   (11 bits)

@@ -1,6 +1,6 @@
 [package]
 name = "xng-mode-eot"
-description = "Native rail End-of-Train / Head-of-Train telemetry decode core for xng: 1200-baud Manchester FSK, AAR S-9152 2-way frame, BCH(63,45) check"
+description = "Native rail End-of-Train / Head-of-Train telemetry decode core for xng: 1200 bit/s AFSK over FM, AAR S-9152 2-way frame, BCH(63,45) check"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

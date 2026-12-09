@@ -5,7 +5,7 @@
   "ais_offair": 85,
   "vdl2_offair": 42,
   "vdl2_offair2": 12,
-  "hfdl_offair": 34,
+  "hfdl_offair": 52,
   "sonde_offair": 110,
   "sonde_dfm_offair": 90,
   "sonde_m10_offair": 115,
@@ -25,5 +25,13 @@
   "sarsat_sgb": 2,
   "dsc_vhf": 5,
   "dsc_vhf_max": 5,
-  "adsb_quiet_max": 4
+  "adsb_quiet_max": 4,
+  "pocsag_offair": 3,
+  "pocsag_offair_max": 3,
+  "flex_p2000": 34,
+  "eot_offair": 3,
+  "eot_offair_max": 3,
+  "airband_offair": 15,
+  "airband_offair_max": 18,
+  "airband_quiet_max": 0
 }
