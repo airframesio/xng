@@ -18,7 +18,7 @@ and one set of outputs (including first-class
 
 On off-air benchmark captures xng **decodes more than dumpvdl2 on VDL2,
 gr-iridium on Iridium, dumphfdl on HFDL and readsb and dump1090-fa on
-Mode S**, and **matches AIS-catcher's best model on AIS in about 60 % of
+Mode S**, and **matches AIS-catcher's model 2 on AIS in about 60 % of
 its CPU** — see the
 [benchmarks](#benchmarks) below; every count-gated number is enforced
 by a [CI regression gate](bench/) on each pull request.
