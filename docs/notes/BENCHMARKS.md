@@ -310,7 +310,7 @@ iq/airband/tools/add_noise.py in xng-corpus) so the noise floor rises 6 and
 
 | noise floor | xng calls (strong) | xng airtime | xng without carrier squelch | RTLSDR-Airband calls (strong) | RTLSDR-Airband airtime |
 |---|---|---|---|---|---|
-| as recorded | 23 (13) | 98% | 8 (8) | 11 (11) | 54% |
+| as recorded | 23 (13) | 98% | 11 (11) | 11 (11) | 54% |
 | +6 dB | 19 (13) | 91% | 7 (7) | 8 (7) | 24% |
 | +12 dB | 14 (13) | 72% | 7 (7) | 7 (7) | 26% |
 
