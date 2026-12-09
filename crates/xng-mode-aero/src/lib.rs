@@ -395,8 +395,9 @@ impl AeroBurstDecoder {
         };
         Ok(Self {
             ddc,
-            // Longest plausible burst: a few seconds at 24 kHz.
-            gate: burst::BurstGate::new(4 * CHANNEL_RATE as usize),
+            // Longest burst: a T burst of 29 interleaver columns (6 080
+            // coded bits after the preamble) lasts about 10.5 s at 600 bps.
+            gate: burst::BurstGate::new(12 * CHANNEL_RATE as usize),
             packetizers: [burst::BurstPacketizer::new(), burst::BurstPacketizer::new()],
             channel_buf: Vec::new(),
             level: 0.0,

@@ -75,6 +75,10 @@
   #entcard .meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 7px 16px; }
   #entcard .meta .k { color: #565f89; text-transform: uppercase; font-size: 10px; letter-spacing: 0.04em; }
   #entcard .meta .v { color: #c8ccd4; word-break: break-word; }
+  #entcard .grp { margin: 11px 0 6px; padding-top: 7px; border-top: 1px solid #1c2230; color: #7aa2f7; font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; }
+  #entcard .sub { color: #565f89; }
+  #entcard a { color: #7dcfff; }
+  .drone-ic { background: none; border: none; }
   .silh, .silh svg { width: 100%; height: 100%; display: block; }
   .silh svg * { fill: currentColor !important; stroke: none !important; }
   .silh svg image { display: none !important; }
@@ -2046,6 +2050,11 @@ const flightLayer = L.layerGroup().addTo(map);
 const shipLayer = L.layerGroup().addTo(map);
 const beaconLayer = L.layerGroup().addTo(map);
 const meshLayer = L.layerGroup().addTo(map);
+// Drones from every source (Remote ID, vendor telemetry, RF detections) and
+// their operators. Listed in the layer control once the first one is heard.
+const droneLayer = L.layerGroup().addTo(map);
+let layerControl = null, droneOverlayListed = false;
+let droneIndex = {}; // entity key -> drone object from /api/state, rebuilt each render
 // "Show All Trails": by default a position trail is drawn only for the
 // selected entity; this toggle reveals every entity's trail. Backed by an
 // (otherwise empty) group so it lives in the Leaflet layer control — the real
@@ -2104,7 +2113,7 @@ function buildLayerControl(s) {
   }
   overlays['<i class="lyr-ic">〰</i>Show All Trails'] = trailLayer;
   if (showAllTrails) trailLayer.addTo(map);
-  L.control.layers(null, overlays, { position: 'topright', collapsed: false }).addTo(map);
+  layerControl = L.control.layers(null, overlays, { position: 'topright', collapsed: false }).addTo(map);
   layerControlBuilt = true;
 }
 
@@ -2289,6 +2298,7 @@ const MODE_COLORS = {
   acars: '#e0af68', vdl2: '#7aa2f7', hfdl: '#bb9af7', adsb: '#7dcfff',
   modes: '#7dcfff', ais: '#9ece6a', aero: '#f7768e', stdc: '#ff9e64',
   iridium: '#73daca', meshtastic: '#67ea94', meshcore: '#f7768e', vor: '#bb9af7', ils: '#ff9e64',
+  ble: '#5b9dff', 'bt-classic': '#9d7cd8',
 };
 const modeColor = m => MODE_COLORS[m] || '#9aa5ce';
 
@@ -2356,12 +2366,30 @@ const planeIcon = (a) => {
     AIRCRAFT_SET.aircraftIconSvg(key, altColor(a.alt), altStroke(a.alt)).replace('width="32" height="32"', `width="${px}" height="${px}"`) + '</div>',
     iconSize: [px, px], iconAnchor: [px / 2, px / 2], popupAnchor: [0, -px / 2 - 4] });
 };
-// Radiosondes (balloon icon) and ADS-L light aircraft get set icons too.
+// Radiosondes (balloon icon) and ADS-L aircraft get set icons too. ADS-L
+// reports its own aircraft category, so a glider, a helicopter and a drone
+// each get their shape, turned to the ground track.
+const ADSL_ICON = { light_fixed_wing: 'light', small_to_heavy_fixed_wing: 'regional', light_rotorcraft: 'helicopter',
+  heavy_rotorcraft: 'helicopter', glider: 'glider', lighter_than_air: 'balloon', ultralight: 'ultralight',
+  paraglider: 'ultralight', hang_glider: 'ultralight', paramotor: 'ultralight', skydiver: 'ultralight',
+  evtol_uam: 'evtol', gyrocopter: 'gyroplane', uas_open: 'drone', uas_specific: 'drone', uas_certified: 'uav',
+  model_plane: 'uav' };
+const ADSL_LABEL = { none: 'aircraft', light_fixed_wing: 'light aircraft', small_to_heavy_fixed_wing: 'aircraft',
+  light_rotorcraft: 'helicopter', heavy_rotorcraft: 'heavy helicopter', glider: 'glider', lighter_than_air: 'balloon / airship',
+  ultralight: 'ultralight', paraglider: 'paraglider', hang_glider: 'hang glider', paramotor: 'paramotor',
+  skydiver: 'skydiver', evtol_uam: 'eVTOL', gyrocopter: 'gyrocopter', uas_open: 'drone (open)',
+  uas_specific: 'drone (specific)', uas_certified: 'drone (certified)', model_plane: 'model plane' };
+const adslLabel = (b) => ADSL_LABEL[b.category] || 'aircraft';
+const adslEmergency = (b) => b.emergency && b.emergency !== 'undefined' && b.emergency !== 'no_emergency'
+  ? String(b.emergency).replace(/_/g, ' ') : null;
 const beaconIcon = (b) => {
-  const key = b.mode === 'sonde' ? 'balloon' : 'light';
-  const px = b.mode === 'sonde' ? 22 : 18;
-  const svg = b.mode === 'sonde' ? AIRCRAFT_SET.aircraftIconSvg(key) : AIRCRAFT_SET.aircraftIconSvg(key, altColor(mToFt(b.alt)), altStroke(mToFt(b.alt)));
-  return L.divIcon({ className: '', html: `<div style="width:${px}px;height:${px}px">${svg.replace('width="32" height="32"', `width="${px}" height="${px}"`)}</div>`,
+  const sonde = b.mode === 'sonde';
+  const key = sonde ? 'balloon' : (ADSL_ICON[b.category] || 'light');
+  const px = sonde ? 22 : 20;
+  const svg = sonde || key === 'balloon' ? AIRCRAFT_SET.aircraftIconSvg(key)
+    : AIRCRAFT_SET.aircraftIconSvg(key, adslEmergency(b) ? '#f7768e' : altColor(mToFt(b.alt)), altStroke(mToFt(b.alt)));
+  const turn = !sonde && key !== 'balloon' && b.course != null ? `transform:rotate(${Math.round(b.course)}deg)` : '';
+  return L.divIcon({ className: '', html: `<div style="width:${px}px;height:${px}px;${turn}">${svg.replace('width="32" height="32"', `width="${px}" height="${px}"`)}</div>`,
     iconSize: [px, px], iconAnchor: [px / 2, px / 2], popupAnchor: [0, -px / 2 - 4] });
 };
 // Vessel icons: the Airframes marine set (airframesio/assets marine/,
@@ -2591,7 +2619,8 @@ const rateHist = []; // [t_ms, totals] samples for per-mode rates
 
 function selectEntity(key, lat, lon) {
   selected = key;
-  if (lat != null && lon != null) map.setView([lat, lon], Math.max(map.getZoom(), 9));
+  // Drones fly within a few hundred metres of their operator: zoom to street level.
+  if (lat != null && lon != null) map.setView([lat, lon], Math.max(map.getZoom(), droneIndex[key] ? 15 : 9));
   const e = markers.get(key);
   if (e) e.marker.openPopup();
   render();
@@ -2646,6 +2675,7 @@ document.getElementById('entities').addEventListener('click', e => {
   // re-renders the card). Single-message pagers have no history sub-rows, so
   // the row itself is the way in.
   if (entMsg[k]) selectedMsg = entMsg[k];
+  else if (droneIndex[k]) selectedMsg = null; // the drone card takes the pane
   const lat = tr.dataset.lat ? parseFloat(tr.dataset.lat) : null;
   const lon = tr.dataset.lon ? parseFloat(tr.dataset.lon) : null;
   selectEntity(k, lat, lon);
@@ -2760,6 +2790,7 @@ function upsert(key, lat, lon, icon, label, popup, trail, color, layer) {
     e.marker.on('popupopen', () => {
       if (selected !== key) {
         selected = key;
+        if (droneIndex[key]) selectedMsg = null; // the drone card takes the pane
         render();
         const row = document.querySelector(`#entities tr[data-k="${key}"]`);
         if (row) row.scrollIntoView({ block: 'nearest' });
@@ -2805,6 +2836,135 @@ function entityPopup(pic, title, kv) {
   return `<div class="pp">${pic ? `<div class="pic">${pic}</div>` : ''}` +
     `<div><h3>${title}</h3><table>${rows}</table></div></div>`;
 }
+// ---- Drones -------------------------------------------------------------
+// One entity per "protocol:id" (see xng_types::drone). Every value below comes
+// off the air: it is escaped at the point it is put into HTML.
+const DRONE_PROTO = { open_drone_id: 'Remote ID', dji_droneid: 'DJI DroneID', fanet: 'FANET', 'ads-l': 'ADS-L', rf_fingerprint: 'RF fingerprint' };
+const DRONE_TRANSPORT = { bt_legacy: 'Bluetooth 4', bt_long_range: 'Bluetooth 5 LR', wifi_nan: 'Wi-Fi NAN', wifi_beacon: 'Wi-Fi beacon' };
+const droneKey = d => 'd' + d.protocol + ':' + d.id;
+const droneProto = d => DRONE_PROTO[d.protocol] || String(d.protocol || '').replace(/[_-]/g, ' ');
+const droneWords = v => String(v ?? '').replace(/_/g, ' ');
+const droneColor = d => d.emergency || d.status === 'emergency' ? '#f7768e'
+  : d.status === 'ground' ? '#9aa5ce' : '#7dcfff';
+const fmtM = v => v == null ? null : `${Math.round(v)} m <span class="sub">(${Math.round(mToFt(v))} ft)</span>`;
+function droneIcon(d) {
+  const c = droneColor(d);
+  const rot = d.track_deg != null ? Number(d.track_deg) : null;
+  // Four rotors around a body; a heading tick when the track is known.
+  const tick = rot != null ? `<path d="M11 1 L14 6 L8 6 Z" fill="${c}"/>` : '';
+  const svg = `<svg width="22" height="22" viewBox="0 0 22 22" style="transform:rotate(${rot || 0}deg)">` +
+    `<g fill="none" stroke="${c}" stroke-width="1.6"><circle cx="5" cy="7" r="3"/><circle cx="17" cy="7" r="3"/>` +
+    `<circle cx="5" cy="17" r="3"/><circle cx="17" cy="17" r="3"/><path d="M5 7 L17 17 M17 7 L5 17"/></g>` +
+    `<rect x="8.5" y="9.5" width="5" height="5" rx="1.2" fill="${c}"/>${tick}</svg>`;
+  return L.divIcon({ className: 'drone-ic', html: svg, iconSize: [22, 22], iconAnchor: [11, 12] });
+}
+// Rows for the map popup: the common fields a glance needs.
+function dronePopupRows(d, now) {
+  const op = d.operator || {};
+  return [
+    ['source', escapeHtml(droneProto(d)) + (d.transport ? ' · ' + escapeHtml(DRONE_TRANSPORT[d.transport] || droneWords(d.transport)) : '')],
+    ['type', d.ua_type && escapeHtml(droneWords(d.ua_type))],
+    ['status', d.status && escapeHtml(droneWords(d.status))],
+    ['altitude', fmtM(d.alt_geo_m ?? d.alt_baro_m)],
+    ['height', d.height_m != null ? fmtM(d.height_m) + (d.height_ref ? ` ${escapeHtml(droneWords(d.height_ref))}` : '') : null],
+    ['speed', d.speed_mps != null ? `${Number(d.speed_mps).toFixed(1)} m/s` + (d.track_deg != null ? ` @ ${Math.round(d.track_deg)}°` : '') : null],
+    ['operator', op.id && escapeHtml(String(op.id))],
+    ['note', d.description && escapeHtml(String(d.description))],
+    ['RSSI', d.rssi != null ? `${Number(d.rssi).toFixed(0)} dB` : null],
+    ['msgs', d.msgs],
+    ['seen', `${fmtAge(now - d.seen)} ago`],
+  ];
+}
+// Keys the drone card lays out itself; everything else is listed generically.
+const DRONE_CARD_KEYS = new Set(['id', 'protocol', 'kind', 'mode', 'transport', 'sender', 'counter', 'serial', 'manufacturer_code',
+  'ua_type', 'description', 'status', 'lat', 'lon', 'alt_geo_m', 'alt_baro_m', 'height_m', 'height_ref', 'speed_mps',
+  'vspeed_mps', 'track_deg', 'h_acc_m', 'fix_time', 'operator', 'emergency', 'confidence', 'freq_hz', 'rssi', 'snr',
+  'first_seen', 'seen', 'pos_seen', 'msgs', 'trail', 'video_url', 'category_eu', 'class_eu', 'anomalies']);
+function droneScalar(v) {
+  if (v == null) return '';
+  if (typeof v === 'object') return escapeHtml(JSON.stringify(v));
+  return escapeHtml(typeof v === 'number' && !Number.isInteger(v) ? String(+v.toFixed(6)) : droneWords(v));
+}
+// A nested object as key/value cells; an array of objects as one group each.
+function droneGroup(title, v) {
+  const cell = ([k, x]) => `<div><div class="k">${escapeHtml(droneWords(k))}</div><div class="v">${droneScalar(x)}</div></div>`;
+  const block = (t, o) => {
+    const rows = Object.entries(o).filter(([, x]) => x != null && x !== '');
+    return rows.length ? `<div class="grp">${escapeHtml(droneWords(t))}</div><div class="meta">${rows.map(cell).join('')}</div>` : '';
+  };
+  if (Array.isArray(v)) {
+    return v.every(x => x && typeof x === 'object' && !Array.isArray(x))
+      ? v.map((x, i) => block(v.length > 1 ? `${title} ${i + 1}` : title, x)).join('')
+      : block(title, { [title]: v });
+  }
+  let out = '';
+  const flat = {};
+  for (const [k, x] of Object.entries(v)) {
+    if (x && typeof x === 'object' && !(Array.isArray(x) && x.every(y => typeof y !== 'object'))) out += droneGroup(`${title} · ${k}`, x);
+    else flat[k] = x;
+  }
+  return block(title, flat) + out;
+}
+function renderDroneCard(el, d, now) {
+  const op = d.operator || {};
+  const pos = (la, lo) => la != null && lo != null ? `${Number(la).toFixed(5)}, ${Number(lo).toFixed(5)}` : null;
+  const num = (v, unit, dp = 1) => v != null ? `${Number(v).toFixed(dp)} ${unit}` : null;
+  const badge = t => t ? ` <span class="badge">${escapeHtml(t)}</span>` : '';
+  const emergency = d.emergency || d.status === 'emergency';
+  const posAge = d.pos_seen != null ? now - d.pos_seen : null;
+  const meta = [
+    ['type', d.ua_type && escapeHtml(droneWords(d.ua_type))],
+    ['status', d.status && escapeHtml(droneWords(d.status))],
+    ['serial', d.serial && escapeHtml(String(d.serial))],
+    ['manufacturer code', d.manufacturer_code && escapeHtml(String(d.manufacturer_code))],
+    ['position', pos(d.lat, d.lon) && pos(d.lat, d.lon) + (posAge > 10 ? ` <span class="sub">${fmtAge(posAge)} ago</span>` : '')],
+    ['altitude (geodetic)', fmtM(d.alt_geo_m)],
+    ['altitude (pressure)', fmtM(d.alt_baro_m)],
+    ['height', d.height_m != null ? fmtM(d.height_m) + (d.height_ref ? ` ${escapeHtml(droneWords(d.height_ref))}` : '') : null],
+    ['ground speed', num(d.speed_mps, 'm/s')],
+    ['vertical speed', num(d.vspeed_mps, 'm/s')],
+    ['track', d.track_deg != null ? `${Math.round(d.track_deg)}°` : null],
+    ['position accuracy', d.h_acc_m != null ? `&lt; ${escapeHtml(String(d.h_acc_m))} m` : null],
+    ['EU category / class', d.category_eu ? escapeHtml(`${droneWords(d.category_eu)} / ${String(d.class_eu || '').toUpperCase()}`) : null],
+    ['anomalies', Array.isArray(d.anomalies) && d.anomalies.length ? `<span style="color:#e0af68">⚠ ${escapeHtml(d.anomalies.map(droneWords).join(', '))}</span>` : null],
+    ['confidence', d.confidence != null ? `${Math.round(Number(d.confidence) * 100)}%` : null],
+    ['frequency', d.freq_hz ? `${(d.freq_hz / 1e6).toFixed(3)} MHz` : null],
+    ['RSSI', d.rssi != null ? `${Number(d.rssi).toFixed(0)} dB` : null],
+    ['SNR', d.snr != null ? `${Number(d.snr).toFixed(1)} dB` : null],
+    ['transmitter', d.sender && escapeHtml(String(d.sender))],
+    ['first seen', d.first_seen ? `${fmtAge(now - d.first_seen)} ago` : null],
+    ['last seen', `${fmtAge(now - d.seen)} ago`],
+    ['messages', d.msgs],
+  ].filter(([, v]) => v != null && v !== '');
+  const opMeta = [
+    ['operator ID', op.id && escapeHtml(String(op.id))],
+    ['operator position', pos(op.lat, op.lon)],
+    ['position source', op.location_type && escapeHtml(droneWords(op.location_type))],
+    ['operator altitude', fmtM(op.alt_geo_m)],
+  ].filter(([, v]) => v != null && v !== '');
+  const cells = rows => rows.map(([k, v]) => `<div><div class="k">${k}</div><div class="v">${v}</div></div>`).join('');
+  // Only same-site paths or http(s) URLs become links.
+  const url = typeof d.video_url === 'string' && /^(\/(?!\/)|https?:\/\/)/.test(d.video_url) ? d.video_url : null;
+  let extra = '';
+  for (const [k, v] of Object.entries(d)) {
+    if (DRONE_CARD_KEYS.has(k) || v == null || v === '') continue;
+    if (typeof v === 'object') extra += droneGroup(k, v);
+  }
+  const loose = Object.entries(d).filter(([k, v]) => !DRONE_CARD_KEYS.has(k) && v != null && v !== '' && typeof v !== 'object');
+  el.innerHTML =
+    `<span class="cardx" title="Close" onclick="clearDrone()">✕</span>` +
+    `<h3 style="color:${droneColor(d)}"><span class="ent-ic">🛸</span>${escapeHtml(String(d.id))}` +
+    badge(droneProto(d)) + badge(d.transport && (DRONE_TRANSPORT[d.transport] || droneWords(d.transport))) +
+    (emergency ? ` <span class="badge" style="color:#f7768e;border-color:#f7768e">EMERGENCY</span>` : '') + `</h3>` +
+    (d.description ? `<div class="msgtext">${escapeHtml(String(d.description))}</div>` : '') +
+    (url ? `<div class="msgtext"><a href="${escapeHtml(url)}" target="_blank" rel="noopener">▶ Live video</a></div>` : '') +
+    `<div class="meta">${cells(meta)}</div>` +
+    (opMeta.length ? `<div class="grp">operator</div><div class="meta">${cells(opMeta)}</div>` : '') +
+    (loose.length ? `<div class="grp">${escapeHtml(droneProto(d))}</div><div class="meta">${cells(loose.map(([k, v]) => [escapeHtml(droneWords(k)), droneScalar(v)]))}</div>` : '') +
+    extra;
+}
+window.clearDrone = () => { selected = null; render(); };
+
 // Per-message detail pane below the entities table. Shows the full text of a
 // selected pager message plus its metadata; the meta grid is responsive. All
 // values are escaped here — msgIndex holds raw strings, never HTML.
@@ -2813,6 +2973,14 @@ function renderEntCard() {
   if (!el) return;
   const cres = document.getElementById('cres');
   const m = selectedMsg;
+  // A selected drone gets the pane when no pager message holds it.
+  const drone = !m && selected ? droneIndex[selected] : null;
+  if (drone) {
+    if (cres) cres.hidden = false;
+    renderDroneCard(el, drone, (state && state.now) || 0);
+    el.hidden = false;
+    return;
+  }
   if (!m) { el.hidden = true; el.innerHTML = ''; if (cres) cres.hidden = true; return; }
   if (cres) cres.hidden = false;
   const proto = String(m.proto || '').toUpperCase();
@@ -2991,18 +3159,33 @@ function render() {
     if (p) pts.push(p);
   }
   for (const b of (s.beacons || [])) {
-    const label = escapeHtml(String(b.id || b.mode || ''));
     const sonde = b.mode === 'sonde';
+    const adsl = b.mode === 'ads-l';
+    const moving = sonde || adsl;
+    const reg = adsl && b.info && b.info.registration;
+    const label = escapeHtml(String(reg || b.id || b.mode || ''));
+    const st = adsl && b.status;
+    const list = (v) => Array.isArray(v) && v.length ? escapeHtml(v.join(', ').replace(/_/g, ' ')) : null;
     const popup = entityPopup('', label, [
+      ['EMERGENCY', adsl && adslEmergency(b) ? escapeHtml(adslEmergency(b)) : null],
       ['mode', escapeHtml(String(b.mode || ''))],
-      ['id', escapeHtml(String(b.id || ''))],
-      ['type', sonde && (b.subtype || b.kind) ? escapeHtml(String(b.subtype || b.kind).toUpperCase()) : null],
-      ['frequency', sonde && b.freq_hz ? (b.freq_hz / 1e6).toFixed(3) + ' MHz' : null],
-      ['altitude', b.alt != null ? fmtAlt(mToFt(b.alt), true) : null],
-      ['climb', sonde && b.climb_ms != null ? (b.climb_ms > 0 ? '+' : '') + Number(b.climb_ms).toFixed(1) + ' m/s' : null],
-      ['speed', sonde && b.speed_ms != null ? Math.round(b.speed_ms * 3.6) + ' km/h' + (b.course != null ? ' @ ' + Math.round(b.course) + '°' : '') : null],
-      ['satellites', sonde ? b.sats : null],
-      ['battery', sonde && b.battery_v != null ? Number(b.battery_v).toFixed(1) + ' V' : null],
+      ['id', escapeHtml(String(b.id || '')) + (adsl && b.addr_type ? ` (${escapeHtml(String(b.addr_type))})` : '')],
+      ['type', sonde && (b.subtype || b.kind) ? escapeHtml(String(b.subtype || b.kind).toUpperCase()) : adsl ? escapeHtml(adslLabel(b)) : null],
+      ...(adsl && b.info ? Object.entries(b.info).map(([k, v]) => [escapeHtml(k.replace(/_/g, ' ')), escapeHtml(String(v))]) : []),
+      ['state', adsl && b.state && b.state !== 'undefined' ? escapeHtml(String(b.state).replace(/_/g, ' ')) : null],
+      ['frequency', moving && b.freq_hz ? (b.freq_hz / 1e6).toFixed(3) + ' MHz' + (adsl && b.band ? ` (${escapeHtml(String(b.band).toUpperCase())}-band)` : '') : null],
+      ['altitude', b.alt != null ? fmtAlt(mToFt(b.alt), true) + (adsl ? ' HAE' : '') : null],
+      ['climb', moving && b.climb_ms != null ? (b.climb_ms > 0 ? '+' : '') + Number(b.climb_ms).toFixed(1) + ' m/s' : null],
+      ['speed', moving && b.speed_ms != null ? Math.round(b.speed_ms * 3.6) + ' km/h' + (b.course != null ? ' @ ' + Math.round(b.course) + '°' : '') : null],
+      ['position quality', adsl && b.nic && b.nic !== 'unknown' ? escapeHtml(String(b.nic)) + (b.hacc && b.hacc !== 'unknown' ? ', accuracy ' + escapeHtml(String(b.hacc)) : '') : null],
+      ['signal', adsl && b.rssi != null ? Number(b.rssi).toFixed(0) + ' dBFS' + (b.snr != null ? ', SNR ' + Number(b.snr).toFixed(0) + ' dB' : '') : null],
+      ['relayed', adsl && b.via ? 'uplink from ' + escapeHtml(String(b.via)) : adsl && b.relay ? 'yes' : null],
+      ['receives', st ? list(st.receives) : null],
+      ['transmits', st ? list(st.transmits) : null],
+      ['ADS-L receive', st ? `M ${escapeHtml(String(st.m_band_receive))}, LDR ${escapeHtml(String(st.o_band_ldr_receive))}, HDR ${escapeHtml(String(st.o_band_hdr_receive))}` : null],
+      ['transponder', st && st.transponder && st.transponder !== 'none' ? escapeHtml(String(st.transponder).replace(/_/g, ' ')) : null],
+      ['satellites', sonde || adsl ? b.sats : null],
+      ['battery', (sonde || adsl) && b.battery_v != null ? Number(b.battery_v).toFixed(1) + ' V' : null],
       ['frame', sonde ? b.frame : null],
       ['msgs', b.msgs],
       ['seen', `${fmtAge(s.now - b.seen)} ago`],
@@ -3033,6 +3216,32 @@ function render() {
       html: `<span style="display:block;width:10px;height:10px;margin:2px;border-radius:50%;background:${color};box-shadow:0 0 0 2px #0b0e14,0 0 6px ${color}"></span>` });
     const p = upsert('m' + n.proto + ':' + n.id, n.lat, n.lon, icon, label, popup, n.trail, color, meshLayer);
     if (p) pts.push(p);
+  }
+  droneIndex = {};
+  for (const d of (s.drones || [])) {
+    const key = droneKey(d);
+    droneIndex[key] = d;
+    if (!droneOverlayListed && layerControl) {
+      layerControl.addOverlay(droneLayer, '<i class="lyr-ic">🛸</i>Drones');
+      droneOverlayListed = true;
+    }
+    const label = escapeHtml(String(d.id || ''));
+    const color = droneColor(d);
+    const p = upsert(key, d.lat, d.lon, droneIcon(d), label,
+      entityPopup('', label, dronePopupRows(d, s.now)), d.trail, color, droneLayer);
+    if (p) pts.push(p);
+    // The pilot, where the drone reports one.
+    const op = d.operator || {};
+    if (op.lat != null && op.lon != null) {
+      const icon = L.divIcon({ className: 'beacon-ic', html: '🧍', iconSize: [16, 16] });
+      const opLabel = 'operator · ' + escapeHtml(String(op.id || d.id || ''));
+      upsert('o' + key, op.lat, op.lon, icon, opLabel, entityPopup('', opLabel, [
+        ['drone', label],
+        ['operator ID', op.id && escapeHtml(String(op.id))],
+        ['position source', op.location_type && escapeHtml(droneWords(op.location_type))],
+        ['altitude', fmtM(op.alt_geo_m)],
+      ]), null, color, droneLayer);
+    }
   }
   markers.forEach((e, k) => {
     if (!e.alive) {
@@ -3108,14 +3317,37 @@ function render() {
     });
   }
   for (const b of (s.beacons || [])) {
+    const adsl = b.mode === 'ads-l';
     const emoji = BEACON_EMOJI[b.mode] || '📡';
     const ids = String(b.id || '');
+    // ADS-L says what is flying and how fast: show that, not just the mode.
+    const reg = adsl && b.info && b.info.registration ? String(b.info.registration) : '';
+    const type = adsl ? 'ads-l ' + adslLabel(b) : String(b.mode || '');
+    const kt = adsl && b.speed_ms != null ? Math.round(b.speed_ms * 1.943844) : undefined;
     ents.push({
       k: 'b' + b.mode + ':' + b.id, id: ids, type: 'beacon', lat: b.lat ?? null, lon: b.lon ?? null, srcs: [], expandable: false,
-      color: '#e0af68', name: `${ic(emoji)}${escapeHtml(ids)}`, seen: b.seen,
-      sv: { id: ids, flight: '', icao: '', reg: '', type: b.mode || '', alt: mToFt(b.alt), kt: undefined, msgs: b.msgs, seen: b.seen || 0 },
-      cols: ['', '', '', escapeHtml(String(b.mode || '')), fmtAlt(mToFt(b.alt), true), '', b.msgs ?? ''],
-      f: { id: escapeHtml(ids), type: escapeHtml(String(b.mode || '')), alt: fmtAlt(mToFt(b.alt), true), msgs: b.msgs ?? '' },
+      color: adsl && adslEmergency(b) ? '#f7768e' : '#e0af68', name: `${ic(emoji)}${escapeHtml(reg || ids)}`, seen: b.seen,
+      sv: { id: ids, flight: '', icao: '', reg, type, alt: mToFt(b.alt), kt, msgs: b.msgs, seen: b.seen || 0 },
+      cols: ['', '', escapeHtml(reg), escapeHtml(type), fmtAlt(mToFt(b.alt), true), kt ?? '', b.msgs ?? ''],
+      f: { id: escapeHtml(ids), reg: escapeHtml(reg), type: escapeHtml(type), alt: fmtAlt(mToFt(b.alt), true), kt: kt ?? '', msgs: b.msgs ?? '' },
+    });
+  }
+  for (const d of (s.drones || [])) {
+    const ids = String(d.id || '');
+    const alt = d.alt_geo_m ?? d.alt_baro_m;
+    const proto = escapeHtml(droneProto(d));
+    const type = escapeHtml(droneWords(d.ua_type || ''));
+    const kt = d.speed_mps != null ? Math.round(d.speed_mps * 1.94384) : undefined;
+    ents.push({
+      k: droneKey(d), id: ids, type: 'drone', lat: d.lat ?? null, lon: d.lon ?? null, srcs: [], expandable: false,
+      color: droneColor(d), name: `${ic('🛸')}${escapeHtml(ids)}`, seen: d.seen,
+      sv: { id: ids, flight: '', icao: '', reg: String(d.operator?.id || ''), type: droneProto(d), alt: alt != null ? mToFt(alt) : undefined, kt, msgs: d.msgs, seen: d.seen || 0 },
+      cols: ['', '', escapeHtml(String(d.operator?.id || '')), proto, alt != null ? fmtAlt(mToFt(alt), true) : '', kt ?? '', d.msgs ?? ''],
+      f: { source: proto, type, status: escapeHtml(droneWords(d.status || '')),
+        alt: alt != null ? Math.round(alt) : '', height: d.height_m != null ? Math.round(d.height_m) : '',
+        speed: d.speed_mps != null ? Number(d.speed_mps).toFixed(1) : '',
+        operator: escapeHtml(String(d.operator?.id || '')), note: escapeHtml(String(d.description || '').slice(0, 40)),
+        rssi: d.rssi != null ? Math.round(d.rssi) : '', msgs: d.msgs ?? '' },
     });
   }
   for (const t of (s.trains || [])) {
@@ -3156,6 +3388,27 @@ function render() {
       cols: ['', '', net, escapeHtml(String(n.hw || '')), fmtAlt(mToFt(n.alt), true), '', n.msgs ?? ''],
       f: { net, node: escapeHtml(String(n.id || '')), hw: escapeHtml(String(n.hw || '')), batt: n.batt ?? '', snr: n.snr ?? '', hops: n.hops ?? '',
         text: escapeHtml(txt.slice(0, 48)), msgs: n.msgs ?? '' },
+    });
+  }
+  // Bluetooth: BLE advertisers by address, Classic piconets by LAP / address.
+  for (const b of (s.bt_devices || [])) {
+    const ble = b.proto === 'ble';
+    const net = ble ? 'BLE' : 'Classic';
+    const tags = (b.tags || []).map(String);
+    const drone = tags.includes('drone') || tags.includes('drone_vendor') || tags.includes('aircraft');
+    const nm = String(b.name || b.id || '');
+    const addrType = ble ? String(b.addr_type || '').replace(/_/g, ' ') : (b.uap ? 'LAP + UAP' : (String(b.id).includes('?') ? 'LAP only' : 'full address'));
+    const what = [b.vendor, b.class].filter(Boolean).map(String).join(' · ');
+    const svc = (b.services || []).map(String).join(', ');
+    ents.push({
+      k: 'bt' + b.proto + ':' + b.id, id: nm, type: 'bluetooth', lat: null, lon: null, srcs: [], expandable: false,
+      color: drone ? '#ff9e64' : (ble ? '#5b9dff' : '#9d7cd8'),
+      name: `${ic(drone ? '🛸' : 'ᛒ')}${escapeHtml(nm)}`, seen: b.seen,
+      sv: { id: nm, flight: '', icao: '', reg: net, type: what, alt: undefined, kt: undefined, msgs: b.msgs, seen: b.seen || 0 },
+      cols: ['', '', net, escapeHtml(what), '', '', b.msgs ?? ''],
+      f: { net, addr: escapeHtml(String(b.id || '')), addrtype: escapeHtml(addrType), vendor: escapeHtml(what),
+        last: escapeHtml(String(b.packet_type || b.kind || '').replace(/_/g, ' ')), ch: b.channel ?? '', rssi: b.rssi ?? '',
+        tags: escapeHtml(tags.join(', ')), svc: escapeHtml(svc.slice(0, 60)), msgs: b.msgs ?? '' },
     });
   }
   for (const n of (s.navaids || [])) {
@@ -3212,12 +3465,17 @@ function render() {
       cols: [['mmsi', 'mmsi', 1], ['country', 'country'], ['type', 'type'], ['kt', 'kt', 1], ['msgs', 'msgs', 1]] },
     { key: 'beacons', label: '🎈 Beacons', types: ['beacon'],
       cols: [['id', 'id'], ['type', 'type'], ['alt', 'alt', 1], ['msgs', 'msgs', 1]] },
+    { key: 'drones', label: '🛸 Drones', types: ['drone'],
+      cols: [['source', 'source'], ['type', 'type'], ['status', 'status'], ['alt', 'alt m', 1], ['height', 'height m', 1], ['speed', 'm/s', 1],
+        ['operator', 'operator'], ['note', 'note'], ['rssi', 'rssi', 1], ['msgs', 'msgs', 1]] },
     { key: 'trains', label: '🚆 Trains', types: ['train'],
       cols: [['unit', 'unit'], ['class', 'class'], ['pressure', 'psi', 1], ['motion', 'motion', 1], ['marker', 'marker', 1], ['msgs', 'msgs', 1]] },
     { key: 'pagers', label: '📟 Pagers', types: ['pager'],
       cols: [['proto', 'proto'], ['capcode', 'capcode', 1], ['function', 'fn', 1], ['baud', 'baud', 1], ['text', 'text'], ['msgs', 'msgs', 1]] },
     { key: 'mesh', label: '📶 Mesh', types: ['mesh'],
       cols: [['net', 'network'], ['node', 'node'], ['hw', 'type'], ['batt', 'batt %', 1], ['snr', 'snr', 1], ['hops', 'hops', 1], ['text', 'last text'], ['msgs', 'msgs', 1]] },
+    { key: 'bluetooth', label: 'ᛒ Bluetooth', types: ['bluetooth'],
+      cols: [['net', 'radio'], ['addr', 'address'], ['addrtype', 'address type'], ['vendor', 'vendor / class'], ['last', 'last'], ['ch', 'ch', 1], ['rssi', 'rssi dB', 1], ['tags', 'tags'], ['svc', 'services'], ['msgs', 'msgs', 1]] },
     { key: 'navaids', label: '🧭 Navaids', types: ['navaid'],
       cols: [['freq', 'MHz', 1], ['kind', 'type'], ['status', 'status'], ['reading', 'radial / DDM'], ['spread', 'spread'], ['cn0', 'C/N0 dB-Hz', 1], ['msgs', 'msgs', 1]] },
     { key: 'time', label: '🕰️ Time', types: ['time'],
@@ -3238,7 +3496,7 @@ function render() {
   // Sort. `name`/`seen` always valid; otherwise the active tab's column key.
   const colKeys = tab.cols.map(c => c[0]);
   if (sortCol !== 'seen' && sortCol !== 'name' && !colKeys.includes(sortCol)) sortCol = 'seen';
-  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0', 'sync']);
+  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0', 'sync', 'height', 'speed', 'rssi']);
   const numCol = NUM.has(sortCol);
   const dirMul = sortDir === 'asc' ? 1 : -1;
   const sval = e => sortCol === 'seen' ? (e.seen || 0)

@@ -86,7 +86,7 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 | NAVTEX (CCIR 476) | `navtex` | 4-of-7 + FEC-B time diversity + ZCZC framing | **real off-air, CI-gated** (decodes a real USCG message) | [NAVTEX.md](docs/notes/NAVTEX.md) |
 | COSPAS-SARSAT 406 | `sarsat` | first-gen (C/S T.001, BCH) and second-gen (T.018 DSSS, BCH(250,202)) beacons; ELT/EPIRB/PLB ID + position | AMSA compliance kit 114/114; real EPIRB + 2 real SGB bursts decode (bench-gated) | [SARSAT.md](docs/notes/SARSAT.md) |
 | DSC (GMDSS, ITU-R M.493) | `dsc` | MF/HF (100 Bd FSK) and VHF channel 70 (1200 Bd AFSK on FM); distress, relays, acknowledgements, all-ships/individual/group/area, DX/RX diversity + ECC | oracle vectors; 5 real off-air VHF calls decode (bench-gated); MF/HF demod synthetic | [DSC.md](docs/notes/DSC.md) |
-| ADS-L (EASA SRD860) | `ads-l` | i-Conspicuity (CRC-24 + XXTEA) + variable-resolution fields | independent vectors; demod synthetic (no public IQ) | [ADSL.md](docs/notes/ADSL.md) |
+| ADS-L (EASA SRD860, Issue 1 + 2) | `ads-l` | M-band (868.2/868.4), O-band LDR + HDR (869.525); Traffic, Status, Traffic Uplink, OGN diagnostics; CRC-24 or Reed-Solomon + XXTEA, soft-decision demod with bit repair | independent Python-generated packet + IQ corpus, CI sensitivity floors; no off-air IQ exists yet | [ADSL.md](docs/notes/ADSL.md) |
 | ATCS (rail, AAR Spec-200) | `atcs` | HDLC/LAPB framer + Spec-200 address/header | spec-derived; demod synthetic (no public IQ) | [ATCS.md](docs/notes/ATCS.md) |
 | APRS / AX.25 | `aprs` | AFSK1200 (Bell 202) + AX.25 UI (callsign/SSID/digis, FCS) + APRS position/**Mic-E**/weather/message/status/object/item/bulletin/query/**telemetry (data + PARM/UNIT/EQNS/BITS definitions)** (uncompressed + Base-91 compressed course/speed/alt, PHG/DFS); **all-region 2m channel cluster** (NA 144.39 / EU 144.80 / AU / JP / … / **ISS 145.825**) in one window; **space-reception tagging + satellite ID** (digipeater callsign + TLE/overhead correlation with `receiver-pos`) | AX.25 2.2 + APRS 1.0.1 spec vectors; demod synthetic AWGN-BER (no public IQ) | [APRS.md](docs/notes/APRS.md) |
 | POCSAG paging | `pocsag` | 2-FSK 512/1200/2400 Bd + BCH(31,21) codewords + numeric/alpha/tone | ITU-R M.584-2 spec codewords + BCH-correction test; demod synthetic AWGN-BER | [POCSAG.md](docs/notes/POCSAG.md) |
@@ -96,6 +96,7 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 | Meshtastic / MeshCore (LoRa mesh) | `meshtastic`, `meshcore` | Native LoRa receiver (SF7–12, 62.5–500 kHz, CR 4/5–4/8, LDRO, several SFs at once) + Meshtastic header/AES-CTR/protobuf (text, position, nodeinfo, telemetry, routing, traceroute, neighbor info, waypoints, map reports) + MeshCore packets (adverts with Ed25519 check, group text on Public and hashtag channels, path/ack/trace); default public keys only, `--meshtastic-key`/`--meshcore-channel` add your own | LoRa coding checked against gr-lora_sdr tables; LongFast hash 8, US LongFast 906.875 MHz and MeshCore Public hash 0x11 match published values; synthetic IQ down to −12 dB SNR (no real-RF capture yet) | [MESH.md](docs/notes/MESH.md) |
 | DME / TACAN (receive only) | `dme` | X/Y pulse pairs on 962–1213 MHz (matched filter, both pulses' energy in one decision), pair rate, **1350 pp/s Morse ident**, TACAN reference bursts, all 252 channels with the VOR/ILS pairing | **real off-air, CI-gated** (Colmenar CNR VOR-DME, Estévez's CC BY recording: ident CNR, pair rate within 0.1 % of an independent count; real-pulse sensitivity within 2 points of synthetic); **beats gr-dme and OnAir**: 97 % of pairs at 8 dB (gr-dme 46 %, OnAir 0 %), ident down to 3 dB (OnAir never read it), 5.3× less CPU than gr-dme | [DME.md](docs/notes/DME.md) |
 | VOR / ILS (localizer, glideslope) | `vor`, `ils` | Coherent AM (PLL per carrier), VOR radial by maximum-likelihood reference phase, subcarrier frequency search, localizer/glideslope DDM and SDM (two-frequency systems per carrier), Morse ident with repetition folding, station status (normal / no ident / test), calibrated C/N0 | Real VOR (KLO, ARL) and localizer signals from voracious' off-air recordings, CI-gated (radials within 1° of voracious, idents, DDM within 0.001), plus a real one-minute VOR IQ; synthetic Annex 10 IQ benchmarked against vortrack, voracious and dumpils (no raw IQ of a known VOR or ILS yet) | [NAVAID.md](docs/notes/NAVAID.md) |
+| Bluetooth LE / Classic | `ble`, `bt-classic` | BLE advertising on the LE 1M PHY (all legacy PDUs, advertising data, vendor and drone hints) + Bluetooth Classic access-code search for any piconet, header/UAP recovery, FHS and EIR | **real off-air BLE, CI-gated**; parsing matches tshark, Classic encoding read back by libbtbb; Classic demod synthetic (no public IQ) | [BLUETOOTH.md](docs/notes/BLUETOOTH.md) |
 | Time stations (HF and LF) | `time` | WWV/WWVH 100 Hz BCD, CHU AFSK, WWVB, DCF77, MSF, JJY (40/60 kHz) time codes; BPM and RWM minute marks; reception SNR, and a clock check of the receiver against the station with path delay (`--receiver-pos`) | **real off-air** (KiwiSDR captures: DCF77, MSF, WWVB, JJY, RWM, BPM, WWV decode) + synthetic per-station tests | [TIME.md](docs/notes/TIME.md) |
 
 All multi-channel modes decode any number of channels from one capture.
@@ -760,6 +761,19 @@ dumpvdl2 ... | xng extern --format dumpvdl2 --asf2-grpc http://ingest:6001
 xng extern --format dumphfdl --feed-airframes --station-id XX-... \
     -- dumphfdl --soapysdr driver=sdrplay ...
 ```
+
+Drone Remote ID (Open Drone ID, ASTM F3411) from an external Bluetooth or
+Wi-Fi receiver goes in the same way, one hex frame per line, and shows up
+on the dashboard's Drones layer (see [docs/notes/DRONES.md](docs/notes/DRONES.md)):
+
+```bash
+my-remote-id-sniffer | xng extern --format odid --http 0.0.0.0:8080
+```
+
+Give each line the transmitter's address (`mac=aa:bb:cc:dd:ee:ff`). Bluetooth
+4 sends a drone's ID and its position in separate frames, and the address is
+what ties them together; without it only message packs that carry an ID can
+be tracked, and other frames are shown on their own.
 
 ## The application layer
 
