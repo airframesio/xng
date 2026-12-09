@@ -11,6 +11,7 @@
 pub mod airspy;
 #[cfg(feature = "airspyhf")]
 pub mod airspyhf;
+pub mod audio;
 pub mod file;
 #[cfg(any(feature = "airspy", feature = "airspyhf"))]
 mod pump;
@@ -18,6 +19,7 @@ mod pump;
 pub mod soapy;
 pub mod soapy_runtime;
 
+pub use audio::AudioWavSource;
 pub use file::{FileIqSource, IqFormat};
 
 use num_complex::Complex;

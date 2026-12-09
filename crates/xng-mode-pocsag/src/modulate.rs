@@ -30,6 +30,12 @@ pub fn frame_bits(preamble_bits: usize, codewords: &[u32]) -> Vec<u8> {
     for &cw in codewords {
         push_word(&mut bits, cw);
     }
+    // Transmitters keep the carrier up for a moment after the last batch; a
+    // short alternating tail stands in for it so the demod clocks out the
+    // batch's final bits.
+    for i in 0..32 {
+        bits.push((i % 2 == 0) as u8);
+    }
     bits
 }
 
@@ -58,7 +64,12 @@ pub fn modulate_iq(
     let mut phase: f64 = 0.0;
     let mut emitted: usize = 0;
     for (i, &bit) in bits.iter().enumerate() {
-        let freq = freq_offset_hz + if bit != 0 { DEVIATION_HZ } else { -DEVIATION_HZ };
+        let freq = freq_offset_hz
+            + if bit != 0 {
+                DEVIATION_HZ
+            } else {
+                -DEVIATION_HZ
+            };
         let end = (((i + 1) as f64) * spb).round() as usize;
         while emitted < end {
             phase += TAU * freq / sample_rate;
@@ -75,8 +86,7 @@ pub fn modulate_iq(
 /// SNR is referenced to the mean signal power of `iq`. Noise is added
 /// independently to I and Q (each gets half the noise power).
 pub fn add_awgn(iq: &[Complex<f32>], snr_db: f64, seed: u64) -> Vec<Complex<f32>> {
-    let sig_pow: f64 =
-        iq.iter().map(|s| s.norm_sqr() as f64).sum::<f64>() / iq.len().max(1) as f64;
+    let sig_pow: f64 = iq.iter().map(|s| s.norm_sqr() as f64).sum::<f64>() / iq.len().max(1) as f64;
     let snr_lin = 10f64.powf(snr_db / 10.0);
     let noise_pow = sig_pow / snr_lin;
     // Per-component standard deviation (I and Q each carry half the power).
@@ -97,7 +107,9 @@ struct Lcg {
 
 impl Lcg {
     fn new(seed: u64) -> Self {
-        Self { state: seed.wrapping_mul(6364136223846793005).wrapping_add(1) }
+        Self {
+            state: seed.wrapping_mul(6364136223846793005).wrapping_add(1),
+        }
     }
     fn next_u64(&mut self) -> u64 {
         // Numerical Recipes LCG constants.
@@ -129,8 +141,8 @@ mod tests {
     fn frame_bits_has_preamble_then_sync() {
         let bits = frame_bits(8, &[]);
         // 8 preamble bits then 32 sync bits.
-        assert_eq!(bits.len(), 40);
-        // Preamble alternates starting with 1.
+        assert_eq!(bits.len(), 40 + 32); // + the carrier tail
+                                         // Preamble alternates starting with 1.
         assert_eq!(&bits[..8], &[1, 0, 1, 0, 1, 0, 1, 0]);
         // Reconstruct the sync word from bits[8..40].
         let mut w = 0u32;
