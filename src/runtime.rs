@@ -928,12 +928,15 @@ impl ModeChannel {
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
                 let seen = decoded.len() as u64;
+                let crc_ok = decoded.iter().filter(|d| d.frame.packet_crc_ok).count() as u64;
                 let level = dec.level_dbfs();
+                // Idle frames from the base count as seen, not as messages.
                 let msgs = decoded
                     .iter()
+                    .filter(|d| d.is_message())
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                (msgs, seen, crc_ok)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);

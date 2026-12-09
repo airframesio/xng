@@ -681,10 +681,15 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Atcs { kind, details } => {
             let mut s = format!("ATCS {kind}");
-            for (key, label) in [("source", "src"), ("destination", "dst"), ("priority", "pri"), ("service_signal", "svc"), ("control", "ctl")] {
+            for (key, label) in [("source", "src"), ("destination", "dst"), ("channel_group", "grp"), ("send_seq", "ps"), ("recv_seq", "pr")] {
                 if let Some(v) = details.get(key) {
-                    s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                    if !v.is_null() {
+                        s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                    }
                 }
+            }
+            if let Some(t) = details.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+                s.push_str(&format!(" · {t}"));
             }
             s
         }

@@ -165,6 +165,23 @@ dsc_vhf=$(count bench/data/dsc_vhf_24000.cs8 cs8 dsc 24000 156525000 156525000)
 check dsc_vhf "$dsc_vhf"
 check_max dsc_vhf_max "$dsc_vhf"
 
+# ATCS real recordings (Signal Identification Wiki FM audio; redistribution
+# unconfirmed, so they live only in the private corpus). Runs when XNG_CORPUS
+# points at a clone with its LFS files and ffmpeg + numpy are present. Counts
+# S-5800 frames whose packet CRC passes after RS(16,12) correction:
+# ATCSspec200 = four inbound locomotive frames, Atcssample1 = two inbound
+# wayside indications.
+ATCS_DIR="${XNG_CORPUS:-}/iq/atcs"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null \
+  && python3 -c "import numpy" 2>/dev/null; then
+  tmp=$(mktemp -d)
+  for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
+    python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
+    check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
+  done
+  rm -rf "$tmp"
+fi
+
 # Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
 # sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at
 # 118.75 MHz (release asset). Four active channels hold 15 calls by a

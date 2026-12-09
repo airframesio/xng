@@ -24,6 +24,8 @@
   "dsc_vhf": 5,
   "dsc_vhf_max": 5,
   "adsb_quiet_max": 4,
+  "atcs_real_spec200": 4,
+  "atcs_real_sample1": 2,
   "pocsag_offair": 3,
   "pocsag_offair_max": 3,
   "flex_p2000": 34,
