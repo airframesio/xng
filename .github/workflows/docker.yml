@@ -1,9 +1,10 @@
 name: Docker Image
 
 # Each platform is built on a runner of its own architecture (arm64 and
-# armv7 on GitHub's arm64 runners, which run 32-bit ARM code natively), in
-# parallel, and the three images are then joined under one multi-arch tag.
-# Nothing is emulated: under QEMU on one amd64 runner this build took 2-3 h.
+# armv7 on GitHub's arm64 runners), in parallel, and the three images are
+# then joined under one multi-arch tag. Under QEMU on one amd64 runner this
+# build took 2-3 h; now only armv7 is emulated, and only on the occasional
+# arm64 runner that cannot run 32-bit code itself.
 #
 # Compiled layers are kept in a registry cache (ghcr.io/airframesio/xng-buildcache,
 # one tag per platform), so a build after a source-only change recompiles xng
@@ -42,7 +43,8 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    # Minutes when native; the emulated armv7 fallback can take far longer.
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -53,6 +55,25 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      # Most of GitHub's arm64 runners run 32-bit ARM code themselves, but not
+      # all of them: on one that cannot, the armv7 build stops with "exec
+      # format error". Only there is QEMU set up (before Buildx, which reads
+      # the platforms when it starts), and the build is then emulated and slow.
+      - name: Can this runner run 32-bit ARM?
+        id: arm32
+        if: matrix.slug == 'armv7'
+        run: |
+          if docker run --rm --platform linux/arm/v7 busybox:stable true; then
+            echo "native=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::This runner cannot run 32-bit ARM code; building armv7 under QEMU."
+            echo "native=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Set up QEMU (armv7 fallback)
+        if: matrix.slug == 'armv7' && steps.arm32.outputs.native != 'true'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       - name: Login to GitHub Container Registry
