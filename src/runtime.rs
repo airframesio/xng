@@ -565,7 +565,7 @@ impl ModeChannel {
             ))),
             // LoRa mesh: the preset (SF/BW) comes from --lora-preset or the
             // mode's default for the tuned carrier.
-            Mode::Meshtastic | Mode::MeshCore => {
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => {
                 // `freq` is already the channel's own frequency.
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
@@ -591,7 +591,7 @@ impl ModeChannel {
     /// capture); every other mode has a fixed passband.
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::capture_passband_hz(mode, freq as f64),
             Mode::Dsc => xng_mode_dsc::passband_hz(freq),
             // FANET at 920.8 MHz is 500 kHz wide.
             Mode::AdsL => xng_mode_lora::fanet::channel_for(freq as f64)
@@ -627,7 +627,7 @@ impl ModeChannel {
             Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
             Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
             Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
             Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
@@ -1043,9 +1043,13 @@ impl ModeChannel {
                 let ok = frames.len() as u64;
                 let seen = ok + (dec.crc_failures - bad_before);
                 let level = dec.level_dbfs();
+                // A FANET frame from a UAV is also a drone detection.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| {
+                        std::iter::once(xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                            .chain(xng_mode_lora::to_drone_message(f, freq, level, prov.clone()))
+                    })
                     .collect();
                 (msgs, seen, ok)
             }
