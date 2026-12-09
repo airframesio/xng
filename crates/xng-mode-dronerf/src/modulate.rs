@@ -103,6 +103,9 @@ pub fn generate(cfg: &SimConfig) -> Vec<Complex<f32>> {
         let k = 1.0 + e.clock_ppm * 1e-6;
         let period = e.period_s / k;
         let burst = e.burst_s / k;
+        // Without these the loop below would never end, or divide by zero.
+        assert!(period.is_finite() && period > 0.0, "emitter {ei}: period must be positive");
+        assert!(!e.channels.is_empty(), "emitter {ei}: needs at least one channel");
         let mut i = 0usize;
         loop {
             let t0 = e.start_s + i as f64 * period;

@@ -95,6 +95,9 @@ impl Detection {
 struct Seen {
     id: String,
     sightings: u32,
+    /// End of the window last counted: two emitters of one profile in a
+    /// window are one sighting.
+    counted_s: f64,
     first_seen_s: f64,
 }
 
@@ -120,7 +123,7 @@ pub struct DroneRfDecoder {
 
 impl DroneRfDecoder {
     pub fn new(sample_rate: f64) -> Result<Self, String> {
-        if sample_rate < MIN_SAMPLE_RATE {
+        if !sample_rate.is_finite() || sample_rate < MIN_SAMPLE_RATE {
             return Err(format!(
                 "drone-rf needs at least {} MS/s (got {:.3})",
                 MIN_SAMPLE_RATE / 1e6,
@@ -169,6 +172,11 @@ impl DroneRfDecoder {
         &mut self.db
     }
 
+    /// The rate the decoder runs at: the capture's own (no channelizer).
+    pub fn sample_rate(&self) -> f64 {
+        self.fs
+    }
+
     pub fn level_dbfs(&self) -> f32 {
         self.level_dbfs
     }
@@ -201,24 +209,16 @@ impl DroneRfDecoder {
             self.power_acc = 0.0;
             self.power_n = 0;
         }
-        // Whole windows only: split the input at window ends so a burst is
-        // booked in the window it starts in.
-        let mut rest = iq;
-        while !rest.is_empty() {
-            let end = ((self.window_start_s + WINDOW_S) * self.fs) as u64;
-            let take = (end.saturating_sub(self.total) as usize).clamp(1, rest.len());
-            let (chunk, tail) = rest.split_at(take);
-            rest = tail;
-            self.iq.extend_from_slice(chunk);
-            self.total += chunk.len() as u64;
-            let bursts = self.seg.process(chunk);
-            self.measure(&bursts, &mut bursts_out);
-            self.trim();
-            if self.total >= end {
-                let t = self.total as f64 / self.fs;
-                self.close_window(t, &mut out);
-            }
-        }
+        self.iq.extend_from_slice(iq);
+        self.total += iq.len() as u64;
+        let bursts = self.seg.process(iq);
+        self.measure(&bursts, &mut bursts_out);
+        self.trim();
+        // A window is closed only once no later burst can start in it:
+        // a burst still open at the window end is measured after it, and
+        // belongs to the window it started in.
+        let settled = self.seg.earliest_needed_sample().min(self.total);
+        self.close_settled(settled, &mut out);
         out
     }
 
@@ -232,11 +232,26 @@ impl DroneRfDecoder {
         let bursts = self.seg.finish();
         self.measure(&bursts, &mut bursts_out);
         let mut out = Vec::new();
+        // Full windows that were waiting on open bursts, then the tail.
+        self.close_settled(self.total, &mut out);
         let t = self.total as f64 / self.fs;
         if t - self.window_start_s >= MIN_WINDOW_S {
             self.close_window(t, &mut out);
+        } else {
+            self.window.clear();
         }
         out
+    }
+
+    /// Close every full window that ends at or before sample `settled`.
+    fn close_settled(&mut self, settled: u64, out: &mut Vec<Detection>) {
+        loop {
+            let end_s = self.window_start_s + WINDOW_S;
+            if ((end_s * self.fs) as u64) > settled {
+                break;
+            }
+            self.close_window(end_s, out);
+        }
     }
 
     fn measure(&mut self, bursts: &[segment::Burst], bursts_out: &mut Option<&mut Vec<BurstFeatures>>) {
@@ -267,7 +282,10 @@ impl DroneRfDecoder {
 
     fn close_window(&mut self, now_s: f64, out: &mut Vec<Detection>) {
         let span = now_s - self.window_start_s;
-        let bursts = std::mem::take(&mut self.window);
+        // Bursts are booked by start time; later ones wait for their window.
+        let (bursts, later): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.window).into_iter().partition(|b| b.t_start_s < now_s);
+        self.window = later;
         self.window_start_s = now_s;
         for e in track::emitters(&bursts, span) {
             if e.snr_db < MIN_SNR_DB {
@@ -277,17 +295,24 @@ impl DroneRfDecoder {
             let family = profiles::link_family(&e, center_hz);
             let candidates: Vec<Match> = self.db.candidates(&e, 0.2).into_iter().take(5).collect();
             let named = candidates.first().map_or(false, |m| m.score >= MATCH_SCORE);
-            if profiles::is_clutter(family) && !named && !self.report_clutter {
+            // Wi-Fi and Bluetooth stay out unless asked for, whatever a
+            // profile says; an unknown emitter gets through on a profile
+            // match (user enrolment).
+            let known_clutter = family == "wifi" || family == "bluetooth";
+            if profiles::is_clutter(family) && (known_clutter || !named) && !self.report_clutter {
                 continue;
             }
             let id = emitter_id(&e, self.center_hz, candidates.first().filter(|_| named));
             let (sightings, first_seen_s) = match self.seen.iter_mut().find(|s| s.id == id) {
                 Some(s) => {
-                    s.sightings += 1;
+                    if s.counted_s < now_s {
+                        s.sightings += 1;
+                        s.counted_s = now_s;
+                    }
                     (s.sightings, s.first_seen_s)
                 }
                 None => {
-                    self.seen.push(Seen { id: id.clone(), sightings: 1, first_seen_s: e.first_s });
+                    self.seen.push(Seen { id: id.clone(), sightings: 1, counted_s: now_s, first_seen_s: e.first_s });
                     (1, e.first_s)
                 }
             };
@@ -405,7 +430,7 @@ pub fn observe(iq: &[Complex<f32>], sample_rate: f64) -> (Vec<Emitter>, Vec<Burs
 }
 
 /// Build a profile from a capture of one known drone or controller: its
-/// `max_emitters` most prominent emitters.
+/// `max_emitters` most prominent emitters, Wi-Fi and Bluetooth left out.
 #[allow(clippy::too_many_arguments)]
 pub fn enroll(
     name: &str,
@@ -419,6 +444,12 @@ pub fn enroll(
     max_emitters: usize,
 ) -> profiles::Profile {
     let (mut em, _) = observe(iq, sample_rate);
+    // Wi-Fi and Bluetooth near the device are not part of its fingerprint:
+    // left in, any access point would count as evidence for it.
+    em.retain(|e| {
+        let rf = center_hz as f64 + (e.span_hz.0 + e.span_hz.1) / 2.0;
+        !matches!(profiles::link_family(e, rf), "wifi" | "bluetooth")
+    });
     // Keep what makes up a fair share of the capture's activity.
     let top = em.first().map_or(0.0, |e| e.bursts as f64 * e.snr_db);
     em.retain(|e| e.bursts as f64 * e.snr_db >= 0.15 * top);
@@ -437,7 +468,7 @@ pub fn enroll(
 /// A detection as a normalized message: the shared drone body with
 /// `protocol` = [`PROTOCOL`], `kind` = `emitter`. The message frequency is
 /// the RF centre of the emitter's span.
-pub fn to_message(d: &Detection, level_dbfs: f32, source: Provenance) -> Message {
+pub fn to_message(d: &Detection, _level_dbfs: f32, source: Provenance) -> Message {
     Message {
         mode: Mode::DroneRf,
         timestamp: chrono::Utc::now(),
@@ -445,7 +476,8 @@ pub fn to_message(d: &Detection, level_dbfs: f32, source: Provenance) -> Message
         signal: SignalQuality {
             rssi_db: Some(d.emitter.power_db as f32),
             snr_db: Some(d.emitter.snr_db as f32),
-            noise_db: Some(level_dbfs),
+            // The capture level includes the signals; it is not a noise floor.
+            noise_db: None,
             ..Default::default()
         },
         // The dashboard only takes messages marked good; a detection that

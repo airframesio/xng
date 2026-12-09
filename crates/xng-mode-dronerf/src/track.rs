@@ -320,7 +320,24 @@ pub fn period(starts: &[f64]) -> Option<f64> {
     if den <= 0.0 {
         return None;
     }
-    Some(num / den)
+    let p = num / den;
+    if p.is_nan() || p <= 0.0 {
+        return None;
+    }
+    // The gap test above follows a slowly changing spacing from burst to
+    // burst; the bursts must also sit on the one grid that was fitted.
+    let a = mt - mn * p;
+    let on_grid = starts
+        .iter()
+        .filter(|&&t| {
+            let n = ((t - a) / p).round();
+            (t - a - n * p).abs() < 0.03 * p
+        })
+        .count();
+    if on_grid * 10 < starts.len() * 7 {
+        return None;
+    }
+    Some(p)
 }
 
 /// Distinct carriers, and the raster they sit on.
@@ -352,6 +369,14 @@ fn raster(centres: &[f64], bw: f64) -> (u32, Option<f64>, Option<f64>) {
         let r = (s * s + c * c).sqrt() / centres.len() as f64;
         if r > 0.9 {
             let off = s.atan2(c) / (2.0 * std::f64::consts::PI) * step;
+            // Carriers closer together than the step all land on one grid
+            // point and agree in phase for free: the step must space them.
+            let mut pos: Vec<i64> = centres.iter().map(|x| ((x - off) / step).round() as i64).collect();
+            pos.sort_unstable();
+            pos.dedup();
+            if pos.len() < 3 {
+                continue;
+            }
             return (hops, Some(step), Some(off));
         }
     }
@@ -382,6 +407,28 @@ mod tests {
             })
             .collect();
         assert!(period(&starts).is_none());
+    }
+
+    #[test]
+    fn two_spacings_are_not_one_period() {
+        let mut t = 0.0;
+        let starts: Vec<f64> = (0..41)
+            .map(|i| {
+                if i > 0 {
+                    t += if i <= 20 { 0.010 } else { 0.0102 };
+                }
+                t
+            })
+            .collect();
+        assert!(period(&starts).is_none());
+    }
+
+    #[test]
+    fn raster_step_must_separate_the_carriers() {
+        let centres: Vec<f64> = (0..40).map(|i| (i % 4) as f64 * 250e3).collect();
+        let (hops, step, _) = raster(&centres, 100_000.0);
+        assert_eq!(hops, 4);
+        assert_eq!(step, Some(2.5e5));
     }
 
     #[test]

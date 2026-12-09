@@ -765,7 +765,8 @@ impl ModeChannel {
             Self::Ble(d) => d.channel_rate(),
             Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
-            Self::DroneRf(_) => xng_mode_dronerf::CHANNEL_RATE,
+            // Wideband: runs at the capture's own rate.
+            Self::DroneRf(d) => d.sample_rate(),
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
             Self::DroneLink(d) => d.sample_rate(),
@@ -1395,7 +1396,7 @@ impl ModeChannel {
         }
         if let Self::DroneRf(dec) = self {
             let freq = freqs[0];
-            let prov = base.for_channel(base_index, freq, xng_mode_dronerf::CHANNEL_RATE);
+            let prov = base.for_channel(base_index, freq, dec.sample_rate());
             let det = dec.finish();
             let level = dec.level_dbfs();
             let seen = det.len() as u64;

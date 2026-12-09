@@ -150,6 +150,31 @@ fn chunk_size_does_not_change_the_result() {
     assert_eq!(a[0].emitter, b[0].emitter);
 }
 
+/// Bursts in the last milliseconds of a window are measured after the
+/// window's samples have passed: they must still be booked in it, and a
+/// stream that ends exactly on the window end must report them.
+#[test]
+fn bursts_at_the_window_end_are_not_lost() {
+    let iq = generate(&SimConfig {
+        sample_rate: FS,
+        duration_s: 1.0,
+        noise_rms: 0.005,
+        seed: 21,
+        emitters: vec![fsk_hopper()],
+    });
+    let mut d = DroneRfDecoder::new(FS).unwrap().with_center(2_440_000_000).with_profiles(ProfileDb::default());
+    let mut det = Vec::new();
+    let mut bursts = Vec::new();
+    for c in iq.chunks(100_000) {
+        det.extend(d.process_with_bursts(c, Some(&mut bursts)));
+    }
+    det.extend(d.finish_with_bursts(Some(&mut bursts)));
+    assert_eq!(det.len(), 1, "{det:#?}");
+    assert!(bursts.iter().any(|b| b.t_start_s > 0.985), "no burst in the last block");
+    assert_eq!(det[0].emitter.bursts as usize, bursts.len());
+    assert!(det[0].emitter.last_s > 0.985, "{}", det[0].emitter.last_s);
+}
+
 #[test]
 fn long_streams_report_once_per_window_under_one_id() {
     let iq = generate(&SimConfig { sample_rate: FS, duration_s: 2.3, noise_rms: 0.005, seed: 12, emitters: vec![fsk_hopper()] });

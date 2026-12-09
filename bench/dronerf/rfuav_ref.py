@@ -77,17 +77,21 @@ def main():
                 want = CLASSES.index(tag.partition("@")[0])
                 secs = min(0.5, os.path.getsize(f) / 8 / 1e8)
                 with tempfile.TemporaryDirectory() as td:
-                    src = f
+                    # Always the same length as run.py scores, noise or not.
+                    src = os.path.join(td, "x.iq")
                     if noise != "none":
-                        src = os.path.join(td, "x.iq")
                         subprocess.run([BENCH, "noise", f, "100000000", f"{secs}", noise, src], check=True)
+                    else:
+                        with open(f, "rb") as i, open(src, "wb") as o:
+                            o.write(i.read(int(secs * 1e8) * 8))
                     images = [im.convert("RGB") for im in generate_images(src)]
                 row = {"set": s, "noise_db": noise, "file": tag, "images": len(images), "models": {}}
                 for n in names:
                     with torch.no_grad():
                         pred = [int(nets[n](prep[n](im).unsqueeze(0)).argmax(1)) for im in images]
                     votes = collections.Counter(pred).most_common()
-                    hit = votes[0][0] == want and (len(votes) == 1 or votes[0][1] > votes[1][1])
+                    # No image (excerpt under RFUAV's 0.1 s window): a miss.
+                    hit = bool(votes) and votes[0][0] == want and (len(votes) == 1 or votes[0][1] > votes[1][1])
                     t = tally[n]
                     t[0] += hit
                     t[1] += sum(p == want for p in pred)

@@ -13,9 +13,9 @@ It reads no payload. It works the same on encrypted links.
 
 ```bash
 # 2.4 GHz, as wide as the radio goes (20 MS/s or more is best; 2 MS/s minimum)
-xng decode -m drone-rf -d airspy -r 20000000 -c 2440M --channels 2440 --http 0.0.0.0:8080
+xng listen --sdr driver=hackrf -m drone-rf -r 20000000 -c 2440M --channels 2440M --http 0.0.0.0:8080
 # a recording
-xng decode -m drone-rf -r 100000000 -c 2440M --channels 2440 --json capture.cf32
+xng decode -m drone-rf -r 100000000 -c 2440M --channels 2440M --json capture.cf32
 ```
 
 The mode takes the whole capture (one channel equal to the centre), like
@@ -53,13 +53,19 @@ is listed, not mapped.
 4. **Naming** (`profiles.rs`). `link_family` applies protocol facts (table
    below). `ProfileDb` scores the emitter against every enrolled profile
    emitter: each shared measurement contributes `exp(-z²/2)` with a
-   per-feature tolerance. A whole capture is scored against a device by how
-   much of the device's profile was seen and how much of what was seen the
-   profile explains (the geometric mean of the two), so a profile with one
-   vague emitter cannot win by matching everything a little.
+   per-feature tolerance. The decoder names each emitter by its closest
+   profile emitter (`ProfileDb::candidates`). The benchmark instead scores
+   a whole capture against a device (`ProfileDb::classify`): how much of
+   the device's profile was seen and how much of what was seen the profile
+   explains (the geometric mean of the two), so a profile with one vague
+   emitter cannot win by matching everything a little. Enrolment leaves
+   Wi-Fi and Bluetooth out of a profile.
 5. **Reporting** (`lib.rs`). One-second windows. An emitter keeps one id
    (`rf-` plus a hash of its stable features) across windows. Wi-Fi,
-   Bluetooth and unidentified emitters are dropped unless asked for.
+   Bluetooth and unidentified emitters are dropped unless asked for; Wi-Fi and Bluetooth
+   stay out even when a profile matches them. A burst belongs to the
+   window it starts in, and a window is reported once no burst that
+   started in it is still open.
 
 ### Link families from protocol facts
 
