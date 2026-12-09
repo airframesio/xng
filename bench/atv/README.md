@@ -35,5 +35,9 @@ FPV camera on 5925 MHz, 10 MS/s, 50 ms, sha256 `8c2333ae…2481b581`) is
 fetched from the PySDR repository and checked against its checksum. The
 receiver must lock as NTSC, interlaced, color, at 15 734.5 ± 1 Hz lines.
 The file is not vendored (the PySDR material is CC BY-NC-SA); if it cannot
-be fetched the script says the off-air gate was skipped. A copy belongs in
-`xng-corpus` under `iq/analog-video/`; point `ATV_OFFAIR` at it.
+be fetched the script says the off-air gate was skipped. Its durable home
+is `airframesio/xng-corpus` under `iq/analog-video/` (with `manifest.jsonl`
+and `SOURCES.md`): with `XNG_CORPUS=/path/to/xng-corpus` set the script
+reads it from there and fetches nothing. `ATV_OFFAIR=/path/to/file`
+overrides both. The crate's own tests use synthetic signals only, so CI
+checks the receiver without any capture.

@@ -11,8 +11,10 @@
 #    its picture above a floor at each carrier-to-noise ratio.
 # 2. Off-air: the PySDR analog FPV recording (NTSC, 5925 MHz, 10 MS/s), when
 #    it can be fetched: must lock as NTSC color at the camera's line rate.
-#    It is not vendored (CC BY-NC-SA); set ATV_OFFAIR=/path/to/file to use a
-#    local copy.
+#    It is not vendored (CC BY-NC-SA). It is looked for in this order:
+#    ATV_OFFAIR=/path/to/file, then $XNG_CORPUS/iq/analog-video/ (a clone of
+#    airframesio/xng-corpus, see bench/README.md), then the PySDR repository.
+#    Without any of them the off-air gate is skipped and says so.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -68,7 +70,11 @@ done <<< "$FLOORS"
 # Off-air sample.
 NAME=ntsc_remy_10MHz_5925Hz_500ksamples_cf32.iq
 SUM=8c2333aeadfa5e137d1cc6eea932a193979756e7af8ce41046ada3142481b581
-OFFAIR="${ATV_OFFAIR:-$WORK/$NAME}"
+OFFAIR="${ATV_OFFAIR:-}"
+if [ -z "$OFFAIR" ] && [ -n "${XNG_CORPUS:-}" ] && [ -f "$XNG_CORPUS/iq/analog-video/$NAME" ]; then
+  OFFAIR="$XNG_CORPUS/iq/analog-video/$NAME"
+fi
+OFFAIR="${OFFAIR:-$WORK/$NAME}"
 if [ ! -f "$OFFAIR" ]; then
   curl -fsSL --retry 3 -o "$OFFAIR" \
     "https://raw.githubusercontent.com/777arc/PySDR/refs/heads/master/figure-generating-scripts/$NAME" || rm -f "$OFFAIR"
