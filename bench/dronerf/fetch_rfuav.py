@@ -113,11 +113,14 @@ def fetch_member(url, main, member, dst, keep_bytes):
         for root, _, files in os.walk(td):
             for fn in files:
                 src = os.path.join(root, fn)
-                with open(src, "rb") as s, open(dst, "wb") as d:
+                # Write beside the target and rename: a stopped run must not
+                # leave a short file that looks complete.
+                with open(src, "rb") as s, open(dst + ".tmp", "wb") as d:
                     left = keep_bytes
                     while left > 0 and (chunk := s.read(min(left, 1 << 24))):
                         d.write(chunk)
                         left -= len(chunk)
+                os.replace(dst + ".tmp", dst)
                 return True
     return False
 
@@ -170,11 +173,14 @@ def main():
             pick = {"enr": iq[0], "test": iq[-1], "val": iq[len(iq) // 2]}
             for s in sets:
                 dst = os.path.join(args.out, s, tag + ".cf32")
-                if os.path.exists(dst):
+                srcfile = dst[:-5] + ".src"
+                # Done only when both the excerpt and its source note exist.
+                if os.path.exists(dst) and os.path.exists(srcfile):
                     continue
                 ok = fetch_member(url, main_hdr, pick[s], dst, keep)
-                with open(dst[:-5] + ".src", "w") as f:
-                    f.write(pick[s]["name"] + "\n")
+                if ok:
+                    with open(srcfile, "w") as f:
+                        f.write(pick[s]["name"] + "\n")
                 print(s, tag, pick[s]["name"], "ok" if ok else "FAILED", flush=True)
 
 

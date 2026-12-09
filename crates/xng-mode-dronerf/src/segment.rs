@@ -71,8 +71,9 @@ pub struct Segmenter {
     block: Vec<Vec<f32>>,
     floor: Vec<f32>,
     have_floor: bool,
-    /// Recent rows as power over floor, newest last.
-    rows: VecDeque<(u64, Vec<f32>)>,
+    /// Recent rows as power over floor, newest last, each with the floor
+    /// it was divided by.
+    rows: VecDeque<(u64, Vec<f32>, Arc<[f32]>)>,
     next_row: u64,
     tracks: Vec<Track>,
     gap_bins: usize,
@@ -242,21 +243,30 @@ impl Segmenter {
         self.update_floor();
         let block = std::mem::take(&mut self.block);
         let first = self.next_row - block.len() as u64;
+        let floor: Arc<[f32]> = Arc::from(self.floor.as_slice());
         for (i, mut row) in block.into_iter().enumerate() {
             for (v, &f) in row.iter_mut().zip(&self.floor) {
                 *v /= f;
             }
             let r = first + i as u64;
-            self.link_row(r, &row, out);
-            self.rows.push_back((r, row));
+            let closing = self.link_row(r, &row);
+            // The row goes in first: a burst closed at its length limit
+            // ends on this very row.
+            self.rows.push_back((r, row, floor.clone()));
             while self.rows.len() as u64 > self.max_rows + 2 * GAP_ROWS + 8 {
                 self.rows.pop_front();
+            }
+            for (t, truncated) in closing {
+                self.close(&t, truncated, out);
             }
         }
         self.block = Vec::with_capacity(BLOCK_ROWS);
     }
 
-    fn link_row(&mut self, r: u64, row: &[f32], out: &mut Vec<Burst>) {
+    /// Extend the open tracks with this row; returns the tracks that
+    /// ended, with whether they were cut at the length limit.
+    fn link_row(&mut self, r: u64, row: &[f32]) -> Vec<(Track, bool)> {
+        let mut closing = Vec::new();
         // Runs of bins above the threshold, gaps up to `gap_bins` bridged.
         let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut cur: Option<(usize, usize)> = None;
@@ -302,9 +312,8 @@ impl Segmenter {
         let tracks = std::mem::take(&mut self.tracks);
         for t in tracks {
             if r - t.last_row > GAP_ROWS {
-                self.close(&t, false, out);
+                closing.push((t, false));
             } else if t.last_row - t.first_row + 1 >= self.max_rows {
-                self.close(&t, true, out);
                 keep.push(Track {
                     lo: t.lo,
                     hi: t.hi,
@@ -313,6 +322,7 @@ impl Segmenter {
                     hits: 0,
                     continued: true,
                 });
+                closing.push((t, true));
             } else {
                 keep.push(t);
             }
@@ -323,6 +333,7 @@ impl Segmenter {
                 self.tracks.push(Track { lo, hi, first_row: r, last_row: r, hits: 1, continued: false });
             }
         }
+        closing
     }
 
     fn close(&mut self, t: &Track, truncated: bool, out: &mut Vec<Burst>) {
@@ -337,11 +348,15 @@ impl Segmenter {
         let lo = t.lo.saturating_sub(2);
         let hi = (t.hi + 2).min(self.n - 1);
         let mut mean = vec![0f32; hi - lo + 1];
+        // Absolute power: each row times the floor it was divided by (the
+        // floor may have moved since).
+        let mut abs = vec![0f32; hi - lo + 1];
         let mut cnt = 0u32;
-        for (r, row) in &self.rows {
+        for (r, row, floor) in &self.rows {
             if *r >= t.first_row && *r <= t.last_row {
-                for (m, &v) in mean.iter_mut().zip(&row[lo..=hi]) {
+                for (i, (m, &v)) in mean.iter_mut().zip(&row[lo..=hi]).enumerate() {
                     *m += v;
+                    abs[i] += v * floor[lo + i];
                 }
                 cnt += 1;
             }
@@ -349,7 +364,7 @@ impl Segmenter {
         if cnt == 0 {
             return;
         }
-        for m in &mut mean {
+        for m in mean.iter_mut().chain(abs.iter_mut()) {
             *m /= cnt as f32;
         }
         // Edges: 15 dB under the strongest bin (a strong burst's skirts
@@ -380,9 +395,9 @@ impl Segmenter {
         let binw = self.bin_hz();
         let mut snr = 0f64;
         let mut pw = 0f64;
-        for (i, &m) in mean[a..=b].iter().enumerate() {
+        for (&m, &p) in mean[a..=b].iter().zip(&abs[a..=b]) {
             snr += m as f64;
-            pw += (m * self.floor[blo + i]) as f64;
+            pw += p as f64;
         }
         let width = (bhi - blo + 1) as f64;
         snr = (snr / width - 1.0).max(1e-3);
@@ -393,7 +408,8 @@ impl Segmenter {
         out.push(Burst {
             t_start_s: t.first_row as f64 * row_s,
             duration_s: rows as f64 * row_s,
-            center_offset_hz: ((blo + bhi + 1) as f64 / 2.0 - self.n as f64 / 2.0) * binw,
+            // Bin `n / 2` is DC after the shift.
+            center_offset_hz: ((blo + bhi) as f64 / 2.0 - self.n as f64 / 2.0) * binw,
             bandwidth_hz: width * binw,
             power_db: (10.0 * (pw / self.win_gain as f64).max(1e-30).log10()) as f32,
             snr_db: (10.0 * snr.log10()) as f32,

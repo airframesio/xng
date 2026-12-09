@@ -3,7 +3,8 @@
 //! A [`Profile`] is what one drone or controller looked like when it was
 //! enrolled: one [`Emitter`] per transmission it makes (control hopper,
 //! video downlink, ...). The built-in set was measured from the RFUAV
-//! recordings (see PROVENANCE.md); `--drone-rf-db` style files add to it.
+//! recordings (see PROVENANCE.md); a JSON file named by `XNG_DRONERF_PROFILES` adds to it
+//! (`{"profiles":[...]}`, see docs/notes/DRONERF.md).
 
 use crate::features::Modulation;
 use crate::track::Emitter;
@@ -85,7 +86,7 @@ impl ProfileDb {
                     name: p.name.clone(),
                     make: p.make.clone(),
                     model: p.model.clone(),
-                    score: (s * 1000.0).round() / 1000.0,
+                    score: s,
                     clock_ppm: clock_ppm(e, best),
                 })
             })
@@ -99,6 +100,10 @@ impl ProfileDb {
             }
             new
         });
+        // Rounded for presentation only, after ranking.
+        for m in &mut out {
+            m.score = (m.score * 1000.0).round() / 1000.0;
+        }
         out
     }
 

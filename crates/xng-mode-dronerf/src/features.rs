@@ -94,10 +94,13 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
     let snr_box = 10f64.powf(burst.snr_db as f64 / 10.0);
     let noise_hz = 10f64.powf(burst.power_db as f64 / 10.0) / (snr_box + 1.0) / burst.bandwidth_hz.max(1.0);
     let mut pass = 0;
+    // Centre the last mixer ran at: the frequency trace is relative to it.
+    let mut mixed_at;
     let (y, fs_b, lead_b, bw_fine) = loop {
         let d = ((fs / (OVERSAMPLE * bw)).floor() as usize).clamp(1, 512);
         let fs_b = fs / d as f64;
         let y = downconvert(x, centre, fs, d, bw);
+        mixed_at = centre;
         let lead_b = lead / d;
         if y.len() < lead_b + 32 {
             return None;
@@ -115,7 +118,6 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
     let body = &y[lead_b..];
     let n = body.len();
     let inner = &body[n / 10..n - n / 10];
-    let dc = 0.0f64;
 
     // Envelope.
     let mag: Vec<f32> = inner.iter().map(|v| v.norm()).collect();
@@ -176,11 +178,11 @@ pub fn analyse(burst: &Burst, iq: &[Complex<f32>], iq_start: u64, fs: f64) -> Op
 
     // A constant-envelope burst's centre is its mean frequency, which is
     // far finer than the band edges.
-    let fine = if constant && chirp.is_none() { fmean as f64 } else { dc };
+    let centre = if constant && chirp.is_none() { mixed_at + fmean as f64 } else { centre };
     Some(BurstFeatures {
         t_start_s: burst.t_start_s,
         duration_s: burst.duration_s,
-        center_offset_hz: centre + fine,
+        center_offset_hz: centre,
         bandwidth_hz: bw_fine,
         power_db: burst.power_db,
         snr_db: burst.snr_db,
@@ -296,7 +298,8 @@ fn occupied(y: &[Complex<f32>], fs_b: f64, noise_var: f64) -> Option<(f64, f64)>
     }
     let binw = fs_b / nfft as f64;
     let width = (hi - lo + 1) as f64 * binw;
-    let centre = ((lo + hi + 1) as f64 / 2.0 - nfft as f64 / 2.0) * binw;
+    // Bin `nfft / 2` is DC after the shift.
+    let centre = ((lo + hi) as f64 / 2.0 - nfft as f64 / 2.0) * binw;
     Some((centre, width))
 }
 
@@ -404,7 +407,8 @@ fn symbol_rate(fd: &[f32], fs_b: f64, bw: f64) -> Option<f64> {
     let mut sorted = mag[lo..].to_vec();
     let mid = sorted.len() / 2;
     sorted.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
-    if pv < 25.0 * sorted[mid] || pk + 1 >= mag.len() || pk == 0 {
+    // A flat trace has no transitions: every bin is zero.
+    if pv <= 0.0 || pv < 25.0 * sorted[mid] || pk + 1 >= mag.len() || pk == 0 {
         return None;
     }
     // Parabolic refinement of the peak.

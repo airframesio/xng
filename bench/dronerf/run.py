@@ -63,7 +63,9 @@ def main():
     args = ap.parse_args()
     if not args.data and os.environ.get("XNG_CORPUS"):
         args.data = os.path.join(os.environ["XNG_CORPUS"], "iq", "dronerf")
-    if not args.data or not glob.glob(os.path.join(args.data, "enr", "*.cf32")):
+    # Enrolment excerpts are needed only when no profile database is given.
+    need = ["enr"] if not args.profiles else [s for s in args.sets.split(",") if s]
+    if not args.data or not all(glob.glob(os.path.join(args.data, s, "*.cf32")) for s in need):
         print("drone-rf bench: no excerpts (pass DATA or set XNG_CORPUS); skipped")
         return
 
@@ -96,7 +98,8 @@ def main():
                 hit = bool(rank) and rank[0][0] == want
                 ok += hit
                 top3 += any(x[0] == want for x in rank[:3])
-                snrs.append(r.get("max_snr_db") or 0.0)
+                if r.get("max_snr_db") is not None:  # null: nothing was found
+                    snrs.append(r["max_snr_db"])
                 results["files"].append({
                     "set": s, "noise_db": noise, "file": tag, "source": open(f[:-5] + ".src").read().strip(),
                     "seconds": secs, "correct": hit, "strongest_emitter_snr_db": r.get("max_snr_db"),
@@ -106,7 +109,7 @@ def main():
                     print(f"  miss {s} noise={noise} {tag}: " + ", ".join(f"{n} {v:.2f}" for n, v in rank[:3]))
             row = {"set": s, "noise_db": noise, "files": len(files), "top1": ok, "top3": top3,
                    "top1_pct": round(100 * ok / len(files), 1),
-                   "median_strongest_emitter_snr_db": round(statistics.median(snrs), 1)}
+                   "median_strongest_emitter_snr_db": round(statistics.median(snrs), 1) if snrs else None}
             results["summary"].append(row)
             print(row)
     with open(args.out, "w") as f:
