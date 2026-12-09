@@ -55,6 +55,15 @@ else
   echo "skip: libbtbb not installed (apt install libbtbb1)"
 fi
 
+# The larger corpus lives in airframesio/xng-corpus under iq/bluetooth/
+# (see its manifest.jsonl); it is checked when a clone is at $XNG_CORPUS.
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$XNG_CORPUS/iq/bluetooth/manifest.jsonl" ]; then
+  note "xng-corpus iq/bluetooth"
+  python3 bench/bluetooth/corpus_gate.py "$XNG_CORPUS/iq/bluetooth" "$corpus" || fail=1
+else
+  echo "skip: XNG_CORPUS not set, the xng-corpus Bluetooth files were not checked"
+fi
+
 note "sensitivity sweep ($packets packets per step, white noise, Es/N0 in the 1 MHz symbol bandwidth)"
 "$corpus" sweep --packets "$packets"
 
