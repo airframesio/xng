@@ -366,3 +366,32 @@ fn to_message_emits_eot_body_from_synth_iq() {
         other => panic!("expected MessageBody::Eot, got {other:?}"),
     }
 }
+
+/// HOT -> EOT command (S-5701 layout) through FM + AFSK at a wideband rate
+/// with an offset: the unit ID and command come back.
+#[test]
+fn hot_command_synth_iq() {
+    use xng_mode_eot::hot::{CMD_EMERGENCY, CMD_STATUS_REQUEST};
+    let rate = 240_000.0;
+    let offset = 25_000.0;
+    let mut iq = Vec::new();
+    for (unit, cmd) in [(0x1_A2B3u32, CMD_EMERGENCY), (12_345, CMD_STATUS_REQUEST)] {
+        let audio = modulate::afsk_audio(&modulate::hot_burst_bits(unit, cmd), rate);
+        iq.extend(modulate::fm_modulate(&audio, rate, offset, 0.8));
+        iq.extend(vec![num_complex::Complex::new(0.0f32, 0.0); 24_000]);
+    }
+    let mut dec = EotChannelDecoder::new(rate, offset).expect("decoder");
+    let mut cmds = Vec::new();
+    let mut telemetry = 0;
+    for chunk in iq.chunks(4096) {
+        telemetry += dec.process(chunk).len();
+        cmds.extend(dec.take_commands());
+    }
+    assert_eq!(telemetry, 0);
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!(cmds[0].unit_addr, 0x1_A2B3);
+    assert_eq!(cmds[0].command_text, "emergency");
+    assert_eq!(cmds[1].unit_addr, 12_345);
+    assert_eq!(cmds[1].command_text, "status_request");
+    assert!(cmds.iter().all(|c| c.copies_ok == 3 && c.parity_ok));
+}
