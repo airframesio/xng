@@ -22,5 +22,18 @@
   "sarsat_sgb": 2,
   "dsc_vhf": 5,
   "dsc_vhf_max": 5,
-  "adsb_quiet_max": 4
+  "adsb_quiet_max": 4,
+  "vor_klo_reports": 2,
+  "vor_klo_radial_err_max": 20,
+  "vor_klo_ident_heard": 1,
+  "vor_arl_reports": 3,
+  "vor_arl_radial_err_max": 20,
+  "vor_arl_ident_heard": 1,
+  "vor_arl_ident_voted": 1,
+  "ils_loc_reports": 1,
+  "ils_loc_ddm_err_max": 10,
+  "dme_cnr_ident": 1,
+  "dme_cnr_ident_wrong_max": 0,
+  "dme_cnr_pps": 950,
+  "dme_cnr_pps_max": 1100
 }

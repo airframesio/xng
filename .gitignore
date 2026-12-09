@@ -17,3 +17,7 @@ bench/data/vdl2_opflasher_105k.cs16
 # direnv
 .direnv/
 __pycache__/
+bench/data/dme_cnr_1207M_2500k_12s.cs16
+bench/data/ils_loc_110700k_48k.cf32
+bench/data/vor_arl_116000k_48k.cf32
+bench/data/vor_klo_114850k_48k.cf32

@@ -1097,7 +1097,8 @@ impl ModeChannel {
 
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
-    /// and an ident still being keyed, a sonde frame cut short.
+    /// and an ident still being keyed, a sonde frame cut short, a navaid's
+    /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
         if let Self::Sonde(dec) = self {
             let freq = freqs[0];
@@ -1126,6 +1127,16 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::Navaid(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_navaid::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let obs: Vec<_> = dec.finish().into_iter().collect();
+            let ok = obs.iter().filter(|o| o.status != xng_mode_navaid::NavaidStatus::NoSignal).count() as u64;
+            let msgs = obs.iter().map(|o| xng_mode_navaid::to_message(o, freq, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
             return;
         }
         if let Self::Dme(dec) = self {
