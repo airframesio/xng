@@ -765,7 +765,7 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Eot { kind, details } => {
             let mut s = format!("{} ", kind.to_uppercase());
-            for (key, label) in [("unit_addr", "unit"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
+            for (key, label) in [("unit_addr", "unit"), ("command_text", "cmd"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
                 if let Some(v) = details.get(key) {
                     s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
                 }

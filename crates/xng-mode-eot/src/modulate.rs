@@ -40,6 +40,16 @@ pub fn burst_bits(packet_bits: &[u8]) -> Vec<u8> {
     bits
 }
 
+/// The bits of one HOT -> EOT command burst: 456 bits of alternating bit
+/// sync, the frame sync and the three blocks ([`crate::hot::frame_bits`]),
+/// then a few idle bits.
+pub fn hot_burst_bits(unit_addr: u32, command: u8) -> Vec<u8> {
+    let mut bits: Vec<u8> = (0..456).map(|i| ((i + 1) % 2) as u8).collect();
+    bits.extend(crate::hot::frame_bits(unit_addr, command));
+    bits.extend(std::iter::repeat_n(1u8, 8));
+    bits
+}
+
 /// Narrowband FM IQ of `audio` (amplitude <= 1) at `rate`, centred
 /// `freq_offset_hz` from the capture centre.
 pub fn fm_modulate(

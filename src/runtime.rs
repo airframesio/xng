@@ -957,16 +957,21 @@ impl ModeChannel {
             }
             Self::Eot(dec) => {
                 let frames = dec.process(iq);
-                let seen = frames.len() as u64;
+                let commands = dec.take_commands();
+                let seen = (frames.len() + commands.len()) as u64;
                 let level = dec.level_dbfs();
-                // The receive frequency picks the link direction: ~452.9375 MHz
-                // carries HOT→EOT commands ("hot"); ~457.9375 MHz carries
-                // EOT→HOT telemetry ("eot").
-                let is_hot = (freq as i64 - 452_937_500).abs() < (freq as i64 - 457_937_500).abs();
-                let msgs = frames
+                // The 144-bit telemetry layout is only sent by the rear unit
+                // (EOT -> HOT); the head end's commands (HOT -> EOT, S-5701)
+                // have their own layout.
+                let mut msgs: Vec<Message> = frames
                     .iter()
-                    .map(|f| xng_mode_eot::to_message(f, freq, level, is_hot, prov.clone()))
+                    .map(|f| xng_mode_eot::to_message(f, freq, level, false, prov.clone()))
                     .collect();
+                msgs.extend(
+                    commands
+                        .iter()
+                        .map(|c| xng_mode_eot::command_to_message(c, freq, level, prov.clone())),
+                );
                 (msgs, seen, seen)
             }
             Self::Flex(dec) => {
