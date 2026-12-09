@@ -157,3 +157,28 @@ and the satellite component) is not freely available. The following are
 
 The PHY demod itself is a textbook frequency-discriminator GMSK demodulator
 (clean-room DSP) reusing the same approach as `xng-mode-ais`.
+
+## Spec gap found 2026-12-09 (no real recording yet)
+
+Checked against ITU-R M.2092-1 (02/2022) Annex 2 while looking for an
+off-air recording: the ASM channels there do **not** use the AIS link.
+ASM is **π/4-QPSK at 9 600 symbol/s (19.2 kbit/s)** in a 25 kHz channel
+(roll-off 0.35), in 1-3 slot bursts of 256/512/768 symbols: ramp-up 4,
+a 27-symbol training sequence (Barker 13 followed by inverted Barker 13
+for terrestrial ASM), a 16-symbol Link ID ((32,6) biorthogonal code,
+scrambled), data, CRC-32 (init 0xFFFFFFFF), a turbo code (ETSI EN 302 583
+structure, CCSDS 131.0-B-2 interleaver; rate 3/4 for ASM) or the
+1 + x^-14 + x^-15 scrambler when uncoded, ramp-down and guard. There are
+no HDLC flags or bit stuffing. This crate demodulates GMSK 9 600 bit/s
+with HDLC framing, which is how the ASM channels were described before
+M.2092, so it would decode nothing from a real M.2092 ASM transmission.
+The ASM transport header and application payload decoding (`asm.rs`) is
+still useful once the physical layer is replaced.
+
+No public VDES IQ recording was found (SigMF archives, sigidwiki, GitHub,
+vendor and testbed pages). A capture needs: any SDR that covers 162 MHz
+(an RTL-SDR is enough; the two ASM channels plus AIS 1 and 2 fit in
+96 kHz centred on 161.975 MHz, 240 kS/s or more gives margin), a marine
+VHF antenna, and a transmitter in range: VDES ASM is only on the air near
+shore-station test beds (for example DLR's VDES / R-Mode test bed in the
+southern Baltic) or from VDES satellites, which need a better antenna.
