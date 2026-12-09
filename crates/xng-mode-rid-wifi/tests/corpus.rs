@@ -257,3 +257,38 @@ fn sdr_path_recovers_the_same_messages_synth_iq() {
         assert_eq!(m.raw, want.raw);
     }
 }
+
+/// The full capture corpus lives in airframesio/xng-corpus under
+/// `iq/rid-wifi/` (see bench/README.md). With `XNG_CORPUS` pointing at a
+/// clone, every capture in its manifest must yield exactly the manifest's
+/// number of Remote ID beacon elements. Skipped when the corpus is absent;
+/// the two vendored samples above keep CI checking without it.
+#[test]
+fn xng_corpus_beacon_counts() {
+    let Ok(root) = std::env::var("XNG_CORPUS") else {
+        eprintln!("skip: XNG_CORPUS not set");
+        return;
+    };
+    let dir = std::path::Path::new(&root).join("iq/rid-wifi");
+    let Ok(manifest) = std::fs::read_to_string(dir.join("manifest.jsonl")) else {
+        eprintln!("skip: {} has no manifest.jsonl", dir.display());
+        return;
+    };
+    let mut files = 0;
+    for line in manifest.lines().filter(|l| !l.trim().is_empty()) {
+        let entry: Value = serde_json::from_str(line).expect("manifest line is JSON");
+        let Some(want) = entry["gate"]["rid_wifi_beacons"].as_u64() else { continue };
+        let file = entry["file"].as_str().expect("manifest entry names a file");
+        let mut got = 0u64;
+        for frame in PcapReader::open(dir.join(file)).unwrap().frames() {
+            let frame = frame.unwrap();
+            got += xng_mode_rid_wifi::beacon::extract(&frame)
+                .iter()
+                .filter(|b| matches!(b.payload, xng_mode_rid_wifi::beacon::Payload::Odid { .. }))
+                .count() as u64;
+        }
+        assert_eq!(got, want, "{file}");
+        files += 1;
+    }
+    assert!(files > 0, "manifest lists no rid-wifi captures");
+}

@@ -119,12 +119,20 @@ time) with no false frames.
 
 ## Validation and corpus
 
+All seven captures belong in **airframesio/xng-corpus** under `iq/rid-wifi/`
+(with `manifest.jsonl` and `SOURCES.md`, see `bench/README.md`); only the two
+small Open Drone ID samples (12 KB) are vendored so CI checks without it.
+With a clone, `XNG_CORPUS=../xng-corpus cargo test -p xng-mode-rid-wifi`
+checks every capture's beacon count against the manifest, and
+`bench/rid-wifi/compare.py $XNG_CORPUS/iq/rid-wifi/*.pcap` compares field
+for field with tshark.
+
 | What | Source | Result |
 |---|---|---|
 | `odid_wifi_bcn_sample.pcap` (21 beacons) | opendroneid/wireshark-dissector, Apache-2.0, vendored in `crates/xng-wifi/tests/data` | 21/21, every field asserted in `crates/xng-mode-rid-wifi/tests/corpus.rs` |
 | `odid_wifi_sample.pcap` (NAN capture; also holds 21 Remote ID beacons) | same | 21/21 beacons; NAN action frames left to the NAN mode |
 | Agreement with Wireshark | `bench/rid-wifi/compare.py` against stock `tshark` 4.2 | identical frame set, time, sender, SSID, frequency, RSSI and element bytes |
-| Five larger synthetic captures (1,173 / 782 / 391 / 199 / 796 beacons; radiotap and bare 802.11) | test data of the `remoteid` Rust crate (not vendored) | 3,341/3,341 identical to tshark |
+| Five larger synthetic captures (1,173 / 782 / 391 / 199 / 796 beacons; radiotap and bare 802.11) | test data of the `remoteid` Rust crate (MIT), kept in the corpus repo | 3,341/3,341 identical to tshark |
 | PLCP header CRC-16 | the worked example in the IEEE 802.11 DSSS PHY clause | bit-exact |
 | SDR path | the corpus beacons through `xng_wifi::dsss::modulate` with noise, ±96 kHz offset, ±40 ppm clock error, 11 to 40 MS/s, long and short preambles | all recovered byte-exact (`tests/dsss_loopback.rs`) |
 | CI gates | `bench/run.sh`: `rid_wifi_pcap` ≥ 42, `rid_wifi_sdr_m2db` ≥ 20 of 21 at -2 dB | pass |
