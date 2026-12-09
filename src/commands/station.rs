@@ -63,6 +63,9 @@ pub struct OutputsToml {
     /// Airband audio outputs: recordings, UDP, Icecast, scanner, ATC feed.
     #[serde(default)]
     pub airband: crate::airband::AirbandOutputs,
+    /// Radiosonde tracking, history, SondeHub and APRS (`[outputs.sonde]`).
+    #[serde(default)]
+    pub sonde: crate::outputs::sonde::SondeOutputs,
     pub jsonl: Option<PathBuf>,
     pub metrics: Option<String>,
     #[serde(default)]
@@ -137,10 +140,11 @@ pub struct AirframesToml {
     pub iridium: Option<AirframesModeToml>,
     /// Radiosondes (payload summaries to the sonde intake, UDP 5573).
     pub sonde: Option<AirframesModeToml>,
-    /// `ports` (default: one UDP/TCP/HTTP ingest per mode) or `quic`: every
-    /// feed as its own stream on one connection to the feed gateway (TLS
-    /// over TCP when UDP is blocked), per port while it is down. Also
-    /// `quic-only` and `tls`. Sondes always go per port.
+    /// `quic` (default): every feed as its own stream on one connection to
+    /// the feed gateway (TLS over TCP when UDP is blocked), per port while it
+    /// is down; or `ports`: one UDP/TCP/HTTP ingest per mode only (modes
+    /// with no per-port ingest are then not sent). Also `quic-only` and
+    /// `tls`. A mode with its own `host` (not Airframes) stays per port.
     pub transport: Option<String>,
     /// Feed gateway `host:port` (default feed.airframes.io:5580).
     pub quic_endpoint: Option<String>,
@@ -230,6 +234,12 @@ pub struct SessionToml {
     /// Airband channel defaults, per-channel overrides and the mix stream.
     #[serde(default)]
     pub airband: crate::airband::AirbandConfig,
+    /// Sonde band scanning (`[session.sonde]`).
+    #[serde(default)]
+    pub sonde: crate::sonde_scan::SondeScanSettings,
+    /// Analog FPV detection and band scanning (`[session.fpv]`).
+    #[serde(default)]
+    pub fpv: crate::fpv_scan::FpvSettings,
 }
 
 pub fn load(path: &Path) -> anyhow::Result<StationFile> {
@@ -319,6 +329,10 @@ pub fn build(
         zmq: st.outputs.zmq.clone(),
         airframes: Some(airframes_router(&st)),
         own_ship_mmsi: st.outputs.own_ship_mmsi,
+        sonde: {
+            st.outputs.sonde.validate().map_err(|e| anyhow::anyhow!("[outputs.sonde]: {e}"))?;
+            st.outputs.sonde.clone()
+        },
         airband: {
             st.outputs.airband.validate().map_err(|e| anyhow::anyhow!("[outputs.airband]: {e}"))?;
             st.outputs.airband.clone()
@@ -392,6 +406,11 @@ pub fn build(
             demod_effort: tune.demod_effort.unwrap_or(crate::runtime::DemodEffort::Live),
             max_ppm: tune.max_ppm,
             airband: sess.airband.clone(),
+            sonde: crate::sonde_scan::SondeScanSettings {
+                channels_listed: !sess.channels.is_empty(),
+                ..sess.sonde.clone()
+            },
+            fpv: sess.fpv.clone(),
         })
     };
 
@@ -620,6 +639,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
         .or_else(|| f.station_uuid.clone())
         .or_else(crate::outputs::station_uuid::from_env);
     let mut routes = Vec::new();
+    let mut links = Vec::new();
     let mut gateway_only = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
@@ -656,6 +676,19 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
             (base.clone(), "base".to_string(), base_uuid.clone())
         };
         let station_uuid = crate::outputs::station_uuid::resolve(&slot, &station_id, explicit_uuid.as_deref());
+        // Once linked to an account, the station's name on Airframes.
+        let station_id = crate::outputs::station_uuid::effective_ident(&slot, &station_id);
+        if let Some(source_type) = crate::outputs::station_link::source_type(mode) {
+            if !links.iter().any(|l: &crate::outputs::station_link::StationLink| l.slot == slot) {
+                links.push(crate::outputs::station_link::StationLink {
+                    slot: slot.clone(),
+                    ident: station_id.clone(),
+                    uuid: station_uuid.clone(),
+                    source_type,
+                    explicit_uuid: explicit_uuid.as_deref().and_then(crate::outputs::station_uuid::parse).is_some(),
+                });
+            }
+        }
         let per_port = default_endpoint(mode).filter(|_| has_serializer(mode));
         let Some((dhost, dport, proto)) = per_port else {
             if quic.is_some() && crate::outputs::airframes_quic::gateway_eligible(mode) {
@@ -688,7 +721,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
     }
 
     let quic = quic.filter(|_| !routes.is_empty() || !gateway_only.is_empty());
-    let mut router = AirframesRouter { routes, quic };
+    let mut router = AirframesRouter { routes, quic, links };
     crate::outputs::airframes::add_gateway_routes(&mut router, &gateway_only);
     router
 }
@@ -831,8 +864,11 @@ mode = "acars"
         assert_eq!(stdc.target.proto, crate::outputs::airframes::Proto::Gateway);
         assert_eq!(q.endpoint, "gw.example:5580");
         assert_eq!(q.transport, "auto");
-        // Default: per-port only.
+        // Default: the feed gateway too.
         let f: StationFile = toml::from_str(&toml.replace("transport = \"quic\"\n", "")).unwrap();
+        assert_eq!(airframes_router(&f).quic.expect("quic by default").transport, "auto");
+        // `ports` opts out: per-port only.
+        let f: StationFile = toml::from_str(&toml.replace("transport = \"quic\"", "transport = \"ports\"")).unwrap();
         assert!(airframes_router(&f).quic.is_none());
     }
 

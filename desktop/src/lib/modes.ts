@@ -26,6 +26,7 @@ export const MODES: ModeMeta[] = [
   { id: "ads-l", name: "ADS-L", what: "Gliders, drones and light aircraft", family: "air" },
   { id: "vor", name: "VOR", what: "VOR radials, idents and station health", family: "air" },
   { id: "ils", name: "ILS", what: "Localizer and glideslope course readings and idents", family: "air" },
+  { id: "analog-video", name: "Analog video", what: "Live picture and signal details of analog drone video", family: "air" },
   { id: "ais", name: "AIS", what: "Ship positions and details", family: "sea" },
   { id: "vdes", name: "VDES", what: "Application messages beside AIS", family: "sea" },
   { id: "dsc", name: "DSC", what: "Maritime distress and calling", family: "sea" },
@@ -44,6 +45,9 @@ export const MODES: ModeMeta[] = [
   { id: "time", name: "Time signals", what: "WWV, CHU, DCF77 and others", family: "ground" },
   { id: "meshtastic", name: "Meshtastic", what: "LoRa mesh messages and node positions", family: "ground" },
   { id: "meshcore", name: "MeshCore", what: "LoRa mesh adverts and channel messages", family: "ground" },
+  { id: "fanet", name: "FANET", what: "Paraglider, UAV and weather station tracking over LoRa", family: "air" },
+  { id: "ble", name: "Bluetooth LE", what: "Advertising devices, beacons, trackers and drone Remote ID carriers", family: "ground" },
+  { id: "bt-classic", name: "Bluetooth Classic", what: "Piconets, inquiry scans and inquiry responses", family: "ground" },
 ];
 
 const BY_ID = new Map(MODES.map((m) => [m.id, m]));

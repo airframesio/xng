@@ -1,94 +1,191 @@
-//! Native multi-band radio time-signal decode core for xng.
+//! Native radio time-signal decoder for xng.
 //!
-//! "Time" is a meta-mode: a family of standard-frequency / time-signal
-//! broadcasts spread across the LF (< 300 kHz) and HF (3–30 MHz) bands. This
-//! crate provides:
+//! "Time" is a meta-mode: the standard-frequency and time-signal stations on
+//! LF (< 300 kHz) and HF (3–30 MHz). The crate decodes:
 //!
-//! - [`catalog`] — the worldwide station table (WWV, WWVH, CHU, WWVB, DCF77,
-//!   MSF, JJY, BPM, RWM, TDF, RBU, YVTO) with carriers, band class, modulation
-//!   family, and decode capability, plus [`catalog::receivable`], the
-//!   capability-ranked auto-scan an SDR's tunable range maps to channels.
-//! - [`chu`] — the flagship CHU AFSK (Bell-103, 300 baud, 8N2) decoder.
-//! - [`wwv`] — the WWV/WWVH 100 Hz subcarrier BCD time-code decoder.
-//! - [`audio`] — shared AM-envelope / Goertzel / biquad audio DSP.
-//! - [`modulate`] — synthesis used by the self-generated demod tests.
+//! - **WWV / WWVH** (2.5–20 MHz): the 100 Hz subcarrier BCD time code
+//!   ([`wwv`], [`stations::wwv_minute`]); the station is told apart by its
+//!   1000 / 1200 Hz seconds tick.
+//! - **CHU** (3330 / 7850 / 14670 kHz): the Bell-103 AFSK packets in seconds
+//!   31–39 ([`chu`]), timed by the 1 kHz seconds pulses.
+//! - **WWVB** (60 kHz), **DCF77** (77.5 kHz), **MSF** (60 kHz) and **JJY**
+//!   (40 / 60 kHz): the carrier pulse-width codes ([`stations`]).
+//! - **BPM** (2.5–15 MHz) and **RWM** (4996 / 9996 / 14996 kHz): no date
+//!   code, so seconds and minute sync only.
 //!
-//! [`TimeChannelDecoder`] is the channelized IQ entry point, mirroring the
-//! NAVTEX/EOT crate template: it owns an [`xng_dsp::Ddc`] that mixes a wideband
-//! capture by `freq_offset_hz` and decimates to [`CHANNEL_RATE`], AM-demodulates
-//! to audio, and runs whichever decoder the tuned carrier maps to (CHU AFSK or
-//! WWV/WWVH BCD). [`to_message`] normalizes a decoded frame onto the
+//! Every keyed station runs through the same second-synchronous engine
+//! ([`front`] envelopes, [`keyed`] second sync and symbol slicing). Each
+//! decoded frame carries reception quality (keying SNR, symbol confidence,
+//! sync strength) and, when the samples are live or the recording's start
+//! time is known, a check of the local clock against the station ([`clock`]).
+//!
+//! [`TimeChannelDecoder`] is the channelized IQ entry point: it owns an
+//! [`xng_dsp::Ddc`] that mixes a wideband capture by `freq_offset_hz` and
+//! decimates to [`CHANNEL_RATE`], then runs every decoder whose station uses
+//! the tuned carrier (60 kHz runs WWVB, MSF and JJY together; 10 MHz runs
+//! WWV/WWVH and BPM). [`to_message`] normalizes a frame onto the
 //! [`xng_types`] bus.
 //!
-//! VERIFICATION POSTURE: the catalog and the BCD/AFSK/redundancy decode cores
-//! are anchored by their own table tests (the published broadcast formats); the
-//! IQ → audio → time path is validated by self-generated `modulate → AWGN →
-//! demod` loopback tests (`*_synth`). No off-air IQ exists, so no real-RF claim
-//! is made — exactly the posture DSC/EOT/ATCS landed under. The LF stations
-//! (WWVB/DCF77/MSF/JJY/TDF/RBU) are catalog-only pending an LF capture path
-//! (see docs/notes/TIME.md).
+//! Formats are from the operators' published descriptions (PROVENANCE.md).
 
 pub mod audio;
 pub mod catalog;
 pub mod chu;
+pub mod clock;
+pub mod front;
+pub mod keyed;
 pub mod modulate;
+pub mod stations;
 pub mod wwv;
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use num_complex::Complex;
+use std::collections::VecDeque;
+use std::time::SystemTime;
 use xng_dsp::Ddc;
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
-/// Internal audio sample rate after AM-demod. 12 kHz carries the CHU AFSK
-/// tones (2025/2225 Hz, 40 samples/bit at 300 baud) and the WWV 100 Hz
-/// subcarrier with ample margin, at a clean integer multiple of 300 baud.
+use front::{Front, Source, DECIM};
+use keyed::{Chain, Family, Layout, SecondSym};
+
+/// Channel sample rate after the DDC. 12 kHz carries the CHU AFSK tones
+/// (40 samples/bit at 300 baud), the 1000/1200 Hz ticks and the 100 Hz
+/// subcarrier, and decimates to the 1 kHz keying envelopes by 12.
 pub const CHANNEL_RATE: f64 = 12_000.0;
-/// One-sided DDC passband. HF time stations are AM with a few-kHz audio
-/// bandwidth; ±5 kHz passes the full CHU/WWV audio (incl. the 2225 Hz tone and
-/// the seconds ticks) while rejecting adjacent traffic.
+/// One-sided DDC passband: the full AM audio of the HF stations.
 pub const CHANNEL_PASSBAND_HZ: f64 = 5_000.0;
 
-/// Which audio decoder a channel runs, chosen from the tuned carrier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The decoders this crate runs, one per station family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TimeDecoder {
-    /// CHU AFSK (Bell-103) packet decoder.
+    /// CHU AFSK packets (+ 1 kHz seconds pulses for timing).
     Chu,
-    /// WWV/WWVH 100 Hz subcarrier BCD decoder.
+    /// WWV/WWVH 100 Hz subcarrier BCD.
     Wwv,
+    Wwvb,
+    Dcf77,
+    Msf,
+    Jjy,
+    /// Seconds and minute sync only.
+    Bpm,
+    Rwm,
 }
 
-/// Pick the decoder for a tuned carrier frequency by matching it to the
-/// catalog. CHU carriers → CHU; WWV/WWVH carriers → WWV. Returns `None` for a
-/// carrier no decodable HF station sits on. The match tolerance is ±2 kHz so a
-/// carrier-tone neighbour 4 kHz away (e.g. RWM 9996 vs WWV 10000) does not
-/// falsely snap to a decodable station.
-pub fn decoder_for_carrier(freq_hz: u64) -> Option<TimeDecoder> {
+impl TimeDecoder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TimeDecoder::Chu => "chu",
+            TimeDecoder::Wwv => "wwv",
+            TimeDecoder::Wwvb => "wwvb",
+            TimeDecoder::Dcf77 => "dcf77",
+            TimeDecoder::Msf => "msf",
+            TimeDecoder::Jjy => "jjy",
+            TimeDecoder::Bpm => "bpm",
+            TimeDecoder::Rwm => "rwm",
+        }
+    }
+
+    fn from_catalog(d: catalog::Decoder) -> Option<Self> {
+        Some(match d {
+            catalog::Decoder::Chu => TimeDecoder::Chu,
+            catalog::Decoder::Wwv => TimeDecoder::Wwv,
+            catalog::Decoder::Wwvb => TimeDecoder::Wwvb,
+            catalog::Decoder::Dcf77 => TimeDecoder::Dcf77,
+            catalog::Decoder::Msf => TimeDecoder::Msf,
+            catalog::Decoder::Jjy => TimeDecoder::Jjy,
+            catalog::Decoder::Bpm => TimeDecoder::Bpm,
+            catalog::Decoder::Rwm => TimeDecoder::Rwm,
+            catalog::Decoder::None => return None,
+        })
+    }
+
+    /// The keyed layout(s) this decoder runs.
+    fn layouts(self) -> &'static [Layout] {
+        match self {
+            TimeDecoder::Chu => &[keyed::CHU_TICKS],
+            TimeDecoder::Wwv => &[keyed::WWV],
+            TimeDecoder::Wwvb => &[keyed::WWVB],
+            TimeDecoder::Dcf77 => &[keyed::DCF77],
+            TimeDecoder::Msf => &[keyed::MSF],
+            TimeDecoder::Jjy => &[keyed::JJY],
+            TimeDecoder::Bpm => &[keyed::BPM],
+            TimeDecoder::Rwm => &[keyed::RWM],
+        }
+    }
+
+    /// Catalog name of the station (WWV/WWVH are told apart later).
+    fn station_name(self) -> &'static str {
+        match self {
+            TimeDecoder::Chu => "CHU",
+            TimeDecoder::Wwv => "WWV",
+            TimeDecoder::Wwvb => "WWVB",
+            TimeDecoder::Dcf77 => "DCF77",
+            TimeDecoder::Msf => "MSF",
+            TimeDecoder::Jjy => "JJY",
+            TimeDecoder::Bpm => "BPM",
+            TimeDecoder::Rwm => "RWM",
+        }
+    }
+}
+
+/// Every decoder whose station transmits on `freq_hz` (within ±2 kHz on HF,
+/// ±200 Hz on LF), in catalog order. 60 kHz gives WWVB, MSF and JJY.
+pub fn decoders_for_carrier(freq_hz: u64) -> Vec<TimeDecoder> {
+    let tol = if freq_hz < 300_000 { 200 } else { 2_000 };
+    let mut out = Vec::new();
     for st in catalog::CATALOG {
-        if st.capability != catalog::Capability::Decode {
+        if !matches!(st.capability, catalog::Capability::Decode | catalog::Capability::Sync) {
             continue;
         }
-        for &c in st.carriers {
-            if (c as i64 - freq_hz as i64).unsigned_abs() <= 2_000 {
-                return match st.decoder {
-                    catalog::Decoder::Chu => Some(TimeDecoder::Chu),
-                    catalog::Decoder::Wwv => Some(TimeDecoder::Wwv),
-                    catalog::Decoder::None => None,
-                };
+        if st.carriers.iter().any(|&c| (c as i64 - freq_hz as i64).unsigned_abs() <= tol) {
+            if let Some(d) = TimeDecoder::from_catalog(st.decoder) {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
             }
         }
     }
-    None
+    out
 }
 
-/// One decoded time frame: the station, the recovered UTC fields, and the
-/// metadata the bus message carries.
+/// The first decoder for a carrier (see [`decoders_for_carrier`]).
+pub fn decoder_for_carrier(freq_hz: u64) -> Option<TimeDecoder> {
+    decoders_for_carrier(freq_hz).into_iter().next()
+}
+
+/// What a frame reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameKind {
+    /// A decoded time code (full or partial date and time).
+    Time,
+    /// A minute marker from a station with no date code (BPM, RWM): the
+    /// clock check is then to the minute, not the date.
+    MinuteSync,
+}
+
+/// Local clock against the station.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClockCheck {
+    /// Local clock minus station time at the receiver, milliseconds
+    /// (positive = local clock ahead). For [`FrameKind::MinuteSync`] frames
+    /// this is modulo one minute.
+    pub offset_ms: f64,
+    /// Propagation delay allowed for, milliseconds (0 when the receiver
+    /// position is unknown).
+    pub propagation_ms: f64,
+    pub propagation_model: &'static str,
+    pub reference: clock::Reference,
+}
+
+/// One decoded time frame.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimeFrame {
-    /// Station identifier ("CHU", "WWV", "WWVH").
+    /// Station ("WWV", "WWVH", "CHU", "WWVB", "DCF77", "MSF", "JJY", "BPM", "RWM").
     pub station: String,
-    /// Decoded UTC, when a full date+time is available.
-    pub utc: Option<chrono::DateTime<Utc>>,
-    /// Day of year (1–366).
+    pub kind: FrameKind,
+    /// UTC at the top of the decoded minute (or the CHU second), when the
+    /// date is complete.
+    pub utc: Option<DateTime<Utc>>,
     pub day_of_year: Option<u16>,
     pub year: Option<u16>,
     pub hour: Option<u8>,
@@ -96,145 +193,474 @@ pub struct TimeFrame {
     pub second: Option<u8>,
     /// DUT1 (UT1 − UTC) in seconds, where broadcast.
     pub dut1_s: Option<f32>,
-    /// Leap-second pending flag.
     pub leap_pending: bool,
-    /// Daylight-saving / DST indicator (station-specific raw value or bit).
+    /// Daylight-saving indicator (station-specific raw value or bit).
     pub dst: Option<i64>,
-    /// Validity gate: redundancy match (CHU) or frame sync (WWV).
+    /// Validity gate: parity (DCF77, MSF, JJY), redundancy (CHU) or two
+    /// consecutive minutes that agree (WWV, WWVB, which carry no parity).
     pub valid: bool,
-    /// 0.0–1.0 sync confidence (CHU: redundancy + framing; WWV: marker grid).
+    /// The previous minute from this station decoded to one minute earlier.
+    pub confirmed: bool,
+    pub parity_ok: Option<bool>,
+    /// 0..1 mean symbol confidence over the frame (CHU: redundancy + framing).
     pub sync_confidence: f32,
-    /// Which decoder produced this.
+    /// Keying SNR (pulse depth over noise), dB.
+    pub snr_db: Option<f32>,
+    /// Second-sync edge strength (edge over noise in the folded envelope).
+    pub sync_strength: Option<f32>,
+    pub clock: Option<ClockCheck>,
+    /// Station-specific fields (time zone, local time, weekday, flags).
+    pub extra: serde_json::Map<String, serde_json::Value>,
     pub decoder: TimeDecoder,
 }
 
+impl TimeFrame {
+    fn new(station: &str, decoder: TimeDecoder, kind: FrameKind) -> Self {
+        Self {
+            station: station.to_string(),
+            kind,
+            utc: None,
+            day_of_year: None,
+            year: None,
+            hour: None,
+            minute: None,
+            second: None,
+            dut1_s: None,
+            leap_pending: false,
+            dst: None,
+            valid: false,
+            confirmed: false,
+            parity_ok: None,
+            sync_confidence: 0.0,
+            snr_db: None,
+            sync_strength: None,
+            clock: None,
+            extra: serde_json::Map::new(),
+            decoder,
+        }
+    }
+
+    fn set_utc(&mut self, utc: DateTime<Utc>) {
+        use chrono::{Datelike, Timelike};
+        self.utc = Some(utc);
+        self.year = Some(utc.year() as u16);
+        self.day_of_year = Some(utc.ordinal() as u16);
+        self.hour = Some(utc.hour() as u8);
+        self.minute = Some(utc.minute() as u8);
+        self.second = Some(utc.second() as u8);
+    }
+}
+
+/// One keyed chain and its decode memory.
+struct Lane {
+    decoder: TimeDecoder,
+    chain: Chain,
+    /// Last decode: (UTC, envelope index of that minute's start).
+    last: Option<(DateTime<Utc>, f64)>,
+    /// Envelope index of the last frame emitted (one per minute).
+    last_emit: f64,
+}
+
+/// CHU AFSK state: a rolling audio window scanned once per new block.
+struct ChuAfsk {
+    audio: Vec<f32>,
+    /// Absolute channel-sample index of `audio[0]`.
+    base: u64,
+    /// Starts before this absolute index were already tried.
+    scanned_to: u64,
+    dc: f32,
+    year: Option<u16>,
+    dut1_s: Option<f32>,
+    leap_pending: bool,
+}
+
 /// Decodes one time-signal channel out of a wideband (or channel-rate) capture.
-///
-/// Mirrors the NAVTEX/EOT template: owns an internal [`Ddc`] that mixes by
-/// `freq_offset_hz` and decimates the capture to [`CHANNEL_RATE`],
-/// AM-demodulates to audio, and runs the carrier-selected decoder. The tuned
-/// carrier (set via [`TimeChannelDecoder::with_carrier`]) selects CHU vs WWV;
-/// without it the decoder defaults to CHU (the richer digital format) but tries
-/// both on the buffered audio.
 pub struct TimeChannelDecoder {
     ddc: Option<Ddc>,
     channel_buf: Vec<Complex<f32>>,
-    /// Buffered AM-demodulated audio (time stations are slow; we accumulate a
-    /// minute-scale window and re-scan).
-    audio: Vec<f32>,
-    /// Smoothed channel power for the level estimate.
+    front: Front,
+    lanes: Vec<Lane>,
+    chu: Option<ChuAfsk>,
+    /// WWV vs WWVH tick folds (1000 Hz, 1200 Hz), when WWV runs.
+    tick_folds: Option<[Vec<f32>; 2]>,
     level: f32,
-    /// The decoder selected by the tuned carrier, if known.
-    decoder: Option<TimeDecoder>,
-    /// Frames already reported (dedup by station+utc fields).
-    seen: Vec<String>,
+    /// Channel samples consumed so far.
+    chan_abs: u64,
+    /// Envelope samples produced so far.
+    env_abs: u64,
+    clock: clock::Clock,
+    carrier_hz: u64,
+    receiver: Option<(f64, f64)>,
+    seen: VecDeque<String>,
 }
 
 /// Channel power smoothing factor for the level estimate.
 const LEVEL_ALPHA: f32 = 0.002;
-/// AM-envelope DC-removal corner (slow high-pass).
-const DC_ALPHA: f32 = 0.001;
+/// Seconds of CHU audio kept beyond one packet.
+const CHU_KEEP_S: f64 = 0.6;
+/// BPM's seconds are sent 20 ms ahead of UTC (NTSC).
+const BPM_ADVANCE_MS: f64 = 20.0;
 
 impl TimeChannelDecoder {
-    /// `input_rate` is any capture rate ≥ [`CHANNEL_RATE`]; a non-integer
-    /// multiple is resampled by the DDC. `freq_offset_hz` is the station
-    /// carrier relative to the capture center (0 if already centered).
+    /// `input_rate` is any capture rate ≥ [`CHANNEL_RATE`]; `freq_offset_hz`
+    /// is the station carrier relative to the capture center.
     pub fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
         let ddc = if (input_rate - CHANNEL_RATE).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
         } else {
-            Some(Ddc::new(
-                input_rate,
-                CHANNEL_RATE,
-                freq_offset_hz,
-                CHANNEL_PASSBAND_HZ,
-            )?)
+            Some(Ddc::new(input_rate, CHANNEL_RATE, freq_offset_hz, CHANNEL_PASSBAND_HZ)?)
         };
-        Ok(Self {
+        let mut d = Self {
             ddc,
             channel_buf: Vec::new(),
-            audio: Vec::new(),
+            front: Front::new(&[]),
+            lanes: Vec::new(),
+            chu: None,
+            tick_folds: None,
             level: 0.0,
-            decoder: None,
-            seen: Vec::new(),
-        })
+            chan_abs: 0,
+            env_abs: 0,
+            clock: clock::Clock::new(CHANNEL_RATE),
+            carrier_hz: 0,
+            receiver: None,
+            seen: VecDeque::new(),
+        };
+        // Without a carrier, run the two flagship HF decoders.
+        d.set_decoders(&[TimeDecoder::Chu, TimeDecoder::Wwv]);
+        Ok(d)
     }
 
-    /// Select the decoder from the tuned carrier frequency (CHU vs WWV/WWVH).
-    /// The runtime calls this so the channel runs the right audio decoder.
+    /// Run the decoders for the tuned carrier (see [`decoders_for_carrier`]).
     pub fn with_carrier(mut self, carrier_hz: u64) -> Self {
-        self.decoder = decoder_for_carrier(carrier_hz);
+        self.carrier_hz = carrier_hz;
+        let ds = decoders_for_carrier(carrier_hz);
+        if !ds.is_empty() {
+            self.set_decoders(&ds);
+        }
         self
     }
 
-    /// Set the decoder explicitly.
+    /// Run exactly one decoder.
     pub fn set_decoder(&mut self, d: TimeDecoder) {
-        self.decoder = Some(d);
+        self.set_decoders(&[d]);
+    }
+
+    /// Run these decoders.
+    pub fn set_decoders(&mut self, ds: &[TimeDecoder]) {
+        let mut sources: Vec<Source> = Vec::new();
+        self.lanes.clear();
+        for &d in ds {
+            for l in d.layouts() {
+                sources.push(l.source);
+                self.lanes.push(Lane { decoder: d, chain: Chain::new(*l), last: None, last_emit: f64::NEG_INFINITY });
+            }
+        }
+        self.chu = ds.contains(&TimeDecoder::Chu).then(|| ChuAfsk {
+            audio: Vec::new(),
+            base: self.chan_abs,
+            scanned_to: 0,
+            dc: 0.0,
+            year: None,
+            dut1_s: None,
+            leap_pending: false,
+        });
+        if ds.contains(&TimeDecoder::Wwv) {
+            sources.push(Source::Tick1000);
+            sources.push(Source::Tick1200);
+            self.tick_folds = Some([vec![0.0; 1000], vec![0.0; 1000]]);
+        } else {
+            self.tick_folds = None;
+        }
+        self.front = Front::new(&sources);
+    }
+
+    /// Receiver position (degrees), for the propagation delay in the clock check.
+    pub fn set_receiver_position(&mut self, lat: f64, lon: f64) {
+        self.receiver = Some((lat, lon));
+    }
+
+    /// Wall-clock time of the first sample, for recordings: enables the
+    /// clock check when replaying a file.
+    pub fn set_stream_start(&mut self, t: SystemTime) {
+        self.clock.set_stream_start(t);
+    }
+
+    /// Keying SNR (dB) of the best-locked chain, if any is locked.
+    pub fn snr_db(&self) -> Option<f32> {
+        self.lanes
+            .iter()
+            .filter(|l| l.chain.sync.phase.is_some() && l.chain.snr_db.is_finite())
+            .map(|l| l.chain.snr_db)
+            .fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))))
     }
 
     /// Feed capture IQ; returns newly completed time frames.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<TimeFrame> {
-        let channel: &[Complex<f32>] = match &mut self.ddc {
+        self.process_at(input, SystemTime::now())
+    }
+
+    /// [`process`](Self::process) with an explicit arrival time for the block.
+    pub fn process_at(&mut self, input: &[Complex<f32>], now: SystemTime) -> Vec<TimeFrame> {
+        let mut channel = std::mem::take(&mut self.channel_buf);
+        let ch: &[Complex<f32>] = match &mut self.ddc {
             Some(ddc) => {
-                self.channel_buf.clear();
-                ddc.process(input, &mut self.channel_buf);
-                &self.channel_buf
+                channel.clear();
+                ddc.process(input, &mut channel);
+                &channel
             }
             None => input,
         };
-        for &x in channel {
+        for &x in ch {
             self.level += LEVEL_ALPHA * (x.norm_sqr() - self.level);
         }
-        let mut audio = audio::am_envelope(channel, DC_ALPHA);
-        self.audio.append(&mut audio);
+        let chan0 = self.chan_abs;
+        self.chan_abs += ch.len() as u64;
+        self.clock.note(self.chan_abs, now);
 
         let mut out = Vec::new();
-        // CHU: scan for one-second AFSK packets across the buffered audio.
-        let want_chu = matches!(self.decoder, Some(TimeDecoder::Chu) | None);
-        let want_wwv = matches!(self.decoder, Some(TimeDecoder::Wwv) | None);
+        if self.chu.is_some() {
+            out.extend(self.scan_chu(ch, chan0));
+        }
+        self.front.process(ch);
+        self.channel_buf = channel;
 
-        if want_chu {
-            for f in self.scan_chu() {
-                let key = frame_key(&f);
-                if !self.seen.contains(&key) {
-                    self.seen.push(key);
-                    out.push(f);
+        // Envelope samples produced by this block (all sources step together).
+        let env0 = self.env_abs;
+        let n_env = Source::ALL
+            .iter()
+            .filter(|s| self.front.wants(**s))
+            .map(|s| self.front.env(*s).len())
+            .max()
+            .unwrap_or(0);
+        self.env_abs += n_env as u64;
+
+        if let Some(folds) = &mut self.tick_folds {
+            for (k, src) in [Source::Tick1000, Source::Tick1200].iter().enumerate() {
+                for (i, &e) in self.front.env(*src).iter().enumerate() {
+                    let b = ((env0 + i as u64) % 1000) as usize;
+                    folds[k][b] += (e - folds[k][b]) / 16.0;
                 }
             }
         }
-        if want_wwv {
-            if let Some(f) = self.scan_wwv() {
-                let key = frame_key(&f);
-                if !self.seen.contains(&key) {
-                    self.seen.push(key);
-                    out.push(f);
+
+        for li in 0..self.lanes.len() {
+            let src = self.lanes[li].chain.layout.source;
+            let env: Vec<f32> = self.front.env(src).to_vec();
+            // Half a second at a time, so each second is framed before the
+            // chain's history moves on (long blocks hold minutes of audio).
+            for (k, part) in env.chunks(500).enumerate() {
+                let syms = self.lanes[li].chain.push(env0 + 500 * k as u64, part);
+                for s in syms {
+                    out.extend(self.on_second(li, s));
                 }
             }
         }
-        out
+        self.front.drain();
+
+        let mut fresh = Vec::new();
+        for f in out {
+            // Minute syncs carry no time to repeat; each is a new minute.
+            if f.kind == FrameKind::MinuteSync {
+                fresh.push(f);
+                continue;
+            }
+            let key = frame_key(&f);
+            if !self.seen.contains(&key) {
+                if self.seen.len() >= 64 {
+                    self.seen.pop_front();
+                }
+                self.seen.push_back(key);
+                fresh.push(f);
+            }
+        }
+        fresh
     }
 
-    /// Scan the buffered audio for CHU one-second AFSK packets. A CHU packet's
-    /// data field is 110 bits at 300 baud (≈ 366.7 ms); we hunt for the first
-    /// UART start edge (idle MARK → SPACE falling edge) after the MARK
-    /// preamble and decode 110 bits from there.
-    fn scan_chu(&self) -> Vec<TimeFrame> {
+    /// A new second was sliced on lane `li`: try to frame a minute.
+    fn on_second(&mut self, li: usize, s: SecondSym) -> Vec<TimeFrame> {
+        let lane = &self.lanes[li];
+        if std::env::var_os("XNG_TIME_DEBUG").is_some() {
+            eprintln!(
+                "{:?} sec {} start {:.1} code {} conf {:.2} snr {:.1} phase {:?} str {:.1}",
+                lane.decoder, s.index, s.start, s.code, s.conf, s.snr_db, lane.chain.sync.phase, lane.chain.sync.strength
+            );
+        }
+        let fam = lane.chain.layout.family;
+        match fam {
+            Family::Bpm | Family::Rwm | Family::ChuTicks => {
+                if s.code != keyed::T_MINUTE && s.code != keyed::T_HOUR {
+                    return Vec::new();
+                }
+                if fam == Family::ChuTicks || s.conf < 0.3 {
+                    return Vec::new();
+                }
+                // BPM shares WWV's carriers: stay quiet while WWV decodes.
+                if fam == Family::Bpm && self.recent_wwv(s.start) {
+                    return Vec::new();
+                }
+                let mut f = TimeFrame::new(lane.decoder.station_name(), lane.decoder, FrameKind::MinuteSync);
+                f.second = Some(0);
+                f.valid = true;
+                f.sync_confidence = s.conf;
+                self.fill_quality(li, &mut f, &[s]);
+                let advance = if fam == Family::Bpm { BPM_ADVANCE_MS } else { 0.0 };
+                f.clock = self.check_minute(lane_station(&self.lanes[li]), s.start, advance);
+                return vec![f];
+            }
+            _ => {}
+        }
+        let Some(run) = self.lanes[li].chain.run_ending(s.index, 60) else {
+            return Vec::new();
+        };
+        let mut codes: Vec<u8> = run.iter().map(|x| x.code).collect();
+        if fam == Family::Wwv && codes[0] == keyed::HOLE {
+            // Only second 0 is a hole: a faded data second or marker takes
+            // its runner-up symbol. A wrong guess fails the confirmation by
+            // the previous minute.
+            for (i, x) in run.iter().enumerate().skip(1) {
+                if x.code == keyed::HOLE {
+                    codes[i] = x.alt;
+                }
+            }
+        }
+        let year_hint = self.lanes[li].last.map(|(u, _)| chrono::Datelike::year(&u));
+        let dec = match fam {
+            Family::Wwv => stations::wwv_minute(&codes),
+            Family::Wwvb => stations::wwvb(&codes),
+            Family::Dcf77 => stations::dcf77(&codes),
+            Family::Msf => stations::msf(&codes),
+            Family::Jjy => stations::jjy(&codes, year_hint),
+            _ => None,
+        };
+        let Some(d) = dec else {
+            return Vec::new();
+        };
+        let start = if d.at_index == 0 { run[0].start } else { run[59].start + 1000.0 };
+        let lane = &mut self.lanes[li];
+        if start - lane.last_emit < 30_000.0 {
+            return Vec::new();
+        }
+        lane.last_emit = start;
+        let confirmed = lane.last.is_some_and(|(u, e)| {
+            let dt_ms = (d.utc - u).num_milliseconds() as f64;
+            (dt_ms - (start - e)).abs() < 1_500.0 && dt_ms > 0.0
+        });
+        lane.last = Some((d.utc, start));
+        let decoder = lane.decoder;
+
+        let mut station = decoder.station_name().to_string();
+        if decoder == TimeDecoder::Wwv {
+            station = self.wwv_label().to_string();
+        }
+        let mut f = TimeFrame::new(&station, decoder, FrameKind::Time);
+        f.set_utc(d.utc);
+        f.dut1_s = d.dut1_s;
+        f.leap_pending = d.leap_pending;
+        f.parity_ok = d.parity_ok;
+        f.confirmed = confirmed;
+        f.valid = d.parity_ok == Some(true) || confirmed;
+        f.extra = d.extra;
+        if let Some(v) = f.extra.get("dst1").and_then(|v| v.as_bool()) {
+            f.dst = Some(v as i64);
+        }
+        f.sync_confidence = run.iter().map(|x| x.conf).sum::<f32>() / run.len() as f32;
+        self.fill_quality(li, &mut f, &run);
+        // A clock check needs a time we trust.
+        if f.valid {
+            f.clock = self.check_time(&station, start, d.utc, 0.0);
+        }
+        vec![f]
+    }
+
+    fn recent_wwv(&self, env_now: f64) -> bool {
+        self.lanes
+            .iter()
+            .any(|l| l.decoder == TimeDecoder::Wwv && l.last.is_some_and(|(_, e)| env_now - e < 180_000.0))
+    }
+
+    fn fill_quality(&self, li: usize, f: &mut TimeFrame, run: &[SecondSym]) {
+        let ch = &self.lanes[li].chain;
+        f.snr_db = ch.snr_db.is_finite().then_some(ch.snr_db);
+        f.sync_strength = Some(ch.sync.strength);
+        let min_conf = run.iter().map(|x| x.conf).fold(1.0f32, f32::min);
+        f.extra.insert("symbol_confidence_min".into(), serde_json::json!(round3(min_conf)));
+        f.extra.insert("seconds".into(), run.len().into());
+    }
+
+    /// WWV (1000 Hz tick) or WWVH (1200 Hz tick), from the tick folds.
+    fn wwv_label(&self) -> &'static str {
+        let Some(folds) = &self.tick_folds else {
+            return "WWV";
+        };
+        let contrast = |f: &Vec<f32>| {
+            let mx = f.iter().cloned().fold(0.0f32, f32::max);
+            let mut v = f.clone();
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            mx - v[v.len() / 2]
+        };
+        let (a, b) = (contrast(&folds[0]), contrast(&folds[1]));
+        if b > a * 1.5 {
+            "WWVH"
+        } else {
+            "WWV"
+        }
+    }
+
+    fn propagation(&self, station: &str) -> (f64, &'static str) {
+        let Some(rx) = self.receiver else {
+            return (0.0, "unknown");
+        };
+        let Some(st) = catalog::by_name(station) else {
+            return (0.0, "unknown");
+        };
+        let site = st.site(self.carrier_hz);
+        clock::propagation_ms(site, rx, self.carrier_hz.max(1))
+    }
+
+    /// Clock check against a full UTC at envelope index `env`.
+    fn check_time(&self, station: &str, env: f64, utc: DateTime<Utc>, advance_ms: f64) -> Option<ClockCheck> {
+        let (wall, reference) = self.clock.wall_at(env * DECIM as f64)?;
+        let (prop, model) = self.propagation(station);
+        let offset = clock::epoch_ms(wall) - (clock::utc_ms(utc) - advance_ms + prop);
+        Some(ClockCheck { offset_ms: round3f(offset), propagation_ms: round3f(prop), propagation_model: model, reference })
+    }
+
+    /// Clock check against a minute marker at envelope index `env` (offset
+    /// modulo one minute).
+    fn check_minute(&self, station: &str, env: f64, advance_ms: f64) -> Option<ClockCheck> {
+        let (wall, reference) = self.clock.wall_at(env * DECIM as f64)?;
+        let (prop, model) = self.propagation(station);
+        let ms = clock::epoch_ms(wall) - prop + advance_ms;
+        let off = ms.rem_euclid(60_000.0);
+        let off = if off > 30_000.0 { off - 60_000.0 } else { off };
+        Some(ClockCheck { offset_ms: round3f(off), propagation_ms: round3f(prop), propagation_model: model, reference })
+    }
+
+    /// CHU AFSK: append this block's audio and decode packets whose 110 bits
+    /// are now complete.
+    fn scan_chu(&mut self, ch: &[Complex<f32>], chan0: u64) -> Vec<TimeFrame> {
         let sr = CHANNEL_RATE;
         let spb = sr / chu::BAUD;
-        let field_bits = chu::PACKET_BITS;
-        let field_samples = (field_bits as f64 * spb).ceil() as usize;
-        let mut out = Vec::new();
-        if self.audio.len() < field_samples {
-            return out;
+        let field_samples = (chu::PACKET_BITS as f64 * spb).ceil() as usize;
+        let Some(st) = self.chu.as_mut() else {
+            return Vec::new();
+        };
+        if st.audio.is_empty() {
+            st.base = chan0;
         }
-
-        // Mark/space instantaneous discriminator over the whole buffer (per
-        // chu::afsk_bits the bandpass is applied internally; here we only need
-        // start-edge detection, which we get by comparing windowed mark vs
-        // space power on a coarse grid).
-        let starts = self.chu_start_candidates();
-        for &start in &starts {
-            let bits = chu::afsk_bits(&self.audio, sr, start as f64, field_bits);
+        for &x in ch {
+            let env = x.norm();
+            st.dc += 0.001 * (env - st.dc);
+            st.audio.push(if st.dc > 1e-9 { env / st.dc - 1.0 } else { 0.0 });
+        }
+        let starts = chu_start_candidates(&st.audio);
+        let mut packets = Vec::new();
+        for start in starts {
+            let abs = st.base + start as u64;
+            if abs < st.scanned_to || start + field_samples > st.audio.len() {
+                continue;
+            }
+            let bits = chu::afsk_bits(&st.audio, sr, start as f64, chu::PACKET_BITS);
             let chars = chu::read_chars(&bits);
             if chars.len() != chu::PACKET_BYTES {
                 continue;
@@ -242,78 +668,84 @@ impl TimeChannelDecoder {
             let bytes: Vec<u8> = chars.iter().map(|c| c.byte).collect();
             let framing = chars.iter().filter(|c| c.framing_ok).count();
             if let Some(pkt) = chu::parse_packet(&bytes) {
-                if let Some(frame) = chu_to_frame(&pkt, framing) {
-                    out.push(frame);
-                }
+                packets.push((pkt, framing, abs));
+            }
+        }
+        let len = st.audio.len();
+        st.scanned_to = st.scanned_to.max(st.base + len.saturating_sub(field_samples) as u64);
+        let keep = field_samples + (CHU_KEEP_S * sr) as usize;
+        if len > keep {
+            st.audio.drain(..len - keep);
+            st.base += (len - keep) as u64;
+        }
+
+        let mut out = Vec::new();
+        for (pkt, framing, abs) in packets {
+            if let Some(f) = self.chu_frame(&pkt, framing, abs) {
+                out.push(f);
             }
         }
         out
     }
 
-    /// Coarse list of sample offsets where a CHU UART start bit may begin: the
-    /// falling edges (idle MARK → START SPACE) in the buffered audio. We slice
-    /// the bandpassed AFSK envelope and look for mark→space transitions, then
-    /// return their sample positions.
-    fn chu_start_candidates(&self) -> Vec<usize> {
-        let sr = CHANNEL_RATE;
-        let spb = sr / chu::BAUD;
-        let win = (spb * 0.5).round().max(1.0) as usize;
-        let mut bp = audio::Biquad::bandpass(chu::CENTER_HZ, 6.0, sr);
-        let filt = bp.filter(&self.audio);
-
-        // Windowed mark vs space power on a grid; a transition from
-        // mark-dominant to space-dominant marks a candidate start.
-        let mut prev_mark = true;
-        let mut cands = Vec::new();
-        let step = (win / 2).max(1);
-        let mut i = 0;
-        while i + win <= filt.len() {
-            let mut g_m = audio::Goertzel::new(chu::MARK_HZ, sr);
-            let mut g_s = audio::Goertzel::new(chu::SPACE_HZ, sr);
-            for &s in &filt[i..i + win] {
-                g_m.add(s);
-                g_s.add(s);
-            }
-            let mark = g_m.power() >= g_s.power();
-            if prev_mark && !mark {
-                // Falling edge near i: the start bit begins around here.
-                cands.push(i);
-            }
-            prev_mark = mark;
-            i += step;
-        }
-        // Refine: a start edge is followed by 110 data bits; keep candidates
-        // with room for a full field, and dedup near-duplicates.
-        let field_samples = (chu::PACKET_BITS as f64 * spb).ceil() as usize;
-        cands.retain(|&c| c + field_samples <= filt.len());
-        cands.dedup_by(|a, b| (*a as i64 - *b as i64).abs() < (spb as i64));
-        cands
-    }
-
-    /// Scan the buffered audio for a full WWV/WWVH minute. Needs ≥ 60 s of
-    /// audio; measures each second's 100 Hz tone-burst length, classifies, and
-    /// frame-syncs on the markers + the sec-0 hole.
-    fn scan_wwv(&self) -> Option<TimeFrame> {
-        let sr = CHANNEL_RATE;
-        let sec = sr as usize;
-        if self.audio.len() < 60 * sec {
+    fn chu_frame(&mut self, pkt: &chu::ChuPacket, framing: usize, start_abs: u64) -> Option<TimeFrame> {
+        let fields = pkt.format?;
+        if !pkt.redundancy_ok {
             return None;
         }
-        // Take the most recent 60 whole seconds.
-        let total_secs = self.audio.len() / sec;
-        let start_sec = total_secs - 60;
-        let base = start_sec * sec;
-
-        let mut symbols = Vec::with_capacity(60);
-        for s in 0..60 {
-            let lo = base + s * sec;
-            let hi = lo + sec;
-            let len = wwv::tone_length(&self.audio[lo..hi], sr);
-            symbols.push(wwv::classify(len));
+        let framing_conf = framing as f32 / chu::PACKET_BYTES as f32;
+        let mut f = TimeFrame::new("CHU", TimeDecoder::Chu, FrameKind::Time);
+        f.valid = pkt.redundancy_ok;
+        f.sync_confidence = if pkt.redundancy_ok { 0.5 + 0.5 * framing_conf } else { 0.4 * framing_conf };
+        let st = self.chu.as_mut()?;
+        match fields {
+            chu::ChuFormatFields::B { year, dut1_s, tai_minus_utc, leap_pending, dst_code } => {
+                if pkt.redundancy_ok {
+                    st.year = Some(year);
+                    st.dut1_s = Some(dut1_s);
+                    st.leap_pending = leap_pending;
+                }
+                f.year = Some(year);
+                f.dut1_s = Some(dut1_s);
+                f.leap_pending = leap_pending;
+                f.dst = Some(dst_code as i64);
+                f.extra.insert("tai_minus_utc".into(), tai_minus_utc.into());
+                f.extra.insert("format".into(), "B".into());
+            }
+            chu::ChuFormatFields::A { day_of_year, hour, minute, second } => {
+                f.day_of_year = Some(day_of_year);
+                f.hour = Some(hour);
+                f.minute = Some(minute);
+                f.second = Some(second);
+                f.dut1_s = st.dut1_s;
+                f.leap_pending = st.leap_pending;
+                f.extra.insert("format".into(), "A".into());
+                if let Some(y) = st.year {
+                    if let Some(utc) = utc_from_doy(y, day_of_year, hour, minute, second) {
+                        f.set_utc(utc);
+                        // The packet starts 133.3 ms after its second's tick;
+                        // snap to the tick phase when the 1 kHz pulses lock.
+                        let pkt_env = start_abs as f64 / DECIM as f64;
+                        let mut sec_env = pkt_env - 133.3;
+                        if let Some(phase) = self
+                            .lanes
+                            .iter()
+                            .find(|l| l.chain.layout.family == Family::ChuTicks)
+                            .and_then(|l| l.chain.sync.phase)
+                        {
+                            let k = ((sec_env - phase) / 1000.0).round();
+                            sec_env = phase + k * 1000.0;
+                        }
+                        f.clock = self.check_time("CHU", sec_env, utc, 0.0);
+                    }
+                }
+            }
         }
-        let frame = wwv::parse_minute(&symbols)?;
-        let station = wwv::label_station(&self.audio[base..base + 60 * sec], sr);
-        Some(wwv_to_frame(&frame, station))
+        if let Some(l) = self.lanes.iter().find(|l| l.chain.layout.family == Family::ChuTicks) {
+            f.snr_db = l.chain.snr_db.is_finite().then_some(l.chain.snr_db);
+            f.sync_strength = Some(l.chain.sync.strength);
+        }
+        Some(f)
     }
 
     /// Smoothed channel power in dBFS.
@@ -322,91 +754,64 @@ impl TimeChannelDecoder {
     }
 }
 
+fn lane_station(l: &Lane) -> &'static str {
+    l.decoder.station_name()
+}
+
+/// Falling MARK→SPACE edges in CHU AFSK audio: candidate UART start bits.
+fn chu_start_candidates(audio: &[f32]) -> Vec<usize> {
+    let sr = CHANNEL_RATE;
+    let spb = sr / chu::BAUD;
+    let win = (spb * 0.5).round().max(1.0) as usize;
+    let mut bp = audio::Biquad::bandpass(chu::CENTER_HZ, 6.0, sr);
+    let filt = bp.filter(audio);
+    let mut prev_mark = true;
+    let mut cands = Vec::new();
+    let step = (win / 2).max(1);
+    let mut i = 0;
+    while i + win <= filt.len() {
+        let mut g_m = audio::Goertzel::new(chu::MARK_HZ, sr);
+        let mut g_s = audio::Goertzel::new(chu::SPACE_HZ, sr);
+        for &s in &filt[i..i + win] {
+            g_m.add(s);
+            g_s.add(s);
+        }
+        let mark = g_m.power() >= g_s.power();
+        if prev_mark && !mark {
+            cands.push(i);
+        }
+        prev_mark = mark;
+        i += step;
+    }
+    cands.dedup_by(|a, b| (*a as i64 - *b as i64).abs() < (spb as i64));
+    cands
+}
+
+fn round3(x: f32) -> f32 {
+    (x * 1000.0).round() / 1000.0
+}
+fn round3f(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
 /// Dedup / identity key for a decoded frame.
 fn frame_key(f: &TimeFrame) -> String {
     format!(
-        "{}|{:?}|{:?}|{:?}:{:?}:{:?}|{:?}",
-        f.station, f.year, f.day_of_year, f.hour, f.minute, f.second, f.decoder
+        "{}|{:?}|{:?}|{:?}|{:?}:{:?}:{:?}|{:?}|{}",
+        f.station,
+        f.kind,
+        f.year,
+        f.day_of_year,
+        f.hour,
+        f.minute,
+        f.second,
+        f.decoder,
+        f.clock.map(|c| (c.offset_ms / 1000.0).round() as i64).unwrap_or(0)
     )
 }
 
-/// CHU packet → frame. `framing` is how many of the 10 chars had valid 8N2
-/// framing (a soft confidence input). A Format A packet yields time-of-day; a
-/// Format B yields year/DUT1/leap (no time-of-day). Validity = redundancy gate.
-fn chu_to_frame(pkt: &chu::ChuPacket, framing: usize) -> Option<TimeFrame> {
-    let fields = pkt.format?;
-    let framing_conf = framing as f32 / chu::PACKET_BYTES as f32;
-    let sync_confidence = if pkt.redundancy_ok {
-        0.5 + 0.5 * framing_conf
-    } else {
-        0.4 * framing_conf
-    };
-    let mut frame = TimeFrame {
-        station: "CHU".to_string(),
-        utc: None,
-        day_of_year: None,
-        year: None,
-        hour: None,
-        minute: None,
-        second: None,
-        dut1_s: None,
-        leap_pending: false,
-        dst: None,
-        valid: pkt.redundancy_ok,
-        sync_confidence,
-        decoder: TimeDecoder::Chu,
-    };
-    match fields {
-        chu::ChuFormatFields::A {
-            day_of_year,
-            hour,
-            minute,
-            second,
-        } => {
-            frame.day_of_year = Some(day_of_year);
-            frame.hour = Some(hour);
-            frame.minute = Some(minute);
-            frame.second = Some(second);
-        }
-        chu::ChuFormatFields::B {
-            year,
-            dut1_s,
-            tai_minus_utc: _,
-            leap_pending,
-            dst_code,
-        } => {
-            frame.year = Some(year);
-            frame.dut1_s = Some(dut1_s);
-            frame.leap_pending = leap_pending;
-            frame.dst = Some(dst_code as i64);
-        }
-    }
-    Some(frame)
-}
-
-/// WWV frame → frame. WWV carries a full date+time in one minute, so we can
-/// build a complete UTC `DateTime` (second = 0, the minute-mark reference).
-fn wwv_to_frame(f: &wwv::WwvFrame, station: wwv::WwvStation) -> TimeFrame {
-    let utc = utc_from_doy(f.year, f.day_of_year, f.hour, f.minute, 0);
-    TimeFrame {
-        station: station.name().to_string(),
-        utc,
-        day_of_year: Some(f.day_of_year),
-        year: Some(f.year),
-        hour: Some(f.hour),
-        minute: Some(f.minute),
-        second: Some(0),
-        dut1_s: Some(f.dut1_s_tenths as f32 * 0.1),
-        leap_pending: f.leap_pending,
-        dst: Some(f.dst1 as i64),
-        valid: true,
-        sync_confidence: f.sync_score as f32 / 7.0,
-        decoder: TimeDecoder::Wwv,
-    }
-}
-
 /// Build a UTC `DateTime` from year + day-of-year + h:m:s.
-fn utc_from_doy(year: u16, doy: u16, h: u8, m: u8, s: u8) -> Option<chrono::DateTime<Utc>> {
+fn utc_from_doy(year: u16, doy: u16, h: u8, m: u8, s: u8) -> Option<DateTime<Utc>> {
     use chrono::Datelike;
     let jan1 = chrono::NaiveDate::from_ymd_opt(year as i32, 1, 1)?;
     let date = jan1.with_ordinal(doy as u32)?;
@@ -416,22 +821,26 @@ fn utc_from_doy(year: u16, doy: u16, h: u8, m: u8, s: u8) -> Option<chrono::Date
 
 /// Convert a decoded time frame into the normalized bus message.
 ///
-/// `details` JSON carries: station, decoded UTC (ISO-8601, when full), the
-/// individual fields (year/doy/h/m/s), DUT1, flags (leap/DST), the validity
-/// gate, and the sync confidence. `decode.crc_ok` is the validity gate.
-pub fn to_message(
-    f: &TimeFrame,
-    frequency_hz: u64,
-    level_dbfs: f32,
-    source: Provenance,
-) -> Message {
+/// `details` carries the station, decoder, kind (`time` / `minute_sync`), the
+/// decoded UTC and fields, DUT1 and leap/DST flags, the validity gates
+/// (`valid`, `confirmed`, `parity_ok`), reception quality (`snr_db`,
+/// `sync_confidence`, `sync_strength`, `symbol_confidence_min`), the clock
+/// check (`clock_offset_ms`, `propagation_ms`, `propagation_model`,
+/// `clock_reference`) and station-specific extras. `decode.crc_ok` is
+/// `valid`.
+pub fn to_message(f: &TimeFrame, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
+    use serde_json::json;
     let mut details = serde_json::Map::new();
     details.insert("station".into(), f.station.clone().into());
-    details.insert("decoder".into(), match f.decoder {
-        TimeDecoder::Chu => "chu",
-        TimeDecoder::Wwv => "wwv",
-    }
-    .into());
+    details.insert("decoder".into(), f.decoder.as_str().into());
+    details.insert(
+        "kind".into(),
+        match f.kind {
+            FrameKind::Time => "time",
+            FrameKind::MinuteSync => "minute_sync",
+        }
+        .into(),
+    );
     if let Some(utc) = f.utc {
         details.insert("utc".into(), utc.to_rfc3339().into());
     }
@@ -451,32 +860,41 @@ pub fn to_message(
         details.insert("second".into(), s.into());
     }
     if let Some(dut1) = f.dut1_s {
-        details.insert("dut1_s".into(), serde_json::json!(dut1));
+        details.insert("dut1_s".into(), json!(dut1));
     }
     details.insert("leap_pending".into(), f.leap_pending.into());
     if let Some(dst) = f.dst {
         details.insert("dst".into(), dst.into());
     }
     details.insert("valid".into(), f.valid.into());
-    details.insert("sync_confidence".into(), serde_json::json!(f.sync_confidence));
+    details.insert("confirmed".into(), f.confirmed.into());
+    if let Some(p) = f.parity_ok {
+        details.insert("parity_ok".into(), p.into());
+    }
+    details.insert("sync_confidence".into(), json!(round3(f.sync_confidence)));
+    if let Some(s) = f.snr_db {
+        details.insert("snr_db".into(), json!((s * 10.0).round() / 10.0));
+    }
+    if let Some(s) = f.sync_strength {
+        details.insert("sync_strength".into(), json!((s * 10.0).round() / 10.0));
+    }
+    if let Some(c) = f.clock {
+        details.insert("clock_offset_ms".into(), json!(c.offset_ms));
+        details.insert("propagation_ms".into(), json!(c.propagation_ms));
+        details.insert("propagation_model".into(), c.propagation_model.into());
+        details.insert("clock_reference".into(), c.reference.as_str().into());
+    }
+    for (k, v) in &f.extra {
+        details.entry(k.clone()).or_insert(v.clone());
+    }
 
     Message {
         mode: Mode::Time,
         timestamp: Utc::now(),
         frequency_hz,
-        signal: SignalQuality {
-            rssi_db: Some(level_dbfs),
-            ..Default::default()
-        },
-        decode: DecodeQuality {
-            crc_ok: f.valid,
-            fec_corrected: None,
-            errors: None,
-        },
-        body: MessageBody::Time {
-            station: f.station.clone(),
-            details: serde_json::Value::Object(details),
-        },
+        signal: SignalQuality { rssi_db: Some(level_dbfs), snr_db: f.snr_db, ..Default::default() },
+        decode: DecodeQuality { crc_ok: f.valid, fec_corrected: None, errors: None },
+        body: MessageBody::Time { station: f.station.clone(), details: serde_json::Value::Object(details) },
         raw: None,
         source,
     }
@@ -501,9 +919,16 @@ mod tests {
         assert_eq!(decoder_for_carrier(3_330_000), Some(TimeDecoder::Chu));
         assert_eq!(decoder_for_carrier(10_000_000), Some(TimeDecoder::Wwv)); // WWV
         assert_eq!(decoder_for_carrier(15_000_000), Some(TimeDecoder::Wwv));
-        // RWM 9996 kHz is carrier-tone only and 4 kHz from WWV 10 MHz — the
-        // ±2 kHz tolerance must NOT snap it to WWV.
-        assert_eq!(decoder_for_carrier(9_996_000), None); // RWM
+        // RWM 9996 kHz is 4 kHz from WWV 10 MHz: the ±2 kHz tolerance must
+        // not snap it to WWV.
+        assert_eq!(decoders_for_carrier(9_996_000), vec![TimeDecoder::Rwm]);
+        assert_eq!(decoders_for_carrier(10_000_000), vec![TimeDecoder::Wwv, TimeDecoder::Bpm]);
+        assert_eq!(
+            decoders_for_carrier(60_000),
+            vec![TimeDecoder::Wwvb, TimeDecoder::Msf, TimeDecoder::Jjy]
+        );
+        assert_eq!(decoders_for_carrier(77_500), vec![TimeDecoder::Dcf77]);
+        assert_eq!(decoders_for_carrier(40_000), vec![TimeDecoder::Jjy]);
         assert_eq!(decoder_for_carrier(146_000_000), None); // nothing here
     }
 

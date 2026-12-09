@@ -31,6 +31,13 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // picks A/B, the core pair); 8 MS/s and up holds all four.
         Mode::Ais => (2_400_000.0, k(&[156_775, 156_825, 161_975, 162_025])),
         Mode::Adsb => (2_000_000.0, k(&[1_090_000])),
+        // Drone links: the middle of the 2.4 GHz band, as wide as the radio
+        // goes (20 MS/s shows a whole 10 MHz video link and its hopping).
+        Mode::DroneLink => (20_000_000.0, k(&[2_440_000])),
+        // Analog FPV: the detector takes the whole capture; 20 MS/s shows a
+        // 5.8 GHz transmitter whole. Fat Shark 4 is the nominal centre; the
+        // session scans the band from there when asked (`--fpv-scan`).
+        Mode::Fpv => (20_000_000.0, k(&[5_800_000])),
         Mode::StdC => (2_400_000.0, k(&[1_537_100, 1_537_700, 1_541_450])),
         // Simplex ring-alert + primary messaging channels.
         Mode::Iridium => (2_400_000.0, k(&[1_626_271, 1_626_437, 1_626_104])),
@@ -52,16 +59,25 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         ),
         // UAT 978 MHz is wideband like ADS-B (whole capture, single center).
         Mode::Uat => (2_400_000.0, k(&[978_000])),
-        // COSPAS-SARSAT 406 MHz beacon channels.
-        Mode::Sarsat => (2_400_000.0, k(&[406_025, 406_028, 406_037])),
-        // DSC MF/HF distress + calling (the implemented 100 Bd FSK path).
-        Mode::Dsc => (768_000.0, vec![2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500]),
+        // Wi-Fi channel 6, where beacon Remote ID is normally sent. Needs a
+        // 20 MS/s SDR (HackRF, bladeRF, USRP, LimeSDR, Pluto with care).
+        Mode::RidWifi => (20_000_000.0, k(&[2_437_000])),
+        // COSPAS-SARSAT 406 MHz first-generation channels, plus 406.050
+        // where second-generation (DSSS) beacons transmit.
+        Mode::Sarsat => (2_400_000.0, k(&[406_025, 406_028, 406_037, 406_050])),
+        // DSC MF/HF distress + calling (100 Bd FSK) and VHF channel 70
+        // (156.525 MHz, 1200 Bd AFSK on FM).
+        Mode::Dsc => (
+            768_000.0,
+            vec![2_187_500, 4_207_500, 6_312_000, 8_414_500, 12_577_000, 16_804_500, 156_525_000],
+        ),
         // NAVTEX international (518), national (490), HF (4209.5 kHz).
         Mode::Navtex => (768_000.0, vec![518_000, 490_000, 4_209_500]),
         // Radiosonde common RS41 frequencies (400–406 MHz; sondes also hop).
         Mode::Sonde => (2_400_000.0, k(&[402_700, 404_000, 405_000])),
-        // ADS-L on the EASA SRD860 868 MHz band.
-        Mode::AdsL => (2_000_000.0, k(&[868_200])),
+        // ADS-L on the EASA SRD860 band: both M-band channels (Traffic
+        // alternates between them) and the O-band channel.
+        Mode::AdsL => (2_000_000.0, k(&[868_200, 868_400, 869_525])),
         // ATCS rail data radio (900 MHz band, representative channels).
         Mode::Atcs => (2_400_000.0, k(&[896_000, 900_000])),
         // APRS / AX.25 packet — the whole 2-meter channel cluster fits one
@@ -95,6 +111,26 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::Meshtastic => (2_000_000.0, k(&[906_875])),
         // MeshCore's suggested USA setting, 910.525 MHz / 62.5 kHz.
         Mode::MeshCore => (2_000_000.0, k(&[910_525])),
+        // DJI DroneID: one 15.36 MS/s capture per channel (they sit 15 MHz
+        // apart, so no common SDR spans two).
+        Mode::DjiDroneid => (xng_mode_droneid::CHANNEL_RATE, xng_mode_droneid::CHANNELS_HZ.to_vec()),
+        // Bluetooth 5: primary advertising channel 37 (2402 MHz) alone fits
+        // any 2.4 GHz SDR. A wider capture adds the secondary channels around
+        // it, where the advertising data follows (see docs/notes/BLE5.md).
+        Mode::Ble5 => (4_000_000.0, k(&[2_402_000])),
+        // FANET: 868.2 MHz (Europe, 250 kHz) and 920.8 MHz (Americas,
+        // Australia and New Zealand, 500 kHz).
+        Mode::Fanet => (2_000_000.0, k(&[868_200, 920_800])),
+        // BLE primary advertising channels 37/38/39. They span 78 MHz, so
+        // one capture holds one of them (auto-tune picks the first).
+        Mode::Ble => (4_000_000.0, k(&[2_402_000, 2_426_000, 2_480_000])),
+        // Bluetooth Classic hops over 79 channels; any of them sees every
+        // piconet in range a little at a time. These three lie in the gap
+        // between Wi-Fi channels 1 and 6 and fit one 4 MS/s capture.
+        Mode::BtClassic => (4_000_000.0, k(&[2_424_000, 2_425_000, 2_426_000])),
+        // An analog FPV transmitter is 15-20 MHz wide; F4 (5800 MHz) is the
+        // usual default channel.
+        Mode::AnalogVideo => (20_000_000.0, k(&[5_800_000])),
         _ => (2_400_000.0, vec![]),
     }
 }
@@ -112,13 +148,15 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Vdl2 => k(&[136_975, 136_650]),
         Mode::Ais => k(&[161_975, 162_025]),
         Mode::Adsb => k(&[1_090_000]),
+        Mode::DroneLink => k(&[2_440_000]),
         // Primary ring-alert channel.
         Mode::Iridium => k(&[1_626_271]),
         Mode::Uat => k(&[978_000]),
+        Mode::RidWifi => k(&[2_437_000]),
         Mode::Sarsat => k(&[406_025]),
         Mode::Dsc => vec![2_187_500],
         Mode::Navtex => vec![518_000],
-        Mode::AdsL => k(&[868_200]),
+        Mode::AdsL => k(&[868_200, 868_400]),
         Mode::Aprs => k(&[144_390]),
         Mode::Pocsag => k(&[929_000]),
         Mode::Eot => k(&[457_937]),
@@ -129,6 +167,10 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Time => k(&[7_850, 10_000]),
         Mode::Meshtastic => k(&[906_875]),
         Mode::MeshCore => k(&[910_525]),
+        Mode::Ble5 => k(&[2_402_000, 2_426_000, 2_480_000]),
+        Mode::Fanet => k(&[868_200, 920_800]),
+        Mode::Ble => k(&[2_402_000]),
+        Mode::BtClassic => k(&[2_425_000]),
         _ => Vec::new(),
     }
 }
@@ -141,7 +183,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -154,9 +196,12 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
         Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
         Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-        Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+        Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
         Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
+        Mode::DjiDroneid => xng_mode_droneid::CHANNEL_PASSBAND_HZ,
+        Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
         _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
     }
 }
@@ -171,7 +216,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::DjiDroneid | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,
@@ -184,9 +229,12 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::Flex => xng_mode_flex::CHANNEL_RATE,
         Mode::Vdes => xng_mode_vdes::CHANNEL_RATE,
         Mode::Time => xng_mode_time::CHANNEL_RATE,
-        Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_RATE,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_RATE,
+        // The decoder resamples to its own rate from any capture rate.
+        Mode::Ble5 => 1.0,
         Mode::Dme => xng_mode_dme::CHANNEL_RATE,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_RATE,
+        Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_RATE,
         _ => xng_mode_acars::CHANNEL_RATE,
     }
 }
@@ -217,6 +265,32 @@ pub fn choose_rate(caps: &RateCaps, mode: Mode, plan_rate: f64) -> f64 {
         RateCaps::Ranges(ranges) => {
             pick_auto_rate(&candidates_from_ranges(ranges, mode), mode, plan_rate)
         }
+    }
+}
+
+/// Why auto-tune moved off the plan's rate, for the log. A SoapySDR range
+/// (RTL-SDR: 0.9-3.2 MS/s) usually holds the plan rate, but a rate that is a
+/// whole multiple of the channel rate is preferred (Iridium: 2.5 MS/s is ten
+/// 250 kHz channels, 2.4 MS/s would need resampling), so "the device does not
+/// offer it" would be wrong there.
+pub fn rate_change_reason(caps: &RateCaps, mode: Mode, rate: f64, plan_rate: f64) -> String {
+    let offered = match caps {
+        RateCaps::Discrete(rates) => rates.iter().any(|&r| (r as f64 - plan_rate).abs() < 1e-6),
+        RateCaps::Ranges(ranges) => {
+            ranges.iter().any(|&(lo, hi, _)| plan_rate >= lo - 1e-6 && plan_rate <= hi + 1e-6)
+        }
+        RateCaps::Unknown => false,
+    };
+    let ch = channel_rate(mode);
+    if offered && ch > 1.0 && (rate / ch).fract().abs() < 1e-9 {
+        format!(
+            "using {} S/s instead of the plan's {} S/s: a whole multiple of the {} kHz channel rate needs no resampling",
+            rate as u64,
+            plan_rate as u64,
+            ch / 1000.0
+        )
+    } else {
+        format!("using {} S/s (device does not offer the plan's {} S/s)", rate as u64, plan_rate as u64)
     }
 }
 
@@ -533,7 +607,7 @@ pub fn run_with(
         }
         let rate = choose_rate(&caps, mode, plan_rate);
         if rate != plan_rate {
-            say!(rep, "{mode}: using {} S/s (device does not offer the plan's {} S/s)", rate as u64, plan_rate as u64);
+            say!(rep, "{mode}: {}", rate_change_reason(&caps, mode, rate, plan_rate));
         }
         let groups = group_channels(&channels, rate, passband(mode));
         groups_total += groups.len();
@@ -681,6 +755,9 @@ pub(crate) fn scan_group(
         ais_filter: Default::default(),
         demod_effort: runtime::DemodEffort::Live,
         max_ppm: None,
+        // Surveys score the plan channels one by one.
+        sonde: crate::sonde_scan::SondeScanSettings { scan: false, ..Default::default() },
+        fpv: Default::default(),
         airband: Default::default(),
         outputs: runtime::OutputConfig {
             console: crate::outputs::console::ConsoleFormat::Pretty,
@@ -704,6 +781,7 @@ pub(crate) fn scan_group(
             zmq: Vec::new(),
             airframes: None,
             own_ship_mmsi: None,
+            sonde: Default::default(),
             airband: Default::default(),
         },
     };
@@ -767,6 +845,18 @@ pub(crate) fn scan_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rate_change_reason_says_why_rtl_iridium_runs_at_2_5() {
+        let rtl = RateCaps::Ranges(vec![(225_001.0, 300_000.0, 0.0), (900_001.0, 3_200_000.0, 0.0)]);
+        let rate = choose_rate(&rtl, Mode::Iridium, 2_400_000.0);
+        assert_eq!(rate, 2_500_000.0);
+        let why = rate_change_reason(&rtl, Mode::Iridium, rate, 2_400_000.0);
+        assert!(why.contains("needs no resampling"), "{why}");
+        let mini = RateCaps::Discrete(vec![3_000_000, 6_000_000]);
+        let why = rate_change_reason(&mini, Mode::Iridium, 3_000_000.0, 2_400_000.0);
+        assert!(why.contains("does not offer"), "{why}");
+    }
 
     #[test]
     fn auto_rate_prefers_smallest_divisible_advertised_rate() {

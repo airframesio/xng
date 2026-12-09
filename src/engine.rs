@@ -102,6 +102,7 @@ impl Engine {
 
         let multi = sessions.len() > 1;
         crate::airband::hub::hub().reset();
+        crate::video::hub().reset();
         let mut prepared = Vec::with_capacity(sessions.len());
         let mut infos = Vec::with_capacity(sessions.len());
         for (source, mut cfg) in sessions {
@@ -350,6 +351,7 @@ mod tests {
             zmq: vec![],
             airframes: None,
             own_ship_mmsi: None,
+            sonde: Default::default(),
             airband: Default::default(),
         }
     }
@@ -373,6 +375,8 @@ mod tests {
             ais_filter: Default::default(),
             demod_effort: runtime::DemodEffort::Live,
             max_ppm: None,
+            sonde: Default::default(),
+            fpv: Default::default(),
             airband: Default::default(),
         }
     }

@@ -177,7 +177,7 @@ fn description(kind: &str) -> String {
     }
 }
 
-fn crc16_ibm_sdlc_nibble_rev(data: &[u8]) -> u16 {
+pub(crate) fn crc16_ibm_sdlc_nibble_rev(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xffff;
     for &b in data {
         crc ^= b as u16;
@@ -193,7 +193,7 @@ fn crc16_ibm_sdlc_nibble_rev(data: &[u8]) -> u16 {
     ((c & 0xf) << 12) | (((c >> 4) & 0xf) << 8) | (((c >> 8) & 0xf) << 4) | ((c >> 12) & 0xf)
 }
 
-fn crc16_genibus(data: &[u8]) -> u16 {
+pub(crate) fn crc16_genibus(data: &[u8]) -> u16 {
     let mut crc: u16 = 0xffff;
     for &b in data {
         crc ^= (b as u16) << 8;

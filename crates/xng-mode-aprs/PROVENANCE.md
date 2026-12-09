@@ -17,8 +17,11 @@ whose information field is an **APRS Protocol Reference 1.0.1** payload.
 
 The receive stack, bottom-up:
 
-- `demod` — FM discriminator → Bell 202 AFSK1200 non-coherent dual-tone
-  correlator → transition-resync bit clock, emitting NRZI line symbols.
+- `demod` — FM discriminator in front of `afsk`.
+- `afsk` — multi-slicer Bell 202 AFSK1200 audio demodulator with soft HDLC
+  deframing and repair of weak symbols (own design; the general ideas, several
+  mark/space balances and CRC-checked bit repair, are widely described for
+  AFSK modems; no decoder code was read or copied).
 - `hdlc` — NRZI differential decode, HDLC bit de-stuffing, `0x7E` flag
   framing.
 - `ax25` — AX.25 v2.2 UI frame parsing (addresses, control, PID, X.25 FCS).
@@ -170,6 +173,16 @@ APRS-payload layers remain oracle-anchored by their own spec-cited tests, so
 the synthetic demod path does not weaken those guarantees. The waveform
 parameters themselves (1200 Bd, 1200/2200 Hz Bell 202, narrowband FM) are the
 published on-air APRS spec.
+
+## Real audio benchmark (WA8LMF TNC test CD)
+
+The demod is also scored on real off-air audio: the WA8LMF TNC Test CD v2
+(tracks 1-3, kept in the private xng-corpus `iq/aprs/`). Dire Wolf 1.7 and
+multimon-ng 1.3.0 (Ubuntu packages, run as programs only; both are GPL and
+none of their code was used) decode the same files for comparison. Results
+are in `docs/notes/APRS.md`. Every frame that only xng repaired was checked by
+hand (NMEA checksums, Mic-E and position syntax, copies via other
+digipeaters).
 
 ## DSP reuse
 

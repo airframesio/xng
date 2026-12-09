@@ -272,6 +272,14 @@ pub enum MessageBody {
         kind: String,
         details: serde_json::Value,
     },
+    /// FANET frame; `kind` = tracking/ground_tracking/name/message/service/
+    /// landmarks/thermal/hw_info/remote_config/ack, `details` = address,
+    /// manufacturer and the decoded fields (position, altitude, aircraft
+    /// type, weather ...) plus the LoRa link (`lora`).
+    Fanet {
+        kind: String,
+        details: serde_json::Value,
+    },
     /// DME ground transponder report; `kind` = `ident` / `status`,
     /// `details` = channel, pairing, pair rates and the decoded ident (see
     /// `xng_mode_dme`).
@@ -287,6 +295,28 @@ pub enum MessageBody {
         kind: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         ident: Option<String>,
+        details: serde_json::Value,
+    },
+    /// Drone / UAS detection from any source: broadcast Remote ID (Open Drone
+    /// ID over Bluetooth or Wi-Fi), vendor telemetry, mesh position reports,
+    /// or a position-less RF detection (video downlink, control link,
+    /// fingerprint). `protocol` names what was heard (`open_drone_id`, ...),
+    /// `kind` the message or event type, and `details` follows the common
+    /// drone schema in [`crate::drone`]: `details.id` is the track key and
+    /// the optional common keys (`lat`, `lon`, `alt_geo_m`, ...) are what the
+    /// outputs and the dashboard read; anything else is protocol-specific.
+    Drone {
+        protocol: String,
+        kind: String,
+        details: serde_json::Value,
+    },
+    /// Bluetooth sighting. For BLE, `kind` = advertising PDU type (`adv_ind`,
+    /// `scan_rsp`, …) and `details` = address, address type and the decoded
+    /// advertising data. For Classic, `kind` = `inquiry` / `piconet` / `fhs`
+    /// and `details` = LAP, recovered UAP and packet-header fields (see
+    /// `xng_mode_bluetooth`).
+    Bluetooth {
+        kind: String,
         details: serde_json::Value,
     },
     Undecoded,

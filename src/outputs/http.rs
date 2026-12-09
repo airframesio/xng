@@ -64,6 +64,13 @@ struct Dash {
     beacons: HashMap<String, Value>,
     /// Rail EOT/HOT telemetry units, keyed by unit address (no position).
     trains: HashMap<String, Value>,
+    /// Drones from every source (Remote ID, vendor telemetry, RF and video
+    /// detections), keyed by "protocol:id". Positioned ones are mapped; the
+    /// rest are listed only.
+    drones: HashMap<String, Value>,
+    /// The entity key each transmitter ("protocol|sender") last reported
+    /// under, so an entity follows its drone when the preferred ID changes.
+    drone_senders: HashMap<String, String>,
     /// The receiver location fitted from Iridium ring-alert Doppler
     /// (`doppler_locate`), when one has been made.
     receiver_estimate: Option<Value>,
@@ -72,9 +79,20 @@ struct Dash {
     /// LoRa mesh nodes (Meshtastic node number / MeshCore public key),
     /// keyed by "proto:id": name, hardware, battery, last text, position.
     mesh_nodes: HashMap<String, Value>,
+    /// FANET names by address, kept apart from the beacons so a name heard
+    /// before the device's first position still labels it.
+    fanet_names: HashMap<String, (String, u64)>,
+    /// Bluetooth devices: BLE advertisers by address and Classic piconets
+    /// by LAP (or full address once an inquiry response gave it), keyed by
+    /// "ble:addr" / "classic:id". No position; capped at [`BT_MAX`] because
+    /// private addresses rotate.
+    bt_devices: HashMap<String, Value>,
     /// VOR / localizer / glideslope channels, keyed by "kind:frequency_hz":
     /// the latest radial or DDM, ident, status and C/N0 (no position).
     navaids: HashMap<String, Value>,
+    /// Time stations (WWV, DCF77, ...), keyed by "station:frequency_hz": the
+    /// last time decoded, reception quality and the local clock check.
+    time_stations: HashMap<String, Value>,
     /// Cross-mode distress/emergency alerting surface (XM-6): ADS-B emergency
     /// squawks + TC28, AIS-SART/MOB/EPIRB-AIS, STD-C distress EGC, DSC distress
     /// alerts, and every COSPAS-SARSAT 406 beacon, keyed by "mode:entity".
@@ -203,6 +221,238 @@ fn navaid_update(d: &mut Dash, freq: u64, kind: &str, ident: Option<&str>, det: 
     o.insert("msgs".into(), json!(msgs + 1));
 }
 
+/// Fold one time station frame into its station's entity. Valid frames set
+/// the time and clock check; unverified ones only refresh reception.
+fn time_update(d: &mut Dash, freq: u64, station: &str, det: &Value) {
+    let e = d.time_stations.entry(format!("{station}:{freq}")).or_insert_with(|| json!({}));
+    let o = e.as_object_mut().unwrap();
+    o.insert("station".into(), json!(station));
+    o.insert("freq_mhz".into(), json!(freq as f64 / 1e6));
+    for k in ["decoder", "snr_db", "sync_strength"] {
+        if let Some(v) = det.get(k).filter(|v| !v.is_null()) {
+            o.insert(k.into(), v.clone());
+        }
+    }
+    if det.get("valid").and_then(Value::as_bool) == Some(true) {
+        o.insert("kind".into(), det.get("kind").cloned().unwrap_or(Value::Null));
+        o.insert("utc".into(), det.get("utc").cloned().unwrap_or(Value::Null));
+        for k in ["dut1_s", "clock_offset_ms", "propagation_ms", "propagation_model", "clock_reference"] {
+            o.insert(k.into(), det.get(k).cloned().unwrap_or(Value::Null));
+        }
+        o.insert("valid_seen".into(), json!(now_s()));
+        let n = o.get("frames").and_then(Value::as_u64).unwrap_or(0);
+        o.insert("frames".into(), json!(n + 1));
+    }
+    o.insert("seen".into(), json!(now_s()));
+}
+
+/// Fold one FANET frame into the beacon list. Tracking, ground tracking and
+/// service (weather station) frames place the device; names and text
+/// messages attach to it. Thermals and landmarks describe places, not the
+/// sender, so they stay in the message log only.
+fn fanet_update(d: &mut Dash, m: &Message, kind: &str, details: &Value) {
+    let Some(addr) = details.get("address").and_then(Value::as_str).map(sanitize_id) else {
+        return;
+    };
+    let now = now_s();
+    if kind == "name" {
+        if let Some(n) = details.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            d.fanet_names.insert(addr.clone(), (n.to_string(), now));
+        }
+    }
+    let key = format!("fanet:{addr}");
+    let lat = details.get("lat").and_then(Value::as_f64);
+    let lon = details.get("lon").and_then(Value::as_f64);
+    let placed = matches!(kind, "tracking" | "ground_tracking" | "service")
+        && details.get("position_valid").is_none()
+        && details.get("error").is_none();
+    let fix = if placed { lat.zip(lon) } else { None };
+    if fix.is_none() && !d.beacons.contains_key(&key) {
+        return;
+    }
+    let e = d.beacons.entry(key).or_insert_with(|| json!({}));
+    let o = e.as_object_mut().unwrap();
+    o.insert("mode".into(), json!("fanet"));
+    o.insert("id".into(), json!(addr));
+    if let Some((n, _)) = d.fanet_names.get(&addr) {
+        o.insert("name".into(), json!(n));
+    }
+    for k in ["manufacturer", "device_type", "firmware_build", "icao"] {
+        if let Some(v) = details.get(k) {
+            o.insert(k.into(), v.clone());
+        }
+    }
+    if kind == "message" {
+        if let Some(t) = details.get("text") {
+            o.insert("text".into(), t.clone());
+        }
+    }
+    if let Some((lat, lon)) = fix {
+        o.insert("kind".into(), json!(kind));
+        o.insert("lat".into(), json!(lat));
+        o.insert("lon".into(), json!(lon));
+        match kind {
+            "tracking" => {
+                let num = |k: &str| details.get(k).and_then(Value::as_f64);
+                // Altitude 0 is what a device without a fix height sends.
+                if let Some(a) = num("alt_m").filter(|a| *a > 0.0) {
+                    o.insert("alt".into(), json!(a));
+                }
+                if let Some(v) = num("speed_kmh") {
+                    o.insert("speed_ms".into(), json!((v / 3.6 * 10.0).round() / 10.0));
+                }
+                for (k, dk) in [("climb_ms", "climb_ms"), ("heading_deg", "course"), ("aircraft_type", "subtype")] {
+                    if let Some(v) = details.get(k) {
+                        o.insert(dk.into(), v.clone());
+                    }
+                }
+                o.remove("ground");
+            }
+            "ground_tracking" => {
+                if let Some(v) = details.get("ground_type") {
+                    o.insert("ground".into(), v.clone());
+                }
+                for k in ["speed_ms", "climb_ms", "course"] {
+                    o.remove(k);
+                }
+                if details.get("distress").is_some() {
+                    o.insert("distress".into(), json!(true));
+                } else {
+                    o.remove("distress");
+                }
+            }
+            _ => {
+                o.insert("subtype".into(), json!("ground_station"));
+                let mut wx = serde_json::Map::new();
+                for k in [
+                    "temperature_c",
+                    "wind_heading_deg",
+                    "wind_speed_kmh",
+                    "wind_gust_kmh",
+                    "humidity_pct",
+                    "pressure_hpa",
+                    "battery_pct",
+                ] {
+                    if let Some(v) = details.get(k) {
+                        wx.insert(k.into(), v.clone());
+                    }
+                }
+                if !wx.is_empty() {
+                    o.insert("weather".into(), Value::Object(wx));
+                }
+                if details.get("internet_gateway").and_then(Value::as_bool) == Some(true) {
+                    o.insert("gateway".into(), json!(true));
+                }
+            }
+        }
+        push_trail(o, lat, lon);
+    }
+    if m.frequency_hz > 0 {
+        o.insert("freq_hz".into(), json!(m.frequency_hz));
+    }
+    if let Some(snr) = m.signal.snr_db {
+        o.insert("snr".into(), json!((snr as f64 * 10.0).round() / 10.0));
+    }
+    o.insert("seen".into(), json!(now));
+    let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(msgs + 1));
+}
+
+/// Most Bluetooth devices kept at once; the longest-unseen go first.
+const BT_MAX: usize = 3000;
+
+/// Fold one BLE advertisement or Bluetooth Classic sighting into the
+/// Bluetooth device table.
+fn bluetooth_update(d: &mut Dash, mode: xng_types::Mode, kind: &str, details: &Value, signal: &xng_types::SignalQuality) {
+    let st = |k: &str| details.get(k).and_then(Value::as_str);
+    let classic = mode == xng_types::Mode::BtClassic;
+    // Inquiry scans name no device.
+    if classic && kind == "inquiry" {
+        return;
+    }
+    let id = if classic { st("bd_addr").or_else(|| st("lap")) } else { st("address") };
+    let Some(id) = id.map(str::to_string) else { return };
+    let proto = if classic { "classic" } else { "ble" };
+    if d.bt_devices.len() >= BT_MAX {
+        let mut seen: Vec<u64> = d.bt_devices.values().map(|v| v["seen"].as_u64().unwrap_or(0)).collect();
+        seen.sort_unstable();
+        let cut = seen[seen.len() / 10];
+        d.bt_devices.retain(|_, v| v["seen"].as_u64().unwrap_or(0) > cut);
+    }
+    // A piconet first known by LAP is re-keyed once its UAP is recovered.
+    if classic && kind == "piconet" {
+        if let (Some(lap), Some(_)) = (st("lap"), st("uap")) {
+            if let Some(old) = d.bt_devices.remove(&format!("classic:??:??:??:{}:{}:{}", &lap[0..2], &lap[2..4], &lap[4..6])) {
+                d.bt_devices.entry(format!("{proto}:{id}")).or_insert(old);
+            }
+        }
+    }
+    let e = d.bt_devices.entry(format!("{proto}:{id}")).or_insert_with(|| json!({ "first": now_s() }));
+    let o = e.as_object_mut().unwrap();
+    o.insert("proto".into(), json!(proto));
+    o.insert("id".into(), json!(id));
+    o.insert("kind".into(), json!(kind));
+    for (k, dk) in [
+        ("address_type", "addr_type"),
+        ("name", "name"),
+        ("vendor", "vendor"),
+        ("tx_power_dbm", "tx_power"),
+        ("channel", "channel"),
+        ("lap", "lap"),
+        ("uap", "uap"),
+        ("packet_type", "packet_type"),
+        ("packets", "packets"),
+        ("remote_id", "remote_id"),
+    ] {
+        if let Some(v) = details.get(k) {
+            o.insert(dk.into(), v.clone());
+        }
+    }
+    if let Some(c) = details.get("manufacturer").and_then(|m| m.get("company")) {
+        o.entry("vendor").or_insert_with(|| c.clone());
+    }
+    if let Some(c) = details.get("appearance").and_then(|a| a.get("category")) {
+        o.insert("class".into(), c.clone());
+    }
+    if let Some(c) = details.get("class_of_device").and_then(|a| a.get("major")) {
+        o.insert("class".into(), c.clone());
+    }
+    // Tags and service names accumulate across advertising and scan
+    // response PDUs.
+    let mut merge = |key: &str, new: Vec<Value>| {
+        if new.is_empty() {
+            return;
+        }
+        let list = o.entry(key).or_insert_with(|| json!([]));
+        if let Some(a) = list.as_array_mut() {
+            for v in new {
+                if !a.contains(&v) && a.len() < 16 {
+                    a.push(v);
+                }
+            }
+        }
+    };
+    merge("tags", details.get("tags").and_then(Value::as_array).cloned().unwrap_or_default());
+    let services = details
+        .get("services")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .chain(details.get("service_data").and_then(Value::as_array).into_iter().flatten())
+        .filter_map(|s| s.get("name").or_else(|| s.get("uuid")).cloned())
+        .collect();
+    merge("services", services);
+    if let Some(r) = signal.rssi_db {
+        o.insert("rssi".into(), json!((r as f64 * 10.0).round() / 10.0));
+    }
+    if let Some(r) = signal.snr_db {
+        o.insert("snr".into(), json!((r as f64 * 10.0).round() / 10.0));
+    }
+    let n = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(n + 1));
+    o.insert("seen".into(), json!(now_s()));
+}
+
 /// Fold one Meshtastic / MeshCore packet into the mesh node table. The
 /// sender is the Meshtastic `from` node or, for MeshCore, the advert's public
 /// key (by its first byte, the hash MeshCore paths use) or the channel
@@ -302,6 +552,191 @@ fn mesh_update(d: &mut Dash, proto: &str, kind: &str, details: &Value) {
     o.insert("msgs".into(), json!(n + 1));
 }
 
+/// Fold a [`MessageBody::Drone`] into its entity (`xng_types::drone` schema).
+///
+/// The entity is the running merge of every message's details: scalars and
+/// arrays replace, objects merge one level deep, so identity, operator and
+/// protocol-specific blocks accumulate across messages that each carry only
+/// part of the picture. A source that first knows a drone only by its
+/// transmitter address and later learns its real ID keeps one entity: the
+/// address-keyed entry is folded into the ID-keyed one.
+fn drone_update(d: &mut Dash, m: &Message, protocol: &str, kind: &str, details: &Value) {
+    let Some(det) = details.as_object() else { return };
+    let id = match det.get("id") {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_string(),
+        Some(v @ Value::Number(_)) => v.to_string(),
+        _ => return,
+    };
+    let key = format!("{protocol}:{id}");
+    // The entity this transmitter was filed under until now: by its address,
+    // or by an ID it has since replaced with a better one.
+    let mut earlier = Vec::new();
+    if let Some(sender) = det.get("sender").and_then(Value::as_str) {
+        let by_address = format!("{protocol}:{sender}");
+        let previous = d.drone_senders.insert(format!("{protocol}|{sender}"), key.clone());
+        for old in [Some(by_address), previous].into_iter().flatten().filter(|k| *k != key) {
+            earlier.extend(d.drones.remove(&old));
+        }
+    }
+    let now = now_s();
+    let e = d.drones.entry(key).or_insert_with(|| json!({}));
+    let o = e.as_object_mut().unwrap();
+    // Fold what was known under the old key into this entity, which may
+    // already exist: it keeps its own values and gains the ones it lacks.
+    for old in earlier {
+        let Value::Object(old) = old else { continue };
+        let msgs = old.get("msgs").and_then(Value::as_u64).unwrap_or(0) + o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+        let first = [old.get("first_seen"), o.get("first_seen")].into_iter().flatten().filter_map(Value::as_u64).min();
+        for (k, v) in old {
+            o.entry(k).or_insert(v);
+        }
+        o.insert("msgs".into(), json!(msgs));
+        if let Some(first) = first {
+            o.insert("first_seen".into(), json!(first));
+        }
+    }
+    for (k, v) in det {
+        match (o.get_mut(k), v) {
+            (_, Value::Null) => {}
+            (Some(Value::Object(have)), Value::Object(new)) => {
+                for (nk, nv) in new {
+                    if !nv.is_null() {
+                        have.insert(nk.clone(), nv.clone());
+                    }
+                }
+            }
+            _ => {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    o.insert("id".into(), json!(id));
+    o.insert("mode".into(), json!(m.mode.as_str()));
+    o.insert("protocol".into(), json!(protocol));
+    o.insert("kind".into(), json!(kind));
+    if m.frequency_hz > 0 {
+        o.insert("freq_hz".into(), json!(m.frequency_hz));
+    }
+    if let Some(r) = m.signal.rssi_db {
+        o.insert("rssi".into(), json!(r));
+    }
+    if let Some(r) = m.signal.snr_db {
+        o.insert("snr".into(), json!(r));
+    }
+    o.entry("first_seen").or_insert_with(|| json!(now));
+    o.insert("seen".into(), json!(now));
+    let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(msgs + 1));
+    let pos = (det.get("lat").and_then(Value::as_f64), det.get("lon").and_then(Value::as_f64));
+    if let (Some(lat), Some(lon)) = pos {
+        o.insert("pos_seen".into(), json!(now));
+        push_trail(o, lat, lon);
+    }
+}
+
+/// Fold an ADS-L message into the beacon entity of its sender.
+///
+/// Traffic (direct or relayed by a ground station) places the aircraft on the
+/// map; Status and OGN info/telemetry records add to an aircraft that has
+/// already been seen, and never create a position-less marker on their own.
+fn adsl_update(d: &mut Dash, m: &Message, kind: &str, details: &Value) {
+    let Some(address) = details.get("address").and_then(Value::as_str) else {
+        return;
+    };
+    let key = format!("ads-l:{address}");
+    let lat = details.get("lat").and_then(Value::as_f64);
+    let lon = details.get("lon").and_then(Value::as_f64);
+    let is_traffic = matches!(kind, "traffic" | "traffic_uplink");
+    if !d.beacons.contains_key(&key) && !(is_traffic && lat.is_some() && lon.is_some()) {
+        return;
+    }
+    let e = d.beacons.entry(key).or_insert_with(|| json!({}));
+    let o = e.as_object_mut().unwrap();
+    o.insert("mode".into(), json!("ads-l"));
+    o.insert("id".into(), json!(address));
+    let copy = |o: &mut serde_json::Map<String, Value>, to: &str, from: &str| {
+        if let Some(v) = details.get(from) {
+            o.insert(to.into(), v.clone());
+        }
+    };
+    copy(o, "addr_type", "address_type");
+    if is_traffic {
+        if let (Some(lat), Some(lon)) = (lat, lon) {
+            o.insert("lat".into(), json!(lat));
+            o.insert("lon".into(), json!(lon));
+            push_trail(o, lat, lon);
+        }
+        // Optional fields are dropped when the newest report lacks them, so
+        // the card never shows a stale speed next to a fresh position.
+        for (to, from) in [
+            ("alt", "alt_hae_m"),
+            ("speed_ms", "ground_speed_mps"),
+            ("course", "track_deg"),
+            ("climb_ms", "vertical_rate_mps"),
+        ] {
+            match details.get(from) {
+                Some(v) => o.insert(to.into(), v.clone()),
+                None => o.remove(to),
+            };
+        }
+        copy(o, "category", "aircraft_category");
+        copy(o, "state", "flight_state");
+        copy(o, "emergency", "emergency");
+        copy(o, "nic", "nic_containment");
+        copy(o, "hacc", "horizontal_accuracy_bound");
+        copy(o, "band", "band");
+        copy(o, "relay", "relay");
+        match details.get("uplink_station") {
+            Some(v) => o.insert("via".into(), v.clone()),
+            None => o.remove("via"),
+        };
+        if m.frequency_hz > 0 {
+            o.insert("freq_hz".into(), json!(m.frequency_hz));
+        }
+        if let Some(r) = m.signal.rssi_db {
+            o.insert("rssi".into(), json!(r));
+        }
+        if let Some(r) = m.signal.snr_db {
+            o.insert("snr".into(), json!(r));
+        }
+    } else if kind == "status" {
+        let mut st = serde_json::Map::new();
+        for k in [
+            "max_protocol_version",
+            "m_band_receive",
+            "o_band_ldr_receive",
+            "o_band_hdr_receive",
+            "mobile",
+            "receives",
+            "transmits",
+            "transponder",
+            "traffic_uplink_client",
+            "fisb_client",
+        ] {
+            if let Some(v) = details.get(k) {
+                st.insert(k.into(), v.clone());
+            }
+        }
+        o.insert("status".into(), Value::Object(st));
+    } else if kind == "ogn_diagnostics" {
+        // Info records name the aircraft (registration, pilot, model …).
+        if let (Some(k), Some(v)) = (
+            details.get("info_key").and_then(Value::as_str),
+            details.get("info_value").and_then(Value::as_str),
+        ) {
+            let info = o.entry("info").or_insert_with(|| json!({}));
+            if let Some(info) = info.as_object_mut() {
+                info.insert(k.into(), json!(v));
+            }
+        }
+        copy(o, "battery_v", "battery_v");
+        copy(o, "sats", "satellites");
+    }
+    o.insert("seen".into(), json!(now_s()));
+    let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(msgs + 1));
+}
+
 fn push_trail(o: &mut serde_json::Map<String, Value>, lat: f64, lon: f64) {
     let trail = o.entry("trail").or_insert_with(|| json!([]));
     let arr = trail.as_array_mut().unwrap();
@@ -393,6 +828,17 @@ fn distress_alert(m: &Message) -> Option<(String, Value)> {
             let nature = details.get("nature").and_then(Value::as_str).unwrap_or("unspecified");
             (id, format!("distress: {nature}"), None, None)
         }
+        // FANET ground tracking asking for medical help or calling distress.
+        MessageBody::Fanet { details, .. } => {
+            if details.get("distress").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let id = details.get("address").and_then(Value::as_str).unwrap_or("?").to_string();
+            let what = details.get("ground_type").and_then(Value::as_str).unwrap_or("distress");
+            let lat = details.get("lat").and_then(Value::as_f64);
+            let lon = details.get("lon").and_then(Value::as_f64);
+            (id, format!("fanet: {}", what.replace('_', " ")), lat, lon)
+        }
         // Every 406 MHz beacon transmission is, by definition, a distress event.
         MessageBody::Sarsat { details, .. } => {
             let id = details.get("hex_id").and_then(Value::as_str).unwrap_or("?").to_string();
@@ -401,6 +847,16 @@ fn distress_alert(m: &Message) -> Option<(String, Value)> {
             let lat = pos.and_then(|p| p.get("latitude")).and_then(Value::as_f64);
             let lon = pos.and_then(|p| p.get("longitude")).and_then(Value::as_f64);
             (id, format!("sarsat: {proto}"), lat, lon)
+        }
+        // A drone declaring an emergency (Remote ID status or self-ID).
+        MessageBody::Drone { details, .. } => {
+            if details.get("emergency").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let id = details.get("id").map(value_to_id).unwrap_or_else(|| "?".into());
+            let note = details.get("description").and_then(Value::as_str).filter(|t| !t.is_empty());
+            let kind = note.map_or_else(|| "drone emergency".to_string(), |t| format!("drone emergency: {t}"));
+            (id, kind, details.get("lat").and_then(Value::as_f64), details.get("lon").and_then(Value::as_f64))
         }
         _ => return None,
     };
@@ -649,6 +1105,10 @@ fn update(d: &mut Dash, m: &Message) {
     if !m.decode.crc_ok {
         if let MessageBody::Navaid { kind, ident, details } = &m.body {
             navaid_update(d, m.frequency_hz, kind, ident.as_deref(), details);
+        }
+        // An unverified time frame still shows the station is heard.
+        if let MessageBody::Time { station, details } = &m.body {
+            time_update(d, m.frequency_hz, station, details);
         }
     }
 
@@ -1110,11 +1570,55 @@ fn update(d: &mut Dash, m: &Message) {
                 merge_aircraft(d, "hfdl", AcIds { icao: Some(icao), flight, reg: None }, c, pos);
             }
         }
-        // Position-bearing beacons (radiosonde / ADS-L / COSPAS-SARSAT / DSC):
+        // Radiosondes: the RS41 fix is nested under `gps_pos`, so read it
+        // with the same helper the feed uses (balloons never reached the map
+        // while this read top-level lat/lon).
+        MessageBody::Sonde { kind, details } => {
+            if let Some(fix) = super::sonde_summary::sonde_fix(details) {
+                let id = details
+                    .get("serial")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("?")
+                    .to_string();
+                let e = d.beacons.entry(format!("{mode}:{id}")).or_insert_with(|| json!({}));
+                let o = e.as_object_mut().unwrap();
+                o.insert("mode".into(), json!(mode));
+                o.insert("id".into(), json!(id));
+                o.insert("kind".into(), json!(kind));
+                o.insert("lat".into(), json!(fix.lat));
+                o.insert("lon".into(), json!(fix.lon));
+                let mut put = |k: &str, v: Option<Value>| {
+                    if let Some(v) = v {
+                        o.insert(k.into(), v);
+                    }
+                };
+                put("alt", fix.alt_m.map(|a| json!(a)));
+                put("speed_ms", fix.speed_ms.map(|v| json!(v)));
+                put("course", fix.course_deg.map(|v| json!(v)));
+                put("climb_ms", fix.climb_ms.map(|v| json!(v)));
+                put("sats", fix.num_sv.map(|v| json!(v)));
+                put("subtype", details.get("subtype").cloned());
+                put("frame", details.get("frame_num").cloned());
+                put("battery_v", details.get("battery_v").cloned());
+                if m.frequency_hz > 0 {
+                    o.insert("freq_hz".into(), json!(m.frequency_hz));
+                }
+                if let Some(r) = m.signal.rssi_db {
+                    o.insert("rssi".into(), json!(r));
+                }
+                o.insert("seen".into(), json!(now_s()));
+                let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+                o.insert("msgs".into(), json!(msgs + 1));
+                push_trail(o, fix.lat, fix.lon);
+            }
+        }
+        // ADS-L aircraft and drones → a beacon entity per sender address.
+        MessageBody::AdsL { kind, details } => adsl_update(d, m, kind, details),
+        // Other position-bearing beacons (COSPAS-SARSAT / DSC):
         // surface them on the map as their own layer (was silently dropped).
-        MessageBody::Sonde { details, .. }
-        | MessageBody::AdsL { details, .. }
-        | MessageBody::Sarsat { details, .. }
+        MessageBody::Sarsat { details, .. }
         | MessageBody::Dsc { details, .. } => {
             let lat = details
                 .get("lat")
@@ -1154,9 +1658,23 @@ fn update(d: &mut Dash, m: &Message) {
         MessageBody::Navaid { kind, ident, details } => {
             navaid_update(d, m.frequency_hz, kind, ident.as_deref(), details);
         }
+        // Time stations → one entity per station and frequency.
+        MessageBody::Time { station, details } => {
+            time_update(d, m.frequency_hz, station, details);
+        }
         // Meshtastic / MeshCore → a mesh node entity.
         MessageBody::Meshtastic { kind, details } | MessageBody::MeshCore { kind, details } => {
             mesh_update(d, m.mode.as_str(), kind, details);
+        }
+        // FANET → a beacon per device once it has reported a position.
+        MessageBody::Fanet { kind, details } => fanet_update(d, m, kind, details),
+        // Any drone source → one drone entity per "protocol:id".
+        MessageBody::Drone { protocol, kind, details } => {
+            drone_update(d, m, protocol, kind, details);
+        }
+        // BLE advertisers and Bluetooth Classic piconets → a device entity.
+        MessageBody::Bluetooth { kind, details } => {
+            bluetooth_update(d, m.mode, kind, details, &m.signal);
         }
         // Rail EOT/HOT telemetry → a "train" entity keyed by unit address (no
         // GPS position — table-only). kind = eot (telemetry) | hot (command).
@@ -1238,6 +1756,12 @@ fn update(d: &mut Dash, m: &Message) {
         "mode": mode,
         "freq": m.frequency_hz,
         "text": line,
+        // An ACARS block that failed its CRC even after error correction:
+        // garbled, never fed anywhere. The log hides these unless asked.
+        // Other modes use crc_ok for things that are still worth reading
+        // (LoRa frames sent without a payload CRC, partial NAVTEX, navaid
+        // intervals with no carrier), so only ACARS is marked.
+        "bad": !m.decode.crc_ok && matches!(m.body, MessageBody::Acars(_)),
         "detail": serde_json::to_value(m).unwrap_or(Value::Null),
     }));
     while d.recent.len() > RECENT_CAP {
@@ -1266,10 +1790,17 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     d.iridium_devices.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= ring_cut);
     d.iridium_terminals.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.beacons.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    // Names repeat every few minutes; keep one for a day.
+    d.fanet_names.retain(|_, (_, seen)| *seen + 86_400 >= now_s());
     d.trains.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.drones.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    let live = &d.drones;
+    d.drone_senders.retain(|_, key| live.contains_key(key));
     d.pagers.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.mesh_nodes.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.bt_devices.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.navaids.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.time_stations.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let alert_cut = now_s().saturating_sub(ALERT_EXPIRE_S);
     d.alerts.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= alert_cut);
     // Persist the accumulated beam pattern occasionally so it survives
@@ -1283,14 +1814,25 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "version": env!("CARGO_PKG_VERSION"),
         "started": d.started,
         "sessions": d.sessions,
+        "sonde_scan": serde_json::from_str::<Value>(&crate::sonde_scan::status_json())
+            .ok()
+            .and_then(|v| v.get("scanners").cloned())
+            .unwrap_or_else(|| json!([])),
+        "fpv_scan": serde_json::from_str::<Value>(&crate::fpv_scan::status_json())
+            .ok()
+            .and_then(|v| v.get("detectors").cloned())
+            .unwrap_or_else(|| json!([])),
         "receiver_estimate": d.receiver_estimate,
         "aircraft": d.aircraft.values().collect::<Vec<_>>(),
         "vessels": d.vessels.values().collect::<Vec<_>>(),
         "beacons": d.beacons.values().collect::<Vec<_>>(),
         "trains": d.trains.values().collect::<Vec<_>>(),
+        "drones": d.drones.values().collect::<Vec<_>>(),
         "pagers": d.pagers.values().collect::<Vec<_>>(),
         "mesh_nodes": d.mesh_nodes.values().collect::<Vec<_>>(),
+        "bt_devices": d.bt_devices.values().collect::<Vec<_>>(),
         "navaids": d.navaids.values().collect::<Vec<_>>(),
+        "time_stations": d.time_stations.values().collect::<Vec<_>>(),
         "alerts": d.alerts.values().collect::<Vec<_>>(),
         "iridium_sats": d.iridium_sats.values().collect::<Vec<_>>(),
         "iridium_rings": d.iridium_rings.values().collect::<Vec<_>>(),
@@ -1452,6 +1994,9 @@ fn geo_entities(d: &Dash) -> Vec<(&'static str, &Value)> {
     }
     for e in d.mesh_nodes.values().filter(|e| e.get("lat").is_some()) {
         out.push(("mesh", e));
+    }
+    for e in d.drones.values().filter(|e| e.get("lat").is_some()) {
+        out.push(("drone", e));
     }
     // Iridium mobile-terminal positions (mt-position fixes) — IRID-6 export.
     for e in d.iridium_devices.values() {
@@ -1639,8 +2184,24 @@ pub async fn run(
                     crate::outputs::airband_web::stream(sock, path).await;
                     return;
                 }
+                if path.starts_with("/video/stream") {
+                    crate::outputs::video_web::stream(sock, path).await;
+                    return;
+                }
+                if path.starts_with("/video/frame.jpg") {
+                    crate::outputs::video_web::frame(sock, path).await;
+                    return;
+                }
                 let mut status = 200u16;
-                let (ctype, body) = if path.starts_with("/api/airband/scan") {
+                let mut extra_headers = String::new();
+                let (ctype, body) = if path.starts_with("/api/sondes") {
+                    let r = crate::outputs::sonde::web::route(path);
+                    status = r.status;
+                    for (k, v) in &r.headers {
+                        extra_headers.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    (r.ctype, r.body)
+                } else if path.starts_with("/api/airband/scan") {
                     if method == "POST" {
                         let (code, body) = crate::outputs::airband_web::scan_control(path);
                         status = code;
@@ -1651,8 +2212,18 @@ pub async fn run(
                     }
                 } else if path.starts_with("/api/airband") {
                     ("application/json", crate::outputs::airband_web::state_json())
+                } else if path == "/sondes" || path.starts_with("/sondes?") || path.starts_with("/sondes/") || path.starts_with("/sondes#") {
+                    ("text/html; charset=utf-8", crate::outputs::sonde::web::PAGE.to_string())
                 } else if path == "/airband" || path.starts_with("/airband?") || path.starts_with("/airband/") {
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
+                } else if path.starts_with("/api/video") {
+                    ("application/json", crate::outputs::video_web::state_json())
+                } else if path == "/video" || path.starts_with("/video?") || path.starts_with("/video/") {
+                    ("text/html; charset=utf-8", crate::outputs::video_web::PAGE.to_string())
+                } else if path.starts_with("/api/sonde/scan") {
+                    ("application/json", crate::sonde_scan::status_json())
+                } else if path.starts_with("/api/fpv/scan") {
+                    ("application/json", crate::fpv_scan::status_json())
                 } else if path.starts_with("/api/radios") {
                     ("application/json", crate::radio_stats::radios_json())
                 } else if path.starts_with("/api/messages") {
@@ -1678,11 +2249,12 @@ pub async fn run(
                 let reason = match status {
                     200 => "OK",
                     400 => "Bad Request",
+                    404 => "Not Found",
                     405 => "Method Not Allowed",
                     _ => "Conflict",
                 };
                 let resp = format!(
-                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nCache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n{extra_headers}Cache-Control: no-cache, no-store, must-revalidate\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     body.len(),
                     body
                 );
@@ -1731,6 +2303,40 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn bluetooth_devices_merge_by_address_and_rekey_on_uap() {
+        let mut d = Dash::default();
+        let sig = xng_types::SignalQuality { rssi_db: Some(-41.26), ..Default::default() };
+        bluetooth_update(&mut d, Mode::Ble, "adv_ind", &json!({
+            "address": "C4:11:22:33:44:55", "address_type": "random_static", "channel": 37,
+            "manufacturer": { "company": "Apple", "company_id": 76 },
+            "services": [{ "uuid": "feaa", "name": "Eddystone" }], "tags": ["beacon"],
+        }), &sig);
+        bluetooth_update(&mut d, Mode::Ble, "scan_rsp", &json!({
+            "address": "C4:11:22:33:44:55", "address_type": "random_static", "name": "Tag", "tags": ["beacon", "tracker"],
+        }), &sig);
+        assert_eq!(d.bt_devices.len(), 1);
+        let e = &d.bt_devices["ble:C4:11:22:33:44:55"];
+        assert_eq!(e["name"], "Tag");
+        assert_eq!(e["vendor"], "Apple");
+        assert_eq!(e["msgs"], 2);
+        assert_eq!(e["rssi"], -41.3);
+        assert_eq!(e["tags"], json!(["beacon", "tracker"]));
+        assert_eq!(e["services"], json!(["Eddystone"]));
+
+        // Classic: an inquiry scan is not a device; a piconet is, and it
+        // keeps its history when the UAP completes more of the address.
+        bluetooth_update(&mut d, Mode::BtClassic, "inquiry", &json!({ "lap": "9E8B33" }), &sig);
+        assert_eq!(d.bt_devices.len(), 1);
+        bluetooth_update(&mut d, Mode::BtClassic, "piconet", &json!({ "lap": "5F2A1C", "bd_addr": "??:??:??:5F:2A:1C", "packets": 2 }), &sig);
+        bluetooth_update(&mut d, Mode::BtClassic, "piconet", &json!({ "lap": "5F2A1C", "uap": "4E", "bd_addr": "??:??:4E:5F:2A:1C", "packets": 9 }), &sig);
+        assert_eq!(d.bt_devices.len(), 2);
+        let p = &d.bt_devices["classic:??:??:4E:5F:2A:1C"];
+        assert_eq!(p["msgs"], 2);
+        assert_eq!(p["uap"], "4E");
+        assert_eq!(p["packets"], 9);
     }
 
     #[test]
@@ -2303,19 +2909,233 @@ mod tests {
         assert_eq!(d.aircraft.len(), 1, "ICAO-less HFDL event adds no aircraft");
     }
 
+    /// FANET frames, through the real decoder: a tracker becomes a beacon
+    /// once it reports a position, picks up its name whenever that was
+    /// heard, and a distress ground state raises an alert.
+    #[test]
+    fn fanet_devices_become_named_beacons() {
+        use xng_mode_lora::fanet::{self, FrameBuilder};
+        let fanet_msg = |frame: Vec<u8>| {
+            let d = fanet::decode(&frame).unwrap();
+            let mut m = msg(Mode::Fanet, MessageBody::Fanet { kind: d.kind, details: d.details });
+            m.frequency_hz = 868_200_000;
+            m.signal.snr_db = Some(7.25);
+            m
+        };
+        let mut d = Dash::default();
+        // The name arrives first: nothing to plot yet.
+        update(&mut d, &fanet_msg(FrameBuilder::new(2, 0x07, 0x2A10).payload(b"Survey UAV 2").build()));
+        assert!(d.beacons.is_empty(), "a name alone plots nothing");
+        let p = fanet::tracking_payload(46.66, 7.78, 820, 7, false, 54.0, 1.5, 90.0);
+        update(&mut d, &fanet_msg(FrameBuilder::new(1, 0x07, 0x2A10).payload(&p).build()));
+        let b = &d.beacons["fanet:072A10"];
+        assert_eq!(b["name"], "Survey UAV 2");
+        assert_eq!(b["subtype"], "uav");
+        assert_eq!(b["manufacturer"], "SoftRF");
+        assert_eq!(b["alt"], 820.0);
+        assert_eq!(b["speed_ms"], 15.0);
+        assert_eq!(b["climb_ms"], 1.5);
+        assert_eq!(b["course"], 90.0);
+        assert_eq!(b["freq_hz"], 868_200_000u64);
+        assert_eq!(b["snr"], 7.3);
+        assert_eq!(b["msgs"], 1);
+
+        // The decoder also reports a UAV tracker in the common drone
+        // schema: it joins the drones without disturbing the beacon.
+        let mut dm = msg(Mode::Fanet, MessageBody::Drone {
+            protocol: "fanet".into(),
+            kind: "tracking".into(),
+            details: json!({ "id": "072A10", "transport": "lora", "ua_type": "uav", "description": "Survey UAV 2",
+                "status": "airborne", "lat": 46.66, "lon": 7.78, "alt_msl_m": 820.0, "speed_mps": 15.0 }),
+        });
+        dm.frequency_hz = 868_200_000;
+        update(&mut d, &dm);
+        let u = &d.drones["fanet:072A10"];
+        assert_eq!(u["description"], "Survey UAV 2");
+        assert_eq!(u["mode"], "fanet");
+        assert_eq!(u["trail"].as_array().unwrap().len(), 1);
+        assert_eq!(d.beacons["fanet:072A10"]["msgs"], 1);
+
+        // A text message attaches to the device it came from.
+        update(&mut d, &fanet_msg(FrameBuilder::new(3, 0x07, 0x2A10).payload(b"\0returning").build()));
+        assert_eq!(d.beacons["fanet:072A10"]["text"], "returning");
+        assert_eq!(d.beacons["fanet:072A10"]["msgs"], 2);
+
+        // A weather station keeps its measurements together.
+        let mut wx = vec![0x80 | 0x40 | 0x20];
+        wx.extend(fanet::encode_absolute_position(46.6449, 7.6514));
+        wx.extend([25, 171, 90, 0x80 | 31]);
+        update(&mut d, &fanet_msg(FrameBuilder::new(4, 0x01, 0x010B).payload(&wx).build()));
+        let w = &d.beacons["fanet:01010B"];
+        assert_eq!(w["subtype"], "ground_station");
+        assert_eq!(w["gateway"], true);
+        assert_eq!(w["weather"]["temperature_c"], 12.5);
+        assert_eq!(w["weather"]["wind_gust_kmh"], 31.0);
+
+        // Ground tracking that calls for medical help is an alert.
+        let mut g = fanet::encode_absolute_position(46.68, 7.84).to_vec();
+        g.push(0xD0);
+        update(&mut d, &fanet_msg(FrameBuilder::new(7, 0x20, 0x0101).payload(&g).build()));
+        assert_eq!(d.beacons["fanet:200101"]["ground"], "need_medical_help");
+        assert_eq!(d.alerts["fanet:200101"]["kind"], "fanet: need medical help");
+
+        // A truncated tracking frame places nothing.
+        update(&mut d, &fanet_msg(vec![0x01, 0x11, 0x55, 0x55, 1, 2, 3]));
+        assert!(!d.beacons.contains_key("fanet:115555"));
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        assert_eq!(snap["beacons"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn decoded_rs41_frame_reaches_the_map_and_console() {
+        // The rs1729/RS rs41.txt example frame (sonde K1930293, near Zagreb),
+        // through the real decoder: its fix is nested under gps_pos.
+        const RS41_FRAME: &str = "8635f44093df1a602c87e0fa0521e8943d9cef4c7a67393f6d39fb546461f2111b6447ab79a746c80350cda5344157f8c0c12234f46902220f792816174b313933303239331a00000300000a00002f0007322ce53e31991abf12dada3eb68468c16755d51c7a2a15310216060245f302000d08a31607821e08bb210219060243f302000000000000000000000000000000220d7c1e0807d03cdc071fd81ddb19d70a8d0eb602b60cb518d40692ff00ff00ff001c277d59b8d83301ff0f881f0f38f4fe18b283038735ff000000003eb8ff4947201e6e3aff55415f13fc6e005440440cf100009e9f7406f85800832b631719d70010bebc172a8b00000000000000000000000000000000000000000000a48b7b15366181193ef05d07e1245b1be0f721f801f60804107b0b76110000000000000000000000000000000000ecc7";
+        let bytes: Vec<u8> = (0..RS41_FRAME.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&RS41_FRAME[i..i + 2], 16).unwrap())
+            .collect();
+        let decoded = xng_mode_sonde::decode_dewhitened(&bytes).unwrap();
+        let m = xng_mode_sonde::to_message(&decoded, 403_000_000, -30.0, msg(Mode::Sonde, MessageBody::Sonde {
+            kind: String::new(),
+            details: Value::Null,
+        }).source);
+        let mut d = Dash::default();
+        update(&mut d, &m);
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let b = &snap["beacons"][0];
+        assert_eq!(b["id"], "K1930293");
+        assert_eq!(b["kind"], "rs41");
+        assert_eq!(b["freq_hz"], 403_000_000);
+        let (lat, lon) = (b["lat"].as_f64().unwrap(), b["lon"].as_f64().unwrap());
+        assert!((45.0..47.0).contains(&lat) && (15.0..17.0).contains(&lon), "near Zagreb: {lat},{lon}");
+        assert!(b["alt"].as_f64().unwrap() > 0.0);
+        let line = crate::outputs::console::summary(&m);
+        assert!(line.contains("id=\"K1930293\""), "{line}");
+        assert!(line.contains(&format!("pos={lat:.4},{lon:.4}")), "{line}");
+    }
+
+    /// The ADS-L corpus packets, decoded by the real decoder, as messages.
+    fn adsl_messages(name: &str) -> Vec<Message> {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/crates/xng-mode-adsl/tests/data/corpus.json"
+        ))
+        .unwrap();
+        let corpus: Value = serde_json::from_str(&text).unwrap();
+        let case = corpus["packets"].as_array().unwrap().iter().find(|c| c["name"] == name).unwrap();
+        let hex = case["packet"].as_str().unwrap();
+        let bytes: Vec<u8> =
+            (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let frame = xng_mode_adsl::Frame::parse(&bytes).unwrap();
+        let f = xng_mode_adsl::AdslFrame {
+            wire_bytes: bytes,
+            frame,
+            phy: xng_mode_adsl::Phy::MBand,
+            rssi_dbfs: -21.0,
+            snr_db: 14.0,
+            freq_offset_hz: 0.0,
+            corrected_bits: 0,
+            crc8_ok: None,
+        };
+        let source = msg(Mode::AdsL, MessageBody::AdsL { kind: String::new(), details: Value::Null }).source;
+        xng_mode_adsl::to_messages(&f, 868_200_000, source)
+    }
+
+    #[test]
+    fn adsl_traffic_becomes_a_map_entity_with_its_details() {
+        let mut d = Dash::default();
+        // A Status packet from an aircraft not seen yet plots nothing.
+        for m in adsl_messages("status_v1") {
+            update(&mut d, &m);
+        }
+        assert!(d.beacons.is_empty(), "status alone has no position");
+        for m in adsl_messages("traffic_glider_icao_v0") {
+            let line = crate::outputs::console::summary(&m);
+            assert!(line.contains("ADS-L traffic icao:3C5EE2 glider pos=47.5000,8.5000"), "{line}");
+            assert!(line.contains("alt=1000m gs=120.0m/s trk=90 vs=+10.0m/s [m]"), "{line}");
+            update(&mut d, &m);
+        }
+        for m in adsl_messages("status_v1") {
+            update(&mut d, &m);
+        }
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let b = &snap["beacons"][0];
+        assert_eq!(b["mode"], "ads-l");
+        assert_eq!(b["id"], "3C5EE2");
+        assert_eq!(b["addr_type"], "icao");
+        assert_eq!(b["category"], "glider");
+        assert_eq!(b["lat"], 47.5);
+        assert_eq!(b["alt"], 1000);
+        assert_eq!(b["speed_ms"], 120.0);
+        assert_eq!(b["course"], 90.0);
+        assert_eq!(b["climb_ms"], 10.0);
+        assert_eq!(b["freq_hz"], 868_200_000);
+        assert_eq!(b["band"], "m");
+        assert_eq!(b["snr"], 14.0);
+        assert_eq!(b["msgs"], 2, "traffic + the status that followed");
+        assert_eq!(b["status"]["m_band_receive"], "full");
+        assert_eq!(b["status"]["receives"][0], "flarm");
+    }
+
+    #[test]
+    fn adsl_uplink_plots_each_relayed_aircraft() {
+        let mut d = Dash::default();
+        let msgs = adsl_messages("traffic_uplink_three_targets_v1");
+        assert_eq!(msgs.len(), 3);
+        for m in &msgs {
+            update(&mut d, m);
+        }
+        assert_eq!(d.beacons.len(), 3, "one entity per relayed target, none for the station");
+        let drone = &d.beacons["ads-l:2A0F31"];
+        assert_eq!(drone["category"], "uas_open");
+        assert_eq!(drone["via"], "0A0B0C");
+        // A no-fix report for a known aircraft keeps its last position and
+        // drops the fields the new report no longer carries.
+        let mut m = msgs[1].clone();
+        if let MessageBody::AdsL { details, .. } = &mut m.body {
+            let o = details.as_object_mut().unwrap();
+            for k in ["lat", "lon", "ground_speed_mps", "track_deg", "uplink_station"] {
+                o.remove(k);
+            }
+        }
+        update(&mut d, &m);
+        let drone = &d.beacons["ads-l:2A0F31"];
+        assert!(drone.get("lat").is_some());
+        assert!(drone.get("speed_ms").is_none() && drone.get("via").is_none());
+    }
+
     #[test]
     fn sonde_creates_a_map_beacon() {
         let mut d = Dash::default();
         update(&mut d, &msg(Mode::Sonde, MessageBody::Sonde {
             kind: "rs41".into(),
-            details: json!({"serial": "R1234567", "lat": -34.72, "lon": 138.69, "alt_m": 12000.0}),
+            // The shape the RS41 decoder really emits: the fix under gps_pos.
+            details: json!({"serial": "R1234567", "frame_num": 4321, "battery_v": 2.9,
+                "gps_pos": {"lat": -34.72, "lon": 138.69, "alt_m": 12000.0, "speed_ms": 8.0,
+                    "course_deg": 90.0, "climb_ms": 5.1, "num_sv": 9}}),
         }));
         assert_eq!(d.beacons.len(), 1, "radiosonde becomes a beacon entity");
+        // No GPS fix yet (CRC failed / no satellites): nothing on the map.
+        update(&mut d, &msg(Mode::Sonde, MessageBody::Sonde {
+            kind: "rs41".into(),
+            details: json!({"serial": "S7654321", "gps_pos": null}),
+        }));
+        update(&mut d, &msg(Mode::Sonde, MessageBody::Sonde {
+            kind: "rs41".into(),
+            details: json!({"serial": "S7654321", "gps_pos": {"lat": 180.0, "lon": 0.0, "num_sv": 0}}),
+        }));
+        assert_eq!(d.beacons.len(), 1, "a sonde without a fix plots nothing");
         let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
         let b = &snap["beacons"][0];
         assert_eq!(b["mode"], "sonde");
         assert_eq!(b["id"], "R1234567");
-        assert!(b["lat"].is_number() && b["lon"].is_number());
+        assert_eq!(b["lat"], -34.72);
+        assert_eq!(b["lon"], 138.69);
+        assert_eq!(b["alt"], 12000.0);
+        assert_eq!(b["climb_ms"], 5.1);
+        assert_eq!(b["sats"], 9);
+        assert_eq!(b["frame"], 4321);
         // A beacon with no position (e.g. a DSC routine call) creates nothing.
         update(&mut d, &msg(Mode::Dsc, MessageBody::Dsc { kind: "individual".into(), details: json!({"from": 1234}) }));
         assert_eq!(d.beacons.len(), 1, "no-position message plots no beacon");
@@ -2351,6 +3171,132 @@ mod tests {
         assert_eq!(n["status"], "no_signal");
         assert!(n.get("radial").is_none() && n.get("cn0").is_none());
         assert_eq!(n["msgs"], 3);
+    }
+
+    #[test]
+    fn time_frames_update_one_station_entity() {
+        let mut d = Dash::default();
+        let body = |utc: &str, valid: bool| MessageBody::Time {
+            station: "DCF77".into(),
+            details: json!({"kind": "time", "utc": utc, "valid": valid, "snr_db": 35.2,
+                "sync_strength": 21.6, "clock_offset_ms": -1.06, "propagation_ms": 1.4,
+                "propagation_model": "ground-wave", "clock_reference": "live"}),
+        };
+        update(&mut d, &msg(Mode::Time, body("2026-12-02T08:45:00+00:00", true)));
+        // An unverified frame refreshes reception but not the time.
+        let mut m = msg(Mode::Time, body("2026-12-02T09:99:00+00:00", false));
+        m.decode.crc_ok = false;
+        update(&mut d, &m);
+        assert_eq!(d.time_stations.len(), 1);
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let t = &snap["time_stations"][0];
+        assert_eq!(t["station"], "DCF77");
+        assert_eq!(t["utc"], "2026-12-02T08:45:00+00:00");
+        assert_eq!(t["clock_offset_ms"], -1.06);
+        assert_eq!(t["frames"], 1);
+    }
+
+    fn drone(mode: Mode, protocol: &str, kind: &str, details: Value) -> Message {
+        msg(mode, MessageBody::Drone { protocol: protocol.into(), kind: kind.into(), details })
+    }
+
+    #[test]
+    fn drone_messages_merge_into_one_entity() {
+        let mut d = Dash::default();
+        // Bluetooth 4 style: position first, known only by transmitter address.
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "aa:bb:cc:dd:ee:ff", "sender": "aa:bb:cc:dd:ee:ff", "transport": "bt_legacy",
+            "lat": 45.5, "lon": -122.9, "alt_geo_m": 120.0,
+            "odid": { "location": { "status": "airborne" } },
+        })));
+        assert_eq!(d.drones.len(), 1);
+        // Then its Basic ID arrives: same transmitter, now with a serial.
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "basic_id", json!({
+            "id": "1581F5FKD229N00C0123", "sender": "aa:bb:cc:dd:ee:ff", "serial": "1581F5FKD229N00C0123",
+            "operator": { "id": "USA-OP-1" },
+            "odid": { "basic_id": [{ "id_type": "serial_number" }] },
+        })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "system", json!({
+            "id": "1581F5FKD229N00C0123", "sender": "aa:bb:cc:dd:ee:ff",
+            "operator": { "lat": 45.49, "lon": -122.91 },
+        })));
+        assert_eq!(d.drones.len(), 1, "the address-keyed entity folds into the ID-keyed one");
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let e = &snap["drones"][0];
+        assert_eq!(e["id"], "1581F5FKD229N00C0123");
+        assert_eq!((e["protocol"].as_str(), e["mode"].as_str(), e["kind"].as_str()), (Some("open_drone_id"), Some("extern"), Some("system")));
+        // The position of the first message survives the later, position-less ones.
+        assert_eq!((e["lat"].as_f64(), e["lon"].as_f64(), e["alt_geo_m"].as_f64()), (Some(45.5), Some(-122.9), Some(120.0)));
+        assert_eq!(e["msgs"], 3);
+        assert_eq!(e["trail"].as_array().map(Vec::len), Some(1));
+        // Objects merge one level deep; scalars replace.
+        assert_eq!(e["operator"], json!({ "id": "USA-OP-1", "lat": 45.49, "lon": -122.91 }));
+        assert!(e["odid"]["location"].is_object() && e["odid"]["basic_id"].is_array());
+        assert!(e["first_seen"].as_u64().is_some() && e["pos_seen"].as_u64().is_some());
+        // Positioned drones are exported.
+        let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
+        assert!(geo["features"].as_array().unwrap().iter().any(|f| f["properties"]["id"] == "1581F5FKD229N00C0123"));
+    }
+
+    #[test]
+    fn drone_entity_follows_its_transmitter_across_id_changes() {
+        let mut d = Dash::default();
+        let from = |id: &str, extra: Value| {
+            let mut det = json!({ "id": id, "sender": "aa:bb:cc:dd:ee:01" });
+            det.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            drone(Mode::Extern, "open_drone_id", "pack", det)
+        };
+        // Known first by a UTM UUID, with a position; then by its serial.
+        update(&mut d, &from("0102-uuid", json!({ "lat": 45.5, "lon": -122.9 })));
+        update(&mut d, &from("SERIAL1", json!({ "serial": "SERIAL1" })));
+        assert_eq!(d.drones.len(), 1);
+        let e = &d.drones["open_drone_id:SERIAL1"];
+        assert_eq!((e["lat"].as_f64(), e["msgs"].as_u64(), e["id"].as_str()), (Some(45.5), Some(2), Some("SERIAL1")));
+
+        // An entity for the ID already exists (heard without an address)
+        // when an address-keyed one with the position turns out to be it.
+        let mut d = Dash::default();
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "pack", json!({ "id": "SERIAL2", "serial": "SERIAL2" })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "aa:bb:cc:dd:ee:02", "sender": "aa:bb:cc:dd:ee:02", "lat": 10.0, "lon": 20.0,
+        })));
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "basic_id", json!({ "id": "SERIAL2", "sender": "aa:bb:cc:dd:ee:02" })));
+        assert_eq!(d.drones.len(), 1);
+        let e = &d.drones["open_drone_id:SERIAL2"];
+        assert_eq!((e["lat"].as_f64(), e["msgs"].as_u64()), (Some(10.0), Some(3)));
+        assert_eq!(e["trail"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn drone_emergency_reaches_the_distress_list() {
+        let mut d = Dash::default();
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({ "id": "A1", "lat": 1.0, "lon": 2.0 })));
+        assert!(d.alerts.is_empty());
+        update(&mut d, &drone(Mode::Extern, "open_drone_id", "location", json!({
+            "id": "A1", "lat": 1.0, "lon": 2.0, "emergency": true, "description": "Lost link",
+        })));
+        let a = &d.alerts["extern:A1"];
+        assert_eq!((a["kind"].as_str(), a["lat"].as_f64()), (Some("drone emergency: Lost link"), Some(1.0)));
+    }
+
+    #[test]
+    fn positionless_drone_detections_are_listed_and_keyed_by_protocol() {
+        let mut d = Dash::default();
+        let mut m = drone(Mode::Extern, "elrs", "rf_link", json!({ "id": "2.4GHz", "confidence": 0.8, "rf": { "hops": 80 } }));
+        m.signal.snr_db = Some(14.0);
+        update(&mut d, &m);
+        update(&mut d, &drone(Mode::Extern, "dji-ocusync", "rf_link", json!({ "id": "2.4GHz", "confidence": 0.6 })));
+        // No id, and a frame that failed its integrity check: no entity.
+        update(&mut d, &drone(Mode::Extern, "elrs", "rf_link", json!({ "confidence": 0.9 })));
+        let mut bad = drone(Mode::Extern, "elrs", "rf_link", json!({ "id": "junk" }));
+        bad.decode.crc_ok = false;
+        update(&mut d, &bad);
+        assert_eq!(d.drones.len(), 2);
+        let e = &d.drones["elrs:2.4GHz"];
+        assert_eq!((e["confidence"].as_f64(), e["snr"].as_f64(), e["rf"]["hops"].as_u64()), (Some(0.8), Some(14.0), Some(80)));
+        assert!(e.get("lat").is_none() && e.get("trail").is_none());
+        let geo: Value = serde_json::from_str(&export_geojson(&d)).unwrap();
+        assert_eq!(geo["features"].as_array().map(Vec::len), Some(0), "nothing to export without a position");
     }
 
     #[test]

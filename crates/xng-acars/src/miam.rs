@@ -42,6 +42,25 @@ pub struct CorePdu {
     pub ack_result: Option<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub acked_crc: Option<u32>,
+    /// Registration without the dots it is padded with (`..B-LXM`), v1 only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tail: Option<String>,
+    /// ACARS label and sublabel of the message inside (ACARS app types).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sublabel: Option<String>,
+    /// CRC of the uncompressed body as sent (CRC-32 ARINC 665 in v1,
+    /// CRC-16 in v2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crc: Option<u32>,
+    /// Whether the body matches `crc`; `None` when there is no body. A
+    /// PDU received cut short never matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crc_ok: Option<bool>,
+    /// False when the v1 header announces more bytes than arrived. What
+    /// inflated is still what was sent, but the last field may be cut.
+    pub complete: bool,
     pub compressed: bool,
     /// Inner content when it decodes as text (often an embedded ACARS
     /// message or XML document).
@@ -167,6 +186,8 @@ impl Default for FileReassembler {
 
 /// base85 with '!' (0x21) zero digit and 'z' shorthand for an all-zero
 /// word; 5 chars → 4 bytes, big-endian.
+/// A short last group (a frame received cut short) is completed with
+/// 'u' and gives one byte less than its characters (the Adobe rule).
 fn base85_decode(s: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(s.len() / 5 * 4 + 8);
     let b = s.as_bytes();
@@ -177,21 +198,89 @@ fn base85_decode(s: &str) -> Option<Vec<u8>> {
             i += 1;
             continue;
         }
-        if i + 5 > b.len() {
-            return None; // truncated group
+        let n = (b.len() - i).min(5);
+        if n < 2 {
+            break; // one character carries no whole byte
         }
         let mut v: u64 = 0;
         for k in 0..5 {
-            let d = b[i + k];
+            let d = if k < n { b[i + k] } else { b'u' };
             if !(0x21..0x21 + 85).contains(&d) {
                 return None;
             }
             v = v * 85 + (d - 0x21) as u64;
         }
-        out.extend_from_slice(&(v as u32).to_be_bytes());
-        i += 5;
+        // A completed short group may run past 32 bits; its kept bytes are
+        // the high ones either way.
+        if n == 5 && v > u32::MAX as u64 {
+            return None;
+        }
+        let keep = if n == 5 { 4 } else { n - 1 };
+        out.extend_from_slice(&(v.min(u32::MAX as u64) as u32).to_be_bytes()[..keep]);
+        i += n;
     }
     Some(out)
+}
+
+/// Inflates a raw deflate stream; the flag says whether the stream ended.
+/// A stream cut short gives the bytes written before the cut.
+fn inflate_raw(input: &[u8]) -> (Vec<u8>, bool) {
+    use miniz_oxide::inflate::core::{decompress, inflate_flags, DecompressorOxide};
+    use miniz_oxide::inflate::TINFLStatus;
+    let mut d = DecompressorOxide::new();
+    let mut out = vec![0u8; (input.len() * 4).max(256)];
+    let (mut in_pos, mut out_pos) = (0, 0);
+    loop {
+        let (status, read, written) = decompress(
+            &mut d,
+            &input[in_pos..],
+            &mut out,
+            out_pos,
+            inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+        );
+        in_pos += read;
+        out_pos += written;
+        match status {
+            TINFLStatus::Done => {
+                out.truncate(out_pos);
+                return (out, true);
+            }
+            TINFLStatus::HasMoreOutput if out.len() < (1 << 20) => {
+                let n = out.len() * 2;
+                out.resize(n, 0);
+            }
+            _ => {
+                out.truncate(out_pos);
+                return (out, false);
+            }
+        }
+    }
+}
+
+/// CRC-32 of ARINC 665 (polynomial 0x04C11DB7, MSB first, register
+/// 0xFFFFFFFF, result inverted), as MIAM CORE v1 sends it.
+fn crc32_arinc665(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= (b as u32) << 24;
+        for _ in 0..8 {
+            crc = if crc & 0x8000_0000 != 0 { (crc << 1) ^ 0x04C1_1DB7 } else { crc << 1 };
+        }
+    }
+    !crc
+}
+
+/// CRC-16 (CCITT polynomial 0x1021, MSB first, register 0xFFFF), as MIAM
+/// CORE v2 sends it.
+fn crc16_arinc(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0xFFFF;
+    for &b in data {
+        crc ^= (b as u16) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x1021 } else { crc << 1 };
+        }
+    }
+    crc
 }
 
 fn core_pdu(text: &str) -> Option<CorePdu> {
@@ -216,12 +305,21 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
     }
     hdr.truncate(hdr.len() - hpad);
 
-    let body: Vec<u8> = match bpad {
+    // Padding sits at the end of a whole body: a frame cut inside its last
+    // base85 group never got there, and one cut on a group boundary is
+    // told by the v1 PDU length below.
+    let mut body_pad = 0usize;
+    let mut body: Vec<u8> = match bpad {
         b'0'..=b'3' => {
-            let mut v = base85_decode(body_txt)?;
-            let p = (bpad - b'0') as usize;
-            if v.len() >= p {
-                v.truncate(v.len() - p);
+            let v = base85_decode(body_txt)?;
+            let groups_full = body_txt
+                .bytes()
+                .filter(|c| *c != b'z' && !c.is_ascii_whitespace())
+                .count()
+                % 5
+                == 0;
+            if groups_full {
+                body_pad = ((bpad - b'0') as usize).min(v.len());
             }
             v
         }
@@ -246,6 +344,12 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         msg_num: None,
         ack_result: None,
         acked_crc: None,
+        tail: None,
+        label: None,
+        sublabel: None,
+        crc: None,
+        crc_ok: None,
+        complete: true,
         compressed: false,
         text: None,
         data_len: 0,
@@ -266,21 +370,27 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         return Some(pdu); // non-DATA PDUs: type identification only
     }
 
-    // DATA PDU header walk (v1 carries pdu_len + aircraft id; v2 skips
-    // straight to the message fields after one reserved octet).
+    // DATA PDU header walk (v1 carries pdu_len + aircraft id; v2 goes
+    // straight to the message fields, as libacars reads it).
     let mut h = &hdr[1..];
     if version == 1 {
         if h.len() < 19 {
             return Some(pdu);
         }
-        h = &h[3..]; // 24-bit pdu_len (over header+body; not re-checked)
-        pdu.aircraft_id = Some(String::from_utf8_lossy(&h[..7]).trim().to_owned());
+        // 24-bit pdu_len over header and body as received
+        let pdu_len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
+        pdu.complete = pdu_len <= hdr.len() + body.len() - body_pad;
+        h = &h[3..];
+        let id = String::from_utf8_lossy(&h[..7]).trim().to_owned();
+        let tail = id.trim_start_matches('.').trim().to_owned();
+        pdu.tail = (!tail.is_empty()).then_some(tail);
+        pdu.aircraft_id = Some(id);
         h = &h[7..];
-    } else {
-        if h.len() < 6 {
-            return Some(pdu);
-        }
-        h = &h[1..];
+    } else if h.len() < 6 {
+        return Some(pdu);
+    }
+    if pdu.complete {
+        body.truncate(body.len() - body_pad);
     }
     pdu.msg_num = Some((h[0] >> 1) & 0x7F);
     h = &h[1..];
@@ -294,17 +404,41 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         t if version == 2 && (t & 0x8) != 0 && t != 0xD => (t & 0x7) as usize + 1,
         _ => 0,
     };
+    let crc_len = if version == 1 { 4 } else { 2 };
     if app_id_len > 0 && h.len() >= app_id_len {
-        pdu.app_id = Some(String::from_utf8_lossy(&h[..app_id_len]).trim().to_owned());
+        let app_id = String::from_utf8_lossy(&h[..app_id_len]).trim().to_owned();
+        if app_type <= 2 {
+            // ACARS app ids: label, then sublabel and MFI when sent.
+            pdu.label = app_id.get(..2).map(str::to_owned);
+            pdu.sublabel = app_id.get(2..4).map(str::to_owned).filter(|v| !v.trim().is_empty());
+        }
+        pdu.app_id = Some(app_id);
+        if h.len() >= app_id_len + crc_len {
+            let c = &h[app_id_len..app_id_len + crc_len];
+            pdu.crc = Some(c.iter().fold(0u32, |a, &b| (a << 8) | b as u32));
+        }
     }
     pdu.compressed = compression == 0x1; // DEFLATE
 
     let data: Vec<u8> = if pdu.compressed && !body.is_empty() {
-        // Raw deflate stream (libacars: inflateInit2 windowBits −15).
-        miniz_oxide::inflate::decompress_to_vec(&body).ok()?
+        // Raw deflate stream (libacars: inflateInit2 windowBits −15). A
+        // stream cut short still gives the bytes before the cut.
+        match inflate_raw(&body) {
+            (v, true) => v,
+            (v, false) if !pdu.complete && !v.is_empty() => v,
+            _ => return None,
+        }
     } else {
         body
     };
+    if !data.is_empty() {
+        let check = if version == 1 {
+            crc32_arinc665(&data)
+        } else {
+            crc16_arinc(&data) as u32
+        };
+        pdu.crc_ok = Some(pdu.complete && pdu.crc == Some(check));
+    }
     pdu.data_len = data.len();
     if !data.is_empty() && data.iter().all(|&c| c == b'\r' || c == b'\n' || c == b'\t' || (0x20..0x7F).contains(&c)) {
         pdu.text = Some(String::from_utf8_lossy(&data).into_owned());

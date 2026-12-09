@@ -33,7 +33,17 @@ struct Cli {
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
-    /// vdes, time, dme, meshtastic, meshcore, vor, or ils (localizer and glideslope)
+    /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
+    /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel), dji-droneid (DJI drones, 15.36 MS/s),
+    /// fpv (analog FPV video transmitter detection),
+    /// ble (advertising on 2402/2426/2480 MHz), bt-classic,
+    /// ble5 (Bluetooth 5 extended advertising and long range),
+    /// analog-video (PAL/NTSC drone video, tuned to the carrier)
+    /// or drone-link (encrypted drone control and video links, found by signal);
+    /// rid-bt (drone Remote ID over Bluetooth) listens on a Bluetooth
+    /// advertising channel (2402, 2426 or 2480 MHz at 2 MS/s or more), and
+    /// `decode` also takes a pcap, pcapng or btsnoop capture, or `-` for one
+    /// piped on stdin
     #[arg(short, long, default_value = "acars")]
     mode: String,
     /// Capture sample rate in Hz (must be an integer multiple of the
@@ -73,7 +83,8 @@ struct TuneOpts {
     /// VDL2 only: reject bursts whose carrier offset exceeds this many ppm
     #[arg(long)]
     max_ppm: Option<f64>,
-    /// Meshtastic/MeshCore: LoRa preset (LongFast, MediumFast, ShortTurbo, ...
+    /// Meshtastic/MeshCore/FANET: LoRa preset (fanet-eu, fanet-us, fanet-as;
+    /// LongFast, MediumFast, ShortTurbo, ...
     /// or meshcore-us, meshcore-eu, meshcore-anz). Default: LongFast for
     /// meshtastic; meshcore-us, or meshcore-eu in the 868 MHz band
     #[arg(long)]
@@ -93,6 +104,41 @@ struct TuneOpts {
     /// (repeatable; the Public channel is always tried)
     #[arg(long)]
     meshcore_channel: Vec<String>,
+    /// Sonde: scan the capture's part of 400-406 MHz and decode every sonde
+    /// found (default true; listed --channels are always decoded too)
+    #[arg(long)]
+    sonde_scan: Option<bool>,
+    /// Sonde: never decode these frequencies or ranges (comma separated MHz,
+    /// e.g. 403.500,401.100-401.200)
+    #[arg(long, value_delimiter = ',')]
+    sonde_lockout: Vec<String>,
+    /// Sonde: scan threshold over the noise floor in dB (default 8)
+    #[arg(long)]
+    sonde_threshold: Option<f32>,
+    /// Sonde: most sondes decoded at once by the scanner (default 6)
+    #[arg(long)]
+    sonde_max_channels: Option<usize>,
+    /// Sonde: band to scan, lo-hi in MHz (default 400-406)
+    #[arg(long)]
+    sonde_band: Option<String>,
+    /// FPV: scan these band groups by retuning the radio (comma separated:
+    /// 5g8 = bands A/B/E/F/R, 5g8x = H, 5g3 = D/U/O/L, 1g2, all). Without
+    /// it the session watches the tuned centre only
+    #[arg(long, value_delimiter = ',')]
+    fpv_scan: Vec<String>,
+    /// FPV: detection threshold over the noise floor in dB (default 5)
+    #[arg(long)]
+    fpv_threshold: Option<f32>,
+    /// FPV: report only carriers whose video line sync was confirmed
+    #[arg(long)]
+    fpv_confirmed_only: bool,
+    /// FPV: milliseconds analysed per decision and per scan hop (default 40)
+    #[arg(long)]
+    fpv_dwell_ms: Option<f64>,
+    /// Bluetooth 5: decode only LE Coded (long range) packets, skipping
+    /// extended advertising on LE 1M and LE 2M (less CPU per channel)
+    #[arg(long)]
+    ble5_coded_only: bool,
 }
 
 impl TuneOpts {
@@ -132,9 +178,36 @@ impl TuneOpts {
         xng_mode_lora::set_config(cfg);
     }
 
+    /// The FPV detection settings these flags describe.
+    fn fpv(&self) -> xng::fpv_scan::FpvSettings {
+        xng::fpv_scan::FpvSettings {
+            scan: self.fpv_scan.clone(),
+            threshold_db: self.fpv_threshold,
+            confirmed_only: self.fpv_confirmed_only,
+            dwell_ms: self.fpv_dwell_ms,
+            settle_ms: None,
+        }
+    }
+
+    /// The sonde scanning settings these flags describe.
+    fn sonde(&self) -> xng::sonde_scan::SondeScanSettings {
+        xng::sonde_scan::SondeScanSettings {
+            scan: self.sonde_scan.unwrap_or(true),
+            lockout: self.sonde_lockout.clone(),
+            threshold_db: self.sonde_threshold,
+            max_channels: self.sonde_max_channels,
+            band: self.sonde_band.clone(),
+            channels_listed: !self.channels.is_empty(),
+        }
+    }
+
     /// The library-level tune request these flags describe.
     fn tune(&self) -> tuning::Tune {
         self.install_lora();
+        xng_mode_ble5::set_config(xng_mode_ble5::Ble5Config {
+            uncoded: !self.ble5_coded_only,
+            ..Default::default()
+        });
         tuning::Tune {
             mode: self.mode.clone(),
             sample_rate: self.sample_rate,
@@ -166,13 +239,13 @@ struct OutputOpts {
     /// Station ident (e.g. XX-KSEA-ACARS1)
     #[arg(long)]
     station_id: Option<String>,
-    /// How --feed-airframes sends: `ports` (one UDP/TCP/HTTP ingest per
-    /// mode, the default) or `quic` (every feed as its own stream on one
-    /// connection to the feed gateway, TLS over TCP when UDP is blocked;
-    /// per-port while it is down). Also `quic-only` and `tls`.
+    /// How --feed-airframes sends: `quic` (the default: every feed as its
+    /// own stream on one connection to the feed gateway, TLS over TCP when
+    /// UDP is blocked; per-port while it is down) or `ports` (one
+    /// UDP/TCP/HTTP ingest per mode only). Also `quic-only` and `tls`.
     #[arg(long)]
     airframes_transport: Option<String>,
-    /// Feed gateway host:port for --airframes-transport quic
+    /// Feed gateway host:port for the quic transport
     /// (default feed.airframes.io:5580)
     #[arg(long)]
     airframes_quic_endpoint: Option<String>,
@@ -250,6 +323,14 @@ struct OutputOpts {
     /// or ipc:///tmp/xng.sock); prefix with connect: to connect to a collector
     #[arg(long)]
     zmq: Vec<String>,
+    /// Upload decoded radiosondes (and the station's receiver-pos) to
+    /// SondeHub under this callsign
+    #[arg(long, value_name = "CALLSIGN")]
+    sondehub: Option<String>,
+    /// Send radiosondes to APRS-IS as objects under this amateur callsign
+    /// (e.g. KE7ABC-11; the passcode is computed)
+    #[arg(long, value_name = "CALLSIGN")]
+    aprs: Option<String>,
 }
 
 impl OutputOpts {
@@ -271,11 +352,42 @@ impl OutputOpts {
                     station_ident,
                     outputs::station_uuid::from_env().as_deref(),
                 ));
-                let extra: Vec<_> = modes.iter().map(|&m| (None, m, station_ident.to_string(), uuid.clone())).collect();
+                let ident = outputs::station_uuid::effective_ident("base", station_ident);
+                let extra: Vec<_> = modes.iter().map(|&m| (None, m, ident.clone(), uuid.clone())).collect();
                 outputs::airframes::add_gateway_routes(&mut r, &extra);
             }
         }
         Ok(r)
+    }
+
+    /// `--sondehub` / `--aprs` as an `[outputs.sonde]` block.
+    fn sonde_outputs(&self) -> anyhow::Result<outputs::sonde::SondeOutputs> {
+        let o = outputs::sonde::SondeOutputs {
+            sondehub: self.sondehub.as_ref().map(|c| outputs::sonde::SondeHubToml {
+                enabled: true,
+                callsign: Some(c.clone()),
+                contact_email: None,
+                share_position: true,
+                upload_interval_s: None,
+                station_interval_s: None,
+                predictions: true,
+                dev: false,
+                url: None,
+            }),
+            aprs: self.aprs.as_ref().map(|c| outputs::sonde::AprsToml {
+                enabled: true,
+                callsign: Some(c.clone()),
+                passcode: None,
+                server: None,
+                object_interval_s: None,
+                beacon: true,
+                beacon_interval_s: None,
+                comment: String::new(),
+            }),
+            ..Default::default()
+        };
+        o.validate().map_err(|e| anyhow::anyhow!(e))?;
+        Ok(o)
     }
 
     /// Turn the CLI output flags into an output config (default basemap) and
@@ -343,6 +455,7 @@ impl OutputOpts {
                 // Set per-session by the caller once the mode is known.
                 airframes: None,
                 own_ship_mmsi: None,
+                sonde: self.sonde_outputs()?,
                 airband: Default::default(),
             },
             ident,
@@ -363,7 +476,9 @@ enum Command {
     Decode {
         /// Path to the IQ file
         file: PathBuf,
-        /// Sample format (cf32, cs16, cs8, cu8); guessed from extension if omitted
+        /// Sample format (cf32, cs16, cs8, cu8, or audio for a receiver-audio WAV
+        /// of an FM mode such as POCSAG, FLEX, EOT or APRS); guessed from the
+        /// file if omitted (a mono WAV is audio)
         #[arg(short, long)]
         format: Option<String>,
         #[command(flatten)]
@@ -423,12 +538,65 @@ enum Command {
     /// Wrap an external decoder (second-class): normalize its JSON
     /// output onto the xng bus and outputs
     Extern {
-        /// Input format: dumphfdl, dumpvdl2, or acarsdec
+        /// Input format: dumphfdl, dumpvdl2, acarsdec, or odid (Open Drone
+        /// ID frames as hex lines from an external Remote ID receiver)
         #[arg(long)]
         format: String,
         #[command(flatten)]
         output: OutputOpts,
         /// External decoder command line (after --); stdin when omitted
+        #[arg(last = true)]
+        command: Vec<String>,
+    },
+    /// Decode drone Remote ID from Wi-Fi frames: a pcap/pcapng capture or a
+    /// live monitor-mode interface (for an SDR use `listen --mode rid-wifi`)
+    Wifi {
+        /// Capture file to decode (pcap or pcapng, radiotap or bare
+        /// 802.11); "-" reads a pcap stream from stdin, e.g. from
+        /// `tcpdump -I -i en0 -w -`
+        #[arg(long, conflicts_with = "iface")]
+        pcap: Option<PathBuf>,
+        /// Wi-Fi interface already in monitor mode (Linux), e.g. wlan1
+        #[arg(long)]
+        iface: Option<String>,
+        /// Channels to hop across (default: 6 most of the time, plus 1, 11
+        /// and the 5 GHz channels drones use)
+        #[arg(long, value_delimiter = ',')]
+        channels: Vec<u16>,
+        /// Milliseconds to stay on each channel while hopping
+        #[arg(long, default_value_t = 300)]
+        dwell_ms: u64,
+        /// Do not change channel; listen where the interface already is
+        #[arg(long)]
+        no_hop: bool,
+        /// Report every beacon, including unchanged repeats (by default a
+        /// repeat of the same content is reported at most once a second)
+        #[arg(long)]
+        all_frames: bool,
+        /// Replay a capture file at its recorded pace instead of at once
+        #[arg(long)]
+        realtime: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+    },
+    /// Decode Bluetooth LE advertising from a hardware sniffer's packet
+    /// capture instead of an SDR: extended advertising and long range
+    /// (including drone Remote ID) as `ble5`, Bluetooth 4 advertising as
+    /// `ble`. Reads pcap or pcapng from the nRF Sniffer, Sniffle or
+    /// Wireshark (link types 251, 256, 272)
+    BleSniff {
+        /// Capture to read: a file, a FIFO a sniffer is writing, or "-"
+        /// for stdin (the default when no sniffer command is given)
+        #[arg(long)]
+        pcap: Option<PathBuf>,
+        /// Report only Bluetooth 5 traffic (extended advertising, LE
+        /// Coded); leave out Bluetooth 4 advertising
+        #[arg(long)]
+        bt5_only: bool,
+        #[command(flatten)]
+        output: OutputOpts,
+        /// Sniffer command that writes pcap to its stdout (after --), e.g.
+        /// `-- tshark -i COM5-4.4 -w -`
         #[arg(last = true)]
         command: Vec<String>,
     },
@@ -444,7 +612,7 @@ enum Command {
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
         /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot,
-        /// flex, vdes, time, meshtastic, meshcore
+        /// flex, vdes, time, meshtastic, meshcore, fanet, ble, bt-classic
         #[arg(short, long, default_value = "acars")]
         mode: String,
         /// Capture sample rate in Hz (the mode's plan default when omitted)
@@ -590,9 +758,24 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Command::Devices { filter } => commands::devices::run(&filter),
         Command::Decode { file, format, tune, output, airband } => {
+            // Remote ID over Bluetooth reads a packet capture. (An IQ
+            // recording of a Bluetooth channel, named by --format or its
+            // extension, takes the normal path below.)
+            if tune.mode.parse() == Ok(xng_types::Mode::RidBt) && format.is_none() && IqFormat::from_extension(&file).is_none() {
+                let (outputs, station_ident) = output.build()?;
+                return commands::rid_bt::run(&file, station_ident, outputs);
+            }
             // "-" reads IQ from stdin (ECO-15): KiwiSDR/GNU Radio/rx_sdr pipes.
             let is_stdin = file.as_os_str() == "-";
+            // A mono WAV (or --format audio) is receiver audio, not IQ: it is
+            // FM-modulated back into IQ for the narrowband FM modes.
+            let audio = !is_stdin
+                && match format.as_deref() {
+                    Some(f) => f.eq_ignore_ascii_case("audio"),
+                    None => xng_sdr::audio::is_audio_wav(&file),
+                };
             let fmt = match format.as_deref() {
+                _ if audio => IqFormat::Cf32,
                 Some(f) => f.parse().map_err(|e: String| anyhow::anyhow!(e))?,
                 None if is_stdin => anyhow::bail!(
                     "reading IQ from stdin (-) requires an explicit --format (cf32|cs16|cs8|cu8)"
@@ -608,13 +791,15 @@ fn main() -> anyhow::Result<()> {
             outputs.airframes = Some(output.airframes_router(&station_ident, &[mode])?);
             outputs.airband = airband.outputs()?;
             let airband_session = airband.session()?;
-            let source = if is_stdin {
-                FileIqSource::open_stdin(fmt, rate, center_hz)
+            let source: Box<dyn xng_sdr::IqSource> = if audio {
+                Box::new(xng_sdr::AudioWavSource::open(&file, rate, center_hz)?)
+            } else if is_stdin {
+                Box::new(FileIqSource::open_stdin(fmt, rate, center_hz))
             } else {
-                FileIqSource::open(&file, fmt, rate, center_hz)?
+                Box::new(FileIqSource::open(&file, fmt, rate, center_hz)?)
             };
             runtime::run_session(
-                Box::new(source),
+                source,
                 runtime::SessionConfig {
                     mode,
                     center_hz,
@@ -634,6 +819,8 @@ fn main() -> anyhow::Result<()> {
                     ais_filter: Default::default(),
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Max),
                     max_ppm: tune.max_ppm,
+                    sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
                 },
             )
@@ -666,6 +853,30 @@ fn main() -> anyhow::Result<()> {
             }
             outputs.airframes = Some(router);
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
+        }
+        Command::Wifi { pcap, iface, channels, dwell_ms, no_hop, all_frames, realtime, output } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::wifi::run(
+                commands::wifi::WifiOpts {
+                    pcap,
+                    iface,
+                    channels,
+                    dwell: std::time::Duration::from_millis(dwell_ms.max(20)),
+                    no_hop,
+                    all_frames,
+                    realtime,
+                },
+                station_ident,
+                outputs,
+            )
+        }
+        Command::BleSniff { pcap, bt5_only, output, command } => {
+            let (outputs, station_ident) = output.build()?;
+            commands::ble_sniff::run(
+                commands::ble_sniff::BleSniffOpts { pcap, command, bt5_only },
+                station_ident,
+                outputs,
+            )
         }
         Command::Survey {
             sdr,
@@ -748,6 +959,8 @@ fn main() -> anyhow::Result<()> {
                     ais_filter: Default::default(),
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
+                    sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: Default::default(),
                     outputs: runtime::OutputConfig {
                         console: ConsoleFormat::Pretty,
@@ -771,6 +984,7 @@ fn main() -> anyhow::Result<()> {
                         zmq: Vec::new(),
                         airframes: None,
                         own_ship_mmsi: None,
+                        sonde: Default::default(),
                         airband: Default::default(),
                     },
                 },
@@ -994,6 +1208,8 @@ fn listen(
                     ais_filter: Default::default(),
                     demod_effort: tune.demod_effort.unwrap_or(runtime::DemodEffort::Live),
                     max_ppm: tune.max_ppm,
+                    sonde: tune.sonde(),
+                    fpv: tune.fpv(),
                     airband: airband_session,
         },
     )

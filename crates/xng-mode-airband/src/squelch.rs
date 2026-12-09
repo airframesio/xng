@@ -96,6 +96,13 @@ pub enum Transition {
     Closed,
 }
 
+/// A carrier alone (channel power under the threshold) must last this many
+/// blocks longer than `open_blocks` before it opens the squelch: the
+/// detector's 32 ms window stretches a short burst (an impulse, a key click)
+/// by a few blocks, and a real weak call lasts seconds, so the wait costs
+/// only latency (the caller keeps the extra pre-roll).
+pub const CARRIER_EXTRA_BLOCKS: u32 = 10;
+
 /// Rate per block at which the floor falls toward a quieter block.
 const FLOOR_DOWN: f32 = 0.25;
 
@@ -107,6 +114,8 @@ pub struct Squelch {
     floor_up_open: f32,
     open: bool,
     above: u32,
+    /// Consecutive blocks with signal by power or by carrier.
+    above_any: u32,
     below: u32,
     open_blocks: u32,
     hang_blocks: u32,
@@ -128,6 +137,7 @@ impl Squelch {
             floor_up_open: up(60.0),
             open: matches!(mode, SquelchMode::Off),
             above: 0,
+            above_any: 0,
             below: 0,
             open_blocks: blocks(open_s),
             hang_blocks: if hang_s <= 0.0 { 0 } else { blocks(hang_s) },
@@ -166,6 +176,14 @@ impl Squelch {
     /// Feed one block's mean power (dBFS). `tone_ok` is the CTCSS gate (pass
     /// `true` when no tone is configured).
     pub fn update(&mut self, power_db: f32, tone_ok: bool) -> Transition {
+        self.update_with_carrier(power_db, tone_ok, false)
+    }
+
+    /// Like [`update`](Self::update), with an AM carrier detector's verdict
+    /// for the block: a steady carrier counts as signal for opening and
+    /// keeps the squelch from closing, whatever the channel power does, and
+    /// the floor only creeps up under it at the open-state rate.
+    pub fn update_with_carrier(&mut self, power_db: f32, tone_ok: bool, carrier: bool) -> Transition {
         if !power_db.is_finite() {
             return Transition::None;
         }
@@ -173,7 +191,7 @@ impl Squelch {
         let floor = self.floor_db.get_or_insert(power_db);
         if power_db < *floor {
             *floor += FLOOR_DOWN * (power_db - *floor);
-        } else if !self.open || self.below > 0 {
+        } else if (!self.open || self.below > 0) && !carrier {
             *floor += self.floor_up * (power_db - *floor);
         } else {
             *floor += self.floor_up_open * (power_db - *floor);
@@ -185,26 +203,26 @@ impl Squelch {
 
         let open_at = self.threshold_db();
         if !self.open {
-            if power_db >= open_at && tone_ok {
-                self.above += 1;
-                if self.above >= self.open_blocks {
-                    self.open = true;
-                    self.above = 0;
-                    self.below = 0;
-                    return Transition::Opened;
-                }
-            } else {
+            let loud = power_db >= open_at && tone_ok;
+            self.above = if loud { self.above + 1 } else { 0 };
+            self.above_any = if (loud || carrier) && tone_ok { self.above_any + 1 } else { 0 };
+            if self.above >= self.open_blocks || self.above_any >= self.open_blocks + CARRIER_EXTRA_BLOCKS {
+                self.open = true;
                 self.above = 0;
+                self.above_any = 0;
+                self.below = 0;
+                return Transition::Opened;
             }
             Transition::None
         } else {
             let close_at = open_at - HYSTERESIS_DB;
-            if power_db < close_at || !tone_ok {
+            if (power_db < close_at && !carrier) || !tone_ok {
                 self.below += 1;
                 if self.below > self.hang_blocks {
                     self.open = false;
                     self.below = 0;
                     self.above = 0;
+                    self.above_any = 0;
                     return Transition::Closed;
                 }
             } else {
@@ -223,6 +241,7 @@ impl Squelch {
     pub fn reset(&mut self) {
         self.open = matches!(self.mode, SquelchMode::Off);
         self.above = 0;
+        self.above_any = 0;
         self.below = 0;
     }
 
@@ -332,6 +351,32 @@ mod tests {
             }
         }
         assert!(closed);
+    }
+
+    #[test]
+    fn carrier_opens_and_holds_a_weak_call() {
+        let mut s = sq();
+        for _ in 0..100 {
+            s.update(-50.0, true);
+        }
+        // 4 dB over the floor: the power test alone never opens...
+        for _ in 0..50 {
+            assert_eq!(s.update(-46.0, true), Transition::None);
+        }
+        // ...but with a carrier it does (after the extra wait), and stays
+        // open through dips.
+        for _ in 0..(1 + CARRIER_EXTRA_BLOCKS) {
+            assert_eq!(s.update_with_carrier(-46.0, true, true), Transition::None);
+        }
+        assert_eq!(s.update_with_carrier(-46.0, true, true), Transition::Opened);
+        for _ in 0..100 {
+            assert_eq!(s.update_with_carrier(-49.0, true, true), Transition::None);
+        }
+        assert!((s.noise_db() + 50.0).abs() < 1.5, "{}", s.noise_db());
+        for _ in 0..10 {
+            assert_eq!(s.update_with_carrier(-50.0, true, false), Transition::None);
+        }
+        assert_eq!(s.update_with_carrier(-50.0, true, false), Transition::Closed);
     }
 
     #[test]

@@ -94,6 +94,32 @@ fn decodes_extended_frame_after_rs_correction() {
 }
 
 #[test]
+fn extended_frame_blocks() {
+    // The 518-byte oracle frame carries a GPS raw block (0x7D) and an
+    // XDATA block (0x7E) from instrument type 0x40, chain position 1.
+    let d = decode_dewhitened(&hex(FRAME2_ERR_HEX)).expect("decode");
+    let f = &d.frame;
+    assert_eq!(f.frame_type.as_deref(), Some("extended"));
+    assert!(f.crc.gps_raw);
+    assert!(f.crc.xdata);
+    assert!(f.gps_raw.is_some());
+    assert!(!f.gps_sats.is_empty());
+    assert_eq!(f.xdata.len(), 1);
+    let x = &f.xdata[0];
+    assert_eq!(x.instrument_id, 0x40);
+    assert_eq!(x.chain, 1);
+    assert!(x.raw.starts_with("0001 10790   31.7"));
+    assert!(!f.encrypted);
+    let s = f.status.expect("status");
+    assert_eq!(s.cal_index, 15);
+
+    // The standard frame has neither.
+    let d = decode_dewhitened(&hex(FRAME1_HEX)).expect("decode");
+    assert_eq!(d.frame.frame_type.as_deref(), Some("standard"));
+    assert!(d.frame.xdata.is_empty());
+}
+
+#[test]
 fn on_air_path_dewhitens_then_decodes() {
     // Re-whiten the de-whitened oracle frame to reconstruct the on-air byte
     // stream, then decode through the full on-air path. The whitening

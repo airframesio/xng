@@ -90,3 +90,20 @@ modulate→demod path is self-generated rather than pinned to captured RF.
   reference decoder does not decode their bodies; we surface the format and any
   recoverable self-id MMSI and mark them unsupported rather than fabricate
   fields.
+
+## VHF channel 70 (2026-12-08)
+
+- **Front end** (`src/vhf.rs`): written from ITU-R M.493 facts only (1200 Bd,
+  1300 Hz = Y = binary 1, 2100 Hz = B = binary 0, FM channel). No decoder code
+  was read for it.
+- **Real recordings**: `tests/testdata/vhf/*.wav` are the off-air samples of
+  **vhf-dsc** (James Blackwell, MIT; fork at github.com/vk4tmz/vhf-dsc-forked),
+  FM audio from an RTL-SDR on the UK south coast. Copied unchanged with the MIT
+  notice (`tests/testdata/vhf/LICENSE`). The expected decodes (call kind and
+  self MMSI) come from its published `test_samples.py` table; the rest of each
+  assertion (positions, channels, MMSIs) was read from xng's own decode and
+  checked against the symbol stream by hand. None of its Python code was used.
+- **Bench fixture** `bench/data/dsc_vhf_24000.cs8`: the same recordings
+  FM-modulated (±3 kHz) onto 24 kS/s IQ by a local script, plus its empty
+  channel recording.
+- msdr and SDRangel (GPL) were not consulted.

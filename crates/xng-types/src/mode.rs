@@ -60,6 +60,12 @@ pub enum Mode {
     Meshtastic,
     /// MeshCore LoRa mesh packets (sync word 0x12).
     MeshCore,
+    /// Bluetooth 5 extended advertising and LE Coded PHY ("long range"),
+    /// including broadcast Remote ID over Bluetooth 5 (2.4 GHz).
+    Ble5,
+    /// FANET (Flying Ad-hoc Network): LoRa tracking, names, messages and
+    /// weather from paragliders, UAVs and ground stations (sync word 0xF1).
+    Fanet,
     /// DME / TACAN ground transponders (962–1213 MHz pulse pairs, receive
     /// only): pair rate, Morse ident, channel and VOR/ILS pairing.
     Dme,
@@ -69,6 +75,34 @@ pub enum Mode {
     /// ILS localizer (108.10–111.95 MHz) and glideslope (328.6–335.4 MHz)
     /// monitoring: DDM, SDM, ident. Receive only, not for navigation.
     Ils,
+    /// DJI DroneID: the vendor identification broadcast of DJI drones
+    /// (OcuSync OFDM bursts on 2.4 / 5.8 GHz; legacy Wi-Fi beacon element).
+    DjiDroneid,
+    /// Encrypted drone link detection: control and video links (DJI
+    /// OcuSync, ExpressLRS, Crossfire, ...) found by their signal shape,
+    /// timing and hopping, without decoding. Receive only.
+    DroneLink,
+    /// Drone Remote ID over Wi-Fi: ASTM F3411 / EN 4709-002 beacon and NAN
+    /// frames and the French beacon format, from a Wi-Fi adapter, a pcap or
+    /// SDR IQ (802.11b DSSS).
+    RidWifi,
+    /// Analog FPV video transmitter detection (wideband FM PAL/NTSC video
+    /// on the 5.8 GHz and 1.2/1.3 GHz channel plans). Detection only: no
+    /// picture.
+    Fpv,
+    /// Drone Remote ID over Bluetooth (ASTM F3411 / EN 4709-002 Open Drone
+    /// ID in Bluetooth 4 legacy and Bluetooth 5 long range advertisements).
+    RidBt,
+    /// Bluetooth Low Energy advertising (LE 1M GFSK on 2402/2426/2480 MHz):
+    /// device sightings with decoded advertising data.
+    Ble,
+    /// Bluetooth Classic (BR/EDR) baseband: piconet access codes (LAP),
+    /// packet headers, UAP recovery and inquiry-response FHS packets.
+    BtClassic,
+    /// Analog video (PAL / NTSC composite on an FM or AM carrier, as sent
+    /// by analog FPV drone video transmitters): lock, signal details and the
+    /// live picture.
+    AnalogVideo,
     /// Message injected via a wrapped external decoder.
     Extern,
 }
@@ -101,9 +135,19 @@ impl Mode {
             Mode::Airband => "airband",
             Mode::Meshtastic => "meshtastic",
             Mode::MeshCore => "meshcore",
+            Mode::Ble5 => "ble5",
+            Mode::Fanet => "fanet",
             Mode::Dme => "dme",
             Mode::Vor => "vor",
             Mode::Ils => "ils",
+            Mode::DjiDroneid => "dji-droneid",
+            Mode::DroneLink => "drone-link",
+            Mode::RidWifi => "rid-wifi",
+            Mode::Fpv => "fpv",
+            Mode::RidBt => "rid-bt",
+            Mode::Ble => "ble",
+            Mode::BtClassic => "bt-classic",
+            Mode::AnalogVideo => "analog-video",
             Mode::Extern => "extern",
         }
     }
@@ -136,9 +180,18 @@ impl Mode {
             Mode::Airband,
             Mode::Meshtastic,
             Mode::MeshCore,
+            Mode::Ble5,
+            Mode::Fanet,
             Mode::Dme,
             Mode::Vor,
             Mode::Ils,
+            Mode::DjiDroneid,
+            Mode::DroneLink,
+            Mode::RidWifi,
+            Mode::Fpv,
+            Mode::Ble,
+            Mode::BtClassic,
+            Mode::AnalogVideo,
         ]
     }
 }
@@ -179,9 +232,23 @@ impl std::str::FromStr for Mode {
             "airband" | "voice" | "atc" => Ok(Mode::Airband),
             "meshtastic" | "mesh" => Ok(Mode::Meshtastic),
             "meshcore" => Ok(Mode::MeshCore),
+            "ble5" | "bt5" | "ble-lr" | "ble-coded" | "ble-ext" => Ok(Mode::Ble5),
+            "fanet" | "fanet+" | "fanet-plus" => Ok(Mode::Fanet),
             "dme" | "tacan" => Ok(Mode::Dme),
             "vor" | "dvor" | "vor-dme" | "vortac" => Ok(Mode::Vor),
             "ils" | "localizer" | "loc" | "glideslope" | "glidepath" | "gs" => Ok(Mode::Ils),
+            "dji-droneid" | "dji_droneid" | "djidroneid" | "droneid" | "dji" => Ok(Mode::DjiDroneid),
+            "drone-link" | "dronelink" | "drone-links" | "ocusync" | "elrs" => Ok(Mode::DroneLink),
+            "rid-wifi" | "ridwifi" | "wifi-rid" | "remoteid-wifi" | "remote-id-wifi" => {
+                Ok(Mode::RidWifi)
+            }
+            "fpv" | "fpv-detect" | "analog-fpv" | "vtx" => Ok(Mode::Fpv),
+            "rid-bt" | "ridbt" | "rid-bluetooth" | "remoteid-bt" | "remote-id-bt" => Ok(Mode::RidBt),
+            "ble" | "btle" | "bluetooth-le" | "bluetooth-low-energy" => Ok(Mode::Ble),
+            "bt-classic" | "btclassic" | "bluetooth" | "bluetooth-classic" | "bredr" | "br-edr" => {
+                Ok(Mode::BtClassic)
+            }
+            "analog-video" | "analogvideo" | "atv" | "video" | "fpv-video" => Ok(Mode::AnalogVideo),
             other => Err(format!("unknown mode: {other}")),
         }
     }
@@ -200,6 +267,14 @@ mod tests {
             let parsed: Mode = mode.as_str().parse().unwrap();
             assert_eq!(parsed, *mode);
         }
+    }
+
+    #[test]
+    fn rid_bt_names() {
+        assert_eq!("rid-bt".parse::<Mode>(), Ok(Mode::RidBt));
+        assert_eq!("RID-Bluetooth".parse::<Mode>(), Ok(Mode::RidBt));
+        assert_eq!(Mode::RidBt.as_str(), "rid-bt");
+        assert_eq!(serde_json::to_string(&Mode::RidBt).unwrap(), "\"rid_bt\"");
     }
 
     #[test]

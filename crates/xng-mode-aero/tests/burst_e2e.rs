@@ -3,7 +3,6 @@
 
 use num_complex::Complex;
 use xng_dsp::scramble::Lfsr15;
-use xng_dsp::viterbi::Viterbi;
 use xng_mode_aero::modulate::modulate;
 use xng_mode_aero::{su, AeroBurstDecoder, CHANNEL_RATE};
 
@@ -26,7 +25,7 @@ fn t_burst_bits(decoded_bytes: &[u8]) -> Vec<u8> {
     let mut bits: Vec<u8> =
         decoded_bytes.iter().flat_map(|&b| (0..8).map(move |i| (b >> i) & 1)).collect();
     Lfsr15::new().apply(&mut bits);
-    let coded = Viterbi::k7().encode(&bits);
+    let coded = xng_mode_aero::frame::aero_viterbi().encode(&bits);
 
     let mut out: Vec<u8> = (0..74).map(|i| (i % 2) as u8).collect(); // alternating
     for i in (0..32).rev() {
@@ -116,7 +115,7 @@ fn decodes_r_burst() {
         let mut bits: Vec<u8> =
             bytes.iter().flat_map(|&b| (0..8).map(move |i| (b >> i) & 1)).collect();
         Lfsr15::new().apply(&mut bits);
-        let coded = Viterbi::k7().encode(&bits);
+        let coded = xng_mode_aero::frame::aero_viterbi().encode(&bits);
         let mut burst_bits: Vec<u8> = (0..74).map(|i| (i % 2) as u8).collect();
         for i in (0..32).rev() {
             burst_bits.push(((xng_mode_aero::frame::UW >> i) & 1) as u8);
@@ -165,7 +164,7 @@ fn decodes_r_control_su() {
     let mut bits: Vec<u8> =
         bytes.iter().flat_map(|&b| (0..8).map(move |i| (b >> i) & 1)).collect();
     Lfsr15::new().apply(&mut bits);
-    let coded = Viterbi::k7().encode(&bits);
+    let coded = xng_mode_aero::frame::aero_viterbi().encode(&bits);
     let mut burst_bits: Vec<u8> = (0..74).map(|i| (i % 2) as u8).collect();
     for i in (0..32).rev() {
         burst_bits.push(((xng_mode_aero::frame::UW >> i) & 1) as u8);

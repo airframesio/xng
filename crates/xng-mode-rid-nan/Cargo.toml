@@ -1,0 +1,12 @@
+[package]
+name = "xng-mode-rid-nan"
+description = "Wi-Fi NAN (Neighbor Awareness Networking) decoder for xng: Service Discovery Frames and NAN beacons, with the ASTM F3411 / ASD-STAN EN 4709-002 Remote ID service extracted for the Open Drone ID layer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

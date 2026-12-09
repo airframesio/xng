@@ -19,6 +19,8 @@ use xng_mode_stdc::StdcChannelDecoder;
 use xng_mode_vdl2::{Vdl2ChannelDecoder, Vdl2MultiChannelDecoder};
 // New-mode decode cores (IQ demod + ChannelDecoder + to_message per crate).
 use xng_mode_adsl::AdslChannelDecoder;
+use xng_mode_droneid::DroneIdDecoder;
+use xng_mode_bluetooth::{BleChannelDecoder, ClassicChannelDecoder};
 use xng_mode_atcs::AtcsChannelDecoder;
 use xng_mode_aprs::AprsChannelDecoder;
 use xng_mode_dsc::DscChannelDecoder;
@@ -30,9 +32,12 @@ use xng_mode_vdes::VdesChannelDecoder;
 use xng_mode_sarsat::SarsatChannelDecoder;
 use xng_mode_sonde::SondeChannelDecoder;
 use xng_mode_time::TimeChannelDecoder;
+use xng_mode_ble5::Ble5ChannelDecoder;
 use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
+use xng_mode_dronelink::DroneLinkDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
+use xng_mode_rid_wifi::RidWifiSdrDecoder;
 use xng_mode_uat::UatChannelDecoder;
 use xng_sdr::{IqSource, SdrError};
 use xng_types::{AppInfo, ChannelInfo, Message, MessageBody, Mode, Provenance, SdrInfo, StationIdentity};
@@ -88,6 +93,8 @@ pub struct OutputConfig {
     /// Airband audio outputs (recordings, UDP PCM, Icecast, scan stream, ATC
     /// feeder).
     pub airband: crate::airband::AirbandOutputs,
+    /// Radiosonde tracking, history and uploads (`[outputs.sonde]`).
+    pub sonde: crate::outputs::sonde::SondeOutputs,
 }
 
 pub struct SessionConfig {
@@ -111,6 +118,10 @@ pub struct SessionConfig {
     pub demod_effort: DemodEffort,
     /// VDL2 CFO reject (ppm); `None` disables it (VDL2-7).
     pub max_ppm: Option<f64>,
+    /// Radiosonde band scanning (sonde sessions only).
+    pub sonde: crate::sonde_scan::SondeScanSettings,
+    /// Analog FPV detection and band scanning (fpv sessions only).
+    pub fpv: crate::fpv_scan::FpvSettings,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -411,15 +422,42 @@ pub(crate) enum ModeChannel {
     Flex(FlexChannelDecoder),
     Vdes(VdesChannelDecoder),
     Sonde(SondeChannelDecoder),
-    Adsl(AdslChannelDecoder),
+    /// Radiosonde band scanner: finds sondes anywhere in the capture's part
+    /// of 400–406 MHz and runs a decoder on each while it is heard. Serves
+    /// one stats row (the watched band's middle); the messages carry their
+    /// own channel.
+    SondeScan(Box<xng_mode_sonde::scanner::SondeScanner>),
+    /// ADS-L FSK, plus FANET (LoRa) on a channel that carries both.
+    Adsl(AdslChannelDecoder, Option<Box<LoraChannelDecoder>>),
+    RidBt(Box<xng_mode_rid_bt::RidBtChannelDecoder>),
     Atcs(AtcsChannelDecoder),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
+    /// Bluetooth 5 extended advertising / LE Coded PHY on one LE channel.
+    Ble5(Box<Ble5ChannelDecoder>),
+    /// BLE advertising channel (LE 1M).
+    Ble(Box<BleChannelDecoder>),
+    /// Bluetooth Classic (BR) channel: access codes, headers, FHS.
+    BtClassic(Box<ClassicChannelDecoder>),
     /// DME / TACAN ground transponder (receive only).
     Dme(Box<DmeChannelDecoder>),
     /// VOR, ILS localizer or glideslope (receive-only measurements).
     Navaid(Box<NavaidChannelDecoder>),
+    /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
+    DjiDroneid(Box<DroneIdDecoder>),
+    /// Encrypted drone link detection over the whole capture.
+    DroneLink(Box<DroneLinkDecoder>),
+    /// Analog video on the whole capture: reports as messages, pictures to
+    /// the video hub.
+    AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
+    /// Drone Remote ID from 802.11b DSSS beacons (wideband: the capture is
+    /// the Wi-Fi channel).
+    RidWifi(Box<RidWifiSdrDecoder>),
+    /// Analog FPV video transmitter detector: takes the whole capture and
+    /// may ask the radio to retune (band scanning). Serves one stats row;
+    /// the messages carry the channel each transmitter is on.
+    Fpv(Box<xng_mode_fpv::FpvDetector>),
     /// Placeholder for one airband channel; `collapse_airband` folds every
     /// placeholder of a session into one [`ModeChannel::AirbandSet`].
     AirbandPending,
@@ -428,7 +466,42 @@ pub(crate) enum ModeChannel {
     AirbandSet(Box<crate::airband::set::AirbandSet>),
 }
 
+/// A drone link report as a message. The periodic capture summary is
+/// logged instead: it describes the capture, not a drone.
+fn drone_link_message(ev: &xng_mode_dronelink::LinkEvent, freq: u64, prov: &Provenance) -> Option<Message> {
+    match ev {
+        xng_mode_dronelink::LinkEvent::Link(_) => Some(xng_mode_dronelink::to_message(ev, freq, prov.clone())),
+        xng_mode_dronelink::LinkEvent::Status(s) => {
+            tracing::info!(
+                "drone-link {:.3} MHz: {} link(s), {:.0} bursts/s, left out: {} Wi-Fi, {} Bluetooth, {} analog video, {} unclassified; floor {:.1} dBFS/bin",
+                freq as f64 / 1e6,
+                s.links,
+                s.bursts_per_s,
+                s.rejected_wifi,
+                s.rejected_bluetooth,
+                s.rejected_analog_video,
+                s.unclassified,
+                s.noise_floor_db
+            );
+            None
+        }
+    }
+}
+
 impl ModeChannel {
+    /// Give decoders that use the receiver's position (ADS-B CPR, time
+    /// station propagation delay) the configured position.
+    fn set_receiver_position(&mut self, pos: Option<(f64, f64)>) {
+        let Some((lat, lon)) = pos else {
+            return;
+        };
+        match self {
+            ModeChannel::Adsb(d) => d.set_receiver_position(lat, lon),
+            ModeChannel::Time(d) => d.set_receiver_position(lat, lon),
+            _ => {}
+        }
+    }
+
     fn new(
         mode: Mode,
         sample_rate: f64,
@@ -480,16 +553,47 @@ impl ModeChannel {
                 }
                 Ok(Self::Uat(UatChannelDecoder::new(sample_rate)?))
             }
-            Mode::Sarsat => Ok(Self::Sarsat(SarsatChannelDecoder::new(sample_rate, offset)?)),
-            Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::new(sample_rate, offset)?)),
+            Mode::RidWifi => {
+                if offset.abs() > 1e-6 {
+                    return Err("rid-wifi uses the whole capture: tune -c to the Wi-Fi channel centre (2437M for channel 6) and pass the same frequency to --channels".into());
+                }
+                Ok(Self::RidWifi(Box::new(RidWifiSdrDecoder::new(sample_rate)?)))
+            }
+            Mode::Sarsat => {
+                let mut d = SarsatChannelDecoder::new(sample_rate, offset)?;
+                // Second-generation (DSSS) beacons sit around 406.050 MHz; a
+                // channel near there also runs the SGB receiver when the
+                // capture is wide enough.
+                if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000
+                    && sample_rate >= xng_mode_sarsat::sgb::SGB_RATE
+                {
+                    d.enable_second_generation()?;
+                }
+                Ok(Self::Sarsat(d))
+            }
+            Mode::Dsc => Ok(Self::Dsc(DscChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
             Mode::Navtex => Ok(Self::Navtex(NavtexChannelDecoder::new(sample_rate, offset)?)),
+            // 1680 MHz sondes (LMS6-1680) need their own wide channel.
+            Mode::Sonde if freq >= 1_000_000_000 => {
+                Ok(Self::Sonde(SondeChannelDecoder::new_l_band(sample_rate, offset)?))
+            }
             Mode::Sonde => Ok(Self::Sonde(SondeChannelDecoder::new(sample_rate, offset)?)),
-            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::new(sample_rate, offset)?)),
+            // 868.2 / 868.4 MHz carry the M-band, 869.525 MHz the two O-band
+            // modulations; the decoder picks by channel frequency. 868.2 and
+            // 920.8 MHz also carry FANET (LoRa SF7).
+            Mode::AdsL => {
+                let fanet = match xng_mode_lora::fanet_decoder(sample_rate, offset, freq as f64) {
+                    Some(d) => Some(Box::new(d?)),
+                    None => None,
+                };
+                Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?, fanet))
+            }
+            Mode::RidBt => Ok(Self::RidBt(Box::new(xng_mode_rid_bt::RidBtChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
-            // POCSAG transmits at 512/1200/2400 Bd; 1200 is the most common.
-            // (Per-session baud selection is a follow-up config knob.)
-            Mode::Pocsag => Ok(Self::Pocsag(PocsagChannelDecoder::new(sample_rate, offset, 1200)?)),
+            // POCSAG: all three rates (512/1200/2400) at once; networks often
+            // mix two rates on one frequency.
+            Mode::Pocsag => Ok(Self::Pocsag(PocsagChannelDecoder::new_auto(sample_rate, offset)?)),
             Mode::Eot => Ok(Self::Eot(EotChannelDecoder::new(sample_rate, offset)?)),
             // FLEX: baud 0 = auto-detect the rate from the Sync 1 A-code
             // (1600 2-FSK / 3200 / 6400 4-FSK) — real US paging is 4-level.
@@ -513,11 +617,16 @@ impl ModeChannel {
             ))),
             // LoRa mesh: the preset (SF/BW) comes from --lora-preset or the
             // mode's default for the tuned carrier.
-            Mode::Meshtastic | Mode::MeshCore => {
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => {
                 // `freq` is already the channel's own frequency.
                 let carrier = freq as f64;
                 Ok(Self::Lora(Box::new(LoraChannelDecoder::new(mode, sample_rate, offset, carrier)?)))
             }
+            // Bluetooth 5: `freq` picks the LE channel (2402..2480 MHz).
+            Mode::Ble5 => Ok(Self::Ble5(Box::new(Ble5ChannelDecoder::new(sample_rate, offset, freq as f64)?))),
+            // BLE: the channel frequency selects the whitening sequence.
+            Mode::Ble => Ok(Self::Ble(Box::new(BleChannelDecoder::new(sample_rate, offset, freq)?))),
+            Mode::BtClassic => Ok(Self::BtClassic(Box::new(ClassicChannelDecoder::new(sample_rate, offset, freq)?))),
             // VOR: any channel; ILS: localizer or glideslope by frequency.
             Mode::Vor => Ok(Self::Navaid(Box::new(NavaidChannelDecoder::new(NavaidKind::Vor, sample_rate, offset)?))),
             Mode::Ils => {
@@ -526,6 +635,28 @@ impl ModeChannel {
                     return Err(format!("{freq} Hz is a VOR channel: use --mode vor"));
                 }
                 Ok(Self::Navaid(Box::new(d)))
+            }
+            Mode::DjiDroneid => Ok(Self::DjiDroneid(Box::new(DroneIdDecoder::new(sample_rate, offset)?))),
+            // Drone links are found across the whole capture, like ADS-B.
+            Mode::DroneLink => {
+                if offset.abs() > 1e-6 {
+                    return Err("drone link detection watches the whole capture: pass the capture centre as the one channel (e.g. -c 2440M --channels 2440)".into());
+                }
+                Ok(Self::DroneLink(Box::new(DroneLinkDecoder::new(sample_rate, freq)?)))
+            }
+            // Analog video is as wide as the capture: tuned to the carrier.
+            Mode::AnalogVideo => {
+                if offset.abs() > 1e-6 {
+                    return Err("analog video uses the whole capture: tune -c to the video carrier and pass it as the one channel".into());
+                }
+                crate::video::hub().register(freq);
+                Ok(Self::AnalogVideo(Box::new(xng_mode_atv::AtvDecoder::new(sample_rate)?)))
+            }
+            // The detector watches the whole capture, wherever it is tuned
+            // (`add_fpv_detector` applies the session's settings).
+            Mode::Fpv => {
+                let center = (freq as f64 - offset).round().max(0.0) as u64;
+                Ok(Self::Fpv(Box::new(xng_mode_fpv::FpvDetector::new(sample_rate, center, Default::default())?)))
             }
             other => Err(format!("mode {other} has no native core yet")),
         }
@@ -536,7 +667,17 @@ impl ModeChannel {
     /// capture); every other mode has a fixed passband.
     fn capture_passband_hz(mode: Mode, freq: u64) -> f64 {
         match mode {
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::capture_passband_hz(mode, freq as f64),
+            Mode::Dsc => xng_mode_dsc::passband_hz(freq),
+            // FANET at 920.8 MHz is 500 kHz wide.
+            Mode::AdsL => xng_mode_lora::fanet::channel_for(freq as f64)
+                .map_or(0.0, |bw| bw / 2.0)
+                .max(xng_mode_adsl::CHANNEL_PASSBAND_HZ),
+            Mode::Sarsat if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000 => {
+                xng_mode_sarsat::sgb::SGB_PASSBAND_HZ
+            }
+            // 1680 MHz sondes (LMS6-1680) swing about ±50 kHz.
+            Mode::Sonde if freq >= 1_000_000_000 => xng_mode_sonde::LBAND_PASSBAND_HZ,
             _ => Self::passband_hz(mode),
         }
     }
@@ -549,12 +690,13 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
             Mode::Sonde => xng_mode_sonde::CHANNEL_PASSBAND_HZ,
             Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
+            Mode::RidBt => xng_mode_rid_bt::sdr::CHANNEL_PASSBAND_HZ,
             Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
             Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
             Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
@@ -562,10 +704,13 @@ impl ModeChannel {
             Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
             Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
             Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-            Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+            Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
             Mode::Airband => xng_mode_airband::FRONT_PASSBAND_HZ,
             Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
+            Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_PASSBAND_HZ,
             Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
+            Mode::DjiDroneid => xng_mode_droneid::CHANNEL_PASSBAND_HZ,
             _ => xng_mode_acars::CHANNEL_PASSBAND_HZ,
         }
     }
@@ -583,11 +728,13 @@ impl ModeChannel {
             Self::IridiumWide(_) => xng_mode_iridium::CHANNEL_RATE,
             Self::Adsb(_) => 2_000_000.0,
             Self::Uat(_) => xng_mode_uat::CHANNEL_RATE,
+            Self::RidWifi(_) => xng_mode_rid_wifi::SDR_SAMPLE_RATE,
             Self::Sarsat(_) => xng_mode_sarsat::CHANNEL_RATE,
-            Self::Dsc(_) => xng_mode_dsc::CHANNEL_RATE,
+            Self::Dsc(d) => d.channel_rate(),
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
-            Self::Sonde(_) => xng_mode_sonde::CHANNEL_RATE,
-            Self::Adsl(_) => xng_mode_adsl::CHANNEL_RATE,
+            Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
+            Self::Adsl(..) => xng_mode_adsl::CHANNEL_RATE,
+            Self::RidBt(d) => d.channel_rate(),
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
@@ -596,8 +743,15 @@ impl ModeChannel {
             Self::Vdes(_) => xng_mode_vdes::CHANNEL_RATE,
             Self::Time(_) => xng_mode_time::CHANNEL_RATE,
             Self::Lora(d) => d.channel_rate(),
+            Self::Ble5(d) => d.channel_rate(),
+            Self::Ble(d) => d.channel_rate(),
+            Self::BtClassic(d) => d.channel_rate(),
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
+            Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
+            Self::DroneLink(d) => d.sample_rate(),
+            Self::AnalogVideo(d) => d.work_rate(),
+            Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
     }
@@ -624,11 +778,14 @@ impl ModeChannel {
             Self::Iridium(d) => d.level_dbfs(),
             Self::IridiumWide(d) => d.level_dbfs(),
             Self::Uat(d) => d.level_dbfs(),
+            Self::RidWifi(d) => d.level_dbfs(),
             Self::Sarsat(d) => d.level_dbfs(),
             Self::Dsc(d) => d.level_dbfs(),
             Self::Navtex(d) => d.level_dbfs(),
             Self::Sonde(d) => d.level_dbfs(),
-            Self::Adsl(d) => d.level_dbfs(),
+            Self::SondeScan(s) => s.level_dbfs(),
+            Self::Adsl(d, _) => d.level_dbfs(),
+            Self::RidBt(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
@@ -637,8 +794,15 @@ impl ModeChannel {
             Self::Vdes(d) => d.level_dbfs(),
             Self::Time(d) => d.level_dbfs(),
             Self::Lora(d) => d.level_dbfs(),
+            Self::Ble5(d) => d.level_dbfs(),
+            Self::Ble(d) => d.level_dbfs(),
+            Self::BtClassic(d) => d.level_dbfs(),
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
+            Self::DjiDroneid(d) => d.level_dbfs(),
+            Self::DroneLink(d) => d.level_dbfs(),
+            Self::AnalogVideo(d) => d.level_dbfs(),
+            Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
         }
@@ -651,7 +815,15 @@ impl ModeChannel {
         match self {
             // Shared ACARS/VDL2 spans many channels and cannot be tagged with one
             // freq/provenance; `run` drives it directly and never gets here.
-            Self::AcarsShared(_) | Self::Vdl2Shared(_) | Self::AirbandSet(_) | Self::AirbandPending => (Vec::new(), 0, 0),
+            Self::AcarsShared(_) | Self::Vdl2Shared(_) | Self::AirbandSet(_) | Self::AirbandPending | Self::SondeScan(_) => {
+                (Vec::new(), 0, 0)
+            }
+            Self::Fpv(det) => {
+                let events = det.process(iq);
+                let msgs = fpv_messages(det, &events, freq, prov);
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
+            }
             Self::Acars(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -769,6 +941,29 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, ok)
             }
+            // Each confirmed link is one message per evaluation; all count
+            // as good (nothing is decoded, so nothing can fail a check).
+            Self::DroneLink(dec) => {
+                let msgs: Vec<Message> = dec
+                    .process(iq)
+                    .iter()
+                    .filter_map(|e| drone_link_message(e, freq, prov))
+                    .collect();
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
+            }
+            Self::AnalogVideo(dec) => {
+                // Pictures go to the live view; reports become messages.
+                let mut msgs = Vec::new();
+                for ev in dec.process(iq) {
+                    crate::video::hub().publish(freq, &ev);
+                    if let Some(m) = xng_mode_atv::to_message(&ev, freq, prov.clone()) {
+                        msgs.push(m);
+                    }
+                }
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
+            }
             Self::Adsb(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -790,6 +985,9 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, seen)
             }
+            // Wideband like ADS-B: the capture is the 802.11 channel. Frames
+            // seen are DSSS PSDUs; ok counts those whose FCS matched.
+            Self::RidWifi(dec) => dec.process(iq, freq, prov),
             Self::Sarsat(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -821,34 +1019,67 @@ impl ModeChannel {
                 (msgs, seen, seen)
             }
             Self::Sonde(dec) => {
-                let decoded = dec.process(iq);
+                // Every sonde type (RS41, DFM, ...) decodes on the channel.
+                let decoded = dec.process_frames(iq);
                 let seen = decoded.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = decoded
+                let msgs: Vec<Message> = decoded
                     .iter()
-                    .map(|d| xng_mode_sonde::to_message(d, freq, level, prov.clone()))
+                    .map(|d| d.to_message(freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
-            Self::Adsl(dec) => {
-                let frames = dec.process(iq);
-                let seen = frames.len() as u64;
-                let level = dec.level_dbfs();
-                let msgs = frames
+            Self::DjiDroneid(dec) => {
+                let bursts = dec.process(iq);
+                let seen = bursts.len() as u64;
+                let ok = bursts.iter().filter(|b| b.decoded()).count() as u64;
+                let msgs = bursts
                     .iter()
-                    .map(|f| xng_mode_adsl::to_message(f, freq, level, prov.clone()))
+                    .map(|b| xng_mode_droneid::to_message(b, freq, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                (msgs, seen, ok)
+            }
+            Self::RidBt(dec) => {
+                // Every advertising packet on the channel counts as seen;
+                // the ones that are Remote ID and decode are the good ones.
+                let before = dec.packets_seen();
+                let msgs = dec.process(iq, prov);
+                let ok = msgs.len() as u64;
+                (msgs, (dec.packets_seen() - before).max(ok), ok)
+            }
+            Self::Adsl(dec, fanet) => {
+                let frames = dec.process(iq);
+                let mut seen = frames.len() as u64;
+                let mut ok = seen;
+                // A Traffic Uplink packet carries several aircraft: one
+                // message each.
+                let mut msgs: Vec<Message> = frames
+                    .iter()
+                    .flat_map(|f| xng_mode_adsl::to_messages(f, freq, prov.clone()))
+                    .collect();
+                if let Some(fd) = fanet {
+                    let bad_before = fd.crc_failures;
+                    let lora = fd.process(iq);
+                    ok += lora.len() as u64;
+                    seen += lora.len() as u64 + (fd.crc_failures - bad_before);
+                    let level = fd.level_dbfs();
+                    msgs.extend(lora.iter().map(|f| xng_mode_lora::to_message(f, freq, level, prov.clone())));
+                }
+                (msgs, seen, ok)
             }
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
                 let seen = decoded.len() as u64;
+                let crc_ok = decoded.iter().filter(|d| d.frame.packet_crc_ok).count() as u64;
                 let level = dec.level_dbfs();
+                // Idle frames from the base count as seen, not as messages.
                 let msgs = decoded
                     .iter()
+                    .filter(|d| d.is_message())
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                (msgs, seen, crc_ok)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);
@@ -872,27 +1103,33 @@ impl ModeChannel {
             }
             Self::Eot(dec) => {
                 let frames = dec.process(iq);
-                let seen = frames.len() as u64;
+                let commands = dec.take_commands();
+                let seen = (frames.len() + commands.len()) as u64;
                 let level = dec.level_dbfs();
-                // The receive frequency picks the link direction: ~452.9375 MHz
-                // carries HOT→EOT commands ("hot"); ~457.9375 MHz carries
-                // EOT→HOT telemetry ("eot").
-                let is_hot = (freq as i64 - 452_937_500).abs() < (freq as i64 - 457_937_500).abs();
-                let msgs = frames
+                // The 144-bit telemetry layout is only sent by the rear unit
+                // (EOT -> HOT); the head end's commands (HOT -> EOT, S-5701)
+                // have their own layout.
+                let mut msgs: Vec<Message> = frames
                     .iter()
-                    .map(|f| xng_mode_eot::to_message(f, freq, level, is_hot, prov.clone()))
+                    .map(|f| xng_mode_eot::to_message(f, freq, level, false, prov.clone()))
                     .collect();
+                msgs.extend(
+                    commands
+                        .iter()
+                        .map(|c| xng_mode_eot::command_to_message(c, freq, level, prov.clone())),
+                );
                 (msgs, seen, seen)
             }
             Self::Flex(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = frames
+                let msgs: Vec<Message> = frames
                     .iter()
                     .map(|f| xng_mode_flex::to_message(f, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
             Self::Vdes(dec) => {
                 let frames = dec.process(iq);
@@ -929,15 +1166,53 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, ok)
             }
+            Self::Ble(dec) => {
+                let seen_before = dec.frames_seen;
+                let frames = dec.process(iq);
+                let noise = dec.noise_dbfs();
+                let msgs: Vec<Message> = frames
+                    .iter()
+                    .map(|f| xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()))
+                    .collect();
+                (msgs, dec.frames_seen - seen_before, frames.len() as u64)
+            }
+            Self::BtClassic(dec) => {
+                // "Seen" counts access codes of any LAP; "ok" the sightings
+                // that passed confirmation and were reported.
+                let seen_before = dec.frames_seen;
+                let sightings = dec.process(iq);
+                let noise = dec.noise_dbfs();
+                let msgs: Vec<Message> = sightings
+                    .iter()
+                    .map(|s| xng_mode_bluetooth::classic_to_message(s, freq, noise, prov.clone()))
+                    .collect();
+                (msgs, dec.frames_seen - seen_before, sightings.len() as u64)
+            }
             Self::Lora(dec) => {
                 let bad_before = dec.crc_failures;
                 let frames = dec.process(iq);
                 let ok = frames.len() as u64;
                 let seen = ok + (dec.crc_failures - bad_before);
                 let level = dec.level_dbfs();
+                // A FANET frame from a UAV is also a drone detection.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| {
+                        std::iter::once(xng_mode_lora::to_message(f, freq, level, prov.clone()))
+                            .chain(xng_mode_lora::to_drone_message(f, freq, level, prov.clone()))
+                    })
+                    .collect();
+                (msgs, seen, ok)
+            }
+            Self::Ble5(dec) => {
+                let bad_before = dec.crc_failures;
+                let reports = dec.process(iq);
+                let ok = reports.len() as u64;
+                let seen = ok + (dec.crc_failures - bad_before);
+                let now = chrono::Utc::now();
+                let msgs = reports
+                    .iter()
+                    .map(|r| xng_mode_ble5::to_message(r, now, prov.clone()))
                     .collect();
                 (msgs, seen, ok)
             }
@@ -972,6 +1247,27 @@ impl ModeChannel {
             for (_k, freq, level, msgs, seen, ok) in results {
                 out.push(ChannelOut { freq, level, msgs, seen, ok });
             }
+            return;
+        }
+        if let Self::SondeScan(scan) = self {
+            let freq = freqs[0];
+            let mut msgs = Vec::new();
+            for f in scan.process(iq) {
+                let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
+                let m = f.decoded.to_message(f.freq_hz, f.level_dbfs, prov);
+                if let MessageBody::Sonde { kind, details } = &m.body {
+                    let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
+                    scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
+                }
+                msgs.push(m);
+            }
+            for e in scan.take_events() {
+                crate::sonde_scan::log_event(&e);
+            }
+            crate::sonde_scan::publish_status(freq, scan.status());
+            let seen = msgs.len() as u64;
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level: scan.level_dbfs(), msgs, seen, ok });
             return;
         }
         if let Self::AcarsShared(dec) = self {
@@ -1027,9 +1323,104 @@ impl ModeChannel {
 }
 
 impl ModeChannel {
-    /// Flush whatever a decoder holds at end of stream (only DME buffers
-    /// results: its last pairs and an ident still being keyed).
+    /// Flush whatever a decoder holds at end of stream: DME's last pairs
+    /// and an ident still being keyed, a sonde frame cut short, a navaid's
+    /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        if let Self::AirbandSet(set) = self {
+            let results = set.finish(|k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
+            for (_k, freq, level, msgs, seen, ok) in results {
+                out.push(ChannelOut { freq, level, msgs, seen, ok });
+            }
+            return;
+        }
+        if let Self::Sonde(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_sonde::CHANNEL_RATE);
+            let decoded = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = decoded.len() as u64;
+            let msgs: Vec<Message> = decoded.iter().map(|d| d.to_message(freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
+        if let Self::SondeScan(scan) = self {
+            // Each frame keeps the frequency of the channel that read it.
+            let mut msgs = Vec::new();
+            for f in scan.finish() {
+                let prov = base.for_channel(base_index, f.freq_hz, xng_mode_sonde::CHANNEL_RATE);
+                let m = f.decoded.to_message(f.freq_hz, f.level_dbfs, prov);
+                if let MessageBody::Sonde { kind, details } = &m.body {
+                    let encrypted = details.get("encrypted").and_then(|v| v.as_bool()) == Some(true);
+                    scan.note_frame(f.freq_hz, kind, details.get("serial").and_then(|v| v.as_str()), encrypted);
+                }
+                msgs.push(m);
+            }
+            crate::sonde_scan::publish_status(freqs[0], scan.status());
+            let seen = msgs.len() as u64;
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::DroneLink(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, dec.sample_rate());
+            let msgs: Vec<Message> = dec
+                .finish(None)
+                .iter()
+                .filter_map(|e| drone_link_message(e, freq, &prov))
+                .collect();
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level: dec.level_dbfs(), msgs, seen, ok: seen });
+            return;
+        }
+        if let Self::Fpv(det) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, det.sample_rate());
+            let events = det.finish();
+            let msgs = fpv_messages(det, &events, freq, &prov);
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level: det.level_dbfs(), msgs, seen, ok: seen });
+            return;
+        }
+        if let Self::Navaid(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_navaid::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let obs: Vec<_> = dec.finish().into_iter().collect();
+            let ok = obs.iter().filter(|o| o.status != xng_mode_navaid::NavaidStatus::NoSignal).count() as u64;
+            let msgs = obs.iter().map(|o| xng_mode_navaid::to_message(o, freq, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
+            return;
+        }
+        if let Self::Flex(dec) = self {
+            // Pages still waiting for a fragment when the recording ended.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_flex::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let frames = dec.flush();
+            let seen = frames.len() as u64;
+            let msgs: Vec<Message> =
+                frames.iter().map(|f| xng_mode_flex::to_message(f, freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
+        if let Self::Pocsag(dec) = self {
+            // A batch cut short by the end of the recording, and the message
+            // it holds.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_pocsag::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let frames = dec.flush();
+            let seen = frames.len() as u64;
+            let msgs: Vec<Message> =
+                frames.iter().map(|f| xng_mode_pocsag::to_message(f, freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
         if let Self::Dme(dec) = self {
             let freq = freqs[0];
             let prov = base.for_channel(base_index, freq, xng_mode_dme::CHANNEL_RATE);
@@ -1199,6 +1590,13 @@ pub(crate) fn spawn_outputs(
         let (id, ident) = (station.id.to_string(), station.ident.clone());
         output_tasks.push(tokio::spawn(crate::outputs::asf2_quic::run(rx, target, trust, id, ident)));
     }
+    // Sonde tracker (dashboard flights, history) and SondeHub/APRS uploads.
+    let sonde_session = sessions.iter().any(|s| s["mode"] == "sonde");
+    let receiver = sessions.iter().find_map(|s| {
+        let p = s.get("receiver_pos")?.as_array()?;
+        Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?))
+    });
+    crate::outputs::sonde::spawn(bus, &outputs.sonde, sonde_session, receiver, &mut output_tasks);
     spawn_airband_outputs(bus, &outputs.airband, station, sessions, &mut output_tasks);
     output_tasks
 }
@@ -1395,14 +1793,13 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
         let offset = freq as f64 - capture_center as f64;
         let mut dec = ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
             .map_err(|e| anyhow::anyhow!("channel {:.3} MHz: {e}", freq as f64 / 1e6))?;
-        if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
-            d.set_receiver_position(lat, lon);
-        }
+        dec.set_receiver_position(cfg.receiver_pos);
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let n_channels = decoders.len();
     decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
     decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)?;
+    decoders = add_sonde_scanner(decoders, sample_rate, capture_center, &cfg)?;
     tracing::info!(
         "{} session: {} channel(s) from a {:.0} S/s capture centered at {:.3} MHz",
         cfg.mode,
@@ -1606,6 +2003,23 @@ pub(crate) fn decode_loop(
                     state.record_channel(co.freq, seen, ok, co.level);
                 }
             }
+            // A scanning detector is done with this frequency: move the
+            // radio. A source that cannot retune ends the scan, not the
+            // session.
+            if let ModeChannel::Fpv(det) = &mut group.dec {
+                if let Some(hz) = det.take_retune() {
+                    match source.retune(hz) {
+                        Ok(()) => det.retuned(hz),
+                        Err(e) => {
+                            tracing::warn!(
+                                "fpv scan off, watching {:.1} MHz only: {e}",
+                                det.center_hz() as f64 / 1e6
+                            );
+                            det.scan_failed();
+                        }
+                    }
+                }
+            }
         }
     }
     // End of stream or stop: flush decoders that hold results back.
@@ -1646,7 +2060,13 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    if dedup.is_duplicate(&msg) {
+    // AIS skips the cross-channel dedup: the same payload on channels A
+    // and B is two transmissions (base stations repeat type 4/20 on both,
+    // and feeds expect both), and the AIS decoder already dedups each
+    // burst within its channel by sample time. The dedup's wall-clock
+    // window also spans ~15 s of a file decoded at 6x real time, which
+    // dropped repeats on the same channel.
+    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {
@@ -1724,15 +2144,20 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
             let mut dec =
                 ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
                     .map_err(|e| anyhow::anyhow!("[{}] {:.3} MHz: {e}", cfg.mode, freq as f64 / 1e6))?;
-            if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
-                d.set_receiver_position(lat, lon);
-            }
+            dec.set_receiver_position(cfg.receiver_pos);
             decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
         }
         let n_channels = decoders.len();
         decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
         decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)
             .map_err(|e| anyhow::anyhow!("[{}] {e}", cfg.mode))?;
+        decoders = match add_sonde_scanner(decoders, sample_rate, capture_center, &cfg) {
+            Ok(d) => d,
+            Err(e) => {
+                tracing::error!("[{}] {e}; leaving this session out", cfg.mode);
+                continue;
+            }
+        };
         tracing::info!(
             "station session: {} with {} channel(s) at {:.0} S/s centered {:.3} MHz",
             cfg.mode,
@@ -2020,13 +2445,148 @@ pub(crate) fn build_decoders(
         let offset = freq as f64 - capture_center as f64;
         let mut dec = ModeChannel::new(cfg.mode, sample_rate, offset, freq, cfg.demod_effort, cfg.max_ppm)
             .map_err(|e| anyhow::anyhow!("channel {:.3} MHz: {e}", freq as f64 / 1e6))?;
-        if let (ModeChannel::Adsb(d), Some((lat, lon))) = (&mut dec, cfg.receiver_pos) {
-            d.set_receiver_position(lat, lon);
-        }
+        dec.set_receiver_position(cfg.receiver_pos);
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
-    collapse_airband(decoders, sample_rate, capture_center, cfg)
+    let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg)?;
+    add_sonde_scanner(decoders, sample_rate, capture_center, cfg)
+}
+
+/// Turn detector events into messages and publish the detector's status for
+/// the dashboard. `key` is the session's stats row (its first centre).
+fn fpv_messages(
+    det: &xng_mode_fpv::FpvDetector,
+    events: &[xng_mode_fpv::FpvEvent],
+    key: u64,
+    prov: &Provenance,
+) -> Vec<Message> {
+    for e in events {
+        let r = &e.report;
+        match e.kind {
+            xng_mode_fpv::EventKind::Detect => tracing::info!("fpv: {} (confidence {:.2}, {:.0} dB)", r.description, r.confidence, r.snr_db),
+            xng_mode_fpv::EventKind::Lost => tracing::info!("fpv: lost {}", r.description),
+            xng_mode_fpv::EventKind::Status => {}
+        }
+    }
+    crate::fpv_scan::publish_status(key, det.status());
+    let live = crate::video::hub().frequencies();
+    events
+        .iter()
+        .map(|e| {
+            let mut m = xng_mode_fpv::to_message(e, prov.clone());
+            if e.kind != xng_mode_fpv::EventKind::Lost {
+                if let Some(url) = fpv_video_url(e.report.channel_hz, e.report.center_hz, &live) {
+                    if let xng_types::MessageBody::Drone { details, .. } = &mut m.body {
+                        if let Some(o) = details.as_object_mut() {
+                            o.insert("video_url".into(), serde_json::Value::String(url));
+                        }
+                    }
+                }
+            }
+            m
+        })
+        .collect()
+}
+
+/// Farthest an analog-video channel may sit from a detected carrier and
+/// still be showing that transmitter (FPV channels are 18 MHz or more
+/// apart within a band; the picture decoder pulls in a few MHz of offset).
+const FPV_VIDEO_MATCH_HZ: u64 = 4_000_000;
+
+/// The live-view link for a detection: set only when an analog-video channel
+/// is decoding that carrier, so the dashboard never links to a blank page.
+fn fpv_video_url(channel_hz: u64, center_hz: u64, live: &[u64]) -> Option<String> {
+    live.iter()
+        .copied()
+        .filter(|f| f.abs_diff(channel_hz).min(f.abs_diff(center_hz)) <= FPV_VIDEO_MATCH_HZ)
+        .min_by_key(|f| f.abs_diff(center_hz))
+        .map(xng_mode_atv::video_url)
+}
+
+/// FPV sessions: one detector over the whole capture, with the session's
+/// settings and, when asked, a hop list to scan.
+fn add_fpv_detector(
+    sample_rate: f64,
+    capture_center: u64,
+    settings: &crate::fpv_scan::FpvSettings,
+) -> anyhow::Result<Vec<ChannelGroup>> {
+    let dcfg = settings.detector_config().map_err(|e| anyhow::anyhow!(e))?;
+    let hops = settings.hops(sample_rate).map_err(|e| anyhow::anyhow!(e))?;
+    let mut det = xng_mode_fpv::FpvDetector::new(sample_rate, capture_center, dcfg).map_err(|e| anyhow::anyhow!(e))?;
+    if sample_rate < xng_mode_fpv::WIDE_RATE {
+        tracing::info!(
+            "fpv: {:.1} MS/s shows a slice of each transmitter; detection rests on line sync alone (8 MS/s or more sees the whole carrier)",
+            sample_rate / 1e6
+        );
+    }
+    if hops.is_empty() {
+        tracing::info!("fpv: watching {:.1} MHz ± {:.1} MHz", capture_center as f64 / 1e6, sample_rate * 0.44 / 1e6);
+    } else {
+        tracing::info!(
+            "fpv scan: {} hop(s) from {:.0} to {:.0} MHz ({})",
+            hops.len(),
+            hops[0] as f64 / 1e6,
+            hops[hops.len() - 1] as f64 / 1e6,
+            settings.scan.join(", ")
+        );
+        det.set_scan(hops);
+    }
+    crate::fpv_scan::publish_status(capture_center, det.status());
+    Ok(vec![ChannelGroup { freqs: vec![capture_center], base_index: 0, dec: ModeChannel::Fpv(Box::new(det)) }])
+}
+
+/// Sonde sessions: add the band scanner (on unless turned off). Channels the
+/// user listed keep their own decoders and the scanner leaves them alone;
+/// channels that only came from the built-in plan are dropped, since the
+/// scanner finds whatever transmits there.
+fn add_sonde_scanner(
+    mut groups: Vec<ChannelGroup>,
+    sample_rate: f64,
+    capture_center: u64,
+    cfg: &SessionConfig,
+) -> anyhow::Result<Vec<ChannelGroup>> {
+    // The other whole-capture scanner: an FPV session is one detector.
+    if cfg.mode == Mode::Fpv {
+        return add_fpv_detector(sample_rate, capture_center, &cfg.fpv);
+    }
+    if cfg.mode != Mode::Sonde {
+        return Ok(groups);
+    }
+    if !cfg.sonde.scan {
+        anyhow::ensure!(!groups.is_empty(), "sonde scanning is off and no channels are listed");
+        return Ok(groups);
+    }
+    let pinned: Vec<u64> = if cfg.sonde.channels_listed { cfg.channels_hz.clone() } else { Vec::new() };
+    if !cfg.sonde.channels_listed {
+        groups.clear();
+    }
+    let scan_cfg = cfg.sonde.scan_config(&pinned).map_err(|e| anyhow::anyhow!(e))?;
+    match xng_mode_sonde::scanner::SondeScanner::new(sample_rate, capture_center, scan_cfg) {
+        Ok(scanner) => {
+            let st = scanner.status();
+            let freq = (st.watch_lo_hz + st.watch_hi_hz) / 2;
+            tracing::info!(
+                "sonde scan: watching {:.3} to {:.3} MHz for sondes{}",
+                st.watch_lo_hz as f64 / 1e6,
+                st.watch_hi_hz as f64 / 1e6,
+                if pinned.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({} listed channel(s) decoded all the time)", pinned.len())
+                }
+            );
+            let base_index = groups.iter().map(|g| g.freqs.len()).sum();
+            crate::sonde_scan::publish_status(freq, st);
+            groups.push(ChannelGroup { freqs: vec![freq], base_index, dec: ModeChannel::SondeScan(Box::new(scanner)) });
+            Ok(groups)
+        }
+        Err(e) if !groups.is_empty() => {
+            tracing::warn!("sonde scan off: {e}");
+            Ok(groups)
+        }
+        Err(e) => Err(anyhow::anyhow!("sonde scan: {e}")),
+    }
 }
 
 /// Fold an airband session's per-channel placeholders into one
@@ -2306,6 +2866,138 @@ mod tests {
             self.pos += n;
             Ok(n)
         }
+    }
+
+    /// A simulated 20 MS/s radio over a 5.8 GHz scene: every read renders
+    /// what the current centre shows, and `retune` moves it.
+    struct HopSource {
+        scene: xng_mode_fpv::modulate::Scene,
+        center: u64,
+        reads_left: usize,
+        retunes: Vec<u64>,
+        can_retune: bool,
+    }
+
+    impl IqSource for HopSource {
+        fn sample_rate(&self) -> f64 {
+            self.scene.sample_rate
+        }
+        fn center_freq_hz(&self) -> u64 {
+            self.center
+        }
+        fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            if self.reads_left == 0 {
+                return Err(SdrError::EndOfStream);
+            }
+            self.reads_left -= 1;
+            self.scene.duration_s = buf.len() as f64 / self.scene.sample_rate;
+            self.scene.seed += 1;
+            // Scene offsets are from 5800 MHz.
+            let iq = xng_mode_fpv::modulate::generate_at(&self.scene, self.center as f64 - 5.8e9);
+            let n = iq.len().min(buf.len());
+            buf[..n].copy_from_slice(&iq[..n]);
+            Ok(n)
+        }
+        fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+            if !self.can_retune {
+                return Err(SdrError::Config("this source cannot retune".into()));
+            }
+            self.retunes.push(center_hz);
+            self.center = center_hz;
+            Ok(())
+        }
+    }
+
+    fn fpv_run(mut source: HopSource, scan: &[&str]) -> (Vec<Message>, HopSource) {
+        let settings = crate::fpv_scan::FpvSettings {
+            scan: scan.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let groups = add_fpv_detector(source.scene.sample_rate, source.center, &settings).unwrap();
+        let bus = MessageBus::new();
+        let mut rx = bus.subscribe();
+        decode_loop(
+            &mut source,
+            groups,
+            StationIdentity::new("XX-TEST"),
+            None,
+            bus,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+            LabelFilter::default(),
+            AisFilter::default(),
+        )
+        .unwrap();
+        let mut msgs = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            msgs.push((*m).clone());
+        }
+        (msgs, source)
+    }
+
+    #[test]
+    fn fpv_detection_links_to_the_live_view_only_when_that_carrier_is_decoded() {
+        // No analog-video channel: no link.
+        assert_eq!(fpv_video_url(5_800_000_000, 5_800_300_000, &[]), None);
+        // A channel on another FPV channel (F4 is 5800, F5 is 5820): no link.
+        assert_eq!(fpv_video_url(5_800_000_000, 5_800_300_000, &[5_820_000_000]), None);
+        // A channel on this carrier, tuned a little off: its page.
+        assert_eq!(
+            fpv_video_url(5_800_000_000, 5_800_300_000, &[5_740_000_000, 5_801_000_000]).as_deref(),
+            Some("/video?f=5801000000")
+        );
+    }
+
+    fn fpv_scene() -> xng_mode_fpv::modulate::Scene {
+        use xng_mode_fpv::modulate::{Scene, Vtx};
+        // One PAL transmitter on Raceband 1 (5658 MHz).
+        Scene { vtx: vec![Vtx { offset_hz: -142.0e6, ..Default::default() }], ..Default::default() }
+    }
+
+    /// An FPV session scanning 5.8 GHz retunes the radio hop by hop and
+    /// reports the transmitter it finds as a drone message on its channel.
+    #[test]
+    fn fpv_session_scans_the_band_by_retuning_the_radio() {
+        let reads = (3.0 * 20e6 / READ_CHUNK as f64) as usize;
+        let source = HopSource { scene: fpv_scene(), center: 5_800_000_000, reads_left: reads, retunes: Vec::new(), can_retune: true };
+        let (msgs, source) = fpv_run(source, &["5g8"]);
+        assert!(source.retunes.len() > 30, "{} retunes", source.retunes.len());
+        assert!(source.retunes.iter().all(|f| (5_640_000_000..=5_950_000_000).contains(f)));
+        let detect: Vec<&Message> = msgs
+            .iter()
+            .filter(|m| matches!(&m.body, MessageBody::Drone { kind, .. } if kind == "detect"))
+            .collect();
+        assert_eq!(detect.len(), 1, "{msgs:?}");
+        let m = detect[0];
+        assert_eq!((m.mode, m.frequency_hz), (Mode::Fpv, 5_658_000_000));
+        assert!(m.decode.crc_ok, "position-less drone entities need it");
+        let MessageBody::Drone { protocol, details, .. } = &m.body else { unreachable!() };
+        assert_eq!(protocol, "analog_fpv");
+        assert_eq!(details["id"], "5658");
+        assert_eq!(details["channel_label"], "R1");
+        assert_eq!(details["standard"], "pal");
+        assert_eq!(details["video"], true);
+        assert_eq!(m.source.channel.as_ref().unwrap().frequency_hz, 5_800_000_000, "the session's one row");
+        assert!(msgs.iter().all(|m| !matches!(&m.body, MessageBody::Drone { kind, .. } if kind == "lost")));
+    }
+
+    /// A source that cannot retune (a file) ends the scan, not the session:
+    /// the detector keeps watching where it is.
+    #[test]
+    fn fpv_scan_falls_back_to_the_tuned_centre() {
+        let reads = (0.5 * 20e6 / READ_CHUNK as f64) as usize;
+        let source = HopSource { scene: fpv_scene(), center: 5_660_000_000, reads_left: reads, retunes: Vec::new(), can_retune: false };
+        let (msgs, source) = fpv_run(source, &["5g8"]);
+        assert!(source.retunes.is_empty());
+        let labels: Vec<&str> = msgs
+            .iter()
+            .filter_map(|m| match &m.body {
+                MessageBody::Drone { kind, details, .. } if kind == "detect" => details["channel_label"].as_str(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(labels, ["R1"]);
     }
 
     const TEST_RATE: f64 = 2_400_000.0;

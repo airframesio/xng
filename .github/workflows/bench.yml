@@ -8,6 +8,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch or pull request cancels the run it
+# replaces; tag (release) runs are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
 jobs:
   decode-counts:
     runs-on: ubuntu-latest
@@ -23,3 +29,5 @@ jobs:
         run: bash bench/fetch-fixtures.sh
       - name: Decode-count regression gate
         run: bash bench/run.sh
+      - name: Analog video gate (synthetic sweep + off-air sample)
+        run: bash bench/atv/run.sh

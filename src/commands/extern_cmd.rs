@@ -24,6 +24,8 @@ pub enum ExternFormat {
     Dumphfdl,
     Dumpvdl2,
     Acarsdec,
+    /// Open Drone ID frames as hex lines (see `extern_odid`).
+    Odid,
 }
 
 impl std::str::FromStr for ExternFormat {
@@ -33,6 +35,7 @@ impl std::str::FromStr for ExternFormat {
             "dumphfdl" | "hfdl" => Ok(Self::Dumphfdl),
             "dumpvdl2" | "vdl2" => Ok(Self::Dumpvdl2),
             "acarsdec" | "acars" => Ok(Self::Acarsdec),
+            "odid" | "rid" | "remote-id" | "open-drone-id" => Ok(Self::Odid),
             other => Err(format!("unknown extern format: {other}")),
         }
     }
@@ -63,11 +66,15 @@ fn char_of(v: &Value, keys: &[&str]) -> Option<char> {
 /// Parse one JSON line from an external decoder into a normalized
 /// message. Tolerant: unknown layouts still produce a raw event.
 pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -> Option<Message> {
+    if format == ExternFormat::Odid {
+        return super::extern_odid::parse_line(line, station);
+    }
     let v: Value = serde_json::from_str(line.trim()).ok()?;
     let (mode, envelope) = match format {
         ExternFormat::Dumphfdl => (Mode::Hfdl, v.get("hfdl").unwrap_or(&v)),
         ExternFormat::Dumpvdl2 => (Mode::Vdl2, v.get("vdl2").unwrap_or(&v)),
         ExternFormat::Acarsdec => (Mode::AcarsPoa, &v),
+        ExternFormat::Odid => unreachable!("handled above"),
     };
 
     // Timestamp: {"t":{"sec","usec"}} or float "timestamp".
@@ -169,11 +176,11 @@ pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -
     })
 }
 
-type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
+pub(crate) type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 
 /// Start the outputs a wrapped decoder supports: console, JSONL, UDP, the
 /// per-mode Airframes feeds, the asf-2.0 feeds and the web dashboard.
-fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
+pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
     let mut tasks = Vec::new();
     if outputs.console != console::ConsoleFormat::Off {
         tasks.push(tokio::spawn({
@@ -222,7 +229,7 @@ fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIden
 }
 
 /// Close the bus and let every output drain.
-async fn finish_outputs(bus: MessageBus, tasks: Vec<OutputTask>) {
+pub(crate) async fn finish_outputs(bus: MessageBus, tasks: Vec<OutputTask>) {
     drop(bus);
     for t in tasks {
         match t.await {
@@ -245,11 +252,19 @@ async fn pump_lines<R: tokio::io::AsyncRead + Unpin>(
     let mut lines = BufReader::new(reader).lines();
     let mut poll = tokio::time::interval(std::time::Duration::from_millis(100));
     let mut count = 0;
+    // Open Drone ID lines are stateful (a sender's ID arrives separately
+    // from its position); the state lives exactly as long as this input.
+    let mut odid = super::extern_odid::Input::default();
     loop {
         tokio::select! {
             line = lines.next_line() => match line? {
                 Some(line) => {
-                    if let Some(msg) = parse_line(&line, format, station) {
+                    let msg = if format == ExternFormat::Odid {
+                        odid.parse_line(&line, station)
+                    } else {
+                        parse_line(&line, format, station)
+                    };
+                    if let Some(msg) = msg {
                         bus.publish(msg);
                         count += 1;
                     }
@@ -558,6 +573,7 @@ mod tests {
             zmq: vec![],
             airframes: None,
             own_ship_mmsi: None,
+            sonde: Default::default(),
             airband: Default::default(),
         }
     }

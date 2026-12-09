@@ -59,7 +59,7 @@ conventions — invisible to loopback testing — were caught only this way).
 
 | Mode | `--mode` | Band | What you get | Validation |
 |---|---|---|---|---|
-| VHF ACARS (ARINC 618) | `acars` (default) | 118–137 MHz | ACARS + **full application layer** (ARINC 622 ADS-C, **CPDLC rendered as readable text**, MIAM file transfer, OHMA, media advisory, Q-series/OOOI gate-wheels times + airports, free-text positions, 4J winds-aloft met, weight and balance loadsheets, arrival gates and stands (label RA and airline gate messages) and PDC departure gates, H1/H2 #CFB/sublabels), parity+CRC bit repair (O(1) syndrome-table FEC), **multi-block reassembly**; many channels from one capture | Live off-air (RTL-SDR), CRC-verified, **fed to production Airframes end-to-end** |
+| VHF ACARS (ARINC 618) | `acars` (default) | 118–137 MHz | ACARS + **full application layer** (ARINC 622 ADS-C, **CPDLC rendered as readable text**, MIAM file transfer, OHMA, media advisory, Q-series/OOOI gate-wheels times + airports, free-text positions, 4J winds-aloft met, H1 weather observations (Boeing AMDAR style, A3M/D3M climb and descent, TRP track reports), weight and balance loadsheets, arrival gates and stands (label RA and airline gate messages) and PDC departure gates, free-text D-ATIS and pre-departure clearances on C1 (Jetstar/Qantas D-ATIS, Airservices Australia and FAA layout PDCs), undelivered uplinks on HX, H1/H2 #CFB/sublabels), parity+CRC bit repair (O(1) syndrome-table FEC), **multi-block reassembly**; many channels from one capture | Live off-air (RTL-SDR), CRC-verified, **fed to production Airframes end-to-end** |
 | VDL Mode 2 (ICAO Annex 10) | `vdl2` | 136.6–137 MHz | ACARS-over-AVLC, AVLC link layer (addresses, I/S/U frames, **FRMR expansion**), XID handoff parameters (frequencies, timers, ground-station lists), **ATN-B1: X.25/CLNP/COTP transport (M-bit + CLNP segment reassembly, cause/diagnostic text, ES-IS, IDRP route updates with path attributes + NLRI), protected-mode CPDLC with the full 238/114 element tables, phraseology and decoded arguments (63 argument types, incl. route clearances), CM logon + full Context Management, ACSE association/release control, plain & protected CPDLC, COTP multi-segment (TSDU) reassembly**, ground-station naming via `--gs-file` | **44 frames vs dumpvdl2's 41** on the off-air benchmark, CI-fenced |
 | HFDL (ARINC 635) | `hfdl` | 2.8–22 MHz | Squitters, logons (with **aircraft-ID → ICAO cache**), **aircraft positions (plotted on the map, merged by ICAO with ADS-B/UAT/ACARS) + per-burst SNR/CFO**, ACARS, **full performance & frequency-data records**, **over-the-air system table (save/load persistence)**; M-PSK 300/600/1200/1800 bps, LMS-equalized + decision-directed demod, channel-selectivity filtering (+4.5–5 dB measured) | Off-air 21 931 kHz capture, field-exact vs dumphfdl, **97 % of its haul**, CI-fenced |
 | Inmarsat Aero L (JAERO port) | `aero` | 1545–1547 MHz | P-channels **600/1200 bps (decision-directed coherent demod) + 10.5 kbps (OQPSK, decodes off-air)**, ACARS/ADS-C/CPDLC; **structured P-channel control SUs**: log-on/log-off session events, C-channel & call-announcement & T-channel assignments (voice-circuit frequencies), AES system-table broadcasts (satellite id/longitude, Psmc/Rsmc carriers), **self-configuring satellite/beam resolution + 16-bit P-channel frame header with a superframe-lock / AFC-DCD state machine**; **C-channel voice circuits (8.4 kbps OQPSK): AMBE voice-frame extraction + call-progress/telephony signal units** | Real Inmarsat recordings: 600 bps + 10.5k both decode off-air; C-channel RF loopback |
@@ -82,20 +82,30 @@ ICAO); radiosonde/ADS-L/SARSAT/DSC positions plot as map beacons.
 | Mode | `--mode` | Decodes | Demod validation | Notes |
 |---|---|---|---|---|
 | UAT 978 MHz (DO-282B) | `uat` | ADS-B downlink (state vector) + FIS-B uplink (DLAC products), RS-FEC | **live off-air** (879 CRC-OK frames, real GA aircraft) + dump978 vectors | [UAT.md](docs/notes/UAT.md) |
-| Radiosondes (RS41) | `sonde` | de-whiten + RS(255,231) + STATUS/PTU/GPS | **real off-air, CI-gated** (119/119 vs rs1729 `rs41mod`) | [SONDE.md](docs/notes/SONDE.md) |
+| Radiosondes (RS41, DFM-06/09/17, M10, M20, iMet-4, iMet-54, LMS6, MRZ-H1, MTS01, Meisei iMS-100/RS-11G, LMS6-1680) | `sonde` | RS41: de-whiten + RS(255,231) + STATUS/PTU/GPS; DFM: Manchester + Hamming [8,4] + CFG/GPS packets; M10/M20: differential Manchester + checksum; iMet-4: Bell 202 AFSK + CRC-16; iMet-54: UART NRZ + interleaved Hamming [8,4] + CRC-32; LMS6: K=7 Viterbi + RS(255,223) + CRC-16; MRZ-H1: Manchester + CRC-16 with repeat combining; MTS01: NRZ text frames + CRC-16; Meisei: biphase-S + BCH (46,34); LMS6-1680: wide FSK UART + CRC-16 | **real off-air, CI-gated** (RS41 119/119 vs rs1729 `rs41mod`; DFM-09 94 reports; M10 and M20 120/120; iMet-4 119/119; iMet-54 242/242; LMS6 120/120; MRZ-H1 30/30; MTS01 53/54; RS-11G 981 vs auto_rx 584, iMS-100 1019 vs 1035; LMS6-1680 122/122; weak-signal sweep per type in SONDE.md) | [SONDE.md](docs/notes/SONDE.md) |
 | NAVTEX (CCIR 476) | `navtex` | 4-of-7 + FEC-B time diversity + ZCZC framing | **real off-air, CI-gated** (decodes a real USCG message) | [NAVTEX.md](docs/notes/NAVTEX.md) |
-| COSPAS-SARSAT 406 | `sarsat` | first-gen beacon (C/S T.001) + BCH; ELT/EPIRB/PLB ID + position | oracle vectors; real EPIRB IQ vendored (full decode pending a carrier PLL) | [SARSAT.md](docs/notes/SARSAT.md) |
-| DSC (GMDSS, ITU-R M.493) | `dsc` | distress/all-ships/individual/area, DX/RX diversity + ECC | oracle vectors; demod synthetic (no public IQ) | [DSC.md](docs/notes/DSC.md) |
-| ADS-L (EASA SRD860) | `ads-l` | i-Conspicuity (CRC-24 + XXTEA) + variable-resolution fields | independent vectors; demod synthetic (no public IQ) | [ADSL.md](docs/notes/ADSL.md) |
-| ATCS (rail, AAR Spec-200) | `atcs` | HDLC/LAPB framer + Spec-200 address/header | spec-derived; demod synthetic (no public IQ) | [ATCS.md](docs/notes/ATCS.md) |
+| COSPAS-SARSAT 406 | `sarsat` | first-gen (C/S T.001, BCH) and second-gen (T.018 DSSS, BCH(250,202)) beacons; ELT/EPIRB/PLB ID + position | AMSA compliance kit 114/114; real EPIRB + 2 real SGB bursts decode (bench-gated) | [SARSAT.md](docs/notes/SARSAT.md) |
+| DSC (GMDSS, ITU-R M.493) | `dsc` | MF/HF (100 Bd FSK) and VHF channel 70 (1200 Bd AFSK on FM); distress, relays, acknowledgements, all-ships/individual/group/area, DX/RX diversity + ECC | oracle vectors; 5 real off-air VHF calls decode (bench-gated); MF/HF demod synthetic | [DSC.md](docs/notes/DSC.md) |
+| ADS-L (EASA SRD860, Issue 1 + 2) | `ads-l` | M-band (868.2/868.4), O-band LDR + HDR (869.525); Traffic, Status, Traffic Uplink, OGN diagnostics; CRC-24 or Reed-Solomon + XXTEA, soft-decision demod with bit repair | independent Python-generated packet + IQ corpus, CI sensitivity floors; no off-air IQ exists yet | [ADSL.md](docs/notes/ADSL.md) |
+| DJI DroneID (OcuSync, Wi-Fi element) | `dji-droneid` | OFDM burst search (Zadoff-Chu), QPSK, soft LTE turbo decode; drone + pilot telemetry | **real off-air** DroneSecurity captures 14/14 vs 8/14 for the DroneSecurity receiver; still 10/10 with noise at −8 dB where the reference stops near +10 dB | [DRONEID.md](docs/notes/DRONEID.md) |
+| Drone Remote ID over Wi-Fi (ASTM F3411 / EN 4709-002 beacon, French beacon) | `rid-wifi` | beacon vendor element → Open Drone ID messages; pcap/pcapng, monitor-mode interface (`xng wifi`), or SDR IQ via an 802.11b DSSS 1/2 Mb/s receiver | sample captures match Wireshark frame for frame; SDR demod synthetic (no public IQ) | [RID-WIFI.md](docs/notes/RID-WIFI.md) |
+| Drone Remote ID over Bluetooth (ASTM F3411 / EN 4709-002) | `rid-bt` | Open Drone ID service data in Bluetooth 4 legacy and Bluetooth 5 long range advertisements, from sniffer and host captures (pcap, pcapng, btsnoop; file, pipe or stdin), and Bluetooth 4 legacy from SDR IQ on an advertising channel; CRC-24, cross-channel duplicate folding, loss from the message counter | **real capture, CI-gated** (public long range sample: 244/244 frames, accept/reject and message counts equal `opendroneid-core-c`); Bluetooth 4, host traces and the IQ path synthetic | [RID_BT.md](docs/notes/RID_BT.md) |
+| ATCS (rail, AAR S-5800) | `atcs` | 4800 bd FSK, RS(16,12) FEC, frame + datagram headers, addresses | real recordings decode (CRC-checked) | [ATCS.md](docs/notes/ATCS.md) |
 | APRS / AX.25 | `aprs` | AFSK1200 (Bell 202) + AX.25 UI (callsign/SSID/digis, FCS) + APRS position/**Mic-E**/weather/message/status/object/item/bulletin/query/**telemetry (data + PARM/UNIT/EQNS/BITS definitions)** (uncompressed + Base-91 compressed course/speed/alt, PHG/DFS); **all-region 2m channel cluster** (NA 144.39 / EU 144.80 / AU / JP / … / **ISS 145.825**) in one window; **space-reception tagging + satellite ID** (digipeater callsign + TLE/overhead correlation with `receiver-pos`) | AX.25 2.2 + APRS 1.0.1 spec vectors; demod synthetic AWGN-BER (no public IQ) | [APRS.md](docs/notes/APRS.md) |
-| POCSAG paging | `pocsag` | 2-FSK 512/1200/2400 Bd + BCH(31,21) codewords + numeric/alpha/tone | ITU-R M.584-2 spec codewords + BCH-correction test; demod synthetic AWGN-BER | [POCSAG.md](docs/notes/POCSAG.md) |
-| FLEX paging | `flex` | **auto rate-detect** 1600 (2-FSK) / 3200 / 6400 (4-FSK) from the Sync-1 A-code + FIW/BIW + BCH(31,21) + alpha/numeric/tone | FLEX-spec words + synthetic AWGN-BER **and real off-air** (6400 4-level US paging capture: detects 6400, recovers real alpha pages) | [FLEX.md](docs/notes/FLEX.md) |
-| EOT/HOT (rail telemetry) | `eot` | Manchester-FSK + AAR S-9152 (brake-pipe pressure, motion, marker light, BCH) | documented frame layout; demod synthetic (no public IQ) | [EOT.md](docs/notes/EOT.md) |
+| POCSAG paging | `pocsag` | 2-FSK 512/1200/2400 Bd (all at once) + BCH(31,21) with soft repair + numeric/alpha/tone | ITU-R M.584-2 spec codewords **and real recordings** (multimon-ng's 512/1200/2400 samples: same messages multimon-ng's tests expect) | [POCSAG.md](docs/notes/POCSAG.md) |
+| FLEX paging | `flex` | **auto rate-detect** 1600 (2-FSK) / 3200 / 6400 (4-FSK) from the Sync-1 A-code + FIW/BIW + BCH(31,21) + alpha/numeric/tone, split pages joined, group messages | FLEX-spec words + synthetic AWGN-BER **and real off-air** (6400 4-level US paging capture: detects 6400, recovers real alpha pages; multimon-ng's 1600 P2000 recording: 34 pages, split pages joined, group calls with their members) | [FLEX.md](docs/notes/FLEX.md) |
+| EOT/HOT (rail telemetry) | `eot` | 1200 bit/s AFSK (1200/1800 Hz) over FM + AAR S-5701 telemetry (brake-pipe pressure, motion, marker light, BCH with 2-bit repair) and HOT commands (unit ID, emergency/status) | documented frame layout **and a real recording** (PyEOT's sample: 3/3 packets, BCH-clean) | [EOT.md](docs/notes/EOT.md) |
 | VDES ASM | `vdes` | GMSK 9600 + ASM transport (AIS Msg 6/8 header, source/dest MMSI + DAC/FID) + **7 spec-cited application payloads** (DAC=1 FID 11/16/17/18/31 met-hydro/POB/VTS/clearance/weather, DAC=200 FID 10/55 Inland static-voyage/persons), raw fallback otherwise | DAC=200 vs **pyais** + gpsd field tables; demod synthetic AWGN-BER (sparse public spec) | [VDES.md](docs/notes/VDES.md) |
+| FANET (paragliders, UAVs, weather stations) | `fanet` | Native LoRa receiver (SF7, 250 kHz at 868.2 MHz, 500 kHz at 920.8 MHz, sync 0xF1) + all eleven FANET frame types: tracking with aircraft type (incl. UAV), ground tracking with distress states, names, messages, weather, landmarks, thermals, hardware info | 175-frame corpus from an independent encoder, sent over synthetic IQ in both zones; 100 % of frames at -5 dB SNR, 88 % at the SX1276's -7.5 dB limit (no real-RF capture yet) | [FANET.md](docs/notes/FANET.md) |
 | Meshtastic / MeshCore (LoRa mesh) | `meshtastic`, `meshcore` | Native LoRa receiver (SF7–12, 62.5–500 kHz, CR 4/5–4/8, LDRO, several SFs at once) + Meshtastic header/AES-CTR/protobuf (text, position, nodeinfo, telemetry, routing, traceroute, neighbor info, waypoints, map reports) + MeshCore packets (adverts with Ed25519 check, group text on Public and hashtag channels, path/ack/trace); default public keys only, `--meshtastic-key`/`--meshcore-channel` add your own | LoRa coding checked against gr-lora_sdr tables; LongFast hash 8, US LongFast 906.875 MHz and MeshCore Public hash 0x11 match published values; synthetic IQ down to −12 dB SNR (no real-RF capture yet) | [MESH.md](docs/notes/MESH.md) |
-| DME / TACAN (receive only) | `dme` | X/Y pulse pairs on 962–1213 MHz (matched filter, both pulses' energy in one decision), pair rate, **1350 pp/s Morse ident**, TACAN reference bursts, all 252 channels with the VOR/ILS pairing | synthetic (no capture yet); **beats gr-dme and OnAir**: 97 % of pairs at 8 dB (gr-dme 46 %, OnAir 0 %), ident down to 3 dB (OnAir never read it), 5.3× less CPU than gr-dme | [DME.md](docs/notes/DME.md) |
-| VOR / ILS (localizer, glideslope) | `vor`, `ils` | Coherent AM (PLL per carrier), VOR radial by maximum-likelihood reference phase, subcarrier frequency search, localizer/glideslope DDM and SDM (two-frequency systems per carrier), Morse ident with repetition folding, station status (normal / no ident / test), calibrated C/N0 | Synthetic Annex 10 IQ; benchmarked against vortrack, voracious and dumpils on identical 8-bit IQ (no real-RF capture yet) | [NAVAID.md](docs/notes/NAVAID.md) |
+| Bluetooth 5 extended advertising and long range | `ble5` | LE Coded PHY (S=2, S=8), LE 1M and LE 2M extended advertising on every LE channel in the capture: `ADV_EXT_IND`, `AUX_ADV_IND`, chained data reassembly, periodic-sync info; **Remote ID over Bluetooth 5 long range** decoded into drone tracks; `xng ble-sniff` takes the same from an nRF52840 or TI sniffer's pcap, live or saved | parsing and CRC field-exact vs **tshark** on a 400-packet corpus; **real nRF Sniffer capture of long-range Remote ID decodes** via `xng ble-sniff`; demod synthetic (S=8 decodes at -1 dB Es/N0; no real IQ yet) | [BLE5.md](docs/notes/BLE5.md) |
+| DME / TACAN (receive only) | `dme` | X/Y pulse pairs on 962–1213 MHz (matched filter, both pulses' energy in one decision), pair rate, **1350 pp/s Morse ident**, TACAN reference bursts, all 252 channels with the VOR/ILS pairing | **real off-air, CI-gated** (Colmenar CNR VOR-DME, Estévez's CC BY recording: ident CNR, pair rate within 0.1 % of an independent count; real-pulse sensitivity within 2 points of synthetic); **beats gr-dme and OnAir**: 97 % of pairs at 8 dB (gr-dme 46 %, OnAir 0 %), ident down to 3 dB (OnAir never read it), 5.3× less CPU than gr-dme | [DME.md](docs/notes/DME.md) |
+| Encrypted drone links (receive only) | `drone-link` | Finds drone control and video links **without decoding them**, over the whole capture: DJI OcuSync-type OFDM (by its 15 kHz subcarrier spacing), ExpressLRS at every packet rate (airtime + packet clock), Crossfire, FrSky, FlySky, Spektrum, unknown hoppers and other OFDM video; Wi-Fi and Bluetooth recognised and left out; shown in the dashboard's Drones list | synthetic, plus one public off-air set (DJI Lightbridge, OcuSync, 5 MHz Wi-Fi and Yuneec links in a chamber: 15 of 19 recordings named); corpus benchmark in `bench/dronelink` | [DRONELINK.md](docs/notes/DRONELINK.md) |
+| VOR / ILS (localizer, glideslope) | `vor`, `ils` | Coherent AM (PLL per carrier), VOR radial by maximum-likelihood reference phase, subcarrier frequency search, localizer/glideslope DDM and SDM (two-frequency systems per carrier), Morse ident with repetition folding, station status (normal / no ident / test), calibrated C/N0 | Real VOR (KLO, ARL) and localizer signals from voracious' off-air recordings, CI-gated (radials within 1° of voracious, idents, DDM within 0.001), plus a real one-minute VOR IQ; synthetic Annex 10 IQ benchmarked against vortrack, voracious and dumpils (no raw IQ of a known VOR or ILS yet) | [NAVAID.md](docs/notes/NAVAID.md) |
+| Analog FPV detection | `fpv` | Finds analog FPV video transmitters on 5.8 GHz (bands A/B/E/F/R and the low and extended bands) and 1.2/1.3 GHz: wide carriers in an averaged spectrum, **line sync confirmed from the FM discriminator** (PAL 15625 Hz / NTSC 15734 Hz), channel naming, detect/status/lost tracking, **band scanning by retuning the radio**; shown in the dashboard's Drones tab and a band-scanner strip | synthetic scenes + one public off-air NTSC clip (detected as E7); against models of the power-only rule other scanners document: finds video 3 dB weaker and reports none of the Wi-Fi, OFDM and bare-carrier scenes they flag | [FPV.md](docs/notes/FPV.md) |
+| Bluetooth LE / Classic | `ble`, `bt-classic` | BLE advertising on the LE 1M PHY (all legacy PDUs, advertising data, vendor and drone hints) + Bluetooth Classic access-code search for any piconet, header/UAP recovery, FHS and EIR | **real off-air BLE, CI-gated**; parsing matches tshark, Classic encoding read back by libbtbb; Classic demod synthetic (no public IQ) | [BLUETOOTH.md](docs/notes/BLUETOOTH.md) |
+| Analog video (FPV drone video) | `analog-video` | PAL / NTSC composite on FM (or AM) carriers: sync found by folding at the line rate, line and field lock, system / interlace / color / deviation / S/N reports, **color picture live on the dashboard** (`/video`, MJPEG), recovery from dropped samples | **real off-air** NTSC drone capture (5925 MHz) in color + synthetic PAL/NTSC; **ahead of the reshape method the public decoders use at every noise level** (6 dB CNR: 16.5 vs 12.6 dB PSNR), holds lock to 3 dB CNR | [ANALOG_VIDEO.md](docs/notes/ANALOG_VIDEO.md) |
+| Time stations (HF and LF) | `time` | WWV/WWVH 100 Hz BCD, CHU AFSK, WWVB, DCF77, MSF, JJY (40/60 kHz) time codes; BPM and RWM minute marks; reception SNR, and a clock check of the receiver against the station with path delay (`--receiver-pos`) | **real off-air** (KiwiSDR captures: DCF77, MSF, WWVB, JJY, RWM, BPM, WWV decode) + synthetic per-station tests | [TIME.md](docs/notes/TIME.md) |
 
 All multi-channel modes decode any number of channels from one capture.
 Wrapped external decoders (`xng extern`) remain available as a
@@ -135,6 +145,10 @@ hypothesis](docs/notes/BENCHMARKS.md); fenced in CI by
 | AIS | AIS-catcher | 53 | **48** | 91 % | 0 |
 | Radiosonde (RS41) | rs1729 `rs41mod` | 119 | **119** | **100 %** | — |
 
+On weak signals, RS41 frames decode down to 6.5 dB Eb/N0 at 50% frame loss
+against 9.1 dB for radiosonde_auto_rx on the same noisy files
+([weak-signal benchmark](docs/notes/BENCHMARKS.md#weak-signal-rs41)).
+
 CI-gated fixtures also cover NAVTEX (decodes a real USCG message through the
 narrow-passband DDC) and the false-positive ceilings; UAT is validated on a
 live 978 MHz capture (879 CRC-OK frames) but the capture is not vendored.
@@ -168,9 +182,9 @@ local speech-to-text there: use `--whisper-url`). The binaries need
 `libsoapysdr` at runtime (plus `libairspy`/`libairspyhf` for native Airspy):
 
 ```bash
-sudo apt install ./xng-0.31.0-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
+sudo apt install ./xng-0.35.8-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
 # or
-tar xzf xng-v0.31.0-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.31.0-x86_64-unknown-linux-gnu/xng /usr/local/bin/
+tar xzf xng-v0.35.8-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.35.8-x86_64-unknown-linux-gnu/xng /usr/local/bin/
 ```
 
 On Windows, unzip the `x86_64-pc-windows-msvc` release. To use a radio,
@@ -456,7 +470,8 @@ A full example config and a hardened systemd unit live in
 instead of `sdr =`) — useful for regression runs over recorded nights.
 
 Airframes feeding is per-decoder. `feed-airframes = true` keeps the
-classic behavior (ACARS to `feed.airframes.io:5550`); an optional
+classic behavior (ACARS only), now through the feed gateway by default, with
+`feed.airframes.io:5550` as its per-port path; an optional
 `[outputs.airframes]` block adds finer control — set a per-mode station id
 (or `auto-suffix = true` to derive `…-ACARS` / `-VDL2` / `-HFDL` / `-AIS`
 from a base id, each routed to that mode's own Airframes ingest in its
@@ -496,16 +511,31 @@ slot, so a new `atc.json` (new feeder id) keeps the station. Point it at
 another ATC station of your account with `station-uuid` in the ATC settings,
 `--atc-station-uuid` or `XNG_ATC_STATION_UUID`.
 
-**One connection for every feed (preview).** `transport = "quic"` in
-`[outputs.airframes]` (or `--airframes-transport quic`) sends every feed
-above except sondes as its own stream on one QUIC connection to the
+**Stations on your account.** Once signed in (`xng atc login`), xng registers
+each station it feeds with your Airframes account at start, every 6 hours and
+as soon as a sign-in appears (`POST /feeder/station`). Airframes answers your
+station with that UUID (even after a rename), else your station with that
+name, else the ownerless station already feeding under that UUID (claimed
+when it feeds from the same address), else a new one; it never makes a second
+station. xng saves the answer for the station in `station-uuids.json`: the
+UUID (unless you set one) and the station's name on Airframes, which then
+replaces `station-id`. Rename stations on the website and xng follows; feeds
+switch at once. The ATC station is only looked up, for its name (used from the
+next start). `XNG_STATION_SYNC=off` turns registration off.
+
+**One connection for every feed.** By default (`transport = "quic"` in
+`[outputs.airframes]`, `--airframes-transport quic`) xng sends every feed
+above as its own stream on one QUIC connection to the
 Airframes feed gateway (`feed.airframes.io:5580`, ALPN `airframes-feed/1`),
 with TLS over TCP on the same port when UDP is blocked. The gateway sees
 each feed's health and last message, measures the link's round trip (and
 each direction when the clock is NTP synced), and can ask xng read-only
 diagnostics (`status`, `clock`, `net`). Messages go to the per-port ingests
 while the connection is down or until the gateway accepts a feed, so
-nothing is lost by turning it on. `quic-only` and `tls` pin one transport;
+nothing is lost. A mode whose `host` points somewhere other than
+Airframes (a private ingest) keeps its per-port feed. `transport = "ports"` (`--airframes-transport ports`) goes
+back to the per-port ingests only; modes with no per-port ingest (STD-C,
+SARSAT, NAVTEX, ...) are then not sent. `quic-only` and `tls` pin one transport;
 `quic-endpoint`, `quic-ca` and `quic-insecure` (lab only) point it at a
 self-hosted gateway. A saved `xng atc login` sign-in links the connection
 to your account; without one it connects anonymously. The gateway lists the
@@ -514,6 +544,49 @@ own message format for modes with no native Airframes format (STD-C, SARSAT,
 NAVTEX, ...), so new modes start flowing as Airframes adds them, with no xng
 update. `xng airframes ingests` shows the list and how each mode would go. The protocol is in
 aggregation-server `gateway/docs/PROTOCOL.md`.
+
+**Radiosonde station.** Sessions in `sonde` mode keep every flight they
+hear: the track, launch, burst and landing (or where the signal was lost),
+a landing prediction that needs no internet (winds measured by the sonde's
+own ascent, parachute fall rate fitted to its descent), distance, bearing
+and elevation from the station, and a history on disk
+(`<state dir>/sondes`, 365 days by default). The dashboard serves them under
+`/api/sondes` (list, one flight, `/skewt` sounding, `/export.kml`,
+`/export.csv`). Uploads are off until configured: SondeHub (telemetry,
+station position for the tracker map, and its landing predictions shown
+next to xng's) and APRS-IS (each sonde as an object, plus a station beacon).
+SondeHub data is CC BY-SA; credit SondeHub where it is shown.
+
+```toml
+[outputs.sonde]
+callsign = "KE7ABC"
+position = [47.6, -122.3, 120]   # default: the session's receiver-pos
+antenna = "1/4 wave ground plane"
+
+[outputs.sonde.sondehub]
+contact-email = "me@example.com" # optional, lets SondeHub admins reach you
+
+[outputs.sonde.aprs]
+callsign = "KE7ABC-11"           # passcode computed unless `passcode` is set
+
+[outputs.sonde.udp]              # Horus UDP payload summaries for Chasemapper / OziMux
+targets = ["255.255.255.255:55673"]
+
+[outputs.sonde.rotator]          # antenna rotator through hamlib's rotctld
+host = "127.0.0.1:4533"
+
+[outputs.sonde.email]            # alerts over SMTP
+server = "smtp.example.com"
+port = 587
+username = "me@example.com"
+password = "app password"
+from = "xng@example.com"
+to = ["me@example.com"]
+events = ["new", "encrypted", "nearby"]   # also launch, burst, landing, lost
+nearby-km = 30
+```
+
+On the command line: `--sondehub CALLSIGN` and `--aprs CALLSIGN`.
 
 **Dashboard basemap.** The web dashboard (`http =`) draws
 [OpenFreeMap](https://openfreemap.org) vector tiles by default: OpenStreetMap
@@ -696,6 +769,19 @@ dumpvdl2 ... | xng extern --format dumpvdl2 --asf2-grpc http://ingest:6001
 xng extern --format dumphfdl --feed-airframes --station-id XX-... \
     -- dumphfdl --soapysdr driver=sdrplay ...
 ```
+
+Drone Remote ID (Open Drone ID, ASTM F3411) from an external Bluetooth or
+Wi-Fi receiver goes in the same way, one hex frame per line, and shows up
+on the dashboard's Drones layer (see [docs/notes/DRONES.md](docs/notes/DRONES.md)):
+
+```bash
+my-remote-id-sniffer | xng extern --format odid --http 0.0.0.0:8080
+```
+
+Give each line the transmitter's address (`mac=aa:bb:cc:dd:ee:ff`). Bluetooth
+4 sends a drone's ID and its position in separate frames, and the address is
+what ties them together; without it only message packs that carry an ID can
+be tracked, and other frames are shown on their own.
 
 ## The application layer
 

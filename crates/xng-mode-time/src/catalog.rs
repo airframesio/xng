@@ -73,8 +73,11 @@ impl Modulation {
 pub enum Capability {
     /// A full time/date decoder is implemented (CHU, WWV/WWVH).
     Decode,
+    /// Second and minute timing only: the station sends ticks but no date
+    /// code (BPM, RWM). Enough to check a clock to the second.
+    Sync,
     /// The waveform is understood and catalogued but no decoder is wired yet
-    /// (the LF BCD/phase stations — documented follow-up).
+    /// (TDF phase code, RBU, YVTO).
     CatalogOnly,
 }
 
@@ -82,6 +85,7 @@ impl Capability {
     pub fn as_str(self) -> &'static str {
         match self {
             Capability::Decode => "decode",
+            Capability::Sync => "sync",
             Capability::CatalogOnly => "catalog-only",
         }
     }
@@ -95,12 +99,20 @@ pub enum Decoder {
     Chu,
     /// WWV/WWVH 100 Hz subcarrier BCD decoder ([`crate::wwv`]).
     Wwv,
+    /// LF pulse-width codes ([`crate::stations`]).
+    Wwvb,
+    Dcf77,
+    Msf,
+    Jjy,
+    /// Tick-only HF stations: second and minute sync ([`crate::keyed`]).
+    Bpm,
+    Rwm,
     /// No decoder (catalog/carrier-tone only).
     None,
 }
 
 /// One time-signal station entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Station {
     /// Short call sign / identifier (e.g. "WWV", "CHU", "DCF77").
     pub name: &'static str,
@@ -115,11 +127,25 @@ pub struct Station {
     pub capability: Capability,
     /// The decoder to run after AM-demod (when `capability == Decode`).
     pub decoder: Decoder,
+    /// Transmitter site (degrees, north and east positive), for the
+    /// propagation delay in the clock check. JJY has two sites: see
+    /// [`Station::site`].
+    pub lat: f64,
+    pub lon: f64,
 }
 
 impl Station {
     /// Band class is derived from the lowest carrier (a station is in one
     /// band; CHU/WWV carriers are all HF, WWVB/DCF77/etc. all LF).
+    /// Transmitter site for a carrier (JJY 60 kHz is Hagane-yama, Kyushu).
+    pub fn site(&self, carrier_hz: u64) -> (f64, f64) {
+        if self.name == "JJY" && carrier_hz == 60_000 {
+            (33.465, 130.175)
+        } else {
+            (self.lat, self.lon)
+        }
+    }
+
     pub fn band(&self) -> Band {
         Band::of(self.carriers[0])
     }
@@ -132,10 +158,10 @@ impl Station {
             (Capability::Decode, Modulation::AmSubcarrierBcd) => 0,
             (Capability::Decode, Modulation::AmAfsk) => 0,
             (Capability::Decode, _) => 1,
+            (Capability::Sync, _) => 2,
             // Carrier+tone stations we can detect/label but not time-decode.
-            (Capability::CatalogOnly, Modulation::CarrierTone) => 2,
-            // LF pulse-width stations — documented follow-up.
-            (Capability::CatalogOnly, _) => 3,
+            (Capability::CatalogOnly, Modulation::CarrierTone) => 3,
+            (Capability::CatalogOnly, _) => 4,
         }
     }
 }
@@ -152,6 +178,8 @@ pub const CATALOG: &[Station] = &[
         modulation: Modulation::AmSubcarrierBcd,
         capability: Capability::Decode,
         decoder: Decoder::Wwv,
+        lat: 40.678,
+        lon: -105.047,
     },
     Station {
         name: "WWVH",
@@ -160,6 +188,8 @@ pub const CATALOG: &[Station] = &[
         modulation: Modulation::AmSubcarrierBcd,
         capability: Capability::Decode,
         decoder: Decoder::Wwv,
+        lat: 21.988,
+        lon: -159.763,
     },
     Station {
         name: "CHU",
@@ -168,22 +198,28 @@ pub const CATALOG: &[Station] = &[
         modulation: Modulation::AmAfsk,
         capability: Capability::Decode,
         decoder: Decoder::Chu,
+        lat: 45.295,
+        lon: -75.757,
     },
     Station {
         name: "BPM",
         location: "NTSC, Pucheng, Shaanxi, China",
         carriers: &[2_500_000, 5_000_000, 10_000_000, 15_000_000],
         modulation: Modulation::CarrierTone,
-        capability: Capability::CatalogOnly,
-        decoder: Decoder::None,
+        capability: Capability::Sync,
+        decoder: Decoder::Bpm,
+        lat: 34.948,
+        lon: 109.542,
     },
     Station {
         name: "RWM",
         location: "Russian time service, Taldom, Moscow",
         carriers: &[4_996_000, 9_996_000, 14_996_000],
         modulation: Modulation::CarrierTone,
-        capability: Capability::CatalogOnly,
-        decoder: Decoder::None,
+        capability: Capability::Sync,
+        decoder: Decoder::Rwm,
+        lat: 56.733,
+        lon: 37.663,
     },
     Station {
         name: "YVTO",
@@ -192,39 +228,49 @@ pub const CATALOG: &[Station] = &[
         modulation: Modulation::CarrierTone,
         capability: Capability::CatalogOnly,
         decoder: Decoder::None,
+        lat: 10.504,
+        lon: -66.929,
     },
-    // ---- LF longwave time stations (catalog-only follow-up) ----
+    // ---- LF longwave time stations ----
     Station {
         name: "WWVB",
         location: "NIST, Fort Collins, Colorado, USA",
         carriers: &[60_000],
         modulation: Modulation::LfPulseWidth,
-        capability: Capability::CatalogOnly,
-        decoder: Decoder::None,
+        capability: Capability::Decode,
+        decoder: Decoder::Wwvb,
+        lat: 40.678,
+        lon: -105.047,
     },
     Station {
         name: "DCF77",
         location: "PTB, Mainflingen, Germany",
         carriers: &[77_500],
         modulation: Modulation::LfPulseWidth,
-        capability: Capability::CatalogOnly,
-        decoder: Decoder::None,
+        capability: Capability::Decode,
+        decoder: Decoder::Dcf77,
+        lat: 50.016,
+        lon: 9.011,
     },
     Station {
         name: "MSF",
         location: "NPL, Anthorn, United Kingdom",
         carriers: &[60_000],
         modulation: Modulation::LfPulseWidth,
-        capability: Capability::CatalogOnly,
-        decoder: Decoder::None,
+        capability: Capability::Decode,
+        decoder: Decoder::Msf,
+        lat: 54.911,
+        lon: -3.28,
     },
     Station {
         name: "JJY",
         location: "NICT, Japan (Ohtakadoya-yama 40 kHz / Hagane-yama 60 kHz)",
         carriers: &[40_000, 60_000],
         modulation: Modulation::LfPulseWidth,
-        capability: Capability::CatalogOnly,
-        decoder: Decoder::None,
+        capability: Capability::Decode,
+        decoder: Decoder::Jjy,
+        lat: 37.373,
+        lon: 140.849,
     },
     Station {
         name: "TDF",
@@ -233,6 +279,8 @@ pub const CATALOG: &[Station] = &[
         modulation: Modulation::LfPulseWidth,
         capability: Capability::CatalogOnly,
         decoder: Decoder::None,
+        lat: 47.169,
+        lon: 2.204,
     },
     Station {
         name: "RBU",
@@ -241,12 +289,14 @@ pub const CATALOG: &[Station] = &[
         modulation: Modulation::LfPulseWidth,
         capability: Capability::CatalogOnly,
         decoder: Decoder::None,
+        lat: 56.733,
+        lon: 37.663,
     },
 ];
 
 /// A station carrier that falls within a tunable range: which station, which
 /// carrier, and the station's auto-scan rank (lower = preferred).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Receivable {
     pub station: &'static Station,
     /// The specific carrier (Hz) within the tunable range.
@@ -382,13 +432,15 @@ mod tests {
     #[test]
     fn receivable_lf_window_returns_lf_stations() {
         // A 40–80 kHz LF window catches JJY(40/60), WWVB/MSF(60), DCF77(77.5),
-        // RBU(66.66). All catalog-only.
+        // RBU(66.66). All but RBU decode; decodable ones rank first.
         let r = best_per_station(40_000, 80_000);
         let names: Vec<&str> = r.iter().map(|x| x.station.name).collect();
         for st in &r {
-            assert_eq!(st.station.capability, Capability::CatalogOnly);
+            let want = if st.station.name == "RBU" { Capability::CatalogOnly } else { Capability::Decode };
+            assert_eq!(st.station.capability, want);
             assert_eq!(st.station.band(), Band::Lf);
         }
+        assert_eq!(names.last(), Some(&"RBU"));
         assert!(names.contains(&"DCF77"));
         assert!(names.contains(&"WWVB"));
         assert!(names.contains(&"JJY"));

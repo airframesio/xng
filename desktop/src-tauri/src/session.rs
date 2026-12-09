@@ -257,6 +257,8 @@ fn start_single(req: &SessionRequest) -> anyhow::Result<Started> {
         demod_effort: tune.demod_effort.unwrap_or(demod_default),
         max_ppm: tune.max_ppm,
         airband: Default::default(),
+        sonde: Default::default(),
+        fpv: Default::default(),
     };
 
     let engine = Engine::start(vec![(source, cfg)], EngineOptions { handle_signals: false })?;
@@ -295,6 +297,7 @@ fn start_extern(req: &SessionRequest, format: &str, command: &str) -> anyhow::Re
         ExternFormat::Dumphfdl => xng_types::Mode::Hfdl,
         ExternFormat::Dumpvdl2 => xng_types::Mode::Vdl2,
         ExternFormat::Acarsdec => xng_types::Mode::AcarsPoa,
+        ExternFormat::Odid => xng_types::Mode::Extern,
     };
     let argv = request::split_command(command)?;
     anyhow::ensure!(!argv.is_empty(), "Enter the decoder's command line");

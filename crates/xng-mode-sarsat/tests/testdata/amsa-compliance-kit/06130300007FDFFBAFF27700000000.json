@@ -1,0 +1,10 @@
+{"messageType":"Standard Location (Short)",
+"hexData":"06130300007FDFFBAFF27700000000",
+"hexId":"0C26060000FFBFF",
+"countryCode":97,
+"protocolType":"Aircraft Address",
+"aircraft24BitAddressHex":"030000",
+"aircraft24BitAddressOctal":"600000",
+"errorCorrectingCode1":"011101011111111001001",
+"encodedPositionSource":"INTERNAL",
+"homing121_5MHz":true}

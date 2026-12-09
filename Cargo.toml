@@ -6,7 +6,7 @@ exclude = ["legacy", "desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.31.0"
+version = "0.35.8"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/airframesio/xng"
@@ -37,6 +37,7 @@ xng-mode-ais = { path = "crates/xng-mode-ais" }
 xng-mode-adsb = { path = "crates/xng-mode-adsb" }
 xng-proto = { path = "crates/xng-proto" }
 xng-acars = { path = "crates/xng-acars" }
+xng-odid = { path = "crates/xng-odid" }
 xng-mode-vdl2 = { path = "crates/xng-mode-vdl2" }
 xng-mode-aero = { path = "crates/xng-mode-aero" }
 xng-mode-stdc = { path = "crates/xng-mode-stdc" }
@@ -48,6 +49,7 @@ xng-mode-dsc = { path = "crates/xng-mode-dsc" }
 xng-mode-navtex = { path = "crates/xng-mode-navtex" }
 xng-mode-sonde = { path = "crates/xng-mode-sonde" }
 xng-mode-adsl = { path = "crates/xng-mode-adsl" }
+xng-mode-rid-bt = { path = "crates/xng-mode-rid-bt" }
 xng-mode-atcs = { path = "crates/xng-mode-atcs" }
 xng-mode-aprs = { path = "crates/xng-mode-aprs" }
 xng-mode-pocsag = { path = "crates/xng-mode-pocsag" }
@@ -57,8 +59,18 @@ xng-mode-vdes = { path = "crates/xng-mode-vdes" }
 xng-mode-time = { path = "crates/xng-mode-time" }
 xng-mode-airband = { path = "crates/xng-mode-airband" }
 xng-mode-lora = { path = "crates/xng-mode-lora" }
+xng-mode-ble5 = { path = "crates/xng-mode-ble5" }
 xng-mode-dme = { path = "crates/xng-mode-dme" }
 xng-mode-navaid = { path = "crates/xng-mode-navaid" }
+xng-mode-droneid = { path = "crates/xng-mode-droneid" }
+xng-mode-dronelink = { path = "crates/xng-mode-dronelink" }
+xng-wifi = { path = "crates/xng-wifi" }
+xng-mode-rid-wifi = { path = "crates/xng-mode-rid-wifi" }
+xng-mode-rid-nan = { path = "crates/xng-mode-rid-nan" }
+xng-wifi-ofdm = { path = "crates/xng-wifi-ofdm" }
+xng-mode-fpv = { path = "crates/xng-mode-fpv" }
+xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
+xng-mode-atv = { path = "crates/xng-mode-atv" }
 prost = "0.13"
 tonic = "0.12"
 quinn = "0.11"
@@ -134,6 +146,7 @@ xng-mode-ais.workspace = true
 xng-mode-adsb.workspace = true
 xng-proto.workspace = true
 xng-acars.workspace = true
+xng-odid.workspace = true
 xng-mode-vdl2.workspace = true
 xng-mode-aero.workspace = true
 xng-mode-stdc.workspace = true
@@ -145,6 +158,7 @@ xng-mode-dsc.workspace = true
 xng-mode-navtex.workspace = true
 xng-mode-sonde.workspace = true
 xng-mode-adsl.workspace = true
+xng-mode-rid-bt.workspace = true
 xng-mode-atcs.workspace = true
 xng-mode-aprs.workspace = true
 xng-mode-pocsag.workspace = true
@@ -153,9 +167,19 @@ xng-mode-flex.workspace = true
 xng-mode-vdes.workspace = true
 xng-mode-time.workspace = true
 xng-mode-lora.workspace = true
+xng-mode-ble5.workspace = true
 xng-mode-dme.workspace = true
 xng-mode-navaid.workspace = true
+xng-mode-droneid.workspace = true
+xng-mode-dronelink.workspace = true
+xng-mode-fpv.workspace = true
+xng-mode-bluetooth.workspace = true
+xng-mode-atv.workspace = true
+# JPEG for the analog video live view (pure Rust, no dependencies).
+jpeg-encoder = "0.7"
 xng-mode-airband.workspace = true
+xng-wifi.workspace = true
+xng-mode-rid-wifi.workspace = true
 prost.workspace = true
 tonic.workspace = true
 quinn.workspace = true

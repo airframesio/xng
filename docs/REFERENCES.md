@@ -25,10 +25,13 @@ attribution. GPL projects are listed as fact references only.
 | ISO/IEC TR 9577 | AVLC payload protocol identification (0xFF ACARS escape, 0x81 CLNP, 0x82 ES-IS, 0x83 IDRP) | via Wiley excerpt + GE patent below |
 | ARINC 622 / 745 (via libacars) | ATS envelope, ADS-C field layouts | via libacars source (MIT) |
 | "The 1090 Megahertz Riddle" (Junzi Sun, TU Delft, CC BY-SA) | Mode S/ADS-B decode procedures as published: CPR global/local algorithms + NL function, TC 19 velocity layouts, AC/ID field bit orders (Gillham/squawk), with the book's worked examples vendored as test vectors | https://mode-s.org/decode/ |
+| ITU-R BT.470-6 / BT.1700, SMPTE 170M | Analog video (xng-mode-atv): PAL and NTSC line and field timing, sync, equalizing and broad pulses, burst and subcarrier, levels | freely published by ITU; SMPTE 170M values as widely tabulated |
 | reveng CRC catalogue | CRC-16/KERMIT identification for ACARS BCS | https://reveng.sourceforge.io/crc-catalogue/16.htm |
 | NIST SP-432 + WWV/WWVH station pages | Time signals (xng-mode-time): WWV/WWVH carriers, 100 Hz subcarrier BCD time-code format (modified IRIG-H: 0=170ms / 1=470ms / marker=770ms, 30ms suppressed lead-in, sec-0 hole, LSB-first 1-2-4-8 weights, 60-s field map), 1000/1200 Hz tick station labels | https://www.nist.gov/pml/time-and-frequency-division/time-distribution/radio-station-wwv |
 | NRC CHU broadcast format + NTP refclock_chu (driver7) | Time signals (xng-mode-time): CHU carriers (3330/7850/14670 kHz), Bell-103 AFSK (2225/2025 Hz, 300 baud, 8N2), per-second timing, 10-byte packet (5 data + 5 redundancy), Format A (copy) / Format B (ones-complement) BCD nibble layouts | https://nrc.canada.ca/en/certifications-evaluations-standards/canadas-official-time/3-chu-broadcast-format ; https://www.eecis.udel.edu/~mills/ntp/html/drivers/driver7.html |
 | National time-service station descriptions (PTB / NPL / NICT / NTSC / VNIIFTRI / ANFR / Cagigal) | Time signals (xng-mode-time) catalog-only carriers + modulation families: WWVB 60 kHz, DCF77 77.5 kHz, MSF 60 kHz, JJY 40/60 kHz, BPM, RWM, TDF 162 kHz, RBU 66.66 kHz, YVTO | respective national metrology institutes |
+| Bluetooth Core Specification 5.x, Vol 6 Parts A and B | Bluetooth 5 (xng-mode-ble5): LE channel map, whitening, CRC-24, LE Coded PHY preamble / coding indicator / rate-1/2 K=4 FEC / S=8 pattern mapper, Common Extended Advertising Payload (ADI, AuxPtr, SyncInfo) | https://www.bluetooth.com/specifications/specs/core-specification/ |
+| Bluetooth Core Specification (Vol 2 Part B, Vol 6 Part B), Core Specification Supplement, Assigned Numbers | Bluetooth (xng-mode-bluetooth): LE link layer (access address, CRC-24, whitening, PDUs), BR baseband (sync word, HEC, FEC, FHS), advertising data types; a hand-picked subset of assigned numbers | https://www.bluetooth.com/specifications/specs/ |
 
 ## Source code used as reference or ported
 
@@ -37,20 +40,29 @@ attribution. GPL projects are listed as fact references only.
 | libacars (szpajder) | MIT | **Ported** (attributed): ARINC 622 envelope, ADS-C decoder, media advisory, sublabel/MFI rules; CPDLC FANS-1/A element tables + UPER layout from the asn1c-generated FANSAC* constraint tables and asn1-format-cpdlc-text.c labels; 4 real ADS-C test vectors from examples/adsc_get_position.c | https://github.com/szpajder/libacars |
 | JAERO (jontio) | MIT | **Ported** (attributed): P-channel framing, interleaver, scrambler, SU/ISU/SSU layer, ACARS carriage; 10.5k OQPSK demod ported from oqpskdemodulator.cpp + coarsefreqestimate.cpp (square-law timing, tanh cross-product carrier loop, squared-signal two-tone coarse CFO); 600/1200 MSK demod intentionally diverges (see xng-mode-aero/PROVENANCE.md). Off-air samples **used for validation** (600bps: 11 ACARS decoded; 10.5k: 144 ACARS decoded; 12 s vendored as CI fixture with attribution) | https://github.com/jontio/JAERO |
 | iridium-toolkit (muccc) | BSD-2 | **Ported** (attributed): access codes, symbol-pair deinterleavers, BCH(31,21) blocks + parity, FILL removal, frame classification, IRA field layout; bitsparser.py used as a decode oracle (generated frames must parse bit-identically) | https://github.com/muccc/iridium-toolkit |
+| opendroneid-core-c, opendroneid/wireshark-dissector | Apache-2.0 | **Fact reference** for the Wi-Fi beacon Remote ID element (OUI FA-0B-BC, type 0x0D) and the French beacon TLVs; the dissector repo's two sample captures are vendored as test data. Full list of Remote ID reference decoders in docs/notes/RID-WIFI.md | https://github.com/opendroneid |
+| PortaPack Mayhem "FPV Detect" | GPL-3.0 | **Documentation only** (wiki; source not read): what a power-based FPV scanner does (750 kHz channel power, five-look verification, neighbour comparison) and its stated false positives. Modelled in `bench/fpv/run.py` from that description | https://github.com/portapack-mayhem/mayhem-firmware/wiki/FPV-Detect |
+| OnAir, FPV video mode | GPL-3.0 | **Documentation only** (`docs/fpv.md`): channel plans, its level rule (±5 MHz, 8 dB over a learned floor). No command line FPV mode, so not run | https://github.com/adswill/OnAir |
+| rx5808-pro-diversity and other RX5808 scanners | MIT / GPL-3.0 | **Documentation only**: RSSI band scanning as the common hobby detector, the band-scanner bar display | https://github.com/pcarrigg/rx5808-pro-diversity |
 | RTLSDR-Airband (charlie-foxtrot) | GPL-2.0 | **Fact reference only** (no code): which features an airband receiver is expected to have (multichannel and scan modes, mixers, squelch with hang time, CTCSS, notch, AFC, NFM, recordings split per transmission or continuous, Icecast/UDP outputs) and the 25 kHz / 8.33 kHz channel conventions. xng's DSP, squelch and outputs are its own designs | https://github.com/rtl-airband/RTLSDR-Airband |
 | airband-hub (ap-andersson) | GPL-2.0-or-later | **Fact reference only** (no code): how a hub collects airband streams from several receivers and presents them to listeners; informed the scan/mix stream split and the per-transmission metadata xng publishes | https://github.com/ap-andersson/airband-hub |
 | airspyone_host / libairspy (Airspy) | BSD-3 | **FFI**: airspy.h API declarations transcribed for the native Airspy R2/Mini backend (xng-sdr `airspy` feature); airspy.c read to confirm arbitrary-rate passthrough (firmware >= 1.0.7) | https://github.com/airspy/airspyone_host |
 | airspyhf / libairspyhf (Airspy) | BSD-3 | **FFI**: airspyhf.h API declarations transcribed for the native Airspy HF+/Discovery backend (xng-sdr `airspyhf` feature); bias-tee API avoided (needs >= 1.8, absent from packaged 1.6.x) | https://github.com/airspy/airspyhf |
 | iridium-sniffer (alphafox02) | GPL-3 | **Facts only**: ARCHITECTURE.md + iridium.h read for the full pipeline parameters (burst detect, downmix, demod, UW patterns, dqpsk_map, IDA/SBD→ACARS chain) | https://github.com/alphafox02/iridium-sniffer |
+| FANET: fanet-stm32 (3s1d), GXAirCom (gereic), SoftRF (lyusupov), ogn-aprs-protocol and python-ogn-client (glidernet), gr-lora_sdr (tapparelj) | none published / none published / GPL-3 / n-a / AGPL-3 / GPL-3 | **Facts only**: the FANET specification (`protocol.md`) and how deployed devices encode and accept frames; comparison table in docs/notes/FANET.md | https://github.com/3s1d/fanet-stm32 |
 | acars crate (xoolive) | MIT | Inspected for API/coverage comparison; test fixtures noted as borrowable | https://crates.io/crates/acars |
 | ship162 (xoolive) | MIT | Noted as AIS reference (our core ended up independent) | https://github.com/xoolive/ship162 |
 | rs1090/jet1090 (xoolive) | MIT | Architectural comparison; candidate dep for deep Mode S decode | https://github.com/xoolive/jet1090 |
 | dumpvdl2 (szpajder) | GPL-3 | **Facts only** (not read for xng so far; clean-room held for VDL2) | https://github.com/szpajder/dumpvdl2 |
 | dumphfdl (szpajder) | GPL-3 | **Facts only**: src/systable.c + src/hfnpdu.c read for the system-table wire layout; src/hfdl.c read for A/M/T sequence values and framer thresholds; the compiled binary used as ground truth for off-air validation (sigidwiki 21931 kHz capture) | https://github.com/szpajder/dumphfdl |
 | sigidwiki HFDL sample (skip.land) | CC BY-SA | Off-air 21931 kHz IQ capture used for HFDL validation; 8 s vendored as CI fixture with attribution | https://www.sigidwiki.com/wiki/High_Frequency_Data_Link_(HFDL) |
+| libbtbb (Great Scott Gadgets) | GPL-2.0 | **Oracle as a separate library** (no code): reads back xng's Bluetooth Classic encoder output (17/17 vectors); see bench/bluetooth | https://github.com/greatscottgadgets/libbtbb |
+| Wireshark / tshark | GPL-2.0 | **Oracle as a separate program** (no code): dissects the pcap xng writes for each BLE decode; fields must agree | https://www.wireshark.org |
+| BTLE (Xianjun Jiao) | Apache-2.0 | Off-air 4 MS/s BLE channel 37 sample used for validation; 7.5 ms vendored as CI fixture with attribution. Code not read | https://github.com/JiaoXianjun/BTLE |
+| Ubertooth, gr-bluetooth, ice9-bluetooth-sniffer, Sniffle, BlueZ btmon, Kismet | GPL | **Fact / feature reference only** (no code): surveyed in docs/notes/BLUETOOTH.md | see that note |
 | sigidwiki VDL-M2 sample | CC BY-SA | Off-air VDL2 IQ capture (Amsterdam area, inverted I/Q convention) used for VDL2 validation with dumpvdl2 2.6.0 as ground truth; 6 s vendored as CI fixture with attribution | https://www.sigidwiki.com/wiki/VHF_Data_Link_-_Mode_2_(VDL-M2) |
 | sigidwiki Inmarsat-C TDM sample | CC BY-SA | Off-air STD-C TDM/EGC IQ capture (AOR-E) used for STD-C validation; 14 s vendored as CI fixture with attribution | https://www.sigidwiki.com/wiki/Inmarsat-C_TDM |
-| Opflasher off-air ACARS + VDL2 captures (Airframes Discord) | contributed for benchmarking, with thanks | Real-RF VHF captures (complex float32). **ACARS** (3.0 MS/s) → acarsdec head-to-head + CI gate (`bench/data/acars_100k.cs16`, real Korean Air HL8537; xng 16 vs acarsdec 3.7 17 clean — comparable). **VDL2** (2.5 MS/s) → dumpvdl2 head-to-head + CI gate (`bench/data/vdl2_opflasher_105k.cs16`, real Air NZ ZK-NNB ADS-C-over-VDL2; xng 13 vs dumpvdl2 2.6.0 12). | Airframes Discord (#contributors) |
+| Opflasher off-air ACARS + VDL2 captures (Airframes Discord) | contributed for benchmarking, with thanks | Real-RF VHF captures (complex float32). **ACARS** (3.0 MS/s) → acarsdec head-to-head + CI gate (`bench/data/acars_100k.cs16`, real Korean Air HL8537; xng 18 clean vs acarsdec 3.7 18 (17 clean + 1 corrected), xng ahead with noise added). **VDL2** (2.5 MS/s) → dumpvdl2 head-to-head + CI gate (`bench/data/vdl2_opflasher_105k.cs16`, real Air NZ ZK-NNB ADS-C-over-VDL2; xng 13 vs dumpvdl2 2.6.0 12). | Airframes Discord (#contributors) |
 | PlaneWatch pw-silhouettes | CC BY-NC-SA 4.0, **used with permission** | Aircraft silhouette artwork rendered on the web-dashboard map (fetched at page load from the upstream repo via CDN — not vendored); resolved by ICAO type designator through the repo's `airframes/*.json` metadata | https://github.com/plane-watch/pw-silhouettes |
 | acarsdec (TLeconte / f00b4r0) | LGPL/GPL-2 | Facts only (display conventions) | https://github.com/TLeconte/acarsdec |
 | AIS-catcher (jvde-github) | GPL-3 | Facts only (landscape research) | https://github.com/jvde-github/AIS-catcher |
@@ -69,6 +81,10 @@ attribution. GPL projects are listed as fact references only.
 | sigidwiki ACARS + Talk page — https://www.sigidwiki.com/wiki/Aircraft_Communications_Addressing_and_Reporting_System_(ACARS) | Bit-level walkthrough cross-check |
 | WAVECOM ACARS / VDL-M2 decoder docs — https://www.wavecom.ch/content/ext/DecoderOnlineHelp/worddocuments/acars.htm | Odd-parity confirmation, label `_d` display convention, VDL2 burst corroboration |
 | Universal Radio "ACARS Introduction" — https://www.universal-radio.com/catalog/decoders/acarsweb.pdf | Address dot-padding, MSN conventions |
+| PySDR, "Analog FPV Video Signals" (M. Lichtman, CC BY-NC-SA) — https://pysdr.org/content/fpv_video.html | Analog FPV signal structure (FM PAL/NTSC, line rates, sound subcarrier); source of the one public off-air recording (fetched by `bench/fpv/fetch-offair.sh`, not stored) |
+| Oscar Liang, "5.8GHz FPV Channels & Frequency Chart" — https://oscarliang.com/fpv-channels/ | FPV channel tables (bands A, B, E, F, R, D, U, O, L, H) |
+| ITU-R BT.470 / BT.1700 | Composite video line and field timing used by the FPV line-rate check and generator |
+| R. R. Matsar, "Feasibility of Low-cost Drone Direction Finding via Software-defined Radio" (Univ. of Tartu, 2024) | Prior art: spectrum-peak FPV detection and direction finding with a HackRF |
 | US Patent 4,569,061 | ACARS differential MSK confirmation |
 | GE Patent US2016/0134682A1 — https://patents.google.com/patent/US20160134682A1/en | AOA 0xFF IPI + SOH EPI structure |
 | Wiley *Aeronautical Air-Ground Data Link Communications* excerpt — https://catalogimages.wiley.com/images/db/pdf/9781848217416.excerpt.pdf | AOA vs ATN multiplexing on AVLC |
@@ -90,6 +106,23 @@ attribution. GPL projects are listed as fact references only.
 | RFC 8628 (OAuth 2.0 Device Authorization Grant) | `xng atc login` device flow |
 | sdr-enthusiasts/acars_router — https://github.com/sdr-enthusiasts/acars_router | JSON normalization/dedup conventions, port-per-class scheme |
 | sdr-enthusiasts/docker-acarshub — https://github.com/sdr-enthusiasts/docker-acarshub | Prometheus metric family conventions |
+
+## Drone Remote ID over Bluetooth
+
+Full table with what each project does in [notes/RID_BT.md](notes/RID_BT.md); sourcing in `crates/xng-mode-rid-bt/PROVENANCE.md`.
+
+| Source | Used for |
+|---|---|
+| opendroneid/opendroneid-core-c (Apache-2.0) — https://github.com/opendroneid/opendroneid-core-c | Transport framing summary, regional rules; reference decoder output (via Mattbusel/remoteid test data) |
+| opendroneid/wireshark-dissector (Apache-2.0) — https://github.com/opendroneid/wireshark-dissector | Public Bluetooth 5 long range sample capture (vendored) |
+| opendroneid/receiver-android, opendroneid/transmitter-linux (Apache-2.0) | Receiver and transmitter behaviour: scan API limits, counter, BT4/BT5 layout |
+| nccgroup/Sniffle (GPL-3.0, facts only) — https://github.com/nccgroup/Sniffle | Link type 256 pseudo-header values Sniffle writes |
+| sxjack/unix_rid_capture — https://github.com/sxjack/unix_rid_capture | nRF Sniffer protocol 3 header order |
+| Mattbusel/remoteid (MIT) — https://github.com/Mattbusel/remoteid | Byte layout summary; published C library output for the sample captures |
+| bkerler/DroneID, alphafox02/DragonSync + droneid-go, colonelpanichacks/drone-mesh-mapper, mikeryan/ice9-bluetooth-sniffer, ArduPilot/ArduRemoteID | Survey of existing receivers and transmitters (comparison targets) |
+| Layer400 — https://layer400.com | Community receiver network: hardware notes for Bluetooth Remote ID |
+| Bluetooth Core Specification Vol 3 Part C, Vol 4 Part E, Vol 6 Part B | AD structures, HCI advertising reports, advertising PDUs, CRC-24, channel map |
+| tcpdump.org link-layer header types 187, 201, 251, 256, 272; btsnoop format | Capture file inputs |
 
 ## Rust ecosystem decisions (researched 2026-06)
 

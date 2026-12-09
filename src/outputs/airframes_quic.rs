@@ -91,17 +91,18 @@ impl Default for QuicSettings {
 
 impl QuicSettings {
     /// Settings for an Airframes `transport` value, or `None` for the
-    /// per-port feeds (`ports`, the default). `quic`: QUIC, then TLS over
-    /// TCP when UDP is blocked; `quic-only`; `tls`: TLS over TCP only.
+    /// per-port feeds (`ports`). `quic` (the default): QUIC, then TLS over
+    /// TCP when UDP is blocked, per port while the gateway is down;
+    /// `quic-only`; `tls`: TLS over TCP only.
     pub fn for_transport(
         transport: Option<&str>,
         endpoint: Option<String>,
         ca: Option<PathBuf>,
         insecure: bool,
     ) -> anyhow::Result<Option<Self>> {
-        let t = match transport.unwrap_or("ports") {
-            "ports" | "" => return Ok(None),
-            "quic" => "auto",
+        let t = match transport.unwrap_or("quic") {
+            "ports" => return Ok(None),
+            "quic" | "" => "auto",
             "quic-only" => "quic",
             "tls" => "tcp",
             other => anyhow::bail!(
@@ -128,20 +129,23 @@ impl QuicSettings {
 pub const XNG_FORMAT: &str = "xng";
 
 /// Whether a mode may go to the gateway at all. ADS-B and UAT never go to
-/// Airframes (they belong on ADS-B networks), airband audio goes to the ATC
-/// ingest, sondes to their own intake. Navaid monitoring (VOR, ILS) stays
-/// local until Airframes has an ingest for it.
+/// Airframes (they belong on ADS-B networks) and airband audio goes to the
+/// ATC ingest. Navaid monitoring (VOR, ILS), time signals and drone link
+/// detections stay local until Airframes has an ingest for them.
 pub fn gateway_eligible(mode: Mode) -> bool {
     !matches!(
         mode,
         Mode::Adsb
             | Mode::Uat
             | Mode::Airband
-            | Mode::Sonde
             | Mode::Extern
             | Mode::Time
             | Mode::Vor
             | Mode::Ils
+            // Drone Remote ID stays local until the gateway has an ingest.
+            | Mode::RidWifi
+            // Drone link detections stay local.
+            | Mode::DroneLink
     )
 }
 
@@ -178,6 +182,9 @@ pub fn format_for(mode: Mode) -> Option<&'static str> {
         Mode::AeroC => Some("jaero-c"),
         Mode::Iridium => Some("iridium-toolkit"),
         Mode::Ais => Some("aiscatcher"),
+        // radiosonde_auto_rx payload summary, as UDP 5573 takes it; relayed
+        // to the sonde importer.
+        Mode::Sonde => Some("payload-summary"),
         _ => None,
     }
 }
@@ -298,6 +305,9 @@ pub struct FeedSpec {
     pub station_ident: String,
     pub station_uuid: Option<String>,
     pub sdr_id: Option<String>,
+    /// The decoder that produced the feed's messages: xng, or the external
+    /// decoder `xng extern` wraps. Airframes counts messages by it.
+    pub decoder: (String, String),
 }
 
 /// A request to open a feed (the session opens it; messages go straight to
@@ -388,6 +398,7 @@ pub struct LinkStatus {
 pub struct Uplink {
     tx: mpsc::Sender<Item>,
     shared: Arc<Shared>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 struct Shared {
@@ -401,6 +412,9 @@ struct Shared {
     /// Latest clock check (see [`spawn_clock_watch`]).
     clock: Mutex<Value>,
     started: Instant,
+    /// QUIC feed stream writers, awaited at shutdown so what they queued is
+    /// sent (and acknowledged) before the connection closes.
+    writers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl Shared {
@@ -429,10 +443,23 @@ impl Uplink {
             ingests: Mutex::new(None),
             clock: Mutex::new(unknown_clock()),
             started: Instant::now(),
+            writers: Mutex::new(Vec::new()),
         });
         spawn_clock_watch(shared.clone());
-        tokio::spawn(run(settings, rx, shared.clone()));
-        Self { tx, shared }
+        let task = tokio::spawn(run(settings, rx, shared.clone()));
+        Self { tx, shared, task }
+    }
+
+    /// Ends the uplink: the feed streams send what they queued, then the
+    /// connection closes. Gives up (and drops the rest) at `deadline`.
+    pub async fn finish(self, deadline: tokio::time::Instant) {
+        let Self { tx, task, .. } = self;
+        drop(tx);
+        let mut task = task;
+        if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+            task.abort();
+            tracing::warn!("airframes quic: feed gateway uplink not drained at shutdown");
+        }
     }
 
     /// Writes one message to its feed. Returns true once the feed's writer
@@ -528,6 +555,8 @@ enum Link {
         /// The connection's reader, stopped on close (a peer that never
         /// closes would otherwise keep it, and the socket, forever).
         reader: tokio::task::AbortHandle,
+        /// The connection's writer, which ends once every sender is dropped.
+        writer: Option<tokio::task::JoinHandle<()>>,
     },
 }
 
@@ -596,11 +625,20 @@ fn spawn_reader<R: AsyncRead + Unpin + Send + 'static>(
 }
 
 fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
-    mut w: W,
+    w: W,
     cap: usize,
 ) -> mpsc::Sender<Vec<u8>> {
+    spawn_writer_task(w, cap).0
+}
+
+/// [`spawn_writer`] with the writer task, which ends once every sender is
+/// dropped and the queue is written.
+fn spawn_writer_task<W: AsyncWrite + Unpin + Send + 'static>(
+    mut w: W,
+    cap: usize,
+) -> (mpsc::Sender<Vec<u8>>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(cap);
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         while let Some(b) = rx.recv().await {
             if w.write_all(&b).await.is_err() {
                 break;
@@ -608,6 +646,31 @@ fn spawn_writer<W: AsyncWrite + Unpin + Send + 'static>(
         }
         let _ = w.shutdown().await;
     });
+    (tx, task)
+}
+
+/// A feed's QUIC stream writer. Once every sender is dropped it finishes
+/// the stream and waits (bounded) for the gateway to acknowledge it, so a
+/// clean shutdown does not abandon queued messages.
+fn spawn_feed_writer(
+    mut send: quinn::SendStream,
+    cap: usize,
+    writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
+) -> mpsc::Sender<Vec<u8>> {
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(cap);
+    let task = tokio::spawn(async move {
+        while let Some(b) = rx.recv().await {
+            if send.write_all(&b).await.is_err() {
+                return;
+            }
+        }
+        if send.finish().is_ok() {
+            let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+        }
+    });
+    let mut w = writers.lock().unwrap();
+    w.retain(|t| !t.is_finished());
+    w.push(task);
     tx
 }
 
@@ -670,8 +733,8 @@ async fn dial_addr(
         .map_err(|_| anyhow::anyhow!("TLS handshake timed out"))??;
         let (r, w) = tokio::io::split(tls);
         let (rx, reader) = spawn_reader(r);
-        let out = spawn_writer(w, FEED_QUEUE * 4);
-        Ok((Link::Tcp { out, next_id: 0, reader }, rx))
+        let (out, writer) = spawn_writer_task(w, FEED_QUEUE * 4);
+        Ok((Link::Tcp { out, next_id: 0, reader, writer: Some(writer) }, rx))
     }
 }
 
@@ -872,12 +935,37 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
         let reason = session(&mut link, &mut incoming, &mut rx, &shared, stats_every, &s).await;
 
         shared.connected.store(false, Ordering::Relaxed);
-        shared.feeds.lock().unwrap().clear();
+        let feeds: Vec<Arc<Feed>> = shared.feeds.lock().unwrap().drain().map(|(_, f)| f).collect();
         shared.link.lock().unwrap().connected = false;
-        link.close();
         if reason == SHUTDOWN {
+            // Let each feed send what it queued before the connection
+            // closes (Uplink::finish bounds the wait).
+            for f in &feeds {
+                f.writer.lock().unwrap().take();
+            }
+            drop(feeds);
+            let mut tasks = std::mem::take(&mut *shared.writers.lock().unwrap());
+            if let Link::Tcp { writer, .. } = &mut link {
+                tasks.extend(writer.take());
+            }
+            if matches!(link, Link::Tcp { .. }) {
+                // The TCP writer ends once the link (its last sender) is gone.
+                link.close();
+                drop(link);
+                for t in tasks {
+                    let _ = t.await;
+                }
+            } else {
+                // QUIC: closing the connection abandons unsent stream data.
+                for t in tasks {
+                    let _ = t.await;
+                }
+                link.close();
+            }
             return;
         }
+        drop(feeds);
+        link.close();
         tracing::warn!(
             "airframes quic: disconnected ({reason}); per-port feeding until reconnected"
         );
@@ -888,6 +976,10 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
         }
     }
 }
+
+/// At shutdown, how long a gateway-only feed that holds messages may wait
+/// for its OPENED before they are dropped.
+const SHUTDOWN_OPEN_WAIT: Duration = Duration::from_secs(5);
 
 /// Session end reason when the last [`Uplink`] handle is gone.
 const SHUTDOWN: &str = "shutting down";
@@ -973,16 +1065,34 @@ async fn session(
     stats.tick().await;
     let mut last_rx = Instant::now();
     let mut watchdog = tokio::time::interval(Duration::from_secs(15));
+    // Set once the last Uplink handle is gone: gateway-only feeds may still
+    // hold messages until their OPENED, so wait for it (bounded).
+    let mut closing: Option<tokio::time::Instant> = None;
+    let mut recheck = tokio::time::interval(Duration::from_millis(50));
+    // Only polled while closing: never burst the ticks missed until then.
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if let Some(until) = closing {
+            let waiting = feeds.values().any(|f| {
+                f.state.load(Ordering::Relaxed) == PENDING && !f.held.lock().unwrap().is_empty()
+            });
+            if !waiting || tokio::time::Instant::now() >= until {
+                return SHUTDOWN.into();
+            }
+        }
         tokio::select! {
-            item = rx.recv() => {
-                let Some(item) = item else { return SHUTDOWN.into() };
+            item = rx.recv(), if closing.is_none() => {
+                let Some(item) = item else {
+                    closing = Some(tokio::time::Instant::now() + SHUTDOWN_OPEN_WAIT);
+                    recheck.reset();
+                    continue;
+                };
                 let key = item.spec.key.clone();
                 let Some(feed) = shared.feeds.lock().unwrap().get(&key).cloned() else { continue };
                 if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, &feed)) {
                     continue;
                 }
-                match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, &item.spec, &feed, &ended_tx)).await {
+                match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, &item.spec, &feed, &ended_tx, &shared.writers)).await {
                     Ok(Ok(tcp_id)) => {
                         if let Some(id) = tcp_id {
                             by_tcp_id.insert(id, (key.clone(), feed.clone()));
@@ -1030,9 +1140,14 @@ async fn session(
                     NOTICE => {
                         let v: Value = serde_json::from_slice(&p).unwrap_or_default();
                         if v["code"] == "token_expiring" {
-                            if let Some(t) = token(s).await {
-                                let _ = link.ctrl().send(frame(REAUTH, json!({"token": t.token}).to_string().as_bytes())).await;
-                            }
+                            // In its own task: a refresh waiting on a slow or
+                            // failing API must not hold up feeding.
+                            let (ctrl, settings) = (link.ctrl().clone(), s.clone());
+                            tokio::spawn(async move {
+                                if let Some(t) = token(&settings).await {
+                                    let _ = ctrl.send(frame(REAUTH, json!({"token": t.token}).to_string().as_bytes())).await;
+                                }
+                            });
                         } else {
                             tracing::info!("airframes quic: gateway notice {}: {}", v["code"], v["message"].as_str().unwrap_or(""));
                         }
@@ -1069,6 +1184,7 @@ async fn session(
                 let st = json!({ "feeds": list, "uptime_s": shared.started.elapsed().as_secs(), "clock": shared.clock() });
                 let _ = link.ctrl().try_send(frame(STATS, st.to_string().as_bytes()));
             }
+            _ = recheck.tick(), if closing.is_some() => {}
             _ = watchdog.tick() => {
                 // The gateway pings every 15 s: silence for 3 heartbeats is a dead link.
                 if last_rx.elapsed() > Duration::from_secs(50) {
@@ -1112,6 +1228,7 @@ async fn open_feed(
     spec: &FeedSpec,
     feed: &Arc<Feed>,
     ended: &mpsc::UnboundedSender<(String, Arc<Feed>)>,
+    writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
 ) -> anyhow::Result<Option<u16>> {
     let open = json!({
         "key": spec.key,
@@ -1120,14 +1237,14 @@ async fn open_feed(
         "station_ident": spec.station_ident,
         "station_uuid": spec.station_uuid,
         "sdr": spec.sdr_id.as_ref().map(|id| json!({ "id": id })),
-        "decoder": { "name": "xng", "version": env!("CARGO_PKG_VERSION") },
+        "decoder": { "name": spec.decoder.0, "version": spec.decoder.1 },
     });
     match link {
         Link::Quic { conn, .. } => {
             let (mut send, mut recv) = conn.open_bi().await?;
             send.write_all(&frame(OPEN, open.to_string().as_bytes()))
                 .await?;
-            *feed.writer.lock().unwrap() = Some((spawn_writer(send, FEED_QUEUE), None));
+            *feed.writer.lock().unwrap() = Some((spawn_feed_writer(send, FEED_QUEUE, writers), None));
             let (f, key, ended) = (feed.clone(), spec.key.clone(), ended.clone());
             tokio::spawn(async move {
                 while let Ok((t, p)) = read_frame(&mut recv).await {
@@ -1263,14 +1380,23 @@ mod tests {
         // A gateway that lists nothing takes the native formats only.
         assert_eq!(choose_format(Mode::Vdl2, None), Some("dumpvdl2"));
         assert_eq!(choose_format(Mode::StdC, None), None);
+        // Sondes go as payload summaries once the gateway lists them.
+        let with_sonde = vec![("payload-summary".to_string(), "sonde".to_string())];
+        assert_eq!(choose_format(Mode::Sonde, Some(&with_sonde)), Some("payload-summary"));
+        assert_eq!(choose_format(Mode::Sonde, Some(&list)), None, "older gateway: per port");
         assert!(parse_ingests(&json!({})).is_none());
     }
 
     #[test]
     fn transport_values() {
-        assert!(QuicSettings::for_transport(None, None, None, false)
+        // Default: the feed gateway (QUIC, then TLS), per port while it is down.
+        let d = QuicSettings::for_transport(None, None, None, false)
             .unwrap()
-            .is_none());
+            .expect("quic by default");
+        assert_eq!(
+            (d.transport.as_str(), d.endpoint.as_str()),
+            ("auto", DEFAULT_ENDPOINT)
+        );
         assert!(
             QuicSettings::for_transport(Some("ports"), None, None, false)
                 .unwrap()
@@ -1301,7 +1427,7 @@ mod tests {
         assert_eq!(format_for(Mode::Vdl2), Some("dumpvdl2"));
         assert_eq!(format_for(Mode::AeroC), Some("jaero-c"));
         assert_eq!(format_for(Mode::Ais), Some("aiscatcher"));
-        assert_eq!(format_for(Mode::Sonde), None);
+        assert_eq!(format_for(Mode::Sonde), Some("payload-summary"));
         assert_eq!(format_for(Mode::Adsb), None);
     }
 }

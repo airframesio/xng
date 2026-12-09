@@ -215,10 +215,59 @@ Full numbers are in `docs/notes/navaid-bench.json`. Re-run with
 `python3 bench/navaid/run.py` (about an hour on 4 cores; `--quick` for a
 smoke run, `--only vor_radial,loc_ddm` for single tests).
 
+## Off-air recordings
+
+No raw off-air IQ of a known VOR or ILS is public. Three kinds of real
+signal are in `xng-corpus` (`iq/vor/`, `iq/ils/`):
+
+- **voracious' fixtures** (MIT, from xoolive/desperado): the AM detector
+  output of two real VORs, KLO on 114.85 MHz and ARL on 116.00 MHz (gqrx,
+  1.8 MS/s, 18 s and 26 s), and the envelope of a 110.70 MHz localizer
+  (5.8 s). `xng-corpus` `tools/navaid_am_to_iq.py` rebuilds IQ from them:
+  the carrier goes back at the level that makes the 30 Hz tone 30 % deep,
+  and the quadrature arm gets noise of the in-phase floor's density.
+- **sigidwiki's one-minute VOR IQ** (64 kS/s, 8 bit, station not named,
+  terms not stated, so it stays private).
+- **Receiver audio**: Wonthaggi (WON) 115.90 MHz and two unnamed clips. The
+  audio is high-passed, so only the ident is usable.
+
+| recording | xng | reference |
+|---|---|---|
+| KLO VOR | radial 118.9° and 119.6° (±0.4 to ±1.9), C/N0 61 dB-Hz, ident KLO | voracious: about 119° (its test accepts 115–125), KLO |
+| ARL VOR | radial 115.1° to 115.3° (±0.3), deviation 494 Hz, ident ARL (voted, two repetitions) | voracious: about 115° (110–120), ARL |
+| sigidwiki VOR | radial 293.6° to 295.5° (±0.9 to ±4), 30 Hz 30 %, 9960 Hz 27 %, deviation 435 Hz, C/N0 48 dB-Hz; ident read only as `.- .-` | none (the keying is weak and 8-bit) |
+| WON audio | ident WON | WON (sigidwiki) |
+| 110.70 localizer | DDM +0.129 (124 µA), SDM 21 % | +0.128 from the envelope's own tones; voracious asserts off course (DDM > 0.05) |
+
+The recordings found three faults, fixed here:
+
+- **Strong idents read as one long mark.** The keying threshold sat halfway
+  between noise and tone in dB, 20 dB under a 41 dB tone, deep in the
+  filter tails, so dots and dashes ran together (ARL read as `8`). It is
+  now at most 6 dB under the tone (half amplitude).
+- **Idents keyed while the tone was being found were lost**: the tone
+  search takes about 3.4 s and the threshold statistics 2 s. The ident path
+  now keeps the tone-rate samples until the tone is found and replays them,
+  with the levels set from that first batch, so the first ident of a short
+  recording is read too.
+- **Short files gave no reading**: a recording shorter than the 10 s
+  report interval produced nothing. The decoder now reports the tail at end
+  of stream when it spans at least 2 s.
+
+An ident keyed twice the same, three letters or more, with the tone 15 dB
+or more over the noise, is now voted (before, three repetitions were
+always needed); weaker idents still need three. The synthetic ident sweep
+is unchanged (correct from 42 dB-Hz, no wrong idents).
+
+Gates in `bench/run.sh` (`bench/navaid/offair_check.py`): KLO and ARL radials
+within 2° of voracious' readings, idents heard (ARL voted), localizer DDM
+within 0.010 of the envelope's tones.
+
 ## Not done yet
 
-- Real off-air captures. Everything above is synthetic; the next step is
-  recordings of local VORs and an ILS for regression tests.
+- A raw off-air IQ capture of a known VOR and localizer (the files above are
+  AM detector output rebuilt as IQ, or of unknown origin), and any
+  glideslope recording.
 - Doppler VOR sideband asymmetry is tolerated (benchmarked at 10 %) but
   not reported as a health figure.
 - Navaid values are not Prometheus gauges yet (the per-channel level and

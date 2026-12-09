@@ -2,7 +2,7 @@
 //! 1200 bps), ported from MIT-licensed JAERO (see PROVENANCE.md).
 //!
 //! Pipeline per channel: wideband IQ → [`xng_dsp::Ddc`] → 24 kHz channel
-//! IQ → [`demod::MskDemod`] (both rates run in parallel; whichever locks
+//! IQ → [`msk::CoherentMsk`] (both rates run in parallel; whichever locks
 //! wins) → UW framing → [`frame::FrameDecoder`] (deinterleave, Viterbi,
 //! descramble) → 12-byte SUs → [`su::Reassembler`] → ACARS via
 //! [`xng_acars::block`] → [`xng_types::Message`].
@@ -14,6 +14,7 @@ pub mod demod;
 pub mod oqpsk;
 pub mod frame;
 pub mod modulate;
+pub mod msk;
 pub mod satellite;
 pub mod state;
 pub mod su;
@@ -96,7 +97,7 @@ pub struct AeroEvent {
 /// One demod + framing chain at a fixed bit rate.
 struct RateChain {
     rate: u32,
-    demod: demod::MskDemod,
+    demod: msk::CoherentMsk,
     framer: Framer,
     bits: Vec<(f32, u8)>,
 }
@@ -125,6 +126,8 @@ struct Framer {
     /// P-channel superframe-lock / DCD / AFC state machine (AERO-4), fed the
     /// parsed header of every collected frame.
     lock: state::SuperframeLockStateMachine,
+    /// Bits since the last unique word (drives the demod's DCD).
+    bits_since_uw: usize,
 }
 
 impl Framer {
@@ -139,7 +142,14 @@ impl Framer {
             last_fec_corrected: None,
             resolver: satellite::SatelliteResolver::new(),
             lock: state::SuperframeLockStateMachine::new(),
+            bits_since_uw: usize::MAX / 2,
         }
+    }
+
+    /// Unique words are arriving (JAERO's data carrier detect): true
+    /// within two frames of the last one.
+    fn dcd(&self) -> bool {
+        self.bits_since_uw < 2 * (32 + frame::HEADER_BITS + frame::CODED_BITS)
     }
 
     /// Snapshot of the current superframe-lock / DCD / AFC state for
@@ -182,10 +192,21 @@ impl Framer {
             // immediately (UW of the next frame follows directly).
         }
         self.shift = (self.shift << 1) | hard as u32;
+        self.bits_since_uw = self.bits_since_uw.saturating_add(1);
         // Tolerate a couple of UW bit errors (off-air bits are not clean;
         // a false trigger costs one frame and dies at the SU CRCs).
-        if self.collecting.is_none() && (self.shift ^ frame::UW).count_ones() <= 2 {
+        // Flywheel: where the next UW is due (one frame after the last),
+        // accept a noisier match — off-air weak frames often still decode
+        // through the Viterbi when their UW took a few bit errors.
+        let frame_bits = 32 + frame::HEADER_BITS + frame::CODED_BITS;
+        let max_uw_errors = if (frame_bits - 1..=frame_bits + 1).contains(&self.bits_since_uw) {
+            6
+        } else {
+            2
+        };
+        if self.collecting.is_none() && (self.shift ^ frame::UW).count_ones() <= max_uw_errors {
             self.collecting = Some(Vec::with_capacity(frame::HEADER_BITS + frame::CODED_BITS));
+            self.bits_since_uw = 0;
         }
     }
 }
@@ -218,7 +239,7 @@ impl AeroChannelDecoder {
             .iter()
             .map(|&rate| RateChain {
                 rate,
-                demod: demod::MskDemod::new(CHANNEL_RATE, rate as f64),
+                demod: msk::CoherentMsk::new(CHANNEL_RATE, rate as f64),
                 framer: Framer::new(rate),
                 bits: Vec::new(),
             })
@@ -267,6 +288,7 @@ impl AeroChannelDecoder {
             for &(soft, hard) in &chain.bits {
                 chain.framer.push(soft, hard, &mut users);
             }
+            chain.demod.set_dcd(chain.framer.dcd());
             // The frame header (AERO-4), resolved satellite (AERO-2) and
             // superframe-lock state (AERO-4) are latched in the framer; tag
             // every event from this chain with the current state.
@@ -373,8 +395,9 @@ impl AeroBurstDecoder {
         };
         Ok(Self {
             ddc,
-            // Longest plausible burst: a few seconds at 24 kHz.
-            gate: burst::BurstGate::new(4 * CHANNEL_RATE as usize),
+            // Longest burst: a T burst of 29 interleaver columns (6 080
+            // coded bits after the preamble) lasts about 10.5 s at 600 bps.
+            gate: burst::BurstGate::new(12 * CHANNEL_RATE as usize),
             packetizers: [burst::BurstPacketizer::new(), burst::BurstPacketizer::new()],
             channel_buf: Vec::new(),
             level: 0.0,
