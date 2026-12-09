@@ -1,13 +1,41 @@
 name: Rust
 
+# The jobs below run side by side, so a run takes as long as its slowest job
+# and not the sum of them. Each restores compiled dependencies from a cache
+# that master pushes keep fresh (Swatinem/rust-cache: third-party crates
+# only; xng's own crates are always rebuilt).
+#
+#   build            release binary (release features) and the .deb artifact
+#   test             every test in the workspace, default features
+#   test-airspy      the crates the native Airspy backends change, rebuilt
+#                    and tested with those features
+#   test-transcribe  the local speech-to-text engines (Whisper, sherpa-onnx)
+#   windows          release binary, self-tests, the .exe artifact
+#   windows-test     every test in the workspace on Windows
+
 on:
   push:
     branches: [ "master" ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE-*"
   pull_request:
     branches: [ "master" ]
+    paths-ignore:
+      - "**.md"
+      - "docs/**"
+      - "LICENSE-*"
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Tests are built optimized with debug info (see [profile.test]). Line
+  # tables keep file:line in panics and backtraces and leave out the rest,
+  # which is most of the compile and link time debug info costs.
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 # A newer push to the same branch or pull request cancels the run it
 # replaces; tag (release) runs are never cancelled.
@@ -20,19 +48,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
+    # A failed `apt-get update` is not fatal here and in the jobs below: the
+    # runner image also lists third-party repositories (packages.microsoft.com)
+    # that xng needs nothing from and that are unreachable now and then. If
+    # the Ubuntu lists are really stale, the install after it fails.
     - name: Install dependencies
-      run: sudo apt install -y libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
+      run: |
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: linux-release
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     # Same features as the release build (sherpa: local transcription).
     - name: Build
-      run: cargo build --verbose --release --features airspy,airspyhf,sherpa
-    - name: Run tests
-      run: cargo test --workspace --verbose
-    - name: Run tests (native Airspy backends)
-      run: cargo test --workspace --features airspy,airspyhf --verbose
-    - name: Run tests (local Whisper transcription)
-      run: cargo test --features whisper --lib transcribe
-    - name: Run tests (sherpa-onnx transcription)
-      run: cargo test --features sherpa --lib -- transcribe sherpa atc_feed
+      run: cargo build --release --features airspy,airspyhf,sherpa
     - name: Build Debian package
       run: ./build_deb_package.sh
     - uses: actions/upload-artifact@v4
@@ -40,6 +70,73 @@ jobs:
         name: xng-debian-package-latest
         path: |
           ./build/*.deb
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev protobuf-compiler
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: linux-test
+        save-if: ${{ github.ref == 'refs/heads/master' }}
+    - uses: taiki-e/install-action@nextest
+    # nextest runs the test binaries side by side (cargo test runs them one
+    # after another); it does not run doctests, so those follow.
+    - name: Run tests
+      run: cargo nextest run --workspace
+    - name: Run doctests
+      run: cargo test --workspace --doc
+
+  # The airspy features only reach xng-sdr and the crates that depend on it;
+  # every other crate builds exactly as in the `test` job, so only those are
+  # tested again here.
+  test-airspy:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
+    # Same dependencies as `test`: reuse its cache.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: linux-test
+        save-if: false
+    - uses: taiki-e/install-action@nextest
+    - name: Crates the Airspy features change
+      id: crates
+      run: |
+        pkgs=$(cargo tree --workspace --invert xng-sdr --edges normal,build,dev --prefix none --format '{p}' \
+          | awk '$1 ~ /^xng/ { print "-p " $1 }' | sort -u | tr '\n' ' ')
+        echo "$pkgs"
+        case "$pkgs" in *"-p xng "*) ;; *) echo "xng is not in the list" >&2; exit 1 ;; esac
+        echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
+    - name: Run tests (native Airspy backends)
+      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf
+    - name: Run doctests (native Airspy backends)
+      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf --doc
+
+  test-transcribe:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install dependencies
+      run: |
+        sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev protobuf-compiler
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: linux-transcribe
+        save-if: ${{ github.ref == 'refs/heads/master' }}
+    - name: Run tests (local Whisper transcription)
+      run: cargo test --features whisper --lib transcribe
+    - name: Run tests (sherpa-onnx transcription)
+      run: cargo test --features sherpa --lib -- transcribe sherpa atc_feed
 
   # Windows: built against SoapySDR from PothosSDR, linked delay-loaded so
   # xng.exe also starts on a machine that has no PothosSDR.
@@ -54,10 +151,12 @@ jobs:
         version: "29.x"
         repo-token: ${{ secrets.GITHUB_TOKEN }}
     - uses: ./.github/actions/pothossdr
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: windows-release
+        save-if: ${{ github.ref == 'refs/heads/master' }}
     - name: Build
-      run: cargo build --verbose --release --features sherpa
-    - name: Run tests
-      run: cargo test --workspace --verbose
+      run: cargo build --release --features sherpa
     - name: Self-test
       run: ./target/release/xng.exe selftest
     - name: List devices (SoapySDR loads)
@@ -81,3 +180,23 @@ jobs:
       with:
         name: xng-windows-x86_64-latest
         path: ./target/release/xng.exe
+
+  windows-test:
+    runs-on: windows-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Install protoc (Windows)
+      uses: arduino/setup-protoc@v3
+      with:
+        version: "29.x"
+        repo-token: ${{ secrets.GITHUB_TOKEN }}
+    - uses: ./.github/actions/pothossdr
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: windows-test
+        save-if: ${{ github.ref == 'refs/heads/master' }}
+    - uses: taiki-e/install-action@nextest
+    - name: Run tests
+      run: cargo nextest run --workspace
+    - name: Run doctests
+      run: cargo test --workspace --doc

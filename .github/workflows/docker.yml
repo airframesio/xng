@@ -1,59 +1,131 @@
 name: Docker Image
 
+# Each platform is built on a runner of its own architecture (arm64 and
+# armv7 on GitHub's arm64 runners, which run 32-bit ARM code natively), in
+# parallel, and the three images are then joined under one multi-arch tag.
+# Nothing is emulated: under QEMU on one amd64 runner this build took 2-3 h.
+#
+# Compiled layers are kept in a registry cache (ghcr.io/airframesio/xng-buildcache,
+# one tag per platform), so a build after a source-only change recompiles xng
+# but not its dependencies.
+#
+# Pull requests that touch the image build it for every platform without
+# pushing anything.
+
 on:
   push:
     branches:
       - 'master'
     tags:
       - v*
+  pull_request:
+    paths:
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/docker.yml
 
-# A newer push to master replaces an older image build still running; tag
-# builds always finish. Multi-arch QEMU builds take 2-3 h, so a build that
-# hangs is stopped at 4 h instead of holding a runner all day.
+permissions:
+  contents: read
+  packages: write
+
+# A newer push to master (or to a pull request) replaces an older image build
+# still running; tag builds always finish.
 concurrency:
-  group: docker-${{ github.ref }}
+  group: docker-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
+env:
+  IMAGE: ghcr.io/airframesio/xng
+  CACHE: ghcr.io/airframesio/xng-buildcache
+
 jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux/amd64,  slug: amd64, runner: ubuntu-latest }
+          - { platform: linux/arm64,  slug: arm64, runner: ubuntu-24.04-arm }
+          - { platform: linux/arm/v7, slug: armv7, runner: ubuntu-24.04-arm }
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      # Pushed by digest only; the `merge` job below gives the images their tags.
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+          cache-from: type=registry,ref=${{ env.CACHE }}:${{ matrix.slug }}
+          # A failed cache upload must not fail the image build.
+          cache-to: ${{ github.event_name != 'pull_request' && format('type=registry,ref={0}:{1},mode=max,ignore-error=true', env.CACHE, matrix.slug) || '' }}
+      - name: Export digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "$RUNNER_TEMP/digests/${digest#sha256:}"
+      - name: Upload digest
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.slug }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
   docker:
     name: Build and Push Docker Image
+    needs: build
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+    timeout-minutes: 15
     steps:
-      -
-        name: Checkout
-        uses: actions/checkout@v2
-      -
-        name: Docker meta
+      - name: Download digests
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+      - name: Docker meta
         id: meta
-        uses: docker/metadata-action@v4
+        uses: docker/metadata-action@v5
         with:
           images: |
-            ghcr.io/airframesio/xng
+            ${{ env.IMAGE }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=sha
-      -
-        name: Set up QEMU
-        uses: docker/setup-qemu-action@v2
-      -
-        name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v2
-      -
-        name: Login to GitHub Container Registry
-        uses: docker/login-action@v2
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
         with:
           registry: ghcr.io
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      -
-        name: Build and push
-        uses: docker/build-push-action@v3
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64,linux/arm/v7
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+      - name: Create multi-arch manifest and push tags
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          docker buildx imagetools create \
+            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $(printf '${{ env.IMAGE }}@sha256:%s ' *)
+      - name: Inspect image
+        run: docker buildx imagetools inspect ${{ env.IMAGE }}:${{ steps.meta.outputs.version }}
