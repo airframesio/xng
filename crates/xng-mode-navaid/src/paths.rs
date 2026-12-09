@@ -82,6 +82,10 @@ pub struct IdentPath {
     /// Second, keying-matched filter at ENV_RATE (±5 Hz around the tone).
     narrow: Fir,
     buf: Vec<Complex<f32>>,
+    /// Tone-rate samples held until the tone is found, so the idents sent
+    /// while it was being located are still decoded (a short recording may
+    /// hold only two or three).
+    pending: Vec<Complex<f32>>,
     env: Vec<Complex<f32>>,
     env2: Vec<Complex<f32>>,
     pow: Vec<f32>,
@@ -92,6 +96,8 @@ pub struct IdentPath {
 
 const SEARCH_N: usize = 4096; // 1.7 s at 2400 Hz, 0.59 Hz bins
 const SEARCH_SPAN_HZ: f64 = 75.0;
+/// Most tone-rate history held while the tone is searched for (s).
+const PENDING_S: f64 = 8.0;
 
 impl IdentPath {
     pub fn new(tone_hz: f64, rule: IdentRule) -> Self {
@@ -110,6 +116,7 @@ impl IdentPath {
             // drops the noise bandwidth to a tenth of a plain ±50 Hz filter.
             narrow: Fir::new(lowpass_taps(5.0 / ENV_RATE, 121)),
             buf: Vec::new(),
+            pending: Vec::new(),
             env: Vec::new(),
             env2: Vec::new(),
             pow: Vec::new(),
@@ -154,7 +161,20 @@ impl IdentPath {
                 self.update_tone();
             }
         }
-        let Some(off) = self.tone_off_hz else { return };
+        let Some(off) = self.tone_off_hz else {
+            self.pending.extend_from_slice(&self.buf);
+            let max = (PENDING_S * TONE_RATE) as usize;
+            if self.pending.len() > max {
+                let extra = self.pending.len() - max;
+                self.pending.drain(..extra);
+            }
+            return;
+        };
+        if !self.pending.is_empty() {
+            let mut all = std::mem::take(&mut self.pending);
+            all.extend_from_slice(&self.buf);
+            self.buf = all;
+        }
         // Fine mix to the measured tone, narrow, envelope.
         let step = TAU * off / TONE_RATE;
         for c in self.buf.iter_mut() {

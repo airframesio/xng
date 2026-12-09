@@ -23,7 +23,7 @@
 //!
 //! The same packet seen by several lanes is reported once.
 
-use crate::{bch, frame};
+use crate::{bch, frame, hot};
 
 /// Data rate, bit/s.
 pub const BAUD: f64 = 1200.0;
@@ -60,7 +60,23 @@ pub struct DemodPacket {
 struct Lane {
     clock: f64,
     bits: Vec<u8>,
+    /// Last 24 bits, for the HOT -> EOT frame sync.
+    sync: u32,
+    /// HOT command bodies being collected after a frame sync.
+    hot: Vec<Vec<u8>>,
 }
+
+/// One HOT -> EOT command the demod recovered.
+#[derive(Debug, Clone)]
+pub struct DemodCommand {
+    pub command: hot::HotCommand,
+    /// Audio sample index at which the command ended.
+    pub sample: u64,
+}
+
+/// Most frame sync bits allowed to differ for a HOT command (the three BCH
+/// copies behind it make false syncs harmless).
+const HOT_SYNC_MAX_ERR: u32 = 2;
 
 /// Streaming audio -> EOT packet demodulator.
 pub struct AfskDemod {
@@ -82,6 +98,8 @@ pub struct AfskDemod {
     n: u64,
     rate: f64,
     recent: Vec<(Vec<u8>, u64)>,
+    recent_hot: Vec<(hot::HotCommand, u64)>,
+    commands: Vec<DemodCommand>,
 }
 
 impl AfskDemod {
@@ -98,6 +116,8 @@ impl AfskDemod {
             .map(|i| Lane {
                 clock: spb * (i % PHASES) as f64 / PHASES as f64,
                 bits: Vec::new(),
+                sync: 0,
+                hot: Vec::new(),
             })
             .collect();
         Self {
@@ -119,6 +139,8 @@ impl AfskDemod {
             n: 0,
             rate,
             recent: Vec::new(),
+            recent_hot: Vec::new(),
+            commands: Vec::new(),
         }
     }
 
@@ -168,7 +190,30 @@ impl AfskDemod {
                     continue;
                 }
                 lane.clock -= self.spb;
-                lane.bits.push((soft[li / PHASES] > 0.0) as u8);
+                let bit = (soft[li / PHASES] > 0.0) as u8;
+                lane.bits.push(bit);
+                // HOT -> EOT commands: collect the three blocks after each
+                // frame sync and decode them.
+                for body in lane.hot.iter_mut() {
+                    body.push(bit);
+                }
+                if lane.hot.first().is_some_and(|b| b.len() >= hot::BODY_BITS) {
+                    let body = lane.hot.remove(0);
+                    if let Some(cmd) = hot::parse_body(&body) {
+                        let n = self.n;
+                        let horizon = (DEDUP_SECONDS * self.rate) as u64;
+                        self.recent_hot.retain(|(_, at)| n - at < horizon);
+                        let same = |c: &hot::HotCommand| c.unit_addr == cmd.unit_addr && c.command == cmd.command;
+                        if !self.recent_hot.iter().any(|(c, _)| same(c)) {
+                            self.recent_hot.push((cmd.clone(), n));
+                            self.commands.push(DemodCommand { command: cmd, sample: n });
+                        }
+                    }
+                }
+                lane.sync = ((lane.sync << 1) | bit as u32) & ((1 << hot::HOT_SYNC_BITS) - 1);
+                if (lane.sync ^ hot::HOT_SYNC).count_ones() <= HOT_SYNC_MAX_ERR && lane.hot.len() < 4 {
+                    lane.hot.push(Vec::with_capacity(hot::BODY_BITS));
+                }
                 if lane.bits.len() > 4 * WINDOW {
                     lane.bits.drain(..lane.bits.len() - WINDOW);
                 }
@@ -191,6 +236,13 @@ impl AfskDemod {
                 }
             }
         }
+    }
+}
+
+impl AfskDemod {
+    /// HOT -> EOT commands completed since the last call.
+    pub fn take_commands(&mut self) -> Vec<DemodCommand> {
+        std::mem::take(&mut self.commands)
     }
 }
 

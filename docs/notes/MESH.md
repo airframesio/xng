@@ -3,7 +3,8 @@
 xng has a native LoRa receiver (`crates/xng-mode-lora`) with two packet
 decoders on top: Meshtastic (sync word 0x2B) and MeshCore (sync word 0x12).
 The sync word picks the decoder, so one channel can hear both networks if
-they share radio settings.
+they share radio settings. FANET (sync word 0xF1) uses the same receiver:
+see [FANET.md](FANET.md).
 
 ## Usage
 
@@ -76,7 +77,8 @@ map layer: green for Meshtastic, pink for MeshCore.
   the published gr-lora_sdr tables; every SF/CR/LDRO combination
   round-trips.
 - Demodulator: synthetic IQ with carrier offset, clock drift and noise.
-  SF7 to SF12 decode cleanly, SF11 down to −12 dB SNR.
+  SF7 to SF12 decode cleanly, SF11 down to −12 dB SNR, SF7 down to
+  −7.5 dB (the FANET sensitivity test).
 - Meshtastic: LongFast channel hash 8 and the US LongFast frequency
   906.875 MHz match published values.
 - MeshCore: Public channel hash 0x11 matches the published value.

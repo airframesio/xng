@@ -681,10 +681,15 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Atcs { kind, details } => {
             let mut s = format!("ATCS {kind}");
-            for (key, label) in [("source", "src"), ("destination", "dst"), ("priority", "pri"), ("service_signal", "svc"), ("control", "ctl")] {
+            for (key, label) in [("source", "src"), ("destination", "dst"), ("channel_group", "grp"), ("send_seq", "ps"), ("recv_seq", "pr")] {
                 if let Some(v) = details.get(key) {
-                    s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                    if !v.is_null() {
+                        s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                    }
                 }
+            }
+            if let Some(t) = details.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
+                s.push_str(&format!(" · {t}"));
             }
             s
         }
@@ -765,7 +770,7 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Eot { kind, details } => {
             let mut s = format!("{} ", kind.to_uppercase());
-            for (key, label) in [("unit_addr", "unit"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
+            for (key, label) in [("unit_addr", "unit"), ("command_text", "cmd"), ("pressure_psi", "psi"), ("motion", "motion"), ("marker_light", "marker")] {
                 if let Some(v) = details.get(key) {
                     s.push_str(&format!(" {label}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
                 }
@@ -851,6 +856,7 @@ pub fn summary(msg: &Message) -> String {
         }
         MessageBody::Meshtastic { kind, details } => mesh_summary("MESHTASTIC", kind, details),
         MessageBody::MeshCore { kind, details } => mesh_summary("MESHCORE", kind, details),
+        MessageBody::Fanet { kind, details } => fanet_summary(kind, details),
         MessageBody::Dme { kind, details } => dme_summary(kind, details),
         MessageBody::Navaid { kind, ident, details } => navaid_summary(kind, ident.as_deref(), details),
         MessageBody::Bluetooth { kind, details } => bluetooth_summary(msg.mode, kind, details),
@@ -997,6 +1003,69 @@ fn bluetooth_summary(mode: xng_types::Mode, kind: &str, d: &serde_json::Value) -
 
 /// "MESHTASTIC text !a1b2c3d4 > broadcast [LongFast] "hello""
 /// "MESHCORE advert Ridge Repeater (repeater) pos=38.68000,-120.99000"
+/// "FANET tracking 1103CE (FANET+) paraglider pos=46.50000,8.25000 1500m 37.5km/h -1.2m/s 90° snr=9.5dB"
+/// "FANET service 01010B (Skytraxx) pos=47.56550,10.30830 21.5C wind 270°/12.4 km/h gust 40 87% 1013.2hPa"
+fn fanet_summary(kind: &str, d: &serde_json::Value) -> String {
+    let st = |k: &str| d.get(k).and_then(|v| v.as_str());
+    let num = |k: &str| d.get(k).and_then(|v| v.as_f64());
+    let mut s = format!("FANET {kind} {}", st("address").unwrap_or("?"));
+    if let Some(to) = st("to") {
+        s.push_str(&format!(" > {to}"));
+    }
+    if let Some(m) = st("manufacturer") {
+        s.push_str(&format!(" ({m})"));
+    }
+    if let Some(t) = st("aircraft_type").or_else(|| st("ground_type")).or_else(|| st("subtype")) {
+        s.push_str(&format!(" {t}"));
+    }
+    if let (Some(lat), Some(lon)) = (num("lat"), num("lon")) {
+        s.push_str(&format!(" pos={lat:.5},{lon:.5}"));
+    }
+    if let Some(a) = num("alt_m") {
+        s.push_str(&format!(" {a:.0}m"));
+    }
+    if let Some(v) = num("speed_kmh") {
+        s.push_str(&format!(" {v:.1}km/h"));
+    }
+    if let Some(v) = num("climb_ms") {
+        s.push_str(&format!(" {v:+.1}m/s"));
+    }
+    if let Some(v) = num("heading_deg") {
+        s.push_str(&format!(" {v:.0}°"));
+    }
+    if let Some(v) = num("temperature_c") {
+        s.push_str(&format!(" {v:.1}C"));
+    }
+    if let (Some(h), Some(v)) = (num("wind_heading_deg"), num("wind_speed_kmh")) {
+        s.push_str(&format!(" wind {h:.0}°/{v:.1} km/h"));
+        if let Some(g) = num("wind_gust_kmh") {
+            s.push_str(&format!(" gust {g:.0}"));
+        }
+    }
+    if let Some(v) = num("humidity_pct") {
+        s.push_str(&format!(" {v:.0}%"));
+    }
+    if let Some(v) = num("pressure_hpa") {
+        s.push_str(&format!(" {v:.1}hPa"));
+    }
+    if let Some(n) = st("name").or_else(|| st("device_type")) {
+        s.push_str(&format!(" {n}"));
+    }
+    if let Some(t) = st("text") {
+        s.push_str(&format!(" \"{}\"", t.replace('\n', "·")));
+    }
+    if d.get("distress").is_some() {
+        s.push_str(" DISTRESS");
+    }
+    if let Some(e) = st("error") {
+        s.push_str(&format!(" [{e}]"));
+    }
+    if let Some(snr) = d.get("lora").and_then(|l| l.get("snr_db")).and_then(|v| v.as_f64()) {
+        s.push_str(&format!(" snr={snr:.1}dB"));
+    }
+    s
+}
+
 fn mesh_summary(proto: &str, kind: &str, d: &serde_json::Value) -> String {
     let st = |k: &str| d.get(k).and_then(|v| v.as_str());
     let mut s = format!("{proto} {kind}");

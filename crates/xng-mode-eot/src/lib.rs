@@ -28,16 +28,18 @@
 //! recovers AND whose BCH check verifies). The DEMOD layer is checked on the
 //! PyEOT sample recording (`tests/offair.rs` when xng-corpus `iq/eot/` is
 //! present, `examples/eot_wav.rs`) and by synthetic `modulate -> AWGN ->
-//! demod` runs (the `*_synth_iq` tests). This link is reverse-engineered with
-//! no public formal AAR standard; see the notes in `frame.rs` for fields that
-//! could not be pinned.
+//! demod` runs (the `*_synth_iq` tests). The layouts agree with AAR S-5701
+//! (checked against a licensed copy, docs/notes/EOT.md). [`hot`] decodes the
+//! head end's commands (S-5701 layout, synthetic IQ only so far).
 
 pub mod bch;
 pub mod demod;
 pub mod frame;
+pub mod hot;
 pub mod modulate;
 
 pub use frame::EotFrame;
+pub use hot::HotCommand;
 
 use chrono::Utc;
 use num_complex::Complex;
@@ -143,6 +145,11 @@ impl EotAudioDecoder {
             })
             .collect()
     }
+
+    /// HOT -> EOT commands decoded since the last call.
+    pub fn take_commands(&mut self) -> Vec<HotCommand> {
+        self.demod.take_commands().into_iter().map(|c| c.command).collect()
+    }
 }
 
 /// Decodes one EOT/HOT channel out of a wideband (or channel-rate) capture.
@@ -207,16 +214,48 @@ impl EotChannelDecoder {
         self.audio.process(&self.audio_buf)
     }
 
+    /// HOT -> EOT commands decoded since the last call.
+    pub fn take_commands(&mut self) -> Vec<HotCommand> {
+        self.audio.take_commands()
+    }
+
     /// Smoothed channel power level in dBFS.
     pub fn level_dbfs(&self) -> f32 {
         10.0 * self.level.max(1e-12).log10()
     }
 }
 
+/// Convert a decoded HOT -> EOT command into the normalized bus message
+/// (`kind` "hot"; `crc_ok` means a copy passed BCH(63,30)).
+pub fn command_to_message(c: &HotCommand, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
+    let details = serde_json::to_value(c).unwrap_or(serde_json::Value::Null);
+    Message {
+        mode: Mode::Eot,
+        timestamp: Utc::now(),
+        frequency_hz,
+        signal: SignalQuality {
+            rssi_db: Some(level_dbfs),
+            ..Default::default()
+        },
+        decode: DecodeQuality {
+            crc_ok: true,
+            fec_corrected: Some(c.corrected),
+            errors: None,
+        },
+        body: MessageBody::Eot {
+            kind: "hot".to_string(),
+            details,
+        },
+        raw: Some(hot::info_bits(c.unit_addr, c.command)),
+        source,
+    }
+}
+
 /// Convert a decoded EOT/HOT frame into the normalized bus message.
 ///
-/// `kind` is `"eot"` (rear-to-front telemetry) or `"hot"` (front-to-rear
-/// command), selected by `is_hot`. `details` is the [`EotFrame`] JSON.
+/// `kind` is `"eot"` for rear-to-front telemetry; `is_hot` forces `"hot"`.
+/// The HOT -> EOT commands have their own layout and go through
+/// [`command_to_message`]. `details` is the [`EotFrame`] JSON.
 /// `decode.crc_ok` is set from the BCH check. `raw` carries the packed packet
 /// bits (one byte per bit).
 pub fn to_message(
