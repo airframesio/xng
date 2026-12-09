@@ -289,15 +289,6 @@ pub enum MessageBody {
         ident: Option<String>,
         details: serde_json::Value,
     },
-    /// Bluetooth sighting. For BLE, `kind` = advertising PDU type (`adv_ind`,
-    /// `scan_rsp`, …) and `details` = address, address type and the decoded
-    /// advertising data. For Classic, `kind` = `inquiry` / `piconet` / `fhs`
-    /// and `details` = LAP, recovered UAP and packet-header fields (see
-    /// `xng_mode_bluetooth`).
-    Bluetooth {
-        kind: String,
-        details: serde_json::Value,
-    },
     /// Drone / UAS detection from any source: broadcast Remote ID (Open Drone
     /// ID over Bluetooth or Wi-Fi), vendor telemetry, mesh position reports,
     /// or a position-less RF detection (video downlink, control link,
@@ -308,6 +299,15 @@ pub enum MessageBody {
     /// outputs and the dashboard read; anything else is protocol-specific.
     Drone {
         protocol: String,
+        kind: String,
+        details: serde_json::Value,
+    },
+    /// Bluetooth sighting. For BLE, `kind` = advertising PDU type (`adv_ind`,
+    /// `scan_rsp`, …) and `details` = address, address type and the decoded
+    /// advertising data. For Classic, `kind` = `inquiry` / `piconet` / `fhs`
+    /// and `details` = LAP, recovered UAP and packet-header fields (see
+    /// `xng_mode_bluetooth`).
+    Bluetooth {
         kind: String,
         details: serde_json::Value,
     },
