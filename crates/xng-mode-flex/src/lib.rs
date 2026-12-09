@@ -42,8 +42,11 @@
 //! long capcodes**, plus FIW frame/cycle numbers. The 3200-bps **2-level** mode
 //! (3200 sym/s, A-code `0x7B18`, Phases A,C) is recognized by the A-code table
 //! but NOT decoded; advanced vector types (secure, binary, special/numbered
-//! numeric beyond table decode, group-message expansion, fragment reassembly
-//! across frames) are intentionally NOT implemented here — see crate notes.
+//! numeric beyond table decode) are not implemented. On the live (auto) path
+//! [`FlexChannelDecoder`] joins alphanumeric pages split across frames (by the
+//! message header's fragment number and continued flag) and expands group
+//! messages (short instruction temporary-address assignments) — see
+//! docs/notes/FLEX.md.
 
 pub mod bch;
 pub mod demod;
@@ -92,6 +95,48 @@ pub struct FlexFrame {
     /// The raw 32-bit words (FIW + address + vector + message) this frame
     /// decoded from, big-endian bytes, for re-decoding / provenance.
     pub raw: Vec<u8>,
+    /// The alphanumeric message header, when the page carried one (off-air
+    /// alpha pages): fragment number, continued flag, message number and
+    /// whether the 10-bit fragment check matched.
+    pub header: Option<AlphaHeader>,
+    /// Fragments joined into this page (1 for a page sent whole).
+    pub fragments: u8,
+    /// A fragment of this page never arrived (head or tail missing).
+    pub incomplete: bool,
+    /// For a group message (sent to a temporary address): the pagers a short
+    /// instruction assigned to that address.
+    pub group: Vec<u32>,
+    /// A short instruction (temporary address assignment) this page carried.
+    /// The channel decoder consumes these; they are not emitted as pages.
+    pub instruction: Option<ShortInstruction>,
+}
+
+/// Header word of a real FLEX alphanumeric message (the first word its vector
+/// points at).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AlphaHeader {
+    /// The 10-bit fragment check matched: the ones' complement of the sum of
+    /// the message words' bytes (21-bit words as 8 + 8 + 5 bits, the header's
+    /// own check field taken as zero). Holds on every page of the multimon-ng
+    /// P2000 recording.
+    pub check_ok: bool,
+    /// More fragments follow in a later frame.
+    pub continued: bool,
+    /// Fragment number: 3 on the first (or only) fragment, then 0, 1, 2, 0, ...
+    /// Only the first fragment carries the signature character.
+    pub fragment: u8,
+    /// Message number (0..=63).
+    pub number: u8,
+}
+
+/// A short instruction vector: instruction 0 assigns a temporary address to
+/// the pager and names the frame the group message will come in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortInstruction {
+    /// Temporary address slot 0..=15 (capcode 2029568 + slot).
+    pub temp: u8,
+    /// Frame (0..=127) the group message is sent in.
+    pub frame: u8,
 }
 
 /// FLEX message class (the bus `kind`).
@@ -218,8 +263,8 @@ fn decode_symbols_inner(syms: &[u8], expected_baud: u32, offair: bool) -> Vec<Fl
         demod::find_sync_mode(&sync_bits[search_from..], SYNC_MAX_ERR)
     {
         let abs = search_from + sync_off;
-        // Only accept syncs matching the channel's configured 4-level rate.
-        if mode.levels != 4 || mode.baud() != expected_baud {
+        // Only accept syncs matching the channel's configured rate.
+        if mode.baud() != expected_baud {
             search_from = abs + 64;
             if search_from + 64 >= sync_bits.len() {
                 break;
@@ -621,7 +666,20 @@ fn decode_phase_inner(
         }
         let mut raw_words = vec![fiw_word, aw1, viw];
 
+        let mut header = None;
+        let mut instruction = None;
         let (kind, text, body_ok) = match page_type {
+            PageType::ShortInstruction if offair => {
+                // Instruction type in bits 7..=9; type 0 = temporary address
+                // assignment: frame in bits 10..=16, slot in bits 17..=20.
+                if (viw >> 7) & 0x7 == 0 {
+                    instruction = Some(ShortInstruction {
+                        temp: ((viw >> 17) & 0xF) as u8,
+                        frame: ((viw >> 10) & 0x7F) as u8,
+                    });
+                }
+                (FlexKind::Tone, String::new(), true)
+            }
             PageType::Tone | PageType::Secure | PageType::ShortInstruction => {
                 (FlexKind::Tone, String::new(), true)
             }
@@ -631,7 +689,9 @@ fn decode_phase_inner(
                         let body =
                             collect_message(words, fixes, mw1, len, &mut fec, &mut raw_words);
                         let text = if offair {
-                            decode_alpha_offair(&body)
+                            let (t, h) = decode_alpha_offair_full(&body);
+                            header = h;
+                            t
                         } else {
                             frame::decode_alpha(&body)
                         };
@@ -654,7 +714,19 @@ fn decode_phase_inner(
         // Reconcile: derived kind must match the page-type mapping.
         debug_assert_eq!(kind, FlexKind::from_page_type(page_type));
 
-        let trust = body_ok && page_is_trustworthy(addr.capcode, kind, &text, fec, offair);
+        let trust = if instruction.is_some() {
+            frame::capcode_in_range(addr.capcode) && fec <= MAX_OFFAIR_PAGE_FEC
+        } else if let Some(h) = header.filter(|h| h.check_ok) {
+            // The fragment check vouches for the body, so a short page or a
+            // short continuation fragment is real.
+            body_ok
+                && frame::capcode_in_range(addr.capcode)
+                && fec <= MAX_OFFAIR_PAGE_FEC
+                && (!text.is_empty() || h.continued)
+                && printable_ratio(&text) >= MIN_ALPHA_PRINTABLE
+        } else {
+            body_ok && page_is_trustworthy(addr.capcode, kind, &text, fec, offair)
+        };
         if trust {
             let raw = raw_words.iter().flat_map(|w| w.to_be_bytes()).collect();
             out.push(FlexFrame {
@@ -668,6 +740,11 @@ fn decode_phase_inner(
                 text,
                 fec_corrected: fec,
                 raw,
+                header,
+                fragments: 1,
+                incomplete: false,
+                group: Vec::new(),
+                instruction,
             });
         }
         i += consumed;
@@ -754,9 +831,36 @@ fn is_text_char(ch: u8) -> bool {
 /// The body ends at the first `0x03` (ETX) message terminator; trailing control /
 /// pad bytes after it (and any that survive) are trimmed. This also prevents an
 /// over-long VIW `len` from bleeding the next message's text into this one.
+#[cfg(test)]
 fn decode_alpha_offair(words: &[u32]) -> String {
+    decode_alpha_offair_full(words).0
+}
+
+/// Read `words[0]` as an alphanumeric message header if its fragment check
+/// matches the words that follow.
+fn parse_alpha_header(words: &[u32]) -> Option<AlphaHeader> {
+    let (&hdr, rest) = words.split_first()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let bytes = |w: u32| (w & 0xFF) + ((w >> 8) & 0xFF) + ((w >> 16) & 0x1F);
+    let hdr = hdr & 0x001F_FFFF;
+    let sum: u32 = rest.iter().map(|&w| bytes(w & 0x001F_FFFF)).sum::<u32>() + bytes(hdr & !0x3FF);
+    let check_ok = (!sum & 0x3FF) == (hdr & 0x3FF);
+    Some(AlphaHeader {
+        check_ok,
+        continued: (hdr >> 10) & 1 == 1,
+        fragment: ((hdr >> 11) & 0x3) as u8,
+        number: ((hdr >> 13) & 0x3F) as u8,
+    })
+}
+
+/// [`decode_alpha_offair`], also returning the message header when the body
+/// starts with one. Only the first fragment (number 3) carries the signature
+/// character; later fragments are text from their first character.
+fn decode_alpha_offair_full(words: &[u32]) -> (String, Option<AlphaHeader>) {
     if words.is_empty() {
-        return String::new();
+        return (String::new(), None);
     }
 
     // Resolve where the signature word sits. `words[0]` is the first word the
@@ -774,14 +878,20 @@ fn decode_alpha_offair(words: &[u32]) -> String {
         ]
     };
     let first = chars_of(words[0]);
-    let sig_idx = if is_text_char(first[1]) && is_text_char(first[2]) {
+    let checked = parse_alpha_header(words).filter(|h| h.check_ok);
+    let sig_idx = if checked.is_some() {
+        1 // words[0] is a header word whose fragment check matches
+    } else if is_text_char(first[1]) && is_text_char(first[2]) {
         0 // words[0] is the signature word (its upper two chars are real text)
     } else {
         1 // words[0] is the header word; the signature word follows
     };
     if sig_idx >= words.len() {
-        return String::new();
+        return (String::new(), None);
     }
+    let header = if sig_idx == 1 { parse_alpha_header(words) } else { None };
+    // A continuation fragment has no signature character.
+    let skip_sig = header.is_none_or(|h| h.fragment == 3);
 
     let mut out = String::new();
     // ETX (0x03) terminates the message; stop emitting at the first one.
@@ -790,7 +900,7 @@ fn decode_alpha_offair(words: &[u32]) -> String {
         for c in 0..3 {
             // Drop the signature byte: char 0 of the signature word (k == 0,
             // c == 0). It is a checksum symbol, not display text.
-            if k == 0 && c == 0 {
+            if k == 0 && c == 0 && skip_sig {
                 continue;
             }
             let ch = ((data >> (c * 7)) & 0x7F) as u8;
@@ -804,7 +914,7 @@ fn decode_alpha_offair(words: &[u32]) -> String {
     while matches!(out.chars().last(), Some(c) if !is_text_char(c as u8) || c == '\u{7f}') {
         out.pop();
     }
-    out
+    (out, header)
 }
 
 /// Gather the message-word data fields for a page body, summing FEC and raw.
@@ -940,7 +1050,18 @@ impl Lane {
             self.iq_scanned_to = self.iq.len();
             return out;
         }
-        if self.mode.levels == 2 {
+        if self.mode.levels == 2 && self.live {
+            // Real 2-level FLEX has the same frame layout as 4-level (dotting,
+            // FIW, Sync 2, then the column-interleaved data block), so run the
+            // bits through the symbol path: bit 1 is the top level, bit 0 the
+            // bottom one (`sym > 1` gives the bit back).
+            let overlap = 64 + 48 + 80 + demod::data_symbols(self.mode.sym_rate);
+            let start = self.scanned_to.saturating_sub(overlap);
+            let syms: Vec<u8> = self.stream[start..].iter().map(|&b| if b != 0 { 3 } else { 0 }).collect();
+            let d = decode_symbols_inner(&syms, self.baud, true);
+            self.scanned_to = self.stream.len();
+            d
+        } else if self.mode.levels == 2 {
             let overlap = 32 + 16 + (1 + frame::WORDS_PER_PHASE) * 32;
             let start = self.scanned_to.saturating_sub(overlap);
             let d = decode_bits_inner(&self.stream[start..], self.baud, self.live);
@@ -1006,6 +1127,155 @@ pub struct FlexChannelDecoder {
     mode: LaneMode,
     channel_buf: Vec<Complex<f32>>,
     seen: Vec<String>,
+    assembler: Assembler,
+}
+
+/// Frames in a FLEX cycle times cycles: frame positions wrap at this.
+const FRAMES_PER_HOUR: u32 = 128 * 15;
+/// A held fragment whose next part hasn't come within this many frames
+/// (about 7.5 s) is emitted as incomplete.
+const FRAGMENT_WAIT_FRAMES: u32 = 4;
+/// A temporary address assignment is forgotten this many frames after the
+/// frame it named.
+const GROUP_WAIT_FRAMES: u32 = 2;
+
+fn frame_pos(f: &FlexFrame) -> u32 {
+    f.cycle as u32 * 128 + f.frame as u32
+}
+
+/// Frames from `from` forward to `to`, across the hourly wrap.
+fn frames_after(from: u32, to: u32) -> u32 {
+    (to + FRAMES_PER_HOUR - from) % FRAMES_PER_HOUR
+}
+
+/// Joins pages split over frames and expands group messages.
+#[derive(Default)]
+struct Assembler {
+    /// Pages whose later fragments are still to come.
+    pending: Vec<FlexFrame>,
+    /// Temporary address assignments: (slot, frame position of the group
+    /// message, members).
+    groups: Vec<(u8, u32, Vec<u32>)>,
+}
+
+impl Assembler {
+    fn push(&mut self, f: FlexFrame, out: &mut Vec<FlexFrame>) {
+        let now = frame_pos(&f);
+        self.expire(now, out);
+        if let Some(ins) = f.instruction {
+            // The group message comes in the named frame, this cycle or the next.
+            let target = if ins.frame as u32 >= f.frame as u32 {
+                f.cycle as u32 * 128 + ins.frame as u32
+            } else {
+                (f.cycle as u32 + 1) % 15 * 128 + ins.frame as u32
+            };
+            match self.groups.iter_mut().find(|g| g.0 == ins.temp && g.1 == target) {
+                Some(g) => {
+                    if !g.2.contains(&f.capcode) {
+                        g.2.push(f.capcode);
+                    }
+                }
+                None => {
+                    self.groups.retain(|g| g.0 != ins.temp);
+                    self.groups.push((ins.temp, target, vec![f.capcode]));
+                }
+            }
+            return;
+        }
+        let mut f = f;
+        if let Some(slot) = frame::temp_slot(f.capcode) {
+            if let Some(g) = self.groups.iter().find(|g| g.0 == slot) {
+                f.group = g.2.clone();
+            }
+        }
+        let Some(h) = f.header else {
+            out.push(f);
+            return;
+        };
+        let held = self.pending.iter().position(|p| p.capcode == f.capcode);
+        if h.fragment == 3 {
+            // A new message: anything still held for this pager lost its tail.
+            if let Some(i) = held {
+                let mut old = self.pending.remove(i);
+                old.incomplete = true;
+                out.push(old);
+            }
+            if h.continued {
+                self.pending.push(f);
+            } else {
+                self.finish_group(&f);
+                out.push(f);
+            }
+            return;
+        }
+        // A continuation fragment: the joined page takes this frame's place.
+        let (cycle, frame_no) = (f.cycle, f.frame);
+        let mut whole = match held {
+            Some(i) => {
+                let mut p = self.pending.remove(i);
+                p.text.push_str(&f.text);
+                p.fragments += 1;
+                p.fec_corrected += f.fec_corrected;
+                p.raw.extend_from_slice(&f.raw);
+                if let Some(ph) = p.header.as_mut() {
+                    ph.check_ok &= h.check_ok;
+                    ph.continued = h.continued;
+                }
+                if p.group.is_empty() {
+                    p.group = f.group.clone();
+                }
+                p
+            }
+            None => {
+                f.incomplete = true;
+                f
+            }
+        };
+        whole.cycle = cycle;
+        whole.frame = frame_no;
+        if h.continued {
+            self.pending.push(whole);
+        } else {
+            self.finish_group(&whole);
+            out.push(whole);
+        }
+    }
+
+    fn finish_group(&mut self, f: &FlexFrame) {
+        if let Some(slot) = frame::temp_slot(f.capcode) {
+            self.groups.retain(|g| g.0 != slot);
+        }
+    }
+
+    fn expire(&mut self, now: u32, out: &mut Vec<FlexFrame>) {
+        let mut i = 0;
+        while i < self.pending.len() {
+            // Counted from the newest fragment's frame.
+            let age = frames_after(frame_pos(&self.pending[i]), now);
+            if age > FRAGMENT_WAIT_FRAMES && age < FRAMES_PER_HOUR / 2 {
+                let mut p = self.pending.remove(i);
+                p.incomplete = true;
+                out.push(p);
+            } else {
+                i += 1;
+            }
+        }
+        self.groups.retain(|g| {
+            let late = frames_after(g.1, now);
+            !(late > GROUP_WAIT_FRAMES && late < FRAMES_PER_HOUR / 2)
+        });
+    }
+
+    fn flush(&mut self) -> Vec<FlexFrame> {
+        self.groups.clear();
+        self.pending
+            .drain(..)
+            .map(|mut p| {
+                p.incomplete = true;
+                p
+            })
+            .collect()
+    }
 }
 
 impl FlexChannelDecoder {
@@ -1029,6 +1299,7 @@ impl FlexChannelDecoder {
             mode: LaneMode::Fixed(Lane::new(baud)),
             channel_buf: Vec::new(),
             seen: Vec::new(),
+            assembler: Assembler::default(),
         })
     }
 
@@ -1054,6 +1325,7 @@ impl FlexChannelDecoder {
             },
             channel_buf: Vec::new(),
             seen: Vec::new(),
+            assembler: Assembler::default(),
         })
     }
 
@@ -1142,10 +1414,16 @@ impl FlexChannelDecoder {
             );
             if !self.seen.contains(&key) {
                 self.seen.push(key);
-                out.push(f);
+                self.assembler.push(f, &mut out);
             }
         }
         out
+    }
+
+    /// Pages still waiting for a fragment at the end of the input, marked
+    /// incomplete.
+    pub fn flush(&mut self) -> Vec<FlexFrame> {
+        self.assembler.flush()
     }
 
     /// Smoothed channel power level in dBFS. During auto-detect (before lock)
@@ -1178,7 +1456,7 @@ pub fn to_message(
     level_dbfs: f32,
     source: Provenance,
 ) -> Message {
-    let details = serde_json::json!({
+    let mut details = serde_json::json!({
         "capcode": f.capcode,
         "long_address": f.long_address,
         "frame": f.frame,
@@ -1186,6 +1464,19 @@ pub fn to_message(
         "baud": f.baud,
         "text": f.text,
     });
+    if let Some(h) = f.header {
+        details["message_number"] = h.number.into();
+    }
+    if f.fragments > 1 {
+        details["fragments"] = f.fragments.into();
+    }
+    if f.incomplete {
+        details["incomplete"] = true.into();
+    }
+    if let Some(slot) = frame::temp_slot(f.capcode) {
+        details["temp_address"] = slot.into();
+        details["group"] = f.group.clone().into();
+    }
     Message {
         mode: Mode::Flex,
         timestamp: Utc::now(),
@@ -1195,7 +1486,7 @@ pub fn to_message(
             ..Default::default()
         },
         decode: DecodeQuality {
-            crc_ok: true,
+            crc_ok: f.header.is_none_or(|h| h.check_ok) && !f.incomplete,
             fec_corrected: Some(f.fec_corrected),
             errors: None,
         },
@@ -1596,6 +1887,11 @@ mod tests {
             text: "TEST".into(),
             fec_corrected: 2,
             raw: vec![0xDE, 0xAD],
+            header: None,
+            fragments: 1,
+            incomplete: false,
+            group: Vec::new(),
+            instruction: None,
         };
         let source = Provenance {
             station: xng_types::StationIdentity::new("XX-TEST-FLEX"),
@@ -2064,4 +2360,126 @@ mod tests {
             "6400 bps 4-FSK @ {snr_db} dB: raw BER {ber:.4} too high ({errors}/{total})"
         );
     }
+    /// Words of real P2000 pages (multimon-ng sample): the 10-bit fragment
+    /// check in the header is the ones' complement of the byte sum.
+    #[test]
+    fn alpha_header_check_matches_real_pages() {
+        // "test" page, capcode 1120103: header, signature word, one content word.
+        let body = [0x0019a8, 0x197a3f, 0x00fa73];
+        let h = parse_alpha_header(&body).unwrap();
+        assert!(h.check_ok);
+        assert!(!h.continued);
+        assert_eq!(h.fragment, 3);
+        assert_eq!(decode_alpha_offair_full(&body).0, "test");
+        // One bit off in the body breaks the check.
+        let bad = [0x0019a8, 0x197a3f, 0x00fa72];
+        assert!(!parse_alpha_header(&bad).unwrap().check_ok);
+    }
+
+    /// A continuation fragment (number 0) has no signature character: its
+    /// first word is three text characters ("nmo" + "nd." of capcode 1400141).
+    #[test]
+    fn continuation_fragment_keeps_first_character() {
+        let body = [0x0000d5, 0x1bf6ee, 0x0bb26e];
+        let (text, h) = decode_alpha_offair_full(&body);
+        let h = h.unwrap();
+        assert!(h.check_ok);
+        assert_eq!(h.fragment, 0);
+        assert!(!h.continued);
+        assert_eq!(text, "nmond.");
+    }
+
+    fn page(capcode: u32, frame: u8, text: &str, header: Option<AlphaHeader>) -> FlexFrame {
+        FlexFrame {
+            capcode,
+            long_address: false,
+            cycle: 0,
+            frame,
+            baud: 1600,
+            kind: FlexKind::Alpha,
+            page_type: PageType::Alphanumeric,
+            text: text.into(),
+            fec_corrected: 0,
+            raw: Vec::new(),
+            header,
+            fragments: 1,
+            incomplete: false,
+            group: Vec::new(),
+            instruction: None,
+        }
+    }
+
+    fn hdr(fragment: u8, continued: bool) -> Option<AlphaHeader> {
+        Some(AlphaHeader { check_ok: true, continued, fragment, number: 0 })
+    }
+
+    #[test]
+    fn assembler_joins_fragments_across_frames() {
+        let mut a = Assembler::default();
+        let mut out = Vec::new();
+        a.push(page(1400141, 12, "Test: Rij", hdr(3, true)), &mut out);
+        a.push(page(1400311, 13, "other", hdr(3, false)), &mut out);
+        assert_eq!(out.len(), 1);
+        a.push(page(1400141, 13, "nmond.", hdr(0, false)), &mut out);
+        assert_eq!(out.len(), 2);
+        let joined = &out[1];
+        assert_eq!(joined.text, "Test: Rijnmond.");
+        assert_eq!(joined.fragments, 2);
+        assert_eq!(joined.frame, 13);
+        assert!(!joined.incomplete);
+    }
+
+    #[test]
+    fn assembler_emits_lost_tail_as_incomplete() {
+        let mut a = Assembler::default();
+        let mut out = Vec::new();
+        a.push(page(1400141, 12, "Test: Rij", hdr(3, true)), &mut out);
+        a.push(page(1400311, 20, "later", hdr(3, false)), &mut out);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].incomplete);
+        assert_eq!(out[0].text, "Test: Rij");
+        let mut b = Assembler::default();
+        let mut out = Vec::new();
+        b.push(page(1, 12, "Head", hdr(3, true)), &mut out);
+        assert!(out.is_empty());
+        let left = b.flush();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].incomplete);
+    }
+
+    #[test]
+    fn group_message_lists_assigned_pagers() {
+        // The real P2000 instruction vector 0x08a01c: slot 4, frame 40.
+        let viw = 0x08a01cu32;
+        assert_eq!(PageType::from_viw(viw), PageType::ShortInstruction);
+        let ins = ShortInstruction { temp: ((viw >> 17) & 0xF) as u8, frame: ((viw >> 10) & 0x7F) as u8 };
+        assert_eq!((ins.temp, ins.frame), (4, 40));
+        let mut a = Assembler::default();
+        let mut out = Vec::new();
+        for cap in [1420033, 1420999] {
+            let mut p = page(cap, 39, "", None);
+            p.kind = FlexKind::Tone;
+            p.instruction = Some(ins);
+            a.push(p, &mut out);
+        }
+        assert!(out.is_empty(), "instructions are not pages");
+        // Temporary address 4 decodes as a one-word address.
+        let addr = frame::decode_address(frame::TEMP_ADDRESS_FIRST + 4, 0);
+        assert!(!addr.long);
+        assert_eq!(addr.capcode, 2029572);
+        a.push(page(addr.capcode, 40, "A2 AMBU 17133", hdr(3, false)), &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].group, vec![1420033, 1420999]);
+        let src = Provenance {
+            station: xng_types::StationIdentity::new("XX-TEST-FLEX"),
+            app: xng_types::AppInfo::xng(),
+            sdr: None,
+            channel: None,
+        };
+        let m = to_message(&out[0], 169_650_000, -20.0, src);
+        let MessageBody::Flex { details, .. } = m.body else { panic!() };
+        assert_eq!(details["temp_address"], 4);
+        assert_eq!(details["group"], serde_json::json!([1420033, 1420999]));
+    }
+
 }

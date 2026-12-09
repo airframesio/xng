@@ -194,6 +194,15 @@ pub fn is_idle_word(word: u32) -> bool {
 pub fn decode_address(aw1: u32, aw2: u32) -> Address {
     let a1 = aw1 & 0x001F_FFFF;
     let a2 = aw2 & 0x001F_FFFF;
+    // Temporary (group) addresses 0x1F7800..=0x1F780F are one-word addresses
+    // (capcodes 2029568..=2029583) that a short instruction assigns to a set of
+    // pagers for one group message.
+    if (TEMP_ADDRESS_FIRST..=TEMP_ADDRESS_FIRST + 15).contains(&a1) {
+        return Address {
+            capcode: a1 - 0x8000,
+            long: false,
+        };
+    }
     // Verbatim multimon-ng `parse_capcode` window (kept literal for spec fidelity).
     #[allow(clippy::manual_range_contains)]
     let long = a1 < 0x0000_8001 || a1 > 0x001E_0000;
@@ -212,6 +221,20 @@ pub fn decode_address(aw1: u32, aw2: u32) -> Address {
         a1 - 0x8000
     };
     Address { capcode, long }
+}
+
+/// First temporary (group) address word value; temporary address `n` (0..=15)
+/// is `TEMP_ADDRESS_FIRST + n`, capcode `TEMP_CAPCODE_FIRST + n`.
+pub const TEMP_ADDRESS_FIRST: u32 = 0x001F_7800;
+/// Capcode of temporary address 0.
+pub const TEMP_CAPCODE_FIRST: u32 = TEMP_ADDRESS_FIRST - 0x8000;
+
+/// The temporary address slot (0..=15) a capcode stands for, if it is one.
+pub fn temp_slot(capcode: u32) -> Option<u8> {
+    capcode
+        .checked_sub(TEMP_CAPCODE_FIRST)
+        .filter(|&n| n <= 15)
+        .map(|n| n as u8)
 }
 
 /// True iff `capcode` is in the assignable FLEX range (rejects 0 and the

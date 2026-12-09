@@ -421,7 +421,8 @@ pub(crate) enum ModeChannel {
     /// one stats row (the watched band's middle); the messages carry their
     /// own channel.
     SondeScan(Box<xng_mode_sonde::scanner::SondeScanner>),
-    Adsl(AdslChannelDecoder),
+    /// ADS-L FSK, plus FANET (LoRa) on a channel that carries both.
+    Adsl(AdslChannelDecoder, Option<Box<LoraChannelDecoder>>),
     Atcs(AtcsChannelDecoder),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
@@ -527,13 +528,20 @@ impl ModeChannel {
             }
             Mode::Sonde => Ok(Self::Sonde(SondeChannelDecoder::new(sample_rate, offset)?)),
             // 868.2 / 868.4 MHz carry the M-band, 869.525 MHz the two O-band
-            // modulations; the decoder picks by channel frequency.
-            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
+            // modulations; the decoder picks by channel frequency. 868.2 and
+            // 920.8 MHz also carry FANET (LoRa SF7).
+            Mode::AdsL => {
+                let fanet = match xng_mode_lora::fanet_decoder(sample_rate, offset, freq as f64) {
+                    Some(d) => Some(Box::new(d?)),
+                    None => None,
+                };
+                Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?, fanet))
+            }
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
-            // POCSAG transmits at 512/1200/2400 Bd; 1200 is the most common.
-            // (Per-session baud selection is a follow-up config knob.)
-            Mode::Pocsag => Ok(Self::Pocsag(PocsagChannelDecoder::new(sample_rate, offset, 1200)?)),
+            // POCSAG: all three rates (512/1200/2400) at once; networks often
+            // mix two rates on one frequency.
+            Mode::Pocsag => Ok(Self::Pocsag(PocsagChannelDecoder::new_auto(sample_rate, offset)?)),
             Mode::Eot => Ok(Self::Eot(EotChannelDecoder::new(sample_rate, offset)?)),
             // FLEX: baud 0 = auto-detect the rate from the Sync 1 A-code
             // (1600 2-FSK / 3200 / 6400 4-FSK) — real US paging is 4-level.
@@ -585,6 +593,10 @@ impl ModeChannel {
         match mode {
             Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::capture_passband_hz(mode, freq as f64),
             Mode::Dsc => xng_mode_dsc::passband_hz(freq),
+            // FANET at 920.8 MHz is 500 kHz wide.
+            Mode::AdsL => xng_mode_lora::fanet::channel_for(freq as f64)
+                .map_or(0.0, |bw| bw / 2.0)
+                .max(xng_mode_adsl::CHANNEL_PASSBAND_HZ),
             Mode::Sarsat if freq.abs_diff(xng_mode_sarsat::sgb::SGB_CENTER_HZ) <= 10_000 => {
                 xng_mode_sarsat::sgb::SGB_PASSBAND_HZ
             }
@@ -641,7 +653,7 @@ impl ModeChannel {
             Self::Dsc(d) => d.channel_rate(),
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
             Self::Sonde(_) | Self::SondeScan(_) => xng_mode_sonde::CHANNEL_RATE,
-            Self::Adsl(_) => xng_mode_adsl::CHANNEL_RATE,
+            Self::Adsl(..) => xng_mode_adsl::CHANNEL_RATE,
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
@@ -685,7 +697,7 @@ impl ModeChannel {
             Self::Navtex(d) => d.level_dbfs(),
             Self::Sonde(d) => d.level_dbfs(),
             Self::SondeScan(s) => s.level_dbfs(),
-            Self::Adsl(d) => d.level_dbfs(),
+            Self::Adsl(d, _) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
@@ -893,16 +905,25 @@ impl ModeChannel {
                 let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
                 (msgs, seen, ok)
             }
-            Self::Adsl(dec) => {
+            Self::Adsl(dec, fanet) => {
                 let frames = dec.process(iq);
-                let seen = frames.len() as u64;
+                let mut seen = frames.len() as u64;
+                let mut ok = seen;
                 // A Traffic Uplink packet carries several aircraft: one
                 // message each.
-                let msgs = frames
+                let mut msgs: Vec<Message> = frames
                     .iter()
                     .flat_map(|f| xng_mode_adsl::to_messages(f, freq, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                if let Some(fd) = fanet {
+                    let bad_before = fd.crc_failures;
+                    let lora = fd.process(iq);
+                    ok += lora.len() as u64;
+                    seen += lora.len() as u64 + (fd.crc_failures - bad_before);
+                    let level = fd.level_dbfs();
+                    msgs.extend(lora.iter().map(|f| xng_mode_lora::to_message(f, freq, level, prov.clone())));
+                }
+                (msgs, seen, ok)
             }
             Self::Atcs(dec) => {
                 let decoded = dec.process(iq);
@@ -952,11 +973,12 @@ impl ModeChannel {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = frames
+                let msgs: Vec<Message> = frames
                     .iter()
                     .map(|f| xng_mode_flex::to_message(f, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
             Self::Vdes(dec) => {
                 let frames = dec.process(iq);
@@ -1182,6 +1204,33 @@ impl ModeChannel {
             let ok = obs.iter().filter(|o| o.status != xng_mode_navaid::NavaidStatus::NoSignal).count() as u64;
             let msgs = obs.iter().map(|o| xng_mode_navaid::to_message(o, freq, prov.clone())).collect();
             out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
+            return;
+        }
+        if let Self::Flex(dec) = self {
+            // Pages still waiting for a fragment when the recording ended.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_flex::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let frames = dec.flush();
+            let seen = frames.len() as u64;
+            let msgs: Vec<Message> =
+                frames.iter().map(|f| xng_mode_flex::to_message(f, freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
+        if let Self::Pocsag(dec) = self {
+            // A batch cut short by the end of the recording, and the message
+            // it holds.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_pocsag::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let frames = dec.flush();
+            let seen = frames.len() as u64;
+            let msgs: Vec<Message> =
+                frames.iter().map(|f| xng_mode_pocsag::to_message(f, freq, level, prov.clone())).collect();
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
             return;
         }
         if let Self::Dme(dec) = self {
