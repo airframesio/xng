@@ -36,6 +36,7 @@ use xng_mode_lora::LoraChannelDecoder;
 use xng_mode_dme::DmeChannelDecoder;
 use xng_mode_dronelink::DroneLinkDecoder;
 use xng_mode_navaid::{NavaidChannelDecoder, NavaidKind};
+use xng_mode_rid_wifi::RidWifiSdrDecoder;
 use xng_mode_uat::UatChannelDecoder;
 use xng_sdr::{IqSource, SdrError};
 use xng_types::{AppInfo, ChannelInfo, Message, MessageBody, Mode, Provenance, SdrInfo, StationIdentity};
@@ -443,6 +444,12 @@ pub(crate) enum ModeChannel {
     Navaid(Box<NavaidChannelDecoder>),
     /// Encrypted drone link detection over the whole capture.
     DroneLink(Box<DroneLinkDecoder>),
+    /// Analog video on the whole capture: reports as messages, pictures to
+    /// the video hub.
+    AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
+    /// Drone Remote ID from 802.11b DSSS beacons (wideband: the capture is
+    /// the Wi-Fi channel).
+    RidWifi(Box<RidWifiSdrDecoder>),
     /// Analog FPV video transmitter detector: takes the whole capture and
     /// may ask the radio to retune (band scanning). Serves one stats row;
     /// the messages carry the channel each transmitter is on.
@@ -542,6 +549,12 @@ impl ModeChannel {
                 }
                 Ok(Self::Uat(UatChannelDecoder::new(sample_rate)?))
             }
+            Mode::RidWifi => {
+                if offset.abs() > 1e-6 {
+                    return Err("rid-wifi uses the whole capture: tune -c to the Wi-Fi channel centre (2437M for channel 6) and pass the same frequency to --channels".into());
+                }
+                Ok(Self::RidWifi(Box::new(RidWifiSdrDecoder::new(sample_rate)?)))
+            }
             Mode::Sarsat => {
                 let mut d = SarsatChannelDecoder::new(sample_rate, offset)?;
                 // Second-generation (DSSS) beacons sit around 406.050 MHz; a
@@ -625,6 +638,14 @@ impl ModeChannel {
                 }
                 Ok(Self::DroneLink(Box::new(DroneLinkDecoder::new(sample_rate, freq)?)))
             }
+            // Analog video is as wide as the capture: tuned to the carrier.
+            Mode::AnalogVideo => {
+                if offset.abs() > 1e-6 {
+                    return Err("analog video uses the whole capture: tune -c to the video carrier and pass it as the one channel".into());
+                }
+                crate::video::hub().register(freq);
+                Ok(Self::AnalogVideo(Box::new(xng_mode_atv::AtvDecoder::new(sample_rate)?)))
+            }
             // The detector watches the whole capture, wherever it is tuned
             // (`add_fpv_detector` applies the session's settings).
             Mode::Fpv => {
@@ -663,7 +684,7 @@ impl ModeChannel {
             Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
             Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
             Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-            Mode::Adsb | Mode::Uat | Mode::DroneLink | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
+            Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::RidWifi | Mode::DroneLink | Mode::Fpv => 0.0, // wideband: offset must be 0, no DDC
             Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
             Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
             Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -699,6 +720,7 @@ impl ModeChannel {
             Self::IridiumWide(_) => xng_mode_iridium::CHANNEL_RATE,
             Self::Adsb(_) => 2_000_000.0,
             Self::Uat(_) => xng_mode_uat::CHANNEL_RATE,
+            Self::RidWifi(_) => xng_mode_rid_wifi::SDR_SAMPLE_RATE,
             Self::Sarsat(_) => xng_mode_sarsat::CHANNEL_RATE,
             Self::Dsc(d) => d.channel_rate(),
             Self::Navtex(_) => xng_mode_navtex::CHANNEL_RATE,
@@ -718,6 +740,7 @@ impl ModeChannel {
             Self::Dme(_) => xng_mode_dme::CHANNEL_RATE,
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::DroneLink(d) => d.sample_rate(),
+            Self::AnalogVideo(d) => d.work_rate(),
             Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
         }
@@ -745,6 +768,7 @@ impl ModeChannel {
             Self::Iridium(d) => d.level_dbfs(),
             Self::IridiumWide(d) => d.level_dbfs(),
             Self::Uat(d) => d.level_dbfs(),
+            Self::RidWifi(d) => d.level_dbfs(),
             Self::Sarsat(d) => d.level_dbfs(),
             Self::Dsc(d) => d.level_dbfs(),
             Self::Navtex(d) => d.level_dbfs(),
@@ -765,6 +789,7 @@ impl ModeChannel {
             Self::Dme(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::DroneLink(d) => d.level_dbfs(),
+            Self::AnalogVideo(d) => d.level_dbfs(),
             Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
             Self::AirbandSet(s) => s.level_dbfs(0),
@@ -915,6 +940,18 @@ impl ModeChannel {
                 let seen = msgs.len() as u64;
                 (msgs, seen, seen)
             }
+            Self::AnalogVideo(dec) => {
+                // Pictures go to the live view; reports become messages.
+                let mut msgs = Vec::new();
+                for ev in dec.process(iq) {
+                    crate::video::hub().publish(freq, &ev);
+                    if let Some(m) = xng_mode_atv::to_message(&ev, freq, prov.clone()) {
+                        msgs.push(m);
+                    }
+                }
+                let seen = msgs.len() as u64;
+                (msgs, seen, seen)
+            }
             Self::Adsb(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -936,6 +973,9 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, seen)
             }
+            // Wideband like ADS-B: the capture is the 802.11 channel. Frames
+            // seen are DSSS PSDUs; ok counts those whose FCS matched.
+            Self::RidWifi(dec) => dec.process(iq, freq, prov),
             Self::Sarsat(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;

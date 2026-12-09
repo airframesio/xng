@@ -192,7 +192,7 @@ pub fn plan(
     );
     if let Some(m) = members
         .iter()
-        .find(|m| matches!(m.mode, Mode::Adsb | Mode::Uat | Mode::DroneLink))
+        .find(|m| matches!(m.mode, Mode::Adsb | Mode::Uat | Mode::AnalogVideo | Mode::DroneLink))
     {
         anyhow::bail!(
             "{} decodes the whole capture at one frequency, so it can't share a radio with other modes",

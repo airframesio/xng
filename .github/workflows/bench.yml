@@ -29,3 +29,5 @@ jobs:
         run: bash bench/fetch-fixtures.sh
       - name: Decode-count regression gate
         run: bash bench/run.sh
+      - name: Analog video gate (synthetic sweep + off-air sample)
+        run: bash bench/atv/run.sh

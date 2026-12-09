@@ -11,6 +11,7 @@ pub mod scan;
 pub mod selftest;
 pub mod station;
 pub mod survey;
+pub mod wifi;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

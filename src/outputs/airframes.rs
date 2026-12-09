@@ -175,6 +175,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => None,
         // Navaid reports: shown locally; no Airframes ingest yet.
         Mode::Dme => None,
+        // Drone Remote ID: shown locally; no Airframes ingest yet.
+        Mode::RidWifi => None,
         // Airband audio feeds the ATC aggregator (`--atc-feed`), not the
         // per-port message ingests.
         Mode::Airband => None,
@@ -186,6 +188,8 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Fpv => None,
         // Bluetooth sightings are shown locally and go out over asf-2.0.
         Mode::Ble | Mode::BtClassic | Mode::Ble5 => None,
+        // Analog video reports go out over asf-2.0 only; pictures stay local.
+        Mode::AnalogVideo => None,
         Mode::Extern => None,
     }
 }

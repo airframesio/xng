@@ -1,0 +1,15 @@
+[package]
+name = "xng-mode-atv"
+description = "Analog video (PAL/NTSC composite on FM or AM carriers, as sent by analog FPV drone video transmitters) detector and picture demodulator for xng: line/field sync lock, standard classification, signal quality and live frames"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+num-complex = { workspace = true }
+xng-types = { workspace = true }
