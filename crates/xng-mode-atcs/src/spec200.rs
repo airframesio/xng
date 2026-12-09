@@ -2,9 +2,10 @@
 //! (AAR S-5800 datagram header, formerly ATCS Specification 200).
 //!
 //! ```text
-//! octet 1   Q D 1 0 G G G A   (MSB first): Q service signal, D delivery
-//!           confirmation, GGG logical channel group (odd: no ARQ, even:
-//!           ARQ; lower is higher priority), A acknowledgement bit
+//! octet 1   Q D 1 0 P P P A   (MSB first): Q service signal, D delivery
+//!           confirmation, then the channel group 0-15: three priority
+//!           bits (0 is the most urgent) and the A bit, which is 1 when
+//!           the radio link does not acknowledge (odd groups)
 //! octet 2   logical channel number
 //! octet 3   P(S) send sequence number in the top 7 bits
 //! octet 4   P(R) receive sequence number in the top 7 bits
@@ -31,12 +32,15 @@ pub struct Datagram {
     pub gfi: u8,
     /// Delivery confirmation requested.
     pub delivery_confirmation: bool,
-    /// Logical channel group 0-7 (lower is higher priority).
+    /// Channel group 0-15: priority times two, plus one when the radio
+    /// link does not acknowledge.
     pub channel_group: u8,
-    /// True when the group uses ARQ (even groups).
+    /// Priority 0-7 (0 is the most urgent).
+    pub priority: u8,
+    /// What the priority is for.
+    pub priority_name: &'static str,
+    /// True when the radio link acknowledges (even groups).
     pub arq: bool,
-    /// Acknowledgement bit.
-    pub ack_bit: bool,
     /// Logical channel number (full header only).
     pub channel: Option<u8>,
     /// P(S), mod 128 (full header only).
@@ -112,12 +116,26 @@ fn direction(src: &Option<AtcsAddress>, dst: &Option<AtcsAddress>) -> &'static s
     }
 }
 
+/// Use of each priority (S-5800 channel group table).
+pub fn priority_name(priority: u8) -> &'static str {
+    match priority {
+        0 => "emergency",
+        1 => "time critical",
+        2 => "operational",
+        4 => "normal",
+        6 => "long messages",
+        7 => "low priority",
+        _ => "reserved",
+    }
+}
+
 /// Decode a datagram. Returns `None` for an empty or malformed one.
 pub fn decode_datagram(b: &[u8]) -> Option<Datagram> {
     let o1 = *b.first()?;
     let gfi = o1 >> 4;
-    let channel_group = (o1 >> 1) & 0x07;
-    let ack_bit = o1 & 1 != 0;
+    let channel_group = o1 & 0x0F;
+    let priority = channel_group >> 1;
+    let priority_name = priority_name(priority);
     let arq = channel_group % 2 == 0;
 
     if gfi == 0b0011 || gfi == 0b0000 {
@@ -137,8 +155,9 @@ pub fn decode_datagram(b: &[u8]) -> Option<Datagram> {
             gfi,
             delivery_confirmation: false,
             channel_group,
+            priority,
+            priority_name,
             arq,
-            ack_bit,
             channel: None,
             send_seq: None,
             recv_seq,
@@ -180,8 +199,9 @@ pub fn decode_datagram(b: &[u8]) -> Option<Datagram> {
         gfi,
         delivery_confirmation: o1 & 0x40 != 0,
         channel_group,
+        priority,
+        priority_name,
         arq,
-        ack_bit,
         channel: Some(b[1]),
         send_seq: Some(b[2] >> 1),
         recv_seq: b[3] >> 1,
@@ -200,7 +220,7 @@ mod tests {
     use crate::address::AddressType;
 
     /// A full datagram laid out from the header definition: D set, channel
-    /// group 4, P(S) 25, a 10-digit host destination and locomotive source
+    /// group 8, P(S) 25, a 10-digit host destination and locomotive source
     /// with zeros sent as A, no facilities, user data with some text.
     #[test]
     fn decodes_full_datagram() {
@@ -213,7 +233,8 @@ mod tests {
         let d = decode_datagram(&b).unwrap();
         assert_eq!(d.kind, "data");
         assert!(d.delivery_confirmation && d.arq);
-        assert_eq!(d.channel_group, 4);
+        assert_eq!(d.channel_group, 8);
+        assert_eq!((d.priority, d.priority_name), (4, "normal"));
         assert_eq!(d.send_seq, Some(25));
         assert_eq!(d.recv_seq, 0);
         let dst = d.destination.unwrap();
@@ -229,7 +250,7 @@ mod tests {
 
     #[test]
     fn decodes_inbound_ack() {
-        // ACK on group 4, P(R) 26, 10-digit wayside source, no destination.
+        // ACK on group 8, P(R) 26, 10-digit wayside source, no destination.
         let b = [0x38, 0x34, 0xA0, 0x51, 0x25, 0xA1, 0x38, 0x26];
         let d = decode_datagram(&b).unwrap();
         assert_eq!(d.kind, "ack");

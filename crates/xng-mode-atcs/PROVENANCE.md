@@ -35,9 +35,16 @@ From two public Siemens (Safetran) manuals, facts only:
   (address layouts) and appendix B (the ATCS railroad number list, 510
   entries, as printed there).
 
-Read from the real recordings, not from a document: the three octets
-before the label (message number, then `02 02`), and the extra `00` octet
-in Union Pacific indications. The code says so where it relies on them.
+From S-5800 (licensed copy, facts only, as for the radio layer): the
+transport header before the label (message number, more bit, part number,
+end-to-end acknowledgement bit, part count, vital bit), the channel group
+and priority table, the address layouts by type, the on-board device
+numbers, and the names of the about fifty message labels it mentions.
+
+Read from the real recordings, not from a document: the split of the
+label's two octets into group, major and minor (it reproduces the Siemens
+values and S-5800's label numbers), and the extra `00` octet in Union
+Pacific indications. The code says so where it relies on them.
 
 Nothing comes from ATCS Monitor: it is closed source and was not run.
 

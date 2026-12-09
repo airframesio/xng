@@ -8,12 +8,20 @@
 //!
 //! | Type | Digits | Layout | Fields |
 //! |---|---|---|---|
-//! | 1 locomotive | 12 | `1.RRR.VVVVVV.DD` | vehicle number, device on board |
-//! | 2 office | 10 | `2.RRR.NN.DDDD` | office unit (node), application (device) |
-//! | 3 wireline / base | 10 | `3.RRR.NN.DDDD` | node, base device |
-//! | 5 wayside (older, ARES) | 10 | `5.RRR.NN.LL.GG` | node, code line, group |
-//! | 7 wayside | 14 | `7.RRR.LLL.GGG.SS.DD` | code line, group (location), subnode, device |
+//! | 0 network | 10 | `0.RRR.NN.DDDD` | node, service |
+//! | 1 locomotive, 4 other mobile | 10 | `1.RRR.VVVV.DD` | vehicle number, device on board |
+//! | 1 locomotive (Siemens) | 12 | `1.RRR.VVVVVV.DD` | vehicle number, device on board |
+//! | 2 office | 10 | `2.RRR.NN.DDDD` | node, application (device) |
+//! | 3 wireline wayside, 5 RF wayside | 15 | `5.RRR.WWWWWW.DD.XXX` | wayside unit, device, object |
+//! | 3 base (Siemens) | 10 | `3.RRR.NN.DDDD` | node, base device |
+//! | 5 wayside (Siemens, ARES) | 10 | `5.RRR.NN.LL.GG` | node, code line, group |
+//! | 6 truck or portable | 14 | `6.RRR.VVVVVVVV.DD` | vehicle number, device |
+//! | 7 wayside | 14 | `7.RRR.LLL.GGG.SS.DD` | code line or region, group (location), device, object |
 //!
+//! The 10, 14 and 15 digit layouts of types 0 to 7 are S-5800's; the rows
+//! marked Siemens are how those manuals lay out what their equipment
+//! sends. In a type 7 address S-5800 calls the last two fields device and
+//! object; xng keeps the Siemens names `subnode` and `device` for them.
 //! A 10-digit type 7 address is read as `7.RRR.LLL.GGG`. Other lengths
 //! keep their digits after the railroad number unsplit.
 
@@ -101,8 +109,12 @@ pub struct AtcsAddress {
     pub subnode: Option<u8>,
     /// Device or application (types 1, 2, 3, 7).
     pub device: Option<u16>,
-    /// Locomotive number (type 1).
+    /// Vehicle number (types 1, 4, 6).
     pub vehicle: Option<u32>,
+    /// Wayside unit or control point (15-digit types 3 and 5).
+    pub wayside: Option<u32>,
+    /// Object at a wayside device (15-digit types 3 and 5).
+    pub object: Option<u16>,
 }
 
 impl AtcsAddress {
@@ -140,15 +152,30 @@ impl AtcsAddress {
             subnode: None,
             device: None,
             vehicle: None,
+            wayside: None,
+            object: None,
         };
         let r = a.routing.clone();
         let num = |range: std::ops::Range<usize>| r[range].parse::<u32>().ok();
         match (addr_type, r.len()) {
+            (AddressType::Locomotive | AddressType::OtherMobile, 6) => {
+                a.vehicle = num(0..4);
+                a.device = num(4..6).map(|v| v as u16);
+            }
             (AddressType::Locomotive, 8) => {
                 a.vehicle = num(0..6);
                 a.device = num(6..8).map(|v| v as u16);
             }
-            (AddressType::Host | AddressType::WaysideWireline, 6) => {
+            (AddressType::Other(6), 10) => {
+                a.vehicle = num(0..8);
+                a.device = num(8..10).map(|v| v as u16);
+            }
+            (AddressType::WaysideWireline | AddressType::WaysideRf, 11) => {
+                a.wayside = num(0..6);
+                a.device = num(6..8).map(|v| v as u16);
+                a.object = num(8..11).map(|v| v as u16);
+            }
+            (AddressType::Network | AddressType::Host | AddressType::WaysideWireline, 6) => {
                 a.node = num(0..2);
                 a.device = num(2..6).map(|v| v as u16);
             }
@@ -178,8 +205,11 @@ impl AtcsAddress {
             return d.clone();
         }
         let cuts: &[usize] = match (self.addr_type, self.routing.len()) {
+            (AddressType::Locomotive | AddressType::OtherMobile, 6) => &[4],
             (AddressType::Locomotive, 8) => &[6],
-            (AddressType::Host | AddressType::WaysideWireline, 6) => &[2],
+            (AddressType::Other(6), 10) => &[8],
+            (AddressType::WaysideWireline | AddressType::WaysideRf, 11) => &[6, 8],
+            (AddressType::Network | AddressType::Host | AddressType::WaysideWireline, 6) => &[2],
             (AddressType::WaysideRf, 6) => &[2, 4],
             (AddressType::Other(7), 6) => &[3],
             (AddressType::Other(7), 10) => &[3, 6, 8],
@@ -195,6 +225,52 @@ impl AtcsAddress {
             at = c;
         }
         out
+    }
+
+    /// What the device on a locomotive or other vehicle is (S-5800's
+    /// on-board device numbers), for types 1 and 4.
+    pub fn device_name(&self) -> Option<&'static str> {
+        if !matches!(
+            self.addr_type,
+            AddressType::Locomotive | AddressType::OtherMobile
+        ) {
+            return None;
+        }
+        Some(match self.device? {
+            1 => "radio (MCP)",
+            3 => "health",
+            5 => "authority manager",
+            7 => "database",
+            9 => "location system",
+            11 => "emergency handler",
+            13 => "wayside device manager",
+            17 => "pacing",
+            21 => "track condition",
+            41 | 61 => "display",
+            43 | 45 => "alerter / recorder",
+            47 => "printer",
+            49 => "interrogator",
+            51 => "secondary location",
+            53 => "axle generator",
+            55 => "sensor unit",
+            57 => "engineman ID",
+            59 => "auxiliary terminal",
+            63 => "locomotive ID unit",
+            65 => "end-of-train unit",
+            67 => "operating display",
+            69 => "AEI",
+            71 => "brake",
+            73 => "cab signal",
+            75 => "core processor",
+            77 => "slow speed control",
+            79 => "flange lubricator",
+            81 => "voice radio",
+            83 => "download device",
+            85 => "intra-train",
+            87 => "fuel tank monitor",
+            99 => "all on-board devices",
+            _ => return None,
+        })
     }
 
     /// Reporting mark and name of the railroad, when the number is in the
@@ -270,17 +346,24 @@ mod tests {
         assert_eq!(a.dotted(), "7.802.005.003");
     }
 
-    /// The source of the real Atcssample1 frames and the 10-digit
-    /// locomotive address of the real ATCSspec200 frames (not the 12-digit
-    /// layout, so its tail stays unsplit).
+    /// The source of the real Atcssample1 frames and the locomotive
+    /// address of the real ATCSspec200 frames: device 01 is the radio,
+    /// which fits the radio's version report it sends.
     #[test]
     fn real_recording_addresses() {
         let a = AtcsAddress::parse("78026750380202").unwrap();
         assert_eq!(a.dotted(), "7.802.675.038.02.02");
         assert_eq!(a.railroad_name().unwrap().0, "UP");
         let l = AtcsAddress::parse("1802211701").unwrap();
-        assert_eq!((l.vehicle, l.device), (None, None));
-        assert_eq!(l.dotted(), "1.802.211701");
+        assert_eq!((l.vehicle, l.device), (Some(2117), Some(1)));
+        assert_eq!(l.dotted(), "1.802.2117.01");
+        assert_eq!(l.device_name(), Some("radio (MCP)"));
+        let w = AtcsAddress::parse("580212345606001").unwrap();
+        assert_eq!(
+            (w.wayside, w.device, w.object),
+            (Some(123456), Some(6), Some(1))
+        );
+        assert_eq!(w.dotted(), "5.802.123456.06.001");
         let l = AtcsAddress::parse("180200211701").unwrap();
         assert_eq!((l.vehicle, l.device), (Some(2117), Some(1)));
         assert_eq!(l.dotted(), "1.802.002117.01");

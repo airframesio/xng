@@ -222,10 +222,15 @@ pub fn details(d: &AtcsDecoded) -> serde_json::Value {
                         ("subnode", a.subnode.map(u32::from)),
                         ("device", a.device.map(u32::from)),
                         ("vehicle", a.vehicle),
+                        ("wayside", a.wayside),
+                        ("object", a.object.map(u32::from)),
                     ] {
                         if let Some(value) = value {
                             obj.insert(format!("{key}_{field}"), json!(value));
                         }
+                    }
+                    if let Some(name) = a.device_name() {
+                        obj.insert(format!("{key}_device_name"), json!(name));
                     }
                 }
             }
@@ -239,6 +244,12 @@ pub fn details(d: &AtcsDecoded) -> serde_json::Value {
         if let Some(name) = a.label.name() {
             obj.insert("label_name".into(), json!(name));
         }
+        if let Some(class) = a.label.class() {
+            obj.insert("label_class".into(), json!(class));
+        }
+        obj.insert("more".into(), json!(a.more));
+        obj.insert("end_to_end_ack".into(), json!(a.end_to_end_ack));
+        obj.insert("vital".into(), json!(a.vital));
         if let Some(ver) = a.version {
             obj.insert("version".into(), json!(ver));
         }

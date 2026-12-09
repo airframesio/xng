@@ -21,16 +21,23 @@ Bench gates (private corpus only): `atcs_real_spec200 >= 4`,
 ## What a decoded message carries
 
 ```
-[atcs] 896.888 MHz ATCS indication src=7.802.675.038.02.02 dst=2.802.01.5675 grp=4 ps=19 pr=0 rr=UP label=9.2.11 msg=13 bits=21200000 set=[0,5,13] unchanged
-[atcs] 896.888 MHz ATCS data src=1.802.211701 dst=2.802.02.5002 grp=4 ps=25 pr=0 rr=UP label=98.2.3 msg=58 · 800M-C Ver 4.0 AMCI 02189
+[atcs] 896.888 MHz ATCS indication src=7.802.675.038.02.02 dst=2.802.01.5675 grp=8 ps=19 pr=0 rr=UP label=9.2.11 msg=13 bits=21200000 set=[0,5,13] unchanged
+[atcs] 896.888 MHz ATCS data src=1.802.2117.01 dst=2.802.02.5002 grp=8 ps=25 pr=0 rr=UP label=98.2.3 msg=58 · 800M-C Ver 4.0 AMCI 02189
 ```
 
 - Addresses split into their fields (`source_line`, `source_group`,
   `source_subnode`, `source_device`, `..._node`, `..._vehicle`) and written
   with dots; the railroad's reporting mark and name from the AAR number
   (510 carriers, `railroads.rs`).
-- The application message (`app.rs`): message number, label, layout
-  version.
+- The application message (`app.rs`): message number, part and part
+  count, the more, end-to-end acknowledgement and vital flags, label,
+  layout version. About fifty labels have names (health and self test,
+  radio frequency and contact, session and network control), with a class
+  from the label's major number (query, report, command, network).
+- Priority 0-7 and its use (emergency, time critical, operational, normal,
+  long messages, low priority) from the channel group.
+- On locomotives and other vehicles, what the addressed device is (radio,
+  location system, display, end-of-train unit, ...).
 - Code line traffic, the bulk of what is on the air: controls (9.0.1,
   office to field), indications (9.2.11, field to office) and recalls
   (9.1.8). Controls and indications carry their bytes, the number of bits in
@@ -50,8 +57,11 @@ Not done:
   Monitor gets it from layout and MCP files its users maintain per
   territory, and draws track diagrams from them; xng has no such database
   and reports bit numbers.
-- Labels other than the three code line ones (locomotive, network
-  management and vendor messages of the AAR message formats spec).
+- Field layouts of labels other than the three code line ones. They are
+  in the AAR message formats specification (the old Specification 250),
+  which is not in MSRP Section K or K-II; those messages show their name
+  where S-5800 gives one, raw data and text.
+- The 4-octet CRC of a vital message is cut off, not checked.
 - Bit numbering is xng's own: bit 0 is the least significant bit of the
   first byte. It has not been lined up with ATCS Monitor's numbering.
 
@@ -109,7 +119,11 @@ its territory files.
 ## Datagram (layer 3)
 
 - Octet 1: Q bit, delivery confirmation, format bits `10`, channel group
-  (0-7, even groups use ARQ), A bit. GFI `0011` is an ACK, `0000` a NACK,
+  0-15 (three priority bits, then the A bit: odd groups are not
+  acknowledged on the radio link). Priorities: 0 emergency, 1 time
+  critical, 2 operational, 4 normal, 6 long messages, 7 low priority. The
+  Union Pacific frames on the recordings use group 8; the Siemens R/Link
+  manual describes groups 4 and 5. GFI `0011` is an ACK, `0000` a NACK,
   `0010` the RF-to-RF ACK; those short forms carry P(R) and one address.
 - Full header: logical channel, P(S) and P(R) (mod 128, shifted left one),
   address lengths (source high nibble, destination low nibble), destination
@@ -118,20 +132,27 @@ its territory files.
 - Address digit 1 is the type: 0 network, 1 locomotive, 2 host, 3 wireline
   wayside, 4 other mobile, 5 RF wayside, 6 truck or portable, 7 hierarchical
   wayside. Digits 2-4 are the AAR railroad number (802 = Union Pacific).
-- Field layouts (Siemens manuals): `1.RRR.VVVVVV.DD` locomotive and device,
-  `2.RRR.NN.DDDD` office unit and application, `3.RRR.NN.DDDD` base,
-  `5.RRR.NN.LL.GG` node, code line and group (older and ARES waysides),
-  `7.RRR.LLL.GGG.SS.DD` code line, group (the control point), equipment
-  and device. The real wayside above is `7.802.675.038.02.02`.
+- Field layouts (S-5800): `0.RRR.NN.DDDD` network service,
+  `1.RRR.VVVV.DD` and `4.RRR.VVVV.DD` vehicle and device,
+  `2.RRR.NN.DDDD` node and application, 15-digit `3.` and
+  `5.RRR.WWWWWW.DD.XXX` wayside unit, device and object,
+  `6.RRR.VVVVVVVV.DD`, `7.RRR.LLL.GGG.DD.XX` region or code line, location,
+  device and object. The Siemens manuals add the forms their equipment
+  uses: `1.RRR.VVVVVV.DD`, `3.RRR.NN.DDDD` base, `5.RRR.NN.LL.GG` node,
+  code line and group. The real wayside above is `7.802.675.038.02.02`
+  and the real locomotive `1.802.2117.01`, device 01 being its radio.
 
 ## Application message (user data)
 
-- Octet 1: message number in the top 7 bits. Octets 2-3 read as part
-  number and part count (always `02 02`, part 1 of 1, on the recordings;
-  split messages are unconfirmed).
+- Octet 1: message number in the top 7 bits, low bit set when more parts
+  follow. Octet 2: part number from 1, low bit asks for an end-to-end
+  acknowledgement. Octet 3: number of parts, low bit marks a vital
+  message, whose packets end with a 4-octet CRC (S-5800 transport header).
 - Octets 4-5: label. Group in the top 7 bits, then a 9-bit number written
   major.minor with a 6-bit minor: `12 01` = 9.0.1, `12 48` = 9.1.8,
   `12 8B` = 9.2.11 (the three values the Siemens R/Link manual prints).
+  S-5800 does not spell the split out; this one also fits every label
+  number it quotes.
 - Octet 6: layout version (3).
 - Controls and indications: byte count, bits used in the last byte, the
   bytes. The Union Pacific indications on the recording have one more

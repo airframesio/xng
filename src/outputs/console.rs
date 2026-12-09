@@ -699,6 +699,10 @@ pub fn summary(msg: &Message) -> String {
             }
             if let Some(label) = details.get("label").and_then(|v| v.as_str()) {
                 s.push_str(&format!(" label={label}"));
+                // Code line traffic already says what it is in the kind.
+                if let Some(name) = details.get("label_name").and_then(|v| v.as_str()).filter(|_| details.get("code_line").is_none()) {
+                    s.push_str(&format!(" ({name})"));
+                }
             }
             if let Some(n) = details.get("message_number") {
                 s.push_str(&format!(" msg={n}"));
