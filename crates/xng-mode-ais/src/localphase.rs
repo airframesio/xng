@@ -22,6 +22,11 @@
 //! streaming demod, is pulled by the data inside a burst; fixed
 //! hypotheses are not.)
 //!
+//! The lanes are the cost, so they only run inside squelch openings
+//! long enough to hold a frame: the demod works [`LOOKAHEAD`] samples
+//! behind its input to know how long an opening lasted, and publishes
+//! those openings ([`Activity`]) for the other two demods to work in.
+//!
 //! Many lanes means many chances for noise to pass the 16-bit FCS, so a
 //! frame is only accepted when the channel power over its duration
 //! stands clearly above the noise floor: random FCS passes on noise
@@ -45,8 +50,9 @@ pub const CFO_GRID_HZ: [f32; 17] = [
     600.0, 750.0, 900.0, 1050.0, 1200.0,
 ];
 /// Power history kept for the frame-energy gate (samples): longest
-/// AIS frame (5 slots) plus flags, at 5 samples per bit.
-const POW_HIST: usize = 1 << 13;
+/// AIS frame (5 slots) plus flags, at 5 samples per bit, plus the
+/// lookahead the lanes run behind by.
+const POW_HIST: usize = 1 << 14;
 /// A frame's mean power must exceed the noise floor ([`NoiseFloor`],
 /// ≈ 0.45× the mean noise power) by this factor, ≈ 1.3 dB above the mean
 /// noise. On the off-air fixture every real frame sits at 5.2 or more,
@@ -99,6 +105,55 @@ impl NoiseFloor {
 const SQUELCH_BITS: usize = 8;
 const SQUELCH_OPEN: f32 = 3.5;
 const SQUELCH_HANG: u32 = 48;
+/// The shortest AIS frame is 200 bits on the air (start flag, 168 data
+/// bits, FCS, end flag), and a lane only delivers a frame it ran through
+/// without a gap. A squelch opening shorter than that (hang included)
+/// cannot hold one, and on a real channel those are most openings: noise
+/// bumps and fragments of bursts too weak to decode (3 600 of the 4 250
+/// openings on the off-air fixture, two thirds of the open time). So
+/// the demod runs this far behind the input, and an opening only gets
+/// lanes once it has lasted this long.
+pub const MIN_OPEN_BITS: usize = 200;
+/// Lookahead in samples: how far the lanes run behind the input.
+pub const LOOKAHEAD: usize = MIN_OPEN_BITS * SPB;
+/// Ring sizes for the delayed samples and the per-bit floor history.
+const DELAY_RING: usize = 1 << 10;
+const FLOOR_RING: usize = 1 << 8;
+const _: () = assert!(DELAY_RING > LOOKAHEAD && FLOOR_RING > MIN_OPEN_BITS + 1);
+/// Qualified openings kept for the other demods (see [`Activity`]).
+const SPAN_HISTORY: usize = 64;
+
+/// Which channel samples lie in a squelch opening long enough to hold a
+/// frame, as far as that is settled: every sample below `resolved` is
+/// decided, and `spans` lists the qualifying openings `[start, end)` in
+/// order (`end` is `u64::MAX` while the last one is still open). The
+/// discriminator and coherent paths only work inside them.
+#[derive(Clone, Copy)]
+pub struct Activity<'a> {
+    pub resolved: u64,
+    spans: &'a std::collections::VecDeque<(u64, u64)>,
+}
+
+impl Activity<'_> {
+    /// The squelch needs a few bits of a burst to open (more on a weak
+    /// one), and the coherent path anchors on the training sequence at
+    /// the very start: an opening counts from this many samples earlier.
+    const LEAD: u64 = (16 * SPB) as u64;
+
+    /// Is sample `at` (below `resolved`) inside a qualifying opening?
+    pub fn active(&self, at: u64) -> bool {
+        self.spans.iter().rev().any(|&(s, e)| s <= at + Self::LEAD && at < e)
+    }
+
+    /// The first sample at or after `at` inside a qualifying opening
+    /// (`None` when nothing known lies ahead).
+    pub fn next_active(&self, at: u64) -> Option<u64> {
+        self.spans
+            .iter()
+            .find(|&&(_, e)| at < e)
+            .map(|&(s, _)| s.saturating_sub(Self::LEAD).max(at))
+    }
+}
 
 struct Lane {
     /// Bit counter mod 4 for the k·π/2 back-rotation.
@@ -194,6 +249,22 @@ pub struct LocalPhaseDemod {
     floor: NoiseFloor,
     /// Bits left before the squelch closes (0 = closed).
     hang: u32,
+    /// Filtered samples awaiting the lanes, and the floor after each
+    /// bit's update (the energy gate uses the floor as it stood when
+    /// the frame ended).
+    delay: Vec<Complex<f32>>,
+    floor_hist: Vec<f32>,
+    /// First sample of the squelch opening in progress, and whether it
+    /// already qualified (it is then the last entry of `spans`).
+    open_start: Option<u64>,
+    open_listed: bool,
+    /// Qualifying openings `[start, end)`, oldest first.
+    spans: std::collections::VecDeque<(u64, u64)>,
+    /// Index ranges of the last `process` call's input with the
+    /// squelch open.
+    open_runs: Vec<(usize, usize)>,
+    /// Cumulative power up to the newest sample.
+    cum: f64,
 }
 
 impl Default for LocalPhaseDemod {
@@ -221,37 +292,60 @@ impl LocalPhaseDemod {
             blk: 0.0,
             floor: NoiseFloor::new(),
             hang: 0,
+            delay: vec![Complex::new(0.0, 0.0); DELAY_RING],
+            floor_hist: vec![1e-20; FLOOR_RING],
+            open_start: None,
+            open_listed: false,
+            spans: std::collections::VecDeque::new(),
+            open_runs: Vec::new(),
+            cum: 0.0,
         }
     }
 
-    /// Mean power over the last `len` samples (up to the newest one
-    /// written into the history).
-    fn mean_power(&self, len: usize) -> f32 {
-        let newest = self.n; // index of the sample just written
+    /// Where the squelch was open in the last `process` call's input,
+    /// as index ranges in order (no lookahead: open as soon as the
+    /// power rises).
+    pub fn open_runs(&self) -> &[(usize, usize)] {
+        &self.open_runs
+    }
+
+    /// The openings long enough to hold a frame, settled up to the
+    /// sample the lanes have reached.
+    pub fn activity(&self) -> Activity<'_> {
+        // An opening is listed LOOKAHEAD after it starts and counts from
+        // LEAD before that, so only samples older than both are settled.
+        let behind = LOOKAHEAD as u64 + Activity::LEAD;
+        Activity { resolved: self.n.saturating_sub(behind), spans: &self.spans }
+    }
+
+    /// Mean power over the `len` samples ending at sample `newest`.
+    fn mean_power(&self, newest: u64, len: usize) -> f32 {
         let len = (len.clamp(1, POW_HIST - 1) as u64).min(newest).max(1);
         let now = (newest as usize) & (POW_HIST - 1);
         let then = ((newest - len) as usize) & (POW_HIST - 1);
         ((self.pow_cum[now] - self.pow_cum[then]) / len as f64) as f32
     }
 
-    /// Mean power over the last `len` samples relative to the noise floor.
-    fn snr_over(&self, len: usize) -> f32 {
-        // Called after the sample counter advanced past the newest sample.
-        let newest = self.n.saturating_sub(1);
+    /// Mean power over the `len` samples ending at sample `newest`,
+    /// relative to the noise floor as it stood then.
+    fn snr_over(&self, newest: u64, len: usize) -> f32 {
         let len = (len.clamp(1, POW_HIST - 1) as u64).min(newest).max(1);
         let now = (newest as usize) & (POW_HIST - 1);
         let then = ((newest - len) as usize) & (POW_HIST - 1);
         let e = self.pow_cum[now] - self.pow_cum[then];
-        (e / len as f64) as f32 / self.floor.get()
+        // Floor updates happen on every fifth sample, before its lane.
+        let floor = self.floor_hist[(((newest + 1) / SPB as u64) as usize) & (FLOOR_RING - 1)];
+        (e / len as f64) as f32 / floor
     }
 
-    fn gate(&self, f: AisFrame, out: &mut Vec<(AisFrame, u64, u64)>) {
+    /// `m` is the sample whose lane delivered the frame.
+    fn gate(&self, f: AisFrame, m: u64, out: &mut Vec<(AisFrame, u64, u64)>) {
         // Frame span: stuffed payload + FCS + both flags.
         let bits = f.wire_bytes.len() * 8 * 21 / 20 + 16;
-        if (1..=27).contains(&f.msg_type) && self.snr_over(bits * SPB) >= ENERGY_GATE {
+        if (1..=27).contains(&f.msg_type) && self.snr_over(m, bits * SPB) >= ENERGY_GATE {
             // (frame, first sample, last sample) in this demod's sample
             // count; the preamble precedes the span by 24 bits.
-            let end = self.n;
+            let end = m + 1;
             out.push((f, end.saturating_sub(((bits + 24) * SPB) as u64), end));
         }
     }
@@ -259,36 +353,83 @@ impl LocalPhaseDemod {
     /// Feed channel IQ; FCS-valid frames that pass the energy gate are
     /// appended to `out` with the sample span they cover (the same burst
     /// may arrive from several lanes: the caller dedups by content).
+    /// Frames arrive [`LOOKAHEAD`] samples after their last bit.
     pub fn process(&mut self, input: &[Complex<f32>], out: &mut Vec<(AisFrame, u64, u64)>) {
-        for &x in input {
+        const D: u64 = LOOKAHEAD as u64;
+        self.open_runs.clear();
+        let mut run_start = (self.hang > 0).then_some(0usize);
+        let mut got: Vec<AisFrame> = Vec::new();
+        // This loop sees every channel sample, the lanes only a few
+        // percent of them: its state lives in locals.
+        let mut n = self.n;
+        let mut cum = self.cum;
+        let mut blk = self.blk;
+        let mut phase = (n % SPB as u64) as usize;
+        let (mut x1, mut x2) = (self.x1, self.x2);
+        // The qualifying opening the delayed sample can lie in (only
+        // the newest one), empty when there is none.
+        let (mut lo, mut hi) = self.spans.back().copied().unwrap_or((u64::MAX, 0));
+        for (idx, &x) in input.iter().enumerate() {
             // Power bookkeeping (cumulative sum over a ring; f64 so the
             // running difference does not lose precision).
             let p = x.norm_sqr();
-            let i = (self.n as usize) & (POW_HIST - 1);
-            let prev = self.pow_cum[(self.n.wrapping_sub(1) as usize) & (POW_HIST - 1)];
-            self.pow_cum[i] = prev + p as f64;
-            self.blk += p;
-            let lane = (self.n % SPB as u64) as usize;
-            if lane == SPB - 1 {
-                let b = self.blk / SPB as f32;
-                self.blk = 0.0;
-                self.floor.update(b);
-                let recent = self.mean_power(SQUELCH_BITS * SPB);
-                if recent >= SQUELCH_OPEN * self.floor.get() {
+            cum += p as f64;
+            self.pow_cum[(n as usize) & (POW_HIST - 1)] = cum;
+            blk += p;
+            phase += 1;
+            if phase == SPB {
+                phase = 0;
+                self.floor.update(blk / SPB as f32);
+                blk = 0.0;
+                let floor = self.floor.get();
+                self.floor_hist[(((n + 1) / SPB as u64) as usize) & (FLOOR_RING - 1)] = floor;
+                let recent = self.mean_power(n, SQUELCH_BITS * SPB);
+                if recent >= SQUELCH_OPEN * floor {
                     self.hang = SQUELCH_HANG;
-                } else {
-                    self.hang = self.hang.saturating_sub(1);
+                    if self.open_start.is_none() {
+                        self.open_start = Some(n);
+                        self.open_listed = false;
+                        run_start = Some(idx);
+                    }
+                } else if self.hang > 0 {
+                    self.hang -= 1;
+                    if self.hang == 0 {
+                        if let Some(start) = run_start.take() {
+                            self.open_runs.push((start, idx));
+                        }
+                        if self.open_start.take().is_some() && self.open_listed {
+                            if let Some(last) = self.spans.back_mut() {
+                                last.1 = n;
+                                hi = n;
+                            }
+                        }
+                    }
                 }
             }
-            let s = x + self.x1 + self.x2;
-            self.x2 = self.x1;
-            self.x1 = x;
-            self.n += 1;
-            if self.hang == 0 {
+            if let (Some(start), false) = (self.open_start, self.open_listed) {
+                if n - start >= D {
+                    self.open_listed = true;
+                    self.spans.push_back((start, u64::MAX));
+                    if self.spans.len() > SPAN_HISTORY {
+                        self.spans.pop_front();
+                    }
+                    (lo, hi) = (start, u64::MAX);
+                }
+            }
+            self.delay[(n as usize) & (DELAY_RING - 1)] = x + x1 + x2;
+            x2 = x1;
+            x1 = x;
+            n += 1;
+
+            // The lanes take the sample from LOOKAHEAD ago, if it lies
+            // in an opening that qualified.
+            let m = (n - 1).wrapping_sub(D);
+            if m < lo || m >= hi {
                 continue;
             }
-            let renorm = self.n & 1023 == 0;
-            let mut got: Vec<AisFrame> = Vec::new();
+            let s = self.delay[(m as usize) & (DELAY_RING - 1)];
+            let lane = (m % SPB as u64) as usize;
+            let renorm = (m + 1) & 1023 == 0;
             for h in &mut self.hyps {
                 let y = s * h.nco;
                 h.nco *= h.step;
@@ -301,16 +442,21 @@ impl LocalPhaseDemod {
                     }
                 }
             }
-            for g in got {
-                self.gate(g, out);
+            for g in got.drain(..) {
+                self.gate(g, m, out);
             }
         }
+        if let Some(start) = run_start {
+            self.open_runs.push((start, input.len()));
+        }
+        (self.n, self.cum, self.blk, self.x1, self.x2) = (n, cum, blk, x1, x2);
         // Keep the cumulative sums bounded (rebase occasionally).
         if self.n & ((1 << 22) - 1) < input.len() as u64 {
-            let base = self.pow_cum[((self.n - 1) as usize) & (POW_HIST - 1)];
+            let base = self.cum;
             for v in &mut self.pow_cum {
                 *v -= base;
             }
+            self.cum = 0.0;
         }
     }
 
@@ -366,6 +512,38 @@ mod tests {
                 frames.len()
             );
         }
+    }
+
+    #[test]
+    fn only_openings_long_enough_for_a_frame_qualify() {
+        // Noise, a 60-bit blip of carrier, noise, a real burst, noise:
+        // the blip opens the squelch but cannot hold a frame, so it
+        // never becomes an active span; the burst does, lead included.
+        let msg = payload_to_bits("177KQJ5000G?tO`K>RA1wUbN0TKH");
+        let burst = burst_iq_gmsk(&msg, 48_000.0, 0.0, 0.5);
+        let (blip_at, burst_at) = (3000usize, 6000usize);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut iq: Vec<Complex<f32>> = (0..burst_at + burst.len() + 4000)
+            .map(|_| Complex::new(noise(&mut seed), noise(&mut seed)) * 0.02)
+            .collect();
+        for v in &mut iq[blip_at..blip_at + 60 * SPB] {
+            *v += Complex::new(0.5, 0.0);
+        }
+        for (k, v) in burst.iter().enumerate() {
+            iq[burst_at + k] += v;
+        }
+        let mut d = LocalPhaseDemod::default();
+        let mut out = Vec::new();
+        for c in iq.chunks(480) {
+            d.process(c, &mut out);
+        }
+        assert!(out.iter().any(|(f, _, _)| f.mmsi == 477_553_000), "{} frames", out.len());
+        let act = d.activity();
+        assert!(act.resolved > (burst_at + burst.len()) as u64);
+        assert!(!act.active((blip_at + 30 * SPB) as u64), "blip must not qualify");
+        assert!(act.active((burst_at + burst.len() / 2) as u64), "burst must qualify");
+        assert!(act.active(burst_at as u64 - 8 * SPB as u64), "lead before the burst");
+        assert_eq!(act.next_active(blip_at as u64).map(|s| s < burst_at as u64), Some(true));
     }
 
     #[test]

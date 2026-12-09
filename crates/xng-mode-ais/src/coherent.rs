@@ -9,9 +9,10 @@
 //! correlation. NRZI is decoded inside the trellis transitions; the
 //! HDLC deframer and FCS downstream arbitrate as always.
 
-use crate::localphase::NoiseFloor;
+use crate::localphase::{Activity, NoiseFloor};
 use num_complex::Complex;
 use std::collections::VecDeque;
+use std::sync::OnceLock;
 use std::f32::consts::PI;
 
 const SPB: usize = 5; // samples per bit at 48 kHz / 9600 bd
@@ -240,8 +241,27 @@ fn first_valid(candidates: &[Vec<u8>]) -> Option<(usize, Vec<u8>)> {
     None
 }
 
+/// An anchored window after carrier and timing estimation.
+struct Prepared {
+    /// The window resampled at the best fractional timing.
+    window: Vec<Complex<f32>>,
+    /// Carrier offset (Hz): grid winner plus the template's phase slope.
+    cfo: f32,
+}
+
+/// Conjugated unit phasors of the per-(prev,cur,next) branch waveforms,
+/// GMSK then MSK: the trellis correlates against these for every bit of
+/// every hypothesis, so they are built once.
+fn branch_tables() -> &'static [[[Complex<f32>; SPB]; 8]; 2] {
+    static TABLES: OnceLock<[[[Complex<f32>; SPB]; 8]; 2]> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        [gmsk_bit_waveforms(), msk_bit_waveforms()]
+            .map(|t| t.map(|w| w.map(|ph| Complex::from_polar(1.0, ph).conj())))
+    })
+}
+
 pub struct CoherentDemod {
-    buf: VecDeque<Complex<f32>>,
+    buf: Vec<Complex<f32>>,
     /// Absolute index of buf[0] in the stream.
     base: u64,
     cursor: u64,
@@ -256,6 +276,9 @@ pub struct CoherentDemod {
     pending: Option<u64>,
     fs: f32,
     last_hunt_best: f32,
+    /// An earlier, lower template peak of the last hunt (see
+    /// `hunt_template`), tried when the anchor it chose does not decode.
+    alt: Option<u64>,
     corr_threshold: f32,
     /// MMSIs seen in any accepted frame (rescue confirmation).
     known_mmsis: std::collections::HashSet<u32>,
@@ -275,7 +298,7 @@ impl CoherentDemod {
         debug_assert_eq!(tmpl_bits.len(), TMPL_BITS);
         let template = gmsk_waveform(&nrzi_levels(&tmpl_bits));
         Self {
-            buf: VecDeque::new(),
+            buf: Vec::new(),
             base: 0,
             cursor: 0,
             floor: NoiseFloor::new(),
@@ -285,6 +308,7 @@ impl CoherentDemod {
             pending: None,
             fs: fs as f32,
             last_hunt_best: 0.0,
+            alt: None,
             corr_threshold: CORR_THRESHOLD_LIVE,
             known_mmsis: std::collections::HashSet::new(),
             pending_rescue: std::collections::HashMap::new(),
@@ -384,6 +408,14 @@ impl CoherentDemod {
         if best.0 <= self.corr_threshold {
             return Vec::new();
         }
+        // Same energy test as for any other anchor: what is left after
+        // a clean subtraction is noise, and a template match on noise
+        // is not worth the hypothesis grid.
+        let span = &residual[best.1 + tmpl_len..(best.1 + tmpl_len + 64 * SPB).min(residual.len())];
+        let e = span.iter().map(|c| c.norm_sqr()).sum::<f32>() / span.len().max(1) as f32;
+        if e < self.floor.get() * ANCHOR_ENERGY {
+            return Vec::new();
+        }
         let rescued = self.try_decode(&residual[best.1..]);
         if std::env::var("AIS_DEBUG").is_ok() {
             eprintln!(
@@ -405,9 +437,14 @@ impl CoherentDemod {
     /// Feed samples; returns decoded post-flag bit vectors (NRZI already
     /// removed) for the HDLC deframer, paired with the template position
     /// so callers can dedup against the streaming path.
-    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Vec<u8>> {
-        self.buf.extend(input.iter().copied());
-        self.buf.make_contiguous();
+    ///
+    /// `act` is the channel squelch's verdict (see [`Activity`]): this
+    /// path hunts only inside openings long enough to hold a frame, and
+    /// only decodes an anchor once the local-phase demod has been
+    /// through that burst (it runs behind the input), so a burst it
+    /// decoded is known here before the costly rescue would start.
+    pub fn process(&mut self, input: &[Complex<f32>], act: Activity<'_>) -> Vec<Vec<u8>> {
+        self.buf.extend_from_slice(input);
         let mut out = Vec::new();
 
         let tmpl_len = self.template.len();
@@ -417,12 +454,12 @@ impl CoherentDemod {
             if let Some(start) = self.pending {
                 // Wait until the whole candidate burst is buffered.
                 let have = self.base + self.buf.len() as u64;
-                if have < start + burst_len as u64 {
+                if have.min(act.resolved) < start + burst_len as u64 {
                     break;
                 }
                 let s0 = (start - self.base) as usize;
-                let window: Vec<Complex<f32>> =
-                    self.buf.iter().skip(s0).take(burst_len).copied().collect();
+                let window: Vec<Complex<f32>> = self.buf[s0..s0 + burst_len].to_vec();
+                let alt = self.alt.take();
                 if let Some((end, wire)) = self.covered(start) {
                     if !wire.is_empty() {
                         let sic = self.sic(&window, &stuffed_bits(&wire));
@@ -461,9 +498,8 @@ impl CoherentDemod {
                         };
                         for &toff in toffs {
                             let sh = (s0 as i64 + toff) as usize;
-                            let w: Vec<Complex<f32>> =
-                                self.buf.iter().skip(sh).take(burst_len).copied().collect();
-                            decoded = self.try_decode(&w);
+                            let w = &self.buf[sh..(sh + burst_len).min(self.buf.len())];
+                            decoded = self.try_decode(w);
                             if first_valid(&decoded).is_some() {
                                 break;
                             }
@@ -482,9 +518,12 @@ impl CoherentDemod {
                     let sic = self.sic(&window, &frame_bits);
                     out.extend(sic);
                 }
+                let failed = first_valid(&decoded).is_none();
                 out.extend(self.accept(decoded, rescued));
-                self.pending = None;
-                self.cursor = start + tmpl_len as u64; // resume past the template
+                // Resume past the template (never behind a later anchor
+                // already tried).
+                self.cursor = self.cursor.max(start + tmpl_len as u64);
+                self.pending = alt.filter(|&a| failed && a >= self.base);
                 continue;
             }
 
@@ -493,23 +532,33 @@ impl CoherentDemod {
             // advance — otherwise a burst near the buffer edge is tested
             // truncated, not found, and permanently skipped.
             let rel = (self.cursor - self.base) as usize;
-            if rel + SPB * 64 + self.template.len() + SPB >= self.buf.len() {
+            if rel + SPB * 64 + self.template.len() + SPB >= self.buf.len()
+                || self.cursor >= act.resolved
+            {
                 break;
             }
-            let p: f32 = self.buf.iter().skip(rel).take(SPB).map(|c| c.norm_sqr()).sum::<f32>()
-                / SPB as f32;
+            let bit_power = |buf: &[Complex<f32>], rel: usize| -> f32 {
+                buf[rel..rel + SPB].iter().map(|c| c.norm_sqr()).sum::<f32>() / SPB as f32
+            };
+            if !act.active(self.cursor) {
+                // Outside the squelch openings that can hold a frame:
+                // nothing to hunt, the floor just keeps tracking.
+                let until = act.next_active(self.cursor).map_or(act.resolved, |s| s.min(act.resolved));
+                let mut r = rel;
+                while self.cursor < until && r + SPB <= self.buf.len() {
+                    self.floor.update(bit_power(&self.buf, r));
+                    self.cursor += SPB as u64;
+                    r += SPB;
+                }
+                continue;
+            }
+            let p = bit_power(&self.buf, rel);
             self.floor.update(p);
             if p < self.floor.get() * GATE_FACTOR {
                 self.cursor += SPB as u64;
                 continue;
             }
-            let p16: f32 = self
-                .buf
-                .iter()
-                .skip(rel)
-                .take(SPB * 16)
-                .map(|c| c.norm_sqr())
-                .sum::<f32>()
+            let p16: f32 = self.buf[rel..rel + SPB * 16].iter().map(|c| c.norm_sqr()).sum::<f32>()
                 / (SPB * 16) as f32;
             if p16 < self.floor.get() * GATE16_FACTOR {
                 self.cursor += SPB as u64;
@@ -532,10 +581,12 @@ impl CoherentDemod {
         }
 
         // Trim consumed samples (keep one burst of history).
+        // (in blocks: a front drain per call would move the buffer each time).
         let keep_from = self.cursor.saturating_sub(burst_len as u64);
-        while self.base < keep_from && !self.buf.is_empty() {
-            self.buf.pop_front();
-            self.base += 1;
+        if keep_from >= self.base + 4096 {
+            let drop = ((keep_from - self.base) as usize).min(self.buf.len());
+            self.buf.drain(..drop);
+            self.base += drop as u64;
         }
         out
     }
@@ -640,13 +691,19 @@ impl CoherentDemod {
     /// immune: the four partial sums' magnitudes are rotation-
     /// invariant).
     fn template_metric(template: &[Complex<f32>], w: &[Complex<f32>]) -> f32 {
+        // Four equal segments, each with its own partial sum (same
+        // sums as indexing `acc[k * 4 / len]`, without the division).
         let tmpl_len = template.len();
+        let seg = tmpl_len / 4;
+        debug_assert_eq!(seg * 4, tmpl_len);
+        let w = &w[..tmpl_len];
         let mut acc = [Complex::new(0.0f32, 0.0); 4];
         let mut energy = 0.0f32;
-        for (k, &t) in template.iter().enumerate() {
-            let r = w[k];
-            acc[k * 4 / tmpl_len] += r * t.conj();
-            energy += r.norm_sqr();
+        for (a, (ts, ws)) in acc.iter_mut().zip(template.chunks_exact(seg).zip(w.chunks_exact(seg))) {
+            for (&t, &r) in ts.iter().zip(ws) {
+                *a += r * t.conj();
+                energy += r.norm_sqr();
+            }
         }
         if energy < 1e-12 {
             return 0.0;
@@ -662,7 +719,7 @@ impl CoherentDemod {
         let tmpl_len = self.template.len();
         let span = SPB * 64; // search ~64 bits ahead of the gate
         let mut best = (0.0f32, 0usize);
-        let buf = self.buf.as_slices().0; // contiguous after make_contiguous
+        let buf = &self.buf[..];
         // Stride-2 coarse pass, then ±1 refinement around the winner:
         // the metric's peak is several samples wide and the fractional
         // refine absorbs ±1 anyway. Halves the hunt cost. Consecutive
@@ -680,6 +737,7 @@ impl CoherentDemod {
             *slot = (abs + 1, m);
             m
         };
+        let mut coarse = [0.0f32; SPB * 32];
         let mut off = 0;
         while off < span {
             let s0 = rel + off;
@@ -687,11 +745,24 @@ impl CoherentDemod {
                 break;
             }
             let m = metric_at(&mut self.metric_memo, s0);
+            coarse[off / 2] = m;
             if m > best.0 {
                 best = (m, off);
             }
             off += 2;
         }
+        // A burst starts with its training sequence, but a stretch of
+        // its own data some 20 bits on can match the template better
+        // than the (noisier) real one does. Remember the best earlier
+        // peak over the threshold: it gets its turn if the winner does
+        // not decode.
+        let early = &coarse[..best.1.saturating_sub(8 * SPB) / 2];
+        self.alt = early
+            .iter()
+            .enumerate()
+            .filter(|(_, &m)| m > self.corr_threshold)
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| base + (rel + 2 * i) as u64);
         for off in [best.1.saturating_sub(1), best.1 + 1] {
             let s0 = rel + off;
             if s0 + tmpl_len < buf.len() {
@@ -716,8 +787,10 @@ impl CoherentDemod {
     /// Anchor accepted: estimate CFO + phase, Viterbi the payload with
     /// both pulse-shape hypotheses (GMSK BT=0.4 and MSK).
     fn try_decode(&self, window: &[Complex<f32>]) -> Vec<Vec<u8>> {
-        static TABLES: std::sync::OnceLock<[[[f32; SPB]; 8]; 2]> = std::sync::OnceLock::new();
-        let tables = TABLES.get_or_init(|| [gmsk_bit_waveforms(), msk_bit_waveforms()]);
+        let tables = branch_tables();
+        // The carrier and timing estimate is the same for every
+        // hypothesis below: made once per window.
+        let prep = self.prepare(window);
         // Decode hypotheses beyond the nominal estimate: at deep-weak
         // SNR the template CFO estimate is noisy and the decision-
         // directed phase tracking can lose lock (gain 0 = open loop).
@@ -735,7 +808,7 @@ impl CoherentDemod {
         let mut out = Vec::new();
         for &(cfo_off, gain) in hyp {
             for table in tables {
-                if let Some(bits) = self.try_decode_with(window, table, cfo_off, gain) {
+                if let Some(bits) = self.try_decode_with(&prep, table, cfo_off, gain) {
                     out.push(bits);
                 }
             }
@@ -747,24 +820,21 @@ impl CoherentDemod {
     /// `try_decode` beyond it is a rescue and gets the stricter
     /// acceptance policy in `process`.
     fn try_decode_nominal(&self, window: &[Complex<f32>]) -> Vec<Vec<u8>> {
-        static TABLES: std::sync::OnceLock<[[[f32; SPB]; 8]; 2]> = std::sync::OnceLock::new();
-        let tables = TABLES.get_or_init(|| [gmsk_bit_waveforms(), msk_bit_waveforms()]);
+        let tables = branch_tables();
+        let prep = self.prepare(window);
         let mut out = Vec::new();
         for table in tables {
-            if let Some(bits) = self.try_decode_with(window, table, 0.0, 0.25) {
+            if let Some(bits) = self.try_decode_with(&prep, table, 0.0, 0.25) {
                 out.push(bits);
             }
         }
         out
     }
 
-    fn try_decode_with(
-        &self,
-        window: &[Complex<f32>],
-        wf: &[[f32; SPB]; 8],
-        cfo_off: f32,
-        phase_gain: f32,
-    ) -> Option<Vec<u8>> {
+    /// Coarse carrier offset, fractional timing and fine carrier offset
+    /// of an anchored window, from its template: everything the trellis
+    /// hypotheses share.
+    fn prepare(&self, window: &[Complex<f32>]) -> Prepared {
         let tmpl_len = self.template.len();
         // CFO estimate: maximize coherent template correlation on a grid.
         let mut best: Option<(f32, f32, Complex<f32>)> = None; // (|corr|, cfo, corr)
@@ -782,7 +852,7 @@ impl CoherentDemod {
             }
             cfo += CFO_STEP_HZ;
         }
-        let (_, cfo, _) = best?;
+        let cfo = best.map_or(0.0, |b| b.1);
         // Fractional timing: the anchor is integer-sample, but at 5
         // samples/bit a ±0.5-sample offset already skews every bit
         // correlation by ±10 % of a bit. Evaluate the template at
@@ -807,7 +877,6 @@ impl CoherentDemod {
         } else {
             window.to_vec()
         };
-        let window = &window[..];
         // Fine CFO: phase slope between the two template halves at the
         // grid winner (the coarse grid leaves up to ±75 Hz, which would
         // integrate to radians of drift across a 26 ms burst).
@@ -825,7 +894,23 @@ impl CoherentDemod {
             rot *= step;
         }
         let dphi = (c2 * c1.conj()).arg();
-        let cfo = cfo + dphi / (2.0 * PI * (tmpl_len as f32 / 2.0) / self.fs) + cfo_off;
+        let cfo = cfo + dphi / (2.0 * PI * (tmpl_len as f32 / 2.0) / self.fs);
+        Prepared { window, cfo }
+    }
+
+    /// One trellis pass over a prepared window: `wf` is the conjugated
+    /// branch waveform table (GMSK or MSK), `cfo_off` moves the carrier
+    /// estimate, `phase_gain` is the decision-directed phase loop gain.
+    fn try_decode_with(
+        &self,
+        prep: &Prepared,
+        wf: &[[Complex<f32>; SPB]; 8],
+        cfo_off: f32,
+        phase_gain: f32,
+    ) -> Option<Vec<u8>> {
+        let tmpl_len = self.template.len();
+        let window = &prep.window[..];
+        let cfo = prep.cfo + cfo_off;
         // Re-correlate at the refined CFO for the carrier phase.
         let step = Complex::from_polar(1.0, -2.0 * PI * cfo / self.fs);
         let mut rot = Complex::new(1.0f32, 0.0);
@@ -854,6 +939,8 @@ impl CoherentDemod {
         // shape for (l_prev, l_cur, l_next); the quadrant advances by
         // l_prev as its pulse completes. NRZI emits inside transitions.
         const NS: usize = 16;
+        let qrots: [Complex<f32>; 4] =
+            std::array::from_fn(|q| Complex::from_polar(1.0, -(q as f32) * PI / 2.0));
         let mut metric = [f32::NEG_INFINITY; NS];
         // Template levels end deterministically; both sign hypotheses
         // (the carrier-phase estimate absorbs a π flip).
@@ -896,7 +983,7 @@ impl CoherentDemod {
             let mut cw = [Complex::new(0.0f32, 0.0); 8];
             for (w_idx, c) in cw.iter_mut().enumerate() {
                 for j in 0..SPB {
-                    *c += rx[j] * Complex::from_polar(1.0, wf[w_idx][j]).conj();
+                    *c += rx[j] * wf[w_idx][j];
                 }
             }
 
@@ -910,7 +997,7 @@ impl CoherentDemod {
                 let q = st >> 2;
                 let lp = (st >> 1) & 1;
                 let lc = st & 1;
-                let qrot = Complex::from_polar(1.0, -(q as f32) * PI / 2.0);
+                let qrot = qrots[q];
                 for ln in 0..2usize {
                     let w_idx = (lp << 2) | (lc << 1) | ln;
                     let c = cw[w_idx] * qrot;
