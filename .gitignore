@@ -18,3 +18,6 @@ bench/data/airband_1m_118750.cu8
 # direnv
 .direnv/
 __pycache__/
+bench/data/pocsag_*.wav
+bench/data/flex_p2000_22050.wav
+bench/data/eot_pyeot_48000.wav

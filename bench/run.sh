@@ -204,6 +204,35 @@ else
   echo "skip: bench/data/acars_100k.cs16 not present (release asset)"
 fi
 
+# Paging and rail telemetry (release assets): receiver-audio WAVs, read as
+# audio (`-f audio` FM-modulates them onto IQ). POCSAG: multimon-ng's three
+# test samples (512 / 1200 / 2400 bps, originally sigidwiki), one message each,
+# matching multimon-ng's expected output. FLEX: multimon-ng's P2000 1600 bps
+# 2-level sample: 34 pages, split pages joined, the two group calls with
+# their member pagers. EOT: PyEOT's demo recording, three BCH-clean
+# end-of-train packets.
+paging_present=1
+for f in pocsag_512_22050.wav pocsag_1200_22050.wav pocsag_2400_22050.wav \
+  flex_p2000_22050.wav eot_pyeot_48000.wav; do
+  [ -f "bench/data/$f" ] || paging_present=0
+done
+if [ "$paging_present" = 1 ]; then
+  pocsag=0
+  for b in 512 1200 2400; do
+    n=$(count bench/data/pocsag_${b}_22050.wav audio pocsag 48000 929000000 929M)
+    pocsag=$((pocsag + n))
+  done
+  check pocsag_offair "$pocsag"
+  check_max pocsag_offair_max "$pocsag"
+  flex=$(count bench/data/flex_p2000_22050.wav audio flex 64000 169650000 169.65M)
+  check flex_p2000 "$flex"
+  eot=$(count bench/data/eot_pyeot_48000.wav audio eot 48000 457937500 457.9375M)
+  check eot_offair "$eot"
+  check_max eot_offair_max "$eot"
+else
+  echo "skip: paging / EOT WAVs not present (release assets)"
+fi
+
 # BLE advertising: three off-air packets on channel 37 (BTLE project sample,
 # vendored with the crate's tests). More in bench/bluetooth/run.sh.
 ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
