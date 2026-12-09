@@ -50,7 +50,9 @@ Per-mode coverage matrix (✓ = present):
 | STD-C | — | ✓ | ✓ | Scytale-C (facts) |
 | Aero | — | ✓ | ✓ | JAERO (facts) |
 | Iridium | — | (follow-up) | ✓ | iridium-toolkit parser |
-| POCSAG/FLEX/DSC/EOT/ADS-L/ATCS/VDES | — | ✓ | ✓ | spec / multimon-ng (facts) |
+| POCSAG / FLEX 1600 | ✓ (audio WAV) | ✓ | ✓ | multimon-ng test expectations |
+| EOT | ✓ (audio WAV) | ✓ | ✓ | PyEOT recording, BCH |
+| DSC/ADS-L/ATCS/VDES | — | ✓ | ✓ | spec (facts) |
 
 Sensitivity targets, where measured: ADS-B ≥ 98% of readsb; AIS ~91% of
 AIS-catcher (deep-fade tail); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
@@ -72,6 +74,9 @@ exceeds gr-iridium (+32%).
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
 | UAT 978 | 879 CRC-OK | (live; no oracle on this capture) | live 50 s, KSMF (not vendored) | — |
 | ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
+| POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
+| FLEX 1600/2 | 37 pages (4 of 6 FLEX_NEXT alpha lines) | multimon-ng FLEX_NEXT 6 lines | multimon-ng P2000 sample (audio) | floor 35 |
+| EOT | 3/3 BCH-clean | PyEOT (no published counts) | PyEOT demo3eot.wav (audio) | floor 3, ceiling 3 |
 
 ## ADS-B / Mode S
 
@@ -432,3 +437,21 @@ to exactly 0, matching both oracles. CI fences this with a ceiling gate:
 `adsb_quiet_max = 4` (measured 1) on the first 20 s of the quiet capture,
 so any future relaxation of the candidate gates that revives the phantoms
 fails the bench job.
+
+## Paging and EOT (receiver audio)
+
+Recordings are FM receiver audio, so `xng decode FILE.wav -f audio` turns
+them back into IQ (±3 kHz FM) and the normal channel decoders run.
+
+- POCSAG (multimon-ng samples, originally SIGIDWIKI): each of 512 / 1200 /
+  2400 bit/s gives the one message multimon-ng's tests expect, no BCH fixes.
+  Before: 0 / partial / 0. Weak-signal sweep (FM ±4.5 kHz + complex noise, 5
+  seeds, CNR in 12.5 kHz, whole message exact): 512 5/5 down to 1 dB, 1200
+  5/5 down to 3 dB, 2400 4/5 at 6 dB, 3/5 at 5 dB, 2/5 at 4 dB. A minute of
+  noise gives nothing.
+- FLEX 1600 bps 2-level (multimon-ng P2000 sample): 0 → 37 pages; 4 of the
+  6 alphanumeric lines multimon-ng's FLEX_NEXT test expects. Missing:
+  fragment reassembly, group / tagged messages.
+- EOT (PyEOT demo3eot.wav): 0 → 3 BCH-clean packets (units 39572, 10690,
+  19472). Sweep (FM ±3 kHz + noise, 5 seeds): 15/15 at 6 dB and up, 10/15 at
+  5 dB, 7/15 at 4 dB, 0 at 3 dB. A minute of noise gives nothing.

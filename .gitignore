@@ -17,3 +17,6 @@ bench/data/vdl2_opflasher_105k.cs16
 # direnv
 .direnv/
 __pycache__/
+bench/data/pocsag_*.wav
+bench/data/flex_p2000_22050.wav
+bench/data/eot_pyeot_48000.wav

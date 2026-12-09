@@ -218,8 +218,8 @@ fn decode_symbols_inner(syms: &[u8], expected_baud: u32, offair: bool) -> Vec<Fl
         demod::find_sync_mode(&sync_bits[search_from..], SYNC_MAX_ERR)
     {
         let abs = search_from + sync_off;
-        // Only accept syncs matching the channel's configured 4-level rate.
-        if mode.levels != 4 || mode.baud() != expected_baud {
+        // Only accept syncs matching the channel's configured rate.
+        if mode.baud() != expected_baud {
             search_from = abs + 64;
             if search_from + 64 >= sync_bits.len() {
                 break;
@@ -940,7 +940,18 @@ impl Lane {
             self.iq_scanned_to = self.iq.len();
             return out;
         }
-        if self.mode.levels == 2 {
+        if self.mode.levels == 2 && self.live {
+            // Real 2-level FLEX has the same frame layout as 4-level (dotting,
+            // FIW, Sync 2, then the column-interleaved data block), so run the
+            // bits through the symbol path: bit 1 is the top level, bit 0 the
+            // bottom one (`sym > 1` gives the bit back).
+            let overlap = 64 + 48 + 80 + demod::data_symbols(self.mode.sym_rate);
+            let start = self.scanned_to.saturating_sub(overlap);
+            let syms: Vec<u8> = self.stream[start..].iter().map(|&b| if b != 0 { 3 } else { 0 }).collect();
+            let d = decode_symbols_inner(&syms, self.baud, true);
+            self.scanned_to = self.stream.len();
+            d
+        } else if self.mode.levels == 2 {
             let overlap = 32 + 16 + (1 + frame::WORDS_PER_PHASE) * 32;
             let start = self.scanned_to.saturating_sub(overlap);
             let d = decode_bits_inner(&self.stream[start..], self.baud, self.live);

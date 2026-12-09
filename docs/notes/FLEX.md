@@ -22,6 +22,24 @@ Status: **WIRED + REAL-OFF-AIR VALIDATED.** Runtime mode `Mode::Flex`,
 a `FlexChannelDecoder` that owns an `xng_dsp::Ddc`. Wired through the runtime
 (opens FLEX with **`baud = 0` = auto rate-detect**), `scan`, and console output.
 
+### Off-air 1600 bps 2-level (December 2026)
+
+multimon-ng's real 1600/2FSK P2000 recording (Netherlands emergency
+paging, 51 s, `FLEX_1600_2fsk_P2000_proef_alarm.flac`; xng-corpus
+`iq/flex/`, bench gate `flex_p2000`) decoded **0** pages until December
+2026: the live 1600 lane read the data block straight after the FIW, the
+layout of xng's own synthetic modulator, while real 2-level FLEX has the
+same layout as 4-level (dotting, FIW, Sync 2, then the column-interleaved
+88-word block). The live 1600 lane now sends its bits (1 as the top level,
+0 as the bottom) through the symbol path, and decodes **36** pages,
+including 4 of the 6 alphanumeric pages multimon-ng's FLEX_NEXT test
+lists (`TESTOPROEP MOB`, `B2 Eindhoven Rit: 105012`, and the
+`Test: Proefalarm ...` page on 1400521 and, cut short, 1400141). Not yet
+done, so behind multimon-ng's FLEX_NEXT here: **fragment reassembly**
+(eight of the 36 are halves of a long message sent across two frames),
+group (tagged) messages and instruction words. The fixed-rate
+`decode_bits` path and its synthetic tests keep the old layout.
+
 ## Rates & auto-detection (1600 / 3200 / 6400)
 
 FLEX carries Sync 1 + the Frame Information Word at **1600 bps 2-level** always,
