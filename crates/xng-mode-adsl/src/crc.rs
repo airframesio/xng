@@ -1,5 +1,5 @@
-//! 24-bit CRC over the ADS-L packet (Version byte + 20 payload bytes +
-//! 3 CRC bytes).
+//! 24-bit CRC over the ADS-L packet (network header byte + scrambled ADS-L
+//! data + 3 CRC bytes), plus the outer CRC-8 of the O-band LDR framing.
 //!
 //! Ported from the OGN `ADSL_Packet::PolyPass`/`checkPI`/`calcPI` that
 //! SoftRF references for `ADSL_CRC_TYPE = RF_CHECKSUM_TYPE_CRC_MODES`. The
@@ -41,6 +41,39 @@ pub fn calc(bytes: &[u8]) -> u32 {
     crc = poly_pass(crc, 0);
     crc = poly_pass(crc, 0);
     crc = poly_pass(crc, 0);
+    crc >> 8
+}
+
+/// CRC-8 appended to O-band LDR packets (§C.3): polynomial `0x07`, initial
+/// value `0x71`, MSB-first, no reflection, over the 24 packet bytes. It is a
+/// legacy outer checksum kept for PilotAware compatibility; the CRC-24 inside
+/// the packet still applies.
+pub fn crc8_ldr(bytes: &[u8]) -> u8 {
+    let mut crc: u8 = 0x71;
+    for &b in bytes {
+        crc ^= b;
+        for _ in 0..8 {
+            crc = if crc & 0x80 != 0 {
+                (crc << 1) ^ 0x07
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+/// CRC-24 residue produced by a single flipped bit at `bit` (MSB-first index)
+/// in an otherwise all-zero packet of `len` bytes. The CRC is linear with a
+/// zero initial value, so the residue of any error pattern is the XOR of
+/// these per-bit syndromes; the demodulator uses that to repair the least
+/// reliable bits of a packet that fails the check.
+pub fn bit_syndrome(len: usize, bit: usize) -> u32 {
+    let mut crc = 0u32;
+    for i in 0..len {
+        let byte = if i == bit / 8 { 0x80u8 >> (bit % 8) } else { 0 };
+        crc = poly_pass(crc, byte);
+    }
     crc >> 8
 }
 

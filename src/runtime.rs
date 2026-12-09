@@ -534,7 +534,9 @@ impl ModeChannel {
                 Ok(Self::Sonde(SondeChannelDecoder::new_l_band(sample_rate, offset)?))
             }
             Mode::Sonde => Ok(Self::Sonde(SondeChannelDecoder::new(sample_rate, offset)?)),
-            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::new(sample_rate, offset)?)),
+            // 868.2 / 868.4 MHz carry the M-band, 869.525 MHz the two O-band
+            // modulations; the decoder picks by channel frequency.
+            Mode::AdsL => Ok(Self::Adsl(AdslChannelDecoder::for_frequency(sample_rate, offset, freq)?)),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG transmits at 512/1200/2400 Bd; 1200 is the most common.
@@ -913,10 +915,11 @@ impl ModeChannel {
             Self::Adsl(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
-                let level = dec.level_dbfs();
+                // A Traffic Uplink packet carries several aircraft: one
+                // message each.
                 let msgs = frames
                     .iter()
-                    .map(|f| xng_mode_adsl::to_message(f, freq, level, prov.clone()))
+                    .flat_map(|f| xng_mode_adsl::to_messages(f, freq, prov.clone()))
                     .collect();
                 (msgs, seen, seen)
             }
@@ -1782,7 +1785,13 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    if dedup.is_duplicate(&msg) {
+    // AIS skips the cross-channel dedup: the same payload on channels A
+    // and B is two transmissions (base stations repeat type 4/20 on both,
+    // and feeds expect both), and the AIS decoder already dedups each
+    // burst within its channel by sample time. The dedup's wall-clock
+    // window also spans ~15 s of a file decoded at 6x real time, which
+    // dropped repeats on the same channel.
+    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {
