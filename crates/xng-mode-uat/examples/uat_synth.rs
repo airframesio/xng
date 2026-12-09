@@ -16,7 +16,9 @@
 //! bandwidth (Eb/N0 is 3 dB higher).
 //!
 //! Usage: uat_synth FRAMES.txt OUT.cu8 --snr DB|LO:HI [--seed N] [--limit N]
-//!                  [--skip N] [--repeat N] [--ppm X] [--truth OUT.txt]
+//!                  [--skip N] [--repeat N] [--ppm X] [--lead BITS] [--truth OUT.txt]
+//! `--lead BITS` sets the carrier-only time before the sync word (default 2;
+//! 0 puts the power ramp on the first two sync bits).
 //! `--ppm X` runs the receiver's sample clock X parts per million fast.
 //! FRAMES.txt holds dump978 raw lines: `-<payload hex>;` (downlink, 18 or 34
 //! bytes) and `+<payload hex>;` (uplink, 432 bytes), payloads without parity.
@@ -111,6 +113,7 @@ fn burst(
     rng: &mut Rng,
     taps: &[f64],
     ppm: f64,
+    lead_bits: usize,
 ) -> Vec<Complex<f64>> {
     let word = if downlink { SYNC_DOWNLINK } else { SYNC_UPLINK };
     let mut bits: Vec<f64> = (0..SYNC_LEN)
@@ -124,10 +127,11 @@ fn burst(
     let cfo = rng.range(-25_000.0, 25_000.0);
     let spb = 2 * OS;
     let fs = 2_083_334.0 * OS as f64;
-    // The carrier is on only for the power ramp (two bit periods) before
-    // the first sync bit, and for the same after the last bit.
-    let lead = 2 * spb;
-    let n = lead * 2 + bits.len() * spb;
+    // By default the carrier is on only for the power ramp (two bit periods)
+    // before the first sync bit. With `--lead 0` the ramp falls on the first
+    // two sync bits instead. Two bit periods always follow the last bit.
+    let lead = lead_bits * spb;
+    let n = lead + 2 * spb + bits.len() * spb;
     // Frequency per sample (rad/sample), NRZ then a moving average.
     let dev = PI * h / spb as f64;
     let mut freq = vec![0.0f64; n];
@@ -190,7 +194,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.len() < 2 {
         eprintln!(
-            "usage: uat_synth FRAMES.txt OUT.cu8 --snr DB|LO:HI [--seed N] [--limit N] [--skip N] [--repeat N] [--ppm X] [--truth OUT.txt]"
+            "usage: uat_synth FRAMES.txt OUT.cu8 --snr DB|LO:HI [--seed N] [--limit N] [--skip N] [--repeat N] [--ppm X] [--lead BITS] [--truth OUT.txt]"
         );
         std::process::exit(2);
     }
@@ -198,6 +202,7 @@ fn main() {
         (20.0f64, 20.0f64, 1u64, usize::MAX, 0usize);
     let mut repeat = 1usize;
     let mut ppm = 0.0f64;
+    let mut lead_bits = 2usize;
     let mut truth_path: Option<String> = None;
     let mut i = 2;
     while i + 1 < args.len() {
@@ -218,6 +223,7 @@ fn main() {
             "--skip" => skip = v.parse().expect("skip"),
             "--repeat" => repeat = v.parse().expect("repeat"),
             "--ppm" => ppm = v.parse().expect("ppm"),
+            "--lead" => lead_bits = v.parse().expect("lead"),
             "--truth" => truth_path = Some(v.clone()),
             other => panic!("unknown option {other}"),
         }
@@ -253,7 +259,7 @@ fn main() {
         };
         let snr = rng.range(snr_lo, snr_hi);
         let amp = NOISE_SIGMA * 2f64.sqrt() * 10f64.powf(snr / 20.0);
-        let b = burst(&bytes, downlink, &mut rng, &taps, ppm);
+        let b = burst(&bytes, downlink, &mut rng, &taps, ppm, lead_bits);
         iq.extend(b.iter().map(|s| s * amp));
         gap(&mut iq, &mut rng);
         truth.push_str(&format!(

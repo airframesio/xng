@@ -355,7 +355,11 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
   `sample-data.txt.gz` (439 downlinks, 704 uplinks) with a random
   modulation index (0.60–0.68), carrier offset (±25 kHz) and timing per
   burst, a smoothed frequency pulse, a two-bit power ramp and nothing else
-  ahead of the sync word, white noise and 8-bit samples. Correct frames (payload equals one that was sent) / false
+  ahead of the sync word, white noise and 8-bit samples. (With `--lead 0`
+  the ramp falls on the first two sync bits instead; seed 1 then gives
+  xng 1143 / 1142 / 1105 / 947 and dump978-fa 744 / 57 / 5 / 0 at
+  8 / 6 / 5 / 4 dB, so the result does not depend on the carrier-only
+  ramp.) Correct frames (payload equals one that was sent) / false
   frames, two seeds, SNR = burst power over noise power in the 2.083 MHz
   sample band (Eb/N0 is 3 dB higher):
 
