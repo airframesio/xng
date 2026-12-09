@@ -31,6 +31,10 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // picks A/B, the core pair); 8 MS/s and up holds all four.
         Mode::Ais => (2_400_000.0, k(&[156_775, 156_825, 161_975, 162_025])),
         Mode::Adsb => (2_000_000.0, k(&[1_090_000])),
+        // Analog FPV: the detector takes the whole capture; 20 MS/s shows a
+        // 5.8 GHz transmitter whole. Fat Shark 4 is the nominal centre; the
+        // session scans the band from there when asked (`--fpv-scan`).
+        Mode::Fpv => (20_000_000.0, k(&[5_800_000])),
         Mode::StdC => (2_400_000.0, k(&[1_537_100, 1_537_700, 1_541_450])),
         // Simplex ring-alert + primary messaging channels.
         Mode::Iridium => (2_400_000.0, k(&[1_626_271, 1_626_437, 1_626_104])),
@@ -107,6 +111,13 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         // DJI DroneID: one 15.36 MS/s capture per channel (they sit 15 MHz
         // apart, so no common SDR spans two).
         Mode::DjiDroneid => (xng_mode_droneid::CHANNEL_RATE, xng_mode_droneid::CHANNELS_HZ.to_vec()),
+        // Bluetooth 5: primary advertising channel 37 (2402 MHz) alone fits
+        // any 2.4 GHz SDR. A wider capture adds the secondary channels around
+        // it, where the advertising data follows (see docs/notes/BLE5.md).
+        Mode::Ble5 => (4_000_000.0, k(&[2_402_000])),
+        // FANET: 868.2 MHz (Europe, 250 kHz) and 920.8 MHz (Americas,
+        // Australia and New Zealand, 500 kHz).
+        Mode::Fanet => (2_000_000.0, k(&[868_200, 920_800])),
         // BLE primary advertising channels 37/38/39. They span 78 MHz, so
         // one capture holds one of them (auto-tune picks the first).
         Mode::Ble => (4_000_000.0, k(&[2_402_000, 2_426_000, 2_480_000])),
@@ -149,6 +160,8 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Time => k(&[7_850, 10_000]),
         Mode::Meshtastic => k(&[906_875]),
         Mode::MeshCore => k(&[910_525]),
+        Mode::Ble5 => k(&[2_402_000, 2_426_000, 2_480_000]),
+        Mode::Fanet => k(&[868_200, 920_800]),
         Mode::Ble => k(&[2_402_000]),
         Mode::BtClassic => k(&[2_425_000]),
         _ => Vec::new(),
@@ -163,7 +176,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Hfdl => xng_mode_hfdl::CHANNEL_PASSBAND_HZ,
         Mode::StdC => xng_mode_stdc::CHANNEL_PASSBAND_HZ,
         Mode::Iridium => xng_mode_iridium::CHANNEL_PASSBAND_HZ,
-        Mode::Adsb | Mode::Uat | Mode::RidWifi => 0.0,
+        Mode::Adsb | Mode::Uat | Mode::RidWifi | Mode::Fpv => 0.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_PASSBAND_HZ,
         Mode::Dsc => xng_mode_dsc::CHANNEL_PASSBAND_HZ,
         Mode::Navtex => xng_mode_navtex::CHANNEL_PASSBAND_HZ,
@@ -176,7 +189,8 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Flex => xng_mode_flex::CHANNEL_PASSBAND_HZ,
         Mode::Vdes => xng_mode_vdes::CHANNEL_PASSBAND_HZ,
         Mode::Time => xng_mode_time::CHANNEL_PASSBAND_HZ,
-        Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_PASSBAND_HZ,
+        Mode::Ble5 => xng_mode_ble5::CHANNEL_PASSBAND_HZ,
         Mode::Dme => xng_mode_dme::CHANNEL_PASSBAND_HZ,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_PASSBAND_HZ,
         Mode::DjiDroneid => xng_mode_droneid::CHANNEL_PASSBAND_HZ,
@@ -195,7 +209,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::StdC => xng_mode_stdc::CHANNEL_RATE,
         Mode::Iridium => xng_mode_iridium::CHANNEL_RATE,
         // Consumes the whole capture at its native rate (wideband).
-        Mode::Adsb | Mode::Uat | Mode::DjiDroneid | Mode::RidWifi => 1.0,
+        Mode::Adsb | Mode::Uat | Mode::DjiDroneid | Mode::RidWifi | Mode::Fpv => 1.0,
         Mode::Sarsat => xng_mode_sarsat::CHANNEL_RATE,
         Mode::Dsc => xng_mode_dsc::CHANNEL_RATE,
         Mode::Navtex => xng_mode_navtex::CHANNEL_RATE,
@@ -208,7 +222,9 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::Flex => xng_mode_flex::CHANNEL_RATE,
         Mode::Vdes => xng_mode_vdes::CHANNEL_RATE,
         Mode::Time => xng_mode_time::CHANNEL_RATE,
-        Mode::Meshtastic | Mode::MeshCore => xng_mode_lora::CHANNEL_RATE,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => xng_mode_lora::CHANNEL_RATE,
+        // The decoder resamples to its own rate from any capture rate.
+        Mode::Ble5 => 1.0,
         Mode::Dme => xng_mode_dme::CHANNEL_RATE,
         Mode::Vor | Mode::Ils => xng_mode_navaid::CHANNEL_RATE,
         Mode::Ble | Mode::BtClassic => xng_mode_bluetooth::CHANNEL_RATE,
@@ -734,6 +750,7 @@ pub(crate) fn scan_group(
         max_ppm: None,
         // Surveys score the plan channels one by one.
         sonde: crate::sonde_scan::SondeScanSettings { scan: false, ..Default::default() },
+        fpv: Default::default(),
         airband: Default::default(),
         outputs: runtime::OutputConfig {
             console: crate::outputs::console::ConsoleFormat::Pretty,

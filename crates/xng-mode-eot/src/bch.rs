@@ -163,6 +163,36 @@ mod tests {
     }
 
     #[test]
+    fn matches_s5701_generator_and_mask() {
+        // S-5701 gives the generator as 0x782CF and the mask as 0x03BB5,
+        // with the remainder sent lowest power first and the first data bit
+        // as the highest power. Same check as the reversed strings above.
+        let poly_mod = |mut v: u64| {
+            for i in (18..63).rev() {
+                if v >> i & 1 == 1 {
+                    v ^= 0x782CF << (i - 18);
+                }
+            }
+            v
+        };
+        let mut x: u32 = 0x1234_5679;
+        for _ in 0..200 {
+            let data: Vec<u8> = (0..45)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 17;
+                    x ^= x << 5;
+                    (x & 1) as u8
+                })
+                .collect();
+            let v = data.iter().fold(0u64, |v, &b| (v << 1) | b as u64);
+            let r = poly_mod(v << 18) ^ 0x03BB5;
+            let spec: Vec<u8> = (0..18).map(|k| (r >> k & 1) as u8).collect();
+            assert_eq!(ciphered_check(&data), spec);
+        }
+    }
+
+    #[test]
     fn checkbits_matches_reference_mod2div() {
         // Anchor the GF(2) long division against the cited decoders'
         // `helpers.mod2div` reference, independent of the EOT key.

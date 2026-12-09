@@ -172,7 +172,7 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         // No public per-port Airframes ingest — fed via asf-2.0, not the
         // per-mode router (so no station-id suffix).
         Mode::Aprs | Mode::Pocsag | Mode::Eot | Mode::Flex | Mode::Vdes | Mode::Time => None,
-        Mode::Meshtastic | Mode::MeshCore => None,
+        Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => None,
         // Navaid reports: shown locally; no Airframes ingest yet.
         Mode::Dme => None,
         // Drone Remote ID: shown locally; no Airframes ingest yet.
@@ -184,8 +184,10 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Vor | Mode::Ils => None,
         // Drone identification goes out over asf-2.0 only.
         Mode::DjiDroneid => None,
+        // Drone detections go out over asf-2.0 only.
+        Mode::Fpv => None,
         // Bluetooth sightings are shown locally and go out over asf-2.0.
-        Mode::Ble | Mode::BtClassic => None,
+        Mode::Ble | Mode::BtClassic | Mode::Ble5 => None,
         Mode::Extern => None,
     }
 }

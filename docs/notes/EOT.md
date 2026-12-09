@@ -13,12 +13,14 @@ two channels:
 - EOT → HOT (rear-to-front telemetry): **457.9375 MHz**
 - HOT → EOT (front-to-rear command):   **452.9375 MHz**
 
-Direction (telemetry vs command) is **not** a wire field — it is chosen
-by the **receive frequency**, and surfaces as the `kind` of the emitted
-message (`"eot"` vs `"hot"`).
+Direction comes from the layout: the rear unit's 144-bit telemetry
+block is `kind: "eot"`, the head end's 672-bit command frame is
+`kind: "hot"` (`hot.rs`).
 
-Reverse-engineered: there is **no public formal AAR standard** for this
-link. The bit layout, field semantics, and the BCH check are anchored to
+The link standard is AAR S-5701 (MSRP Section K Part I). It is not public;
+Kevin's licensed copy was read in December 2026 (not redistributed, facts
+only) and confirms everything below; see "S-5701 check". Before that the
+bit layout, field semantics, and the BCH check are anchored to
 the field map shared byte-for-byte by two independent public decoders
 (ereuter/PyEOT and russinnes/EOTDecode). The modulation comes from PyEOT's
 GNU Radio flowgraph (NBFM receive to audio, shift the audio by 1500 Hz,
@@ -208,15 +210,37 @@ external reference; the off-air recording is.
 - **One public recording.** PyEOT's three bursts are clean; more off-air
   EOT and any HOT recording would widen the check (SIGIDWIKI has an MP3
   that the cloud build host cannot fetch).
-- **Reverse-engineered, no formal standard.** Field semantics follow the
-  two cited open decoders. If they share a mistake, this crate inherits it.
-- **Chaining bits unpinned.** `packet[11:13]` are BCH-protected but
-  unnamed by either decoder; surfaced raw.
-- **HOT command semantics not modeled.** HOT→EOT packets are parsed with
-  the same 74-bit layout; PyEOT does not decode HOT either.
-- **Direction is out-of-band.** `eot` vs `hot` is decided from the receive
-  frequency.
+- **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
+  S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
+  units. The battery charge, spare and turbine names follow PyEOT.
+- **HOT commands checked on synthetic IQ only.** No real HOT -> EOT
+  recording yet. The parity bit order is not stated in S-5701, so both
+  orders are accepted (`parity_msb_first` shows up in the JSON if the
+  unexpected one matched).
 - **No position output.** EOT carries no fix.
+
+## S-5701 check (2026-12-09)
+
+EOT -> HOT, all as xng already decoded it:
+- 1200 bit/s FFSK, mark 1200 Hz = 1, space 1800 Hz = 0; EOT -> HOT on
+  457.9375 MHz, HOT -> EOT on 452.9375 MHz.
+- 69 bits of bit sync starting with 0, the 11-bit frame sync
+  `11100010010`, 45 information bits sent field LSB first (chaining 0-1,
+  battery condition 2-3, message type 4-6 with 111 = arming, unit address
+  7-23, brake pipe pressure 24-30, discretionary 31-41, motion 42, marker
+  battery 43, marker light 44), 18 check bits, one trailing bit.
+- The check is BCH(63,45) with generator 0x782CF; the remainder is XORed
+  with 0x03BB5 and sent lowest power first, with the first information bit
+  as the highest power. That is exactly PyEOT's reversed generator and
+  cipher strings (`bch.rs` tests both forms against each other).
+
+HOT -> EOT (new, `hot.rs`): 456 bits of bit sync, a 24-bit frame sync
+`100011110001000100101001`, then one 64-bit block sent three times. A block
+is BCH(63,30) (generator 0x37CD0EB67, no mask) plus an odd parity bit. The
+30 information bits are chaining (11), message type (000), the 17-bit unit
+ID of the target EOT and an 8-bit command (0x55 status request, 0xAA
+emergency), both LSB first. xng checks each copy (repairing up to two bit
+errors), then a bitwise majority.
 
 ## Gotchas
 
@@ -238,3 +262,5 @@ external reference; the off-air recording is.
   code copied).
 - **russinnes/EOTDecode** — the second independent decoder.
 - **SIGIDWIKI** "End of Train Device (EOTD)" — channels.
+- **AAR MSRP Section K Part I, S-5701** — the link standard (licensed copy,
+  not redistributed; facts only).

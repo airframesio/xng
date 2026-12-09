@@ -61,7 +61,21 @@ pub fn parse_tune(tune: &Tune) -> anyhow::Result<(xng_types::Mode, f64, u64, Vec
         .as_deref()
         .ok_or_else(|| anyhow::anyhow!("missing -c/--center-freq"))?;
     let center = crate::freq::parse_hz(center)?;
+    // The FPV detector takes the whole capture: its one "channel" is the
+    // capture centre.
+    if mode == xng_types::Mode::Fpv {
+        return Ok((mode, rate, center, vec![center]));
+    }
     // Sonde sessions scan the band by default, so channels are optional.
+    // Bluetooth 5 without --channels: every LE channel inside the capture.
+    if mode == xng_types::Mode::Ble5 && tune.channels.is_empty() {
+        let channels = xng_mode_ble5::channels_in_capture(center, rate);
+        anyhow::ensure!(
+            !channels.is_empty(),
+            "no Bluetooth LE channel fits this capture: centre it on one (2402..2480 MHz, 2 MHz apart)"
+        );
+        return Ok((mode, rate, center, channels));
+    }
     anyhow::ensure!(!tune.channels.is_empty() || mode == xng_types::Mode::Sonde, "missing --channels");
     let channels = tune
         .channels
@@ -115,6 +129,17 @@ pub fn resolve_tune_auto(
             r
         }
     };
+
+    // FPV: one detector over the whole capture, centred where asked (the
+    // first listed channel when no centre is given, else Fat Shark 4).
+    if mode == xng_types::Mode::Fpv {
+        let center = match (&tune.center_freq, tune.channels.first()) {
+            (Some(c), _) => crate::freq::parse_hz(c)?,
+            (None, Some(c)) => crate::freq::parse_hz(c)?,
+            (None, None) => plan_channels[0],
+        };
+        return Ok((mode, rate, center, vec![center]));
+    }
 
     // Explicit channels: only the center may need deriving.
     if !tune.channels.is_empty() {

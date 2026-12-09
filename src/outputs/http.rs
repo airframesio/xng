@@ -79,6 +79,9 @@ struct Dash {
     /// LoRa mesh nodes (Meshtastic node number / MeshCore public key),
     /// keyed by "proto:id": name, hardware, battery, last text, position.
     mesh_nodes: HashMap<String, Value>,
+    /// FANET names by address, kept apart from the beacons so a name heard
+    /// before the device's first position still labels it.
+    fanet_names: HashMap<String, (String, u64)>,
     /// Bluetooth devices: BLE advertisers by address and Classic piconets
     /// by LAP (or full address once an inquiry response gave it), keyed by
     /// "ble:addr" / "classic:id". No position; capped at [`BT_MAX`] because
@@ -241,6 +244,118 @@ fn time_update(d: &mut Dash, freq: u64, station: &str, det: &Value) {
         o.insert("frames".into(), json!(n + 1));
     }
     o.insert("seen".into(), json!(now_s()));
+}
+
+/// Fold one FANET frame into the beacon list. Tracking, ground tracking and
+/// service (weather station) frames place the device; names and text
+/// messages attach to it. Thermals and landmarks describe places, not the
+/// sender, so they stay in the message log only.
+fn fanet_update(d: &mut Dash, m: &Message, kind: &str, details: &Value) {
+    let Some(addr) = details.get("address").and_then(Value::as_str).map(sanitize_id) else {
+        return;
+    };
+    let now = now_s();
+    if kind == "name" {
+        if let Some(n) = details.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            d.fanet_names.insert(addr.clone(), (n.to_string(), now));
+        }
+    }
+    let key = format!("fanet:{addr}");
+    let lat = details.get("lat").and_then(Value::as_f64);
+    let lon = details.get("lon").and_then(Value::as_f64);
+    let placed = matches!(kind, "tracking" | "ground_tracking" | "service")
+        && details.get("position_valid").is_none()
+        && details.get("error").is_none();
+    let fix = if placed { lat.zip(lon) } else { None };
+    if fix.is_none() && !d.beacons.contains_key(&key) {
+        return;
+    }
+    let e = d.beacons.entry(key).or_insert_with(|| json!({}));
+    let o = e.as_object_mut().unwrap();
+    o.insert("mode".into(), json!("fanet"));
+    o.insert("id".into(), json!(addr));
+    if let Some((n, _)) = d.fanet_names.get(&addr) {
+        o.insert("name".into(), json!(n));
+    }
+    for k in ["manufacturer", "device_type", "firmware_build", "icao"] {
+        if let Some(v) = details.get(k) {
+            o.insert(k.into(), v.clone());
+        }
+    }
+    if kind == "message" {
+        if let Some(t) = details.get("text") {
+            o.insert("text".into(), t.clone());
+        }
+    }
+    if let Some((lat, lon)) = fix {
+        o.insert("kind".into(), json!(kind));
+        o.insert("lat".into(), json!(lat));
+        o.insert("lon".into(), json!(lon));
+        match kind {
+            "tracking" => {
+                let num = |k: &str| details.get(k).and_then(Value::as_f64);
+                // Altitude 0 is what a device without a fix height sends.
+                if let Some(a) = num("alt_m").filter(|a| *a > 0.0) {
+                    o.insert("alt".into(), json!(a));
+                }
+                if let Some(v) = num("speed_kmh") {
+                    o.insert("speed_ms".into(), json!((v / 3.6 * 10.0).round() / 10.0));
+                }
+                for (k, dk) in [("climb_ms", "climb_ms"), ("heading_deg", "course"), ("aircraft_type", "subtype")] {
+                    if let Some(v) = details.get(k) {
+                        o.insert(dk.into(), v.clone());
+                    }
+                }
+                o.remove("ground");
+            }
+            "ground_tracking" => {
+                if let Some(v) = details.get("ground_type") {
+                    o.insert("ground".into(), v.clone());
+                }
+                for k in ["speed_ms", "climb_ms", "course"] {
+                    o.remove(k);
+                }
+                if details.get("distress").is_some() {
+                    o.insert("distress".into(), json!(true));
+                } else {
+                    o.remove("distress");
+                }
+            }
+            _ => {
+                o.insert("subtype".into(), json!("ground_station"));
+                let mut wx = serde_json::Map::new();
+                for k in [
+                    "temperature_c",
+                    "wind_heading_deg",
+                    "wind_speed_kmh",
+                    "wind_gust_kmh",
+                    "humidity_pct",
+                    "pressure_hpa",
+                    "battery_pct",
+                ] {
+                    if let Some(v) = details.get(k) {
+                        wx.insert(k.into(), v.clone());
+                    }
+                }
+                if !wx.is_empty() {
+                    o.insert("weather".into(), Value::Object(wx));
+                }
+                if details.get("internet_gateway").and_then(Value::as_bool) == Some(true) {
+                    o.insert("gateway".into(), json!(true));
+                }
+            }
+        }
+        push_trail(o, lat, lon);
+    }
+    if m.frequency_hz > 0 {
+        o.insert("freq_hz".into(), json!(m.frequency_hz));
+    }
+    if let Some(snr) = m.signal.snr_db {
+        o.insert("snr".into(), json!((snr as f64 * 10.0).round() / 10.0));
+    }
+    o.insert("seen".into(), json!(now));
+    let msgs = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(msgs + 1));
 }
 
 /// Most Bluetooth devices kept at once; the longest-unseen go first.
@@ -712,6 +827,17 @@ fn distress_alert(m: &Message) -> Option<(String, Value)> {
             let id = details.get("from").map(value_to_id).unwrap_or_else(|| "?".into());
             let nature = details.get("nature").and_then(Value::as_str).unwrap_or("unspecified");
             (id, format!("distress: {nature}"), None, None)
+        }
+        // FANET ground tracking asking for medical help or calling distress.
+        MessageBody::Fanet { details, .. } => {
+            if details.get("distress").and_then(Value::as_bool) != Some(true) {
+                return None;
+            }
+            let id = details.get("address").and_then(Value::as_str).unwrap_or("?").to_string();
+            let what = details.get("ground_type").and_then(Value::as_str).unwrap_or("distress");
+            let lat = details.get("lat").and_then(Value::as_f64);
+            let lon = details.get("lon").and_then(Value::as_f64);
+            (id, format!("fanet: {}", what.replace('_', " ")), lat, lon)
         }
         // Every 406 MHz beacon transmission is, by definition, a distress event.
         MessageBody::Sarsat { details, .. } => {
@@ -1540,6 +1666,8 @@ fn update(d: &mut Dash, m: &Message) {
         MessageBody::Meshtastic { kind, details } | MessageBody::MeshCore { kind, details } => {
             mesh_update(d, m.mode.as_str(), kind, details);
         }
+        // FANET → a beacon per device once it has reported a position.
+        MessageBody::Fanet { kind, details } => fanet_update(d, m, kind, details),
         // Any drone source → one drone entity per "protocol:id".
         MessageBody::Drone { protocol, kind, details } => {
             drone_update(d, m, protocol, kind, details);
@@ -1662,6 +1790,8 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     d.iridium_devices.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= ring_cut);
     d.iridium_terminals.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.beacons.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    // Names repeat every few minutes; keep one for a day.
+    d.fanet_names.retain(|_, (_, seen)| *seen + 86_400 >= now_s());
     d.trains.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.drones.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let live = &d.drones;
@@ -1687,6 +1817,10 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "sonde_scan": serde_json::from_str::<Value>(&crate::sonde_scan::status_json())
             .ok()
             .and_then(|v| v.get("scanners").cloned())
+            .unwrap_or_else(|| json!([])),
+        "fpv_scan": serde_json::from_str::<Value>(&crate::fpv_scan::status_json())
+            .ok()
+            .and_then(|v| v.get("detectors").cloned())
             .unwrap_or_else(|| json!([])),
         "receiver_estimate": d.receiver_estimate,
         "aircraft": d.aircraft.values().collect::<Vec<_>>(),
@@ -2076,6 +2210,8 @@ pub async fn run(
                     ("text/html; charset=utf-8", crate::outputs::airband_web::PAGE.to_string())
                 } else if path.starts_with("/api/sonde/scan") {
                     ("application/json", crate::sonde_scan::status_json())
+                } else if path.starts_with("/api/fpv/scan") {
+                    ("application/json", crate::fpv_scan::status_json())
                 } else if path.starts_with("/api/radios") {
                     ("application/json", crate::radio_stats::radios_json())
                 } else if path.starts_with("/api/messages") {
@@ -2759,6 +2895,83 @@ mod tests {
             details: json!({"gs_id": 1, "gs_name": "San Francisco, USA"}),
         }));
         assert_eq!(d.aircraft.len(), 1, "ICAO-less HFDL event adds no aircraft");
+    }
+
+    /// FANET frames, through the real decoder: a tracker becomes a beacon
+    /// once it reports a position, picks up its name whenever that was
+    /// heard, and a distress ground state raises an alert.
+    #[test]
+    fn fanet_devices_become_named_beacons() {
+        use xng_mode_lora::fanet::{self, FrameBuilder};
+        let fanet_msg = |frame: Vec<u8>| {
+            let d = fanet::decode(&frame).unwrap();
+            let mut m = msg(Mode::Fanet, MessageBody::Fanet { kind: d.kind, details: d.details });
+            m.frequency_hz = 868_200_000;
+            m.signal.snr_db = Some(7.25);
+            m
+        };
+        let mut d = Dash::default();
+        // The name arrives first: nothing to plot yet.
+        update(&mut d, &fanet_msg(FrameBuilder::new(2, 0x07, 0x2A10).payload(b"Survey UAV 2").build()));
+        assert!(d.beacons.is_empty(), "a name alone plots nothing");
+        let p = fanet::tracking_payload(46.66, 7.78, 820, 7, false, 54.0, 1.5, 90.0);
+        update(&mut d, &fanet_msg(FrameBuilder::new(1, 0x07, 0x2A10).payload(&p).build()));
+        let b = &d.beacons["fanet:072A10"];
+        assert_eq!(b["name"], "Survey UAV 2");
+        assert_eq!(b["subtype"], "uav");
+        assert_eq!(b["manufacturer"], "SoftRF");
+        assert_eq!(b["alt"], 820.0);
+        assert_eq!(b["speed_ms"], 15.0);
+        assert_eq!(b["climb_ms"], 1.5);
+        assert_eq!(b["course"], 90.0);
+        assert_eq!(b["freq_hz"], 868_200_000u64);
+        assert_eq!(b["snr"], 7.3);
+        assert_eq!(b["msgs"], 1);
+
+        // The decoder also reports a UAV tracker in the common drone
+        // schema: it joins the drones without disturbing the beacon.
+        let mut dm = msg(Mode::Fanet, MessageBody::Drone {
+            protocol: "fanet".into(),
+            kind: "tracking".into(),
+            details: json!({ "id": "072A10", "transport": "lora", "ua_type": "uav", "description": "Survey UAV 2",
+                "status": "airborne", "lat": 46.66, "lon": 7.78, "alt_msl_m": 820.0, "speed_mps": 15.0 }),
+        });
+        dm.frequency_hz = 868_200_000;
+        update(&mut d, &dm);
+        let u = &d.drones["fanet:072A10"];
+        assert_eq!(u["description"], "Survey UAV 2");
+        assert_eq!(u["mode"], "fanet");
+        assert_eq!(u["trail"].as_array().unwrap().len(), 1);
+        assert_eq!(d.beacons["fanet:072A10"]["msgs"], 1);
+
+        // A text message attaches to the device it came from.
+        update(&mut d, &fanet_msg(FrameBuilder::new(3, 0x07, 0x2A10).payload(b"\0returning").build()));
+        assert_eq!(d.beacons["fanet:072A10"]["text"], "returning");
+        assert_eq!(d.beacons["fanet:072A10"]["msgs"], 2);
+
+        // A weather station keeps its measurements together.
+        let mut wx = vec![0x80 | 0x40 | 0x20];
+        wx.extend(fanet::encode_absolute_position(46.6449, 7.6514));
+        wx.extend([25, 171, 90, 0x80 | 31]);
+        update(&mut d, &fanet_msg(FrameBuilder::new(4, 0x01, 0x010B).payload(&wx).build()));
+        let w = &d.beacons["fanet:01010B"];
+        assert_eq!(w["subtype"], "ground_station");
+        assert_eq!(w["gateway"], true);
+        assert_eq!(w["weather"]["temperature_c"], 12.5);
+        assert_eq!(w["weather"]["wind_gust_kmh"], 31.0);
+
+        // Ground tracking that calls for medical help is an alert.
+        let mut g = fanet::encode_absolute_position(46.68, 7.84).to_vec();
+        g.push(0xD0);
+        update(&mut d, &fanet_msg(FrameBuilder::new(7, 0x20, 0x0101).payload(&g).build()));
+        assert_eq!(d.beacons["fanet:200101"]["ground"], "need_medical_help");
+        assert_eq!(d.alerts["fanet:200101"]["kind"], "fanet: need medical help");
+
+        // A truncated tracking frame places nothing.
+        update(&mut d, &fanet_msg(vec![0x01, 0x11, 0x55, 0x55, 1, 2, 3]));
+        assert!(!d.beacons.contains_key("fanet:115555"));
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        assert_eq!(snap["beacons"].as_array().unwrap().len(), 3);
     }
 
     #[test]

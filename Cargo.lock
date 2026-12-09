@@ -4774,12 +4774,14 @@ dependencies = [
  "xng-mode-ais",
  "xng-mode-aprs",
  "xng-mode-atcs",
+ "xng-mode-ble5",
  "xng-mode-bluetooth",
  "xng-mode-dme",
  "xng-mode-droneid",
  "xng-mode-dsc",
  "xng-mode-eot",
  "xng-mode-flex",
+ "xng-mode-fpv",
  "xng-mode-hfdl",
  "xng-mode-iridium",
  "xng-mode-lora",
@@ -4923,6 +4925,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-ble5"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde",
+ "serde_json",
+ "xng-dsp",
+ "xng-mode-bluetooth",
+ "xng-odid",
+ "xng-types",
+]
+
+[[package]]
 name = "xng-mode-bluetooth"
 version = "0.35.8"
 dependencies = [
@@ -4991,6 +5007,18 @@ dependencies = [
  "serde",
  "serde_json",
  "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-fpv"
+version = "0.35.8"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "rustfft",
+ "serde",
+ "serde_json",
  "xng-types",
 ]
 

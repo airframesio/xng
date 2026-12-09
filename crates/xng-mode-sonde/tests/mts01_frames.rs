@@ -52,6 +52,9 @@ fn frames_decode_to_the_sonde_on_the_pad() {
     let g = first.gps_pos.as_ref().unwrap();
     assert_eq!((g.lat, g.lon, g.alt_m), (40.923183, 29.302128, 125.0));
     assert_eq!(g.alt_ref, Some("msl"));
+    // auto_rx reports 19.4 C for this frame (raw thermistor 7.25 kOhm).
+    let t = first.temp_c.unwrap();
+    assert!((t - 19.4).abs() < 0.05, "{t}");
     for (i, r) in rs.iter().enumerate() {
         assert_eq!(r.frame_num, Some(1251 + i as u32));
         // A frame every 2 s.

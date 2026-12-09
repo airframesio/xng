@@ -147,6 +147,50 @@ matched.
   it thresholds the pulse envelope, which is cheaper than xng's matched
   filter and likely why it needs a much stronger signal.
 
-Not yet measured: a real capture. Daniel Estévez's public LimeSDR DME
-recording (Zenodo) could not be downloaded from the build environment; the
-first off-air capture should go into `xng-corpus` under `iq/dme/`.
+## Off-air: Colmenar (CNR) VOR-DME
+
+Daniel Estévez's LimeSDR recording of the Colmenar Viejo VOR-DME near Madrid
+([Zenodo 10.5281/zenodo.12743623](https://zenodo.org/records/12743623),
+CC BY 4.0; 2.5 MS/s ci16, 2024-07-13): both channels of TACAN channel 120X,
+the 1207 MHz replies and the 1144 MHz aircraft interrogations. The corpus
+(`xng-corpus` `iq/dme/`) keeps the first 90 s and 20 s of them; the bench
+fixture `dme_cnr_1207M_2500k_12s.cs16` is seconds 9 to 21 of the reply
+channel.
+
+```
+xng decode dme_cnr_1207M_2500k_12s.cs16 -f cs16 -m dme -r 2500000 -c 1207M --channels 1207.0
+[dme] 1207.000 MHz DME status 120X reply 1032 pp/s (ident 279) snr 46.5 dB ↔ VOR 117.300 MHz
+[dme] 1207.000 MHz DME ident CNR (-.-. -. .-.) 120X ↔ VOR 117.300 MHz
+```
+
+- **Ident and channel**: CNR every 30 s (3 in 90 s, none wrong), channel 120X,
+  paired with the VOR on 117.30 MHz. The 1144 MHz file reads as 120X
+  interrogations, about 270 pairs/s.
+- **Pair rate**: the station's own pairs (45 to 50 dB over the noise) are
+  919 per second over the 12 s, both in xng and in an independent count of
+  balanced 12 µs pulse peaks (Python, same file); Estévez's own analysis
+  averages 862/s over the two hours. xng also counts about 100/s of weak
+  pairs 20 to 35 dB down (another 120X station far away, or reflections
+  more than 150 µs late), which the count above leaves out.
+- **Multipath** (fixed here): every strong pulse is followed by echoes 15 to
+  25 dB down for some 25 µs, and the whole pair repeats about 35 dB down
+  60 µs later. Two echoes 12 µs apart passed as a pair, and the reply rate
+  read 2600 to 2980 pp/s, three times the truth. The detector now holds pairs
+  for 200 µs and drops one that starts within 40 µs of a stronger pair's
+  second pulse and is 10 dB below it, or within 150 µs and 20 dB below
+  (a transponder never replies again within its dead time). The synthetic
+  benchmark is unchanged (constant-power pairs at least 60 µs apart).
+- **Weak signal on real pulses**: noise added to the 12 s file (SNR as in
+  the synthetic benchmark, peak pulse power over the noise in 1 MHz):
+
+  | SNR (dB) | 3 | 4 | 5 | 6 | 7 | 8 | 10 | 12 |
+  |---|---|---|---|---|---|---|---|---|
+  | CNR pairs found | 7.6 % | 17 % | 36 % | 62 % | 85 % | 97 % | 100 % | 100 % |
+  | ident CNR | yes | yes | yes | yes | yes | yes | yes | yes |
+
+  Within two points of the synthetic results at every SNR (7.3, 17.6, 37.1,
+  63.5, 86.5, 97.4, 99.9 %), so the synthetic comparison with gr-dme and
+  OnAir holds for real pulses. gr-dme and OnAir were not run on the
+  recording.
+- **Gates** (`bench/run.sh`): ident CNR, no wrong ident, reply rate between
+  950 and 1100 pp/s.
