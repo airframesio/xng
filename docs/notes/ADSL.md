@@ -216,7 +216,7 @@ as ADS-L messages with `protocol: "fanet"` and a `lora` block. Decoded
 payload types: tracking, name, message, service (gateway, temperature, wind,
 humidity, pressure, state of charge), ground tracking, thermal and hardware
 info; landmarks are kept as hex. Written from the public Skytraxx FANET
-protocol description (`crates/xng-mode-lora/src/fanet.rs`), no code copied.
-Tests: unit tests in `fanet.rs` and `tests/fanet_loopback.rs` (both bands
+protocol description (`crates/xng-mode-lora/src/fanet_adsl.rs`), no code copied.
+Tests: unit tests in `fanet_adsl.rs` and `tests/fanet_loopback.rs` (both bands
 through the channel decoder). Not yet checked against a real FANET
 recording.
