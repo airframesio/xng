@@ -72,9 +72,9 @@ impl AdsbDecoder {
         })
     }
 
-    /// Live/embedded variant: a single half-sample extra grid instead
-    /// of the full ⅛-sample set (~3× cheaper scan, small recall cost —
-    /// see docs/notes/BENCHMARKS.md).
+    /// Live/embedded variant: fewer timing passes per candidate (8 at
+    /// 2.4 MS/s instead of 16, 3 lerp grids at 2 MS/s). Same screen and
+    /// gates as max effort; see docs/notes/BENCHMARKS.md.
     pub fn new_live(input_rate: f64) -> Result<Self, String> {
         Ok(Self {
             demod: demod::PpmDemod::with_phases(input_rate, &[0.5])?,

@@ -201,4 +201,9 @@ rid_sdr=$(count_crc "$rid_iq" cf32 rid-wifi 20000000 2437000000 2437)
 rm -f "$rid_iq"
 check rid_wifi_sdr_m2db "${rid_sdr:-0}"
 
+# BLE advertising: three off-air packets on channel 37 (BTLE project sample,
+# vendored with the crate's tests). More in bench/bluetooth/run.sh.
+ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
+check ble_offair "$ble"
+
 exit $fail
