@@ -782,32 +782,54 @@ fn extract(cfg: &ExtractCfg, samples: &[Complex<f32>], f_off: f64) -> Vec<Wideba
                 chan
             }
         };
-        // Emit BOTH the unfiltered and matched-filtered demod candidates and let
-        // the downstream frame/CRC decode keep whichever is valid. The two
-        // populations overlap in SNR and in UW-fit cost, so neither an SNR nor a
-        // cost threshold can route them; only the full data CRC distinguishes a
-        // clean burst (which the matched filter would corrupt) from a weak one
-        // the matched filter rescues. Corrupt candidates fail the frame decode
-        // downstream and drop out; identical-bit duplicates are deduped here.
-        let mf_chan = if cfg.mf_taps.is_empty() {
-            None
-        } else {
-            Some(matched_filter(&chan, &cfg.mf_taps))
-        };
-        // Decode all frames from the unfiltered path, plus the matched-filter
-        // path's frames (the RRC rescue for weak bursts). Duplicates (same bits)
-        // are dropped by the frequency-bucket dedup in `process`.
-        let mut out = demod_channel(chan, f_off, coarse(cfg));
-        if let Some(mf) = mf_chan {
-            out.extend(demod_channel(mf, f_off, coarse(cfg)));
+        // Two candidate demods, one per filter: the RRC matched filter rescues
+        // weak bursts, the unfiltered path keeps clean strong ones the matched
+        // filter would corrupt, and only the frame decode (BCH/CRC) can tell
+        // which is right. The matched filter recovers most frames, so it runs
+        // first over the whole burst; the unfiltered demod then retries only
+        // the slots whose matched-filter frame failed validation (a narrow
+        // search around each), or the whole burst if the matched filter found
+        // no valid frame. One frame per slot is emitted, in time order.
+        if cfg.mf_taps.is_empty() {
+            return demod_channel(chan, f_off, None, coarse(cfg)).into_iter().map(|(_, b)| b).collect();
         }
-        out
+        let mf = demod_channel(matched_filter(&chan, &cfg.mf_taps), f_off, None, coarse(cfg));
+        let mf_valid: Vec<bool> = mf.iter().map(|(_, b)| crate::bits_valid(&b.bits)).collect();
+        let failed: Vec<f64> = mf.iter().zip(&mf_valid).filter(|(_, &v)| !v).map(|((p, _), _)| *p).collect();
+        if !mf.is_empty() && failed.is_empty() {
+            return mf.into_iter().map(|(_, b)| b).collect();
+        }
+        // No valid matched-filter frame at all: its slots may be false locks,
+        // so scan the whole burst unfiltered rather than only those slots.
+        let plain = if failed.len() == mf.len() {
+            demod_channel(chan, f_off, None, coarse(cfg))
+        } else {
+            demod_channel(chan, f_off, Some(&failed), coarse(cfg))
+        };
+        // Same frame from both filters: unique words within a few symbols.
+        let same_slot = |a: f64, b: f64| (a - b).abs() < 4.0 * CHANNEL_RATE / crate::demod::SYMBOL_RATE;
+        let mut keep: Vec<(f64, bool, WidebandBurst)> = Vec::new();
+        for ((pos, b), ok) in mf.into_iter().zip(mf_valid) {
+            keep.push((pos, ok, b));
+        }
+        for (pos, b) in plain {
+            let ok = crate::bits_valid(&b.bits);
+            match keep.iter().position(|(p, ..)| same_slot(*p, pos)) {
+                // The matched filter's frame for this slot failed; take this one if it decodes.
+                Some(i) if !keep[i].1 && ok => keep[i] = (pos, true, b),
+                Some(_) => {}
+                // A slot only the unfiltered demod found.
+                None => keep.push((pos, ok, b)),
+            }
+        }
+        keep.sort_by(|a, b| a.0.total_cmp(&b.0));
+        keep.into_iter().map(|(_, _, b)| b).collect()
 }
 
     /// Seed the per-burst noise floor and run the single-channel demodulator on
     /// one (optionally matched-filtered) channel segment; returns the first
     /// burst it recovers, offset back to the capture center.
-fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, coarse: bool) -> Vec<WidebandBurst> {
+fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, targets: Option<&[f64]>, coarse: bool) -> Vec<(f64, WidebandBurst)> {
         // Robust noise-floor estimate (20th percentile of channel power): the
         // segment is pre-roll + burst + post, so a low order statistic lands in
         // the noise regardless of burst length. Seeds the demod, whose own EMA
@@ -831,18 +853,17 @@ fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, coarse: bool) -> Vec<W
         // window (handle_multiple_frames_per_burst), no gate. `burst_start` is
         // the pre-roll length in channel samples. XNG_IRIDIUM_STREAMING=1 falls
         // back to the gated streaming demod.
-        let bursts = if std::env::var("XNG_IRIDIUM_STREAMING").is_ok() {
+        let bursts = if let Some(ts) = targets {
+            demod.acquire_at(&chan, PRE_S * CHANNEL_RATE, ts)
+        } else if std::env::var("XNG_IRIDIUM_STREAMING").is_ok() {
             demod.process(&chan)
         } else {
             demod.acquire_multi(&chan, PRE_S * CHANNEL_RATE)
         };
         bursts
             .into_iter()
-            .map(|b| WidebandBurst {
-                offset_hz: f_off + b.cfo_hz,
-                bits: b.bits,
-                alt_bits: None,
-                soft: b.soft,
+            .map(|b| {
+                (b.uw_pos, WidebandBurst { offset_hz: f_off + b.cfo_hz, bits: b.bits, alt_bits: None, soft: b.soft })
             })
             .collect()
 }
