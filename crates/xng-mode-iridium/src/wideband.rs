@@ -40,6 +40,14 @@ const BURST_WIDTH_HZ: f32 = 40_000.0;
 /// the floor before any detection. 64 frames ≈ 33 ms, well before the
 /// first real burst.
 const WARMUP_FRAMES: u64 = 64;
+/// Bins either side of DC (bin 0) on which no burst opens.
+const DC_NOTCH_BINS: usize = 3;
+/// Uplink sideband pairing: partner distance, minimum strength relative to
+/// the peak (−6 dB), and how deep the carrier between them must dip.
+const SIDEBAND_MIN_HZ: f64 = 23_000.0;
+const SIDEBAND_MAX_HZ: f64 = 27_000.0;
+const SIDEBAND_MIN_RATIO: f32 = 0.25;
+const SIDEBAND_DIP_RATIO: f32 = 0.5;
 /// Maximum burst duration in seconds.
 const MAX_BURST_S: f64 = 0.092;
 /// Time to keep capturing after the burst leaves the detector. gr-iridium uses
@@ -61,6 +69,8 @@ const PRE_S: f64 = 0.004;
 /// the wider channel passing more weak-burst energy. Tunable via
 /// XNG_IRIDIUM_PASSBAND_HZ.
 const WIDEBAND_PASSBAND_HZ: f64 = 28_000.0;
+/// Seconds within which a burst with the same bits is a duplicate detection.
+const DUP_WINDOW_S: f64 = 0.1;
 /// Most `process` calls' worth of bursts allowed in flight on the worker
 /// pool before `process` waits for them (back-pressure on the reader).
 const MAX_INFLIGHT: usize = 256;
@@ -155,7 +165,7 @@ pub struct IridiumWideband {
     min_burst_span: u64,
     /// Recent decoded-bit hashes, to drop duplicate re-detections of one burst
     /// (a strong burst's skirt re-detected off center decodes to the same bits).
-    recent_bits: std::collections::VecDeque<u64>,
+    recent_bits: std::collections::VecDeque<(u64, f64)>,
     /// Per-burst extraction settings, shared with the worker jobs.
     cfg: Arc<ExtractCfg>,
     /// Finished jobs come back on this channel as (group, index, bursts).
@@ -411,7 +421,10 @@ impl IridiumWideband {
     /// Feed wideband IQ and wait for every burst it finishes; returns the
     /// demodulated bursts (bit streams with their frequency offsets).
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<WidebandBurst> {
-        let mut out: Vec<WidebandBurst> = self.process_stamped(input, (0.0, 0.0)).into_iter().map(|(_, b)| b).collect();
+        // Stamp with the stream time at the end of this input, which the
+        // duplicate filter's time window needs.
+        let t = (self.start_abs + (self.buf.len() + input.len()) as u64) as f64 / self.cfg.input_rate;
+        let mut out: Vec<WidebandBurst> = self.process_stamped(input, (t, 0.0)).into_iter().map(|(_, b)| b).collect();
         out.extend(self.finish().into_iter().map(|(_, b)| b));
         out
     }
@@ -533,7 +546,19 @@ impl IridiumWideband {
                 // Every available hot bin is a candidate peak; claim them
                 // strongest first (by relative magnitude over the mean).
                 let mut peaks: Vec<(usize, f32)> = Vec::new();
-                for k in hw as usize..self.nfft - hw as usize {
+                let (half, hwu) = (self.nfft / 2, hw as usize);
+                for k in 0..self.nfft {
+                    // Bins are in FFT order (0 = capture centre): skip
+                    // burst_width/2 at the band edges, around nfft/2, where
+                    // the anti-alias filter rolls off, not around the centre.
+                    if k + hwu >= half && k < half + hwu {
+                        continue;
+                    }
+                    // DC notch: no burst opens on the 3 bins either side of
+                    // DC (bin 0), where LO leakage and ADC offset sit.
+                    if k <= DC_NOTCH_BINS || k + DC_NOTCH_BINS >= self.nfft {
+                        continue;
+                    }
                     if mask[k] && hot[k] {
                         let mean = self.base_sum[k] * inv_n;
                         peaks.push((k, if mean > 0.0 { mag[k] / mean } else { 0.0 }));
@@ -550,7 +575,7 @@ impl IridiumWideband {
                     // even at low thresholds where the hot run widens — the wide
                     // run's centroid drifts off-center and the per-burst DDC then
                     // clips the burst.
-                    let center = peak_bin;
+                    let center = self.sideband_centre(peak_bin, mag, &hot, &mask, inv_n).unwrap_or(peak_bin);
                     self.active.push(ActiveBurst {
                         bin: center,
                         start_frame: self.next_frame,
@@ -667,6 +692,48 @@ impl IridiumWideband {
             self.start_abs = keep_from;
         }
         out
+    }
+
+    /// Uplink sideband pair: an uplink preamble (phases 2, 0, 2, 0, …) puts
+    /// its energy in two lines ±12.5 kHz from the carrier and little on the
+    /// carrier, so the peak bin `p` may be a sideband. Look for a partner
+    /// 23–27 kHz away (either side) that is unmasked, hot, and within 6 dB of
+    /// `p`; take the strongest. If the three bins around their midpoint dip
+    /// below half the weaker line, return the midpoint as the burst centre.
+    fn sideband_centre(&self, p: usize, mag: &[f32], hot: &[bool], mask: &[bool], inv_n: f32) -> Option<usize> {
+        let n = self.nfft as i64;
+        let half = n / 2;
+        let bin_hz = self.input_rate / self.nfft as f64;
+        let rel = |k: usize| {
+            let mean = self.base_sum[k] * inv_n;
+            if mean > 0.0 { mag[k] / mean } else { 0.0 }
+        };
+        // Signed bin (negative frequencies below 0) and back; None across the
+        // band edge at ±nfft/2.
+        let signed = |k: usize| if (k as i64) < half { k as i64 } else { k as i64 - n };
+        let unsigned = |s: i64| (s > -half && s < half).then(|| s.rem_euclid(n) as usize);
+        let sp = signed(p);
+        let rp = rel(p);
+        let (d_lo, d_hi) = ((SIDEBAND_MIN_HZ / bin_hz).ceil() as i64, (SIDEBAND_MAX_HZ / bin_hz).floor() as i64);
+        let mut best: Option<(i64, f32)> = None;
+        for d in d_lo..=d_hi {
+            for sq in [sp - d, sp + d] {
+                let Some(q) = unsigned(sq) else { continue };
+                let rq = rel(q);
+                if mask[q] && hot[q] && rq >= SIDEBAND_MIN_RATIO * rp && best.is_none_or(|b| rq > b.1) {
+                    best = Some((sq, rq));
+                }
+            }
+        }
+        let (sq, rq) = best?;
+        let mid = (sp + sq).div_euclid(2);
+        let dip = (mid - 1..=mid + 1).filter_map(unsigned).map(rel).fold(0.0f32, f32::max);
+        if dip >= SIDEBAND_DIP_RATIO * rp.min(rq) {
+            return None;
+        }
+        let m = unsigned(mid)?;
+        // The DC notch holds for the moved centre too.
+        (m > DC_NOTCH_BINS && m + DC_NOTCH_BINS < self.nfft).then_some(m)
     }
 
     /// Block FFTs for every complete block the buffer now holds (in
@@ -804,7 +871,7 @@ impl IridiumWideband {
                 }
                 let group = e.remove();
                 for b in group.parts.into_iter().flatten().flatten() {
-                    if self.fresh(&b) {
+                    if self.fresh(&b, group.stamp.0) {
                         out.push((group.stamp, b));
                     }
                 }
@@ -835,15 +902,18 @@ impl IridiumWideband {
     /// channel (or a zero-order-hold image hundreds of kHz away) lands in a
     /// different bucket and is kept, while a same-frequency re-recovery is
     /// dropped.
-    fn fresh(&mut self, b: &WidebandBurst) -> bool {
+    fn fresh(&mut self, b: &WidebandBurst, t: f64) -> bool {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hash::hash(&b.bits, &mut h);
         let bucket = (b.offset_hz / 60_000.0).round() as i64;
         let key = std::hash::Hasher::finish(&h) ^ (bucket as u64).wrapping_mul(0x9e3779b97f4a7c15);
-        if self.recent_bits.contains(&key) {
+        // Same bits from overlapping detector windows are one frame, but only
+        // close together: Iridium repeats frames bit for bit (SBD retries,
+        // repeated broadcasts), and each repeat is a transmission of its own.
+        if self.recent_bits.iter().any(|&(k, t0)| k == key && t - t0 < DUP_WINDOW_S) {
             return false;
         }
-        self.recent_bits.push_back(key);
+        self.recent_bits.push_back((key, t));
         if self.recent_bits.len() > 256 {
             self.recent_bits.pop_front();
         }
