@@ -9,7 +9,7 @@ use crate::CHANNEL_RATE;
 use num_complex::Complex;
 use rayon::prelude::*;
 use rustfft::Fft;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use xng_dsp::Ddc;
@@ -169,6 +169,99 @@ pub struct IridiumWideband {
     shed_load: bool,
     /// Smoothed decode time / input duration.
     load: f64,
+    /// Shared overlap-save channelizer state (None: per-burst FIR instead).
+    os: Option<OsState>,
+    /// Burst demodulation threads.
+    workers: Workers,
+}
+
+type Job = Box<dyn FnOnce() + Send + 'static>;
+
+/// A fixed set of threads that take burst jobs off one queue and sleep in
+/// `recv` when it is empty. Spawning each burst onto the rayon pool woke
+/// idle workers that spin before sleeping, which cost more than the work
+/// for short bursts. As many threads as the rayon pool (`--decode-threads`).
+struct Workers {
+    tx: Option<mpsc::Sender<Job>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl Workers {
+    fn new(n: usize) -> Self {
+        let (tx, rx) = mpsc::channel::<Job>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        let threads = (0..n.max(1))
+            .map(|i| {
+                let rx = Arc::clone(&rx);
+                std::thread::Builder::new()
+                    .name(format!("iridium-burst-{i}"))
+                    .spawn(move || loop {
+                        // Hold the lock only to take one job.
+                        let job = match rx.lock() {
+                            Ok(r) => r.recv(),
+                            Err(_) => return,
+                        };
+                        match job {
+                            Ok(f) => f(),
+                            Err(_) => return,
+                        }
+                    })
+                    .expect("spawn burst worker")
+            })
+            .collect();
+        Self { tx: Some(tx), threads }
+    }
+
+    fn run(&self, job: Job) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(job);
+        }
+    }
+}
+
+impl Drop for Workers {
+    fn drop(&mut self) {
+        // Closing the queue ends each worker's loop once it is drained.
+        self.tx.take();
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Overlap-save block FFTs of the whole capture, shared by every burst
+/// (ka9q-radio style fast convolution). Block b transforms input
+/// [b·L - V, b·L + L); its last L positions are the linear convolution with
+/// the channel filter, so a burst reads its M bins from each block and one
+/// M-point inverse FFT gives L/D output samples at the channel rate.
+struct OsState {
+    fft: Arc<dyn Fft<f32>>,
+    next_block: u64,
+    blocks: VecDeque<(u64, Arc<Vec<Complex<f32>>>)>,
+    /// Spent block buffers for reuse (a fresh 320 KB allocation per block
+    /// costs page faults and zeroing).
+    pool: Vec<Vec<Complex<f32>>>,
+}
+
+/// The parts of the channelizer the burst jobs need.
+struct OsShared {
+    /// Block FFT size N = M·D, new samples per block L = N - V, overlap V.
+    n: usize,
+    l: usize,
+    v: usize,
+    /// Output bins per block, and the decimation to the channel rate.
+    m: usize,
+    d: usize,
+    /// Detector bins per channelizer bin (N / nfft).
+    bin_ratio: i64,
+    /// Channel filter response at the M bins about DC, in FFT order.
+    h: Vec<Complex<f32>>,
+    /// The same followed by the RRC matched filter (taps at the channel rate,
+    /// upsampled by d), and that filter's centring delay in input samples:
+    /// the matched-filter stream at n is the causal cascade at n + mf_adv.
+    h_mf: Option<Vec<Complex<f32>>>,
+    mf_adv: i64,
+    ifft: Arc<dyn Fft<f32>>,
 }
 
 /// Lighten the per-burst work above this share of real time, and go back to
@@ -212,6 +305,34 @@ impl IridiumWideband {
             })
             .collect();
         let (tx, rx) = mpsc::channel();
+        // The channel DDC as one FIR at the input rate; None (a DDC that has
+        // no single-stage form) falls back to running the DDC per burst.
+        let xlat = {
+            let pb = crate::demod::env_f32("XNG_IRIDIUM_PASSBAND_HZ", WIDEBAND_PASSBAND_HZ as f32) as f64;
+            Ddc::new(input_rate, CHANNEL_RATE, 0.0, pb).ok().and_then(|d| d.single_stage_equivalent())
+        };
+        // Root-raised-cosine matched filter (matched to Iridium's RRC transmit
+        // pulse; gr-iridium uses RRC alpha 0.4, 51 taps). The received TX-RRC
+        // pulse convolved with this RX-RRC is a full raised cosine — Nyquist,
+        // so the symbol centers carry no inter-symbol interference, which the
+        // unfiltered signal does suffer. The legacy demod runs it first and
+        // retries failed slots unfiltered (see `extract_chan`); on by default,
+        // XNG_IRIDIUM_RC_ALPHA=0 disables it.
+        let mf_taps = {
+            let alpha = crate::demod::env_f32("XNG_IRIDIUM_RC_ALPHA", 0.4) as f64;
+            if alpha > 0.0 {
+                crate::modulate::rrc_taps(CHANNEL_RATE / crate::demod::SYMBOL_RATE, 51, alpha)
+            } else {
+                Vec::new()
+            }
+        };
+        let os_shared = xlat.as_ref().and_then(|(h, d)| OsShared::new(h, *d, nfft, &mf_taps));
+        let os = os_shared.as_ref().map(|s| OsState {
+            fft: rustfft::FftPlanner::new().plan_fft_forward(s.n),
+            next_block: 0,
+            blocks: VecDeque::new(),
+            pool: Vec::new(),
+        });
         Ok(Self {
             input_rate,
             fft: rustfft::FftPlanner::new().plan_fft_forward(nfft),
@@ -247,35 +368,19 @@ impl IridiumWideband {
                 ((bw / bin_width / 2.0).round() as usize).max(1)
             },
             recent_bits: std::collections::VecDeque::new(),
-            // Root-raised-cosine matched filter (matched to Iridium's RRC
-            // transmit pulse; gr-iridium uses RRC alpha 0.4, 51 taps). The
-            // received TX-RRC pulse convolved with this RX-RRC is a full raised
-            // cosine — Nyquist, so the symbol centers carry no inter-symbol
-            // interference, which the unfiltered primary path does suffer.
-            // Applied as the alternate after the unfiltered demod (see
-            // `extract`); on by default, XNG_IRIDIUM_RC_ALPHA=0 disables it.
             tx,
             rx,
             pending: BTreeMap::new(),
             next_group: 0,
+            os,
+            workers: Workers::new(rayon::current_num_threads()),
             cfg: Arc::new(ExtractCfg {
             input_rate,
-            xlat: if std::env::var("XNG_IRIDIUM_DDC").is_ok() {
-                None
-            } else {
-                let pb = crate::demod::env_f32("XNG_IRIDIUM_PASSBAND_HZ", WIDEBAND_PASSBAND_HZ as f32) as f64;
-                Ddc::new(input_rate, CHANNEL_RATE, 0.0, pb).ok().and_then(|d| d.single_stage_equivalent())
-            },
+            xlat,
+            os: os_shared,
             post_s: crate::demod::env_f32("XNG_IRIDIUM_POST_MS", (POST_S * 1000.0) as f32) as f64 / 1000.0,
             passband_hz: crate::demod::env_f32("XNG_IRIDIUM_PASSBAND_HZ", WIDEBAND_PASSBAND_HZ as f32) as f64,
-            mf_taps: {
-                let alpha = crate::demod::env_f32("XNG_IRIDIUM_RC_ALPHA", 0.4) as f64;
-                if alpha > 0.0 {
-                    crate::modulate::rrc_taps(CHANNEL_RATE / crate::demod::SYMBOL_RATE, 51, alpha)
-                } else {
-                    Vec::new()
-                }
-            },
+            mf_taps,
             lightened: AtomicBool::new(false),
             }),
             shed_load: false,
@@ -312,7 +417,7 @@ impl IridiumWideband {
     }
 
     /// Feed wideband IQ without waiting: bursts it finishes are demodulated
-    /// on the rayon pool, and each call returns those that have completed
+    /// on the burst worker threads, and each call returns those that have completed
     /// since, in detection order, tagged with the `stamp` of the call that
     /// finished them. `finish` returns the rest at end of stream.
     pub fn process_stamped(&mut self, input: &[Complex<f32>], stamp: Stamp) -> Vec<(Stamp, WidebandBurst)> {
@@ -337,19 +442,17 @@ impl IridiumWideband {
 
     fn process_inner(&mut self, input: &[Complex<f32>], stamp: Stamp) -> Vec<(Stamp, WidebandBurst)> {
         self.buf.extend_from_slice(input);
-        // Bursts that finish this call; demodulated in parallel below. The
-        // detection loop stays sequential (the noise-floor EMA is stateful),
-        // but per-burst extract is independent and the heavy part (DDC +
-        // demod over a whole burst at the input rate), so it parallelizes.
+        self.channelize();
+        // Bursts that finish this call, handed to the burst workers below.
+        // The detection loop stays sequential (the noise-floor baseline is
+        // stateful); per-burst channelizing and demodulation are independent
+        // and the heavy part, so they run on the workers.
         let mut to_extract: Vec<ActiveBurst> = Vec::new();
         let frame_len = self.nfft as u64;
 
-        // Each frame's windowed FFT magnitude spectrum is an independent
-        // computation, and the FFTs dominate the per-frame cost at high
-        // capture rates. Compute them all in parallel up front; the stateful
-        // noise-floor + burst detection below then runs sequentially over
-        // them in frame order, so the result is identical to the previous
-        // inline single-threaded version.
+        // Each frame's windowed FFT magnitude spectrum, computed up front;
+        // the stateful noise-floor + burst detection below then runs over
+        // them in frame order.
         let buf_end = self.start_abs + self.buf.len() as u64;
         let frame_rels: Vec<usize> = {
             let mut rels = Vec::new();
@@ -361,15 +464,16 @@ impl IridiumWideband {
             rels
         };
         let (fft, samples, window, nfft) = (&self.fft, &self.buf, &self.window, self.nfft);
+        // On this thread: a read holds only ~8 frames, and a fork-join per
+        // read woke the whole pool ~150 times a second for a few FFTs.
+        let mut spec: Vec<Complex<f32>> = vec![Complex::new(0.0, 0.0); nfft];
         let mags: Vec<Vec<f32>> = frame_rels
-            .par_iter()
+            .iter()
             .map(|&rel| {
-                let mut spec: Vec<Complex<f32>> = samples[rel..rel + nfft]
-                    .iter()
-                    .zip(window)
-                    .map(|(s, &w)| s * w)
-                    .collect();
-                fft.process(&mut spec);
+                for ((o, s), &w) in spec.iter_mut().zip(&samples[rel..rel + nfft]).zip(window) {
+                    *o = s * w;
+                }
+                with_scratch(fft.get_inplace_scratch_len(), |sc| fft.process_with_scratch(&mut spec, sc));
                 spec.iter().map(|c| c.norm_sqr()).collect()
             })
             .collect();
@@ -539,18 +643,73 @@ impl IridiumWideband {
             .unwrap_or(self.next_frame)
             * frame_len;
         let pre = (PRE_S * self.input_rate) as u64;
-        let keep_from = earliest.saturating_sub(pre).max(self.start_abs);
+        let mut keep_from = earliest.saturating_sub(pre).max(self.start_abs);
+        if let (Some(os), Some(sh)) = (self.os.as_mut(), self.cfg.os.as_ref()) {
+            // Blocks ending before any burst can start are no longer needed.
+            while os.blocks.front().is_some_and(|(b, _)| (b + 1) * sh.l as u64 <= keep_from) {
+                let (_, blk) = os.blocks.pop_front().unwrap();
+                // Reuse the buffer unless a burst job still holds it.
+                if let Ok(v) = Arc::try_unwrap(blk) {
+                    if os.pool.len() < 64 {
+                        os.pool.push(v);
+                    }
+                }
+            }
+            // The next block reaches V samples back.
+            keep_from = keep_from.min((os.next_block * sh.l as u64).saturating_sub(sh.v as u64)).max(self.start_abs);
+        }
+        // Drain only once the dead prefix is at least half the buffer: each
+        // drain moves everything still kept (megabytes while a long burst is
+        // active), so draining on every read cost a full copy per call.
         let drop = (keep_from - self.start_abs) as usize;
-        if drop > 0 && drop <= self.buf.len() {
+        if drop > 0 && drop <= self.buf.len() && drop * 2 >= self.buf.len() {
             self.buf.drain(..drop);
             self.start_abs = keep_from;
         }
         out
     }
 
+    /// Block FFTs for every complete block the buffer now holds (in
+    /// parallel), kept for the bursts that will read them.
+    fn channelize(&mut self) {
+        let (Some(os), Some(sh)) = (self.os.as_mut(), self.cfg.os.as_ref()) else { return };
+        let buf_end = self.start_abs + self.buf.len() as u64;
+        let (l, v, n) = (sh.l as u64, sh.v as u64, sh.n);
+        let mut todo = Vec::new();
+        while (os.next_block + 1) * l <= buf_end {
+            todo.push(os.next_block);
+            os.next_block += 1;
+        }
+        if todo.is_empty() {
+            return;
+        }
+        let bufs: Vec<Vec<Complex<f32>>> = todo
+            .iter()
+            .map(|_| os.pool.pop().unwrap_or_else(|| vec![Complex::new(0.0f32, 0.0); n]))
+            .collect();
+        let (buf, start_abs, fft) = (&self.buf, self.start_abs, &os.fft);
+        let one = |(b, mut x): (u64, Vec<Complex<f32>>)| {
+            // Samples before the buffer (only block 0's overlap) are zero.
+            let start = (b * l) as i64 - v as i64;
+            let skip = (start_abs as i64 - start).clamp(0, n as i64) as usize;
+            let from = (start + skip as i64 - start_abs as i64) as usize;
+            x[..skip].fill(Complex::new(0.0, 0.0));
+            x[skip..].copy_from_slice(&buf[from..from + n - skip]);
+            with_scratch(fft.get_inplace_scratch_len(), |s| fft.process_with_scratch(&mut x, s));
+            (b, Arc::new(x))
+        };
+        // A read chunk usually completes one or two blocks: not worth a
+        // fork-join on the pool.
+        let work: Vec<(u64, Vec<Complex<f32>>)> = todo.into_iter().zip(bufs).collect();
+        let done: Vec<(u64, Arc<Vec<Complex<f32>>>)> =
+            if work.len() <= 2 { work.into_iter().map(one).collect() } else { work.into_par_iter().map(one).collect() };
+        os.blocks.extend(done);
+    }
+
     /// Queue one group of finished bursts (everything one `process` call
-    /// finished) on the rayon pool. Each job owns a copy of its burst's
-    /// samples, so the detector keeps running while bursts demodulate.
+    /// finished) on the burst workers. Each job holds its share of the
+    /// channelizer blocks (or a copy of its samples), so the detector keeps
+    /// running while bursts demodulate.
     fn submit(&mut self, bursts: &[ActiveBurst], stamp: Stamp) {
         let frame_len = self.nfft as u64;
         let pre = (PRE_S * self.input_rate) as u64;
@@ -579,9 +738,36 @@ impl IridiumWideband {
                     b.last_frame - b.start_frame + 1,
                 );
             }
+            // Channelizer: the burst reads the shared block spectra.
+            if let (Some(os), Some(sh)) = (self.os.as_ref(), self.cfg.os.as_ref()) {
+                let (d, l) = (sh.d as u64, sh.l as u64);
+                let n0 = s0 + d - 1;
+                // The matched-filter stream reads up to mf_adv samples later.
+                let adv = if sh.h_mf.is_some() { sh.mf_adv as u64 } else { 0 };
+                let cover = (os.next_block * l).saturating_sub(adv);
+                let mut count = ((s1 - s0) / d) as usize;
+                if n0 >= cover {
+                    count = 0;
+                } else {
+                    count = count.min(((cover - n0).div_ceil(d)) as usize);
+                }
+                let front = os.blocks.front().map(|(b, _)| *b).unwrap_or(u64::MAX);
+                if count > 0 && n0 / l >= front {
+                    let b0 = n0 / l;
+                    let b1 = (n0 + d * (count as u64 - 1) + adv) / l;
+                    let blocks: Vec<Arc<Vec<Complex<f32>>>> =
+                        (b0..=b1).map(|b| Arc::clone(&os.blocks[(b - front) as usize].1)).collect();
+                    let signed = if bin <= self.nfft / 2 { bin as i64 } else { bin as i64 - self.nfft as i64 };
+                    jobs.push((JobInput::Blocks { blocks, b0, s0, count, c: signed * sh.bin_ratio }, f_off));
+                    continue;
+                }
+                if count == 0 {
+                    continue;
+                }
+            }
             let rel0 = (s0 - self.start_abs) as usize;
             let rel1 = (s1 - self.start_abs) as usize;
-            jobs.push((self.buf[rel0..rel1].to_vec(), f_off));
+            jobs.push((JobInput::Samples(self.buf[rel0..rel1].to_vec()), f_off));
         }
         if jobs.is_empty() {
             return;
@@ -589,13 +775,16 @@ impl IridiumWideband {
         let g = self.next_group;
         self.next_group += 1;
         self.pending.insert(g, Group { stamp, parts: (0..jobs.len()).map(|_| None).collect(), remaining: jobs.len() });
-        for (i, (samples, f_off)) in jobs.into_iter().enumerate() {
+        for (i, (input, f_off)) in jobs.into_iter().enumerate() {
             let cfg = Arc::clone(&self.cfg);
             let tx = self.tx.clone();
-            rayon::spawn(move || {
-                let r = extract(&cfg, &samples, f_off);
+            self.workers.run(Box::new(move || {
+                // Always answer, even if the burst panics (the panic hook still
+                // reports it): `collect` waits for every part of a group.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract(&cfg, input, f_off)))
+                    .unwrap_or_default();
                 let _ = tx.send((g, i, r));
-            });
+            }));
         }
     }
 
@@ -678,6 +867,8 @@ struct ExtractCfg {
     /// total decimation (see `Ddc::single_stage_equivalent`); `None` falls
     /// back to running the DDC itself.
     xlat: Option<(Vec<f32>, usize)>,
+    /// Overlap-save channelizer (built from `xlat`'s filter); None = per-burst FIR.
+    os: Option<OsShared>,
     /// Live load shedding: the legacy demod drops its residual-CFO grid
     /// while set (`set_shed_load`).
     lightened: AtomicBool,
@@ -688,6 +879,127 @@ struct Group {
     stamp: Stamp,
     parts: Vec<Option<Vec<WidebandBurst>>>,
     remaining: usize,
+}
+
+/// Run `f` with this thread's reusable FFT scratch of at least `len`
+/// (rustfft's `process` allocates and zeroes a new one on every call).
+fn with_scratch<R>(len: usize, f: impl FnOnce(&mut [Complex<f32>]) -> R) -> R {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<Complex<f32>>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with(|s| {
+        let mut s = s.borrow_mut();
+        if s.len() < len {
+            s.resize(len, Complex::new(0.0, 0.0));
+        }
+        f(&mut s[..len])
+    })
+}
+
+impl OsShared {
+    /// Channelizer for the DDC cascade `h` (taps at the input rate) with total
+    /// decimation `d`, for a detector FFT of `nfft` bins. None when the
+    /// geometry doesn't fit (the per-burst FIR is used instead).
+    fn new(h: &[f32], d: usize, nfft: usize, mf: &[f32]) -> Option<Self> {
+        let m = 1024usize;
+        let n = m * d;
+        // The cascade with the matched filter: h * (mf upsampled by d).
+        let h_mf: Vec<f32> = if mf.is_empty() {
+            Vec::new()
+        } else {
+            let mut c = vec![0.0f64; h.len() + (mf.len() - 1) * d];
+            for (i, &a) in h.iter().enumerate() {
+                for (k, &b) in mf.iter().enumerate() {
+                    c[i + k * d] += a as f64 * b as f64;
+                }
+            }
+            c.into_iter().map(|x| x as f32).collect()
+        };
+        // Overlap at least the longest filter, a multiple of d so every block
+        // starts on the output grid, and ≥ N/16 so blocks stay cheap.
+        let longest = h.len().max(h_mf.len());
+        let v = (n / 16).max(longest - 1).div_ceil(d) * d;
+        if v >= n || n % nfft != 0 {
+            return None;
+        }
+        let tau = std::f64::consts::TAU;
+        let resp = |taps: &[f32]| -> Vec<Complex<f32>> {
+            (0..m)
+                .map(|kk| {
+                    let k = if kk < m / 2 { kk as f64 } else { kk as f64 - m as f64 };
+                    let (mut re, mut im) = (0.0f64, 0.0f64);
+                    for (t, &c) in taps.iter().enumerate() {
+                        let (s, co) = (-tau * k * t as f64 / n as f64).sin_cos();
+                        re += c as f64 * co;
+                        im += c as f64 * s;
+                    }
+                    Complex::new(re as f32, im as f32)
+                })
+                .collect()
+        };
+        Some(Self {
+            n,
+            l: n - v,
+            v,
+            m,
+            d,
+            bin_ratio: (n / nfft) as i64,
+            h: resp(h),
+            h_mf: (!h_mf.is_empty()).then(|| resp(&h_mf)),
+            mf_adv: (mf.len().saturating_sub(1) / 2 * d) as i64,
+            ifft: rustfft::FftPlanner::new().plan_fft_inverse(m),
+        })
+    }
+
+    /// The channel-rate samples y[j] at input positions s0 + d - 1 + d·j,
+    /// j < count (the same instants and filter as the per-burst FIR), mixed
+    /// down by `c` channelizer bins. `blocks[i]` is block `b0 + i`.
+    fn extract(&self, blocks: &[Arc<Vec<Complex<f32>>>], b0: u64, s0: u64, count: usize, c: i64, mf: bool) -> Vec<Complex<f32>> {
+        let (n, l, v, m, d) = (self.n as i64, self.l as i64, self.v as i64, self.m, self.d as i64);
+        let (resp, adv) = match (&self.h_mf, mf) {
+            (Some(h), true) => (h, self.mf_adv),
+            _ => (&self.h, 0),
+        };
+        let tau_rad = std::f64::consts::TAU;
+        let n0 = s0 as i64 + d - 1;
+        let tau = n0.rem_euclid(d);
+        // Filter response with the sub-decimation time advance tau (a phase ramp).
+        let ht: Vec<Complex<f32>> = (0..m)
+            .map(|kk| {
+                let k = if kk < m / 2 { kk as i64 } else { kk as i64 - m as i64 };
+                let (s, co) = (tau_rad * ((k * (tau + adv)).rem_euclid(n)) as f64 / n as f64).sin_cos();
+                resp[kk] * Complex::new(co as f32, s as f32)
+            })
+            .collect();
+        let scale = 1.0 / n as f32;
+        let mut out = vec![Complex::new(0.0f32, 0.0); count];
+        let mut z = vec![Complex::new(0.0f32, 0.0); m];
+        for (i, blk) in blocks.iter().enumerate() {
+            let b = b0 as i64 + i as i64;
+            // Outputs whose positions fall in this block's valid span
+            // [bL, bL+L), shifted back by the filter's centring advance.
+            let lo = ((b * l - adv - n0).max(0) as u64).div_ceil(d as u64).min(count as u64) as usize;
+            let hi = (((b + 1) * l - adv - n0).max(0) as u64).div_ceil(d as u64).min(count as u64) as usize;
+            if lo >= hi {
+                continue;
+            }
+            for (kk, zk) in z.iter_mut().enumerate() {
+                let k = if kk < m / 2 { kk as i64 } else { kk as i64 - m as i64 };
+                *zk = blk[(c + k).rem_euclid(n) as usize] * ht[kk];
+            }
+            with_scratch(self.ifft.get_inplace_scratch_len(), |s| self.ifft.process_with_scratch(&mut z, s));
+            // The block's mix is referenced to its own start; turn it to the
+            // burst's (as the per-burst FIR mixes from s0).
+            let start = b * l - v;
+            let (s, co) = (-tau_rad * ((c * (start - s0 as i64)).rem_euclid(n)) as f64 / n as f64).sin_cos();
+            let corr = Complex::new(co as f32, s as f32) * scale;
+            for (jp, o) in out.iter_mut().enumerate().take(hi).skip(lo) {
+                let pos = n0 + d * jp as i64 - start - tau;
+                *o = z[(pos / d) as usize] * corr;
+            }
+        }
+        out
+    }
 }
 
 /// Frequency-translating decimating FIR (GNU Radio's freq_xlating_fir): the
@@ -757,12 +1069,27 @@ fn xlat_decimate(x: &[Complex<f32>], taps: &[f32], decim: usize, f_off: f64, fs:
 }
 
 /// Downmix one finished burst to the channel rate and demodulate.
-/// Live load shedding is on: the legacy demod skips its residual-CFO grid.
-fn coarse(cfg: &ExtractCfg) -> bool {
-    cfg.lightened.load(Ordering::Relaxed)
+/// A burst job's input: its samples at the capture rate, or its share of the
+/// channelizer's block spectra.
+enum JobInput {
+    Samples(Vec<Complex<f32>>),
+    Blocks { blocks: Vec<Arc<Vec<Complex<f32>>>>, b0: u64, s0: u64, count: usize, c: i64 },
 }
 
-fn extract(cfg: &ExtractCfg, samples: &[Complex<f32>], f_off: f64) -> Vec<WidebandBurst> {
+fn extract(cfg: &ExtractCfg, input: JobInput, f_off: f64) -> Vec<WidebandBurst> {
+    let samples = match input {
+        JobInput::Samples(s) => s,
+        JobInput::Blocks { blocks, b0, s0, count, c } => {
+            let os = cfg.os.as_ref().expect("block job without channelizer");
+            let plain = || os.extract(&blocks, b0, s0, count, c, false);
+            if os.h_mf.is_none() {
+                return extract_chan(None, plain, f_off, coarse(cfg));
+            }
+            let mf = os.extract(&blocks, b0, s0, count, c, true);
+            return extract_chan(Some(mf), plain, f_off, coarse(cfg));
+        }
+    };
+    let samples = &samples[..];
         // Mix to baseband and decimate with a proper windowed-sinc DDC.
         // A boxcar-of-decim averager is a poor anti-alias filter: its sinc
         // sidelobes fold ~8 dB of wideband noise into the 250 kHz channel
@@ -782,90 +1109,109 @@ fn extract(cfg: &ExtractCfg, samples: &[Complex<f32>], f_off: f64) -> Vec<Wideba
                 chan
             }
         };
-        // Two candidate demods, one per filter: the RRC matched filter rescues
-        // weak bursts, the unfiltered path keeps clean strong ones the matched
-        // filter would corrupt, and only the frame decode (BCH/CRC) can tell
-        // which is right. The matched filter recovers most frames, so it runs
-        // first over the whole burst; the unfiltered demod then retries only
-        // the slots whose matched-filter frame failed validation (a narrow
-        // search around each), or the whole burst if the matched filter found
-        // no valid frame. One frame per slot is emitted, in time order.
-        if cfg.mf_taps.is_empty() {
-            return demod_channel(chan, f_off, None, coarse(cfg)).into_iter().map(|(_, b)| b).collect();
-        }
-        let mf = demod_channel(matched_filter(&chan, &cfg.mf_taps), f_off, None, coarse(cfg));
-        let mf_valid: Vec<bool> = mf.iter().map(|(_, b)| crate::bits_valid(&b.bits)).collect();
-        let failed: Vec<f64> = mf.iter().zip(&mf_valid).filter(|(_, &v)| !v).map(|((p, _), _)| *p).collect();
-        if !mf.is_empty() && failed.is_empty() {
-            return mf.into_iter().map(|(_, b)| b).collect();
-        }
-        // No valid matched-filter frame at all: its slots may be false locks,
-        // so scan the whole burst unfiltered rather than only those slots.
-        let plain = if failed.len() == mf.len() {
-            demod_channel(chan, f_off, None, coarse(cfg))
-        } else {
-            demod_channel(chan, f_off, Some(&failed), coarse(cfg))
-        };
-        // Same frame from both filters: unique words within a few symbols.
-        let same_slot = |a: f64, b: f64| (a - b).abs() < 4.0 * CHANNEL_RATE / crate::demod::SYMBOL_RATE;
-        let mut keep: Vec<(f64, bool, WidebandBurst)> = Vec::new();
-        for ((pos, b), ok) in mf.into_iter().zip(mf_valid) {
-            keep.push((pos, ok, b));
-        }
-        for (pos, b) in plain {
-            let ok = crate::bits_valid(&b.bits);
-            match keep.iter().position(|(p, ..)| same_slot(*p, pos)) {
-                // The matched filter's frame for this slot failed; take this one if it decodes.
-                Some(i) if !keep[i].1 && ok => keep[i] = (pos, true, b),
-                Some(_) => {}
-                // A slot only the unfiltered demod found.
-                None => keep.push((pos, ok, b)),
-            }
-        }
-        keep.sort_by(|a, b| a.0.total_cmp(&b.0));
-        keep.into_iter().map(|(_, _, b)| b).collect()
+        let mf = (!cfg.mf_taps.is_empty()).then(|| matched_filter(&chan, &cfg.mf_taps));
+        extract_chan(mf, move || chan, f_off, coarse(cfg))
 }
 
-    /// Seed the per-burst noise floor and run the single-channel demodulator on
-    /// one (optionally matched-filtered) channel segment; returns the first
-    /// burst it recovers, offset back to the capture center.
-fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, targets: Option<&[f64]>, coarse: bool) -> Vec<(f64, WidebandBurst)> {
-        // Robust noise-floor estimate (20th percentile of channel power): the
-        // segment is pre-roll + burst + post, so a low order statistic lands in
-        // the noise regardless of burst length. Seeds the demod, whose own EMA
-        // floor would not converge within this short isolated segment.
-        let noise_floor = if chan.is_empty() {
-            1.0
-        } else {
-            let mut powers: Vec<f32> = chan.iter().map(|s| s.norm_sqr()).collect();
-            let k = powers.len() / 5;
-            powers.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
-            powers[k]
-        };
-        // Quiet tail so the demod's burst-end detection and lookahead complete.
-        chan.extend(std::iter::repeat(Complex::new(0.0f32, 0.0)).take((CHANNEL_RATE * 0.15) as usize));
-        let mut demod = IridiumDemod::new(CHANNEL_RATE);
-        demod.seed_noise(noise_floor);
-        if coarse {
-            demod.set_coarse_cfo();
+/// Live load shedding is on: the legacy demod skips its residual-CFO grid.
+fn coarse(cfg: &ExtractCfg) -> bool {
+    cfg.lightened.load(Ordering::Relaxed)
+}
+
+/// Demodulate one burst: its matched-filter samples (None: no matched filter),
+/// and its unfiltered samples on demand. Both filters, one frame per slot.
+fn extract_chan(
+    mf_chan: Option<Vec<Complex<f32>>>,
+    plain: impl FnOnce() -> Vec<Complex<f32>>,
+    f_off: f64,
+    coarse: bool,
+) -> Vec<WidebandBurst> {
+    // Two candidate demods, one per filter: the RRC matched filter rescues
+    // weak bursts, the unfiltered path keeps clean strong ones the matched
+    // filter would corrupt, and only the frame decode (BCH/CRC) can tell
+    // which is right. The matched filter recovers most frames, so it runs
+    // first over the whole burst; the unfiltered demod then retries only
+    // the slots whose matched-filter frame failed validation (a narrow
+    // search around each), or the whole burst if the matched filter found
+    // no valid frame. One frame per slot is emitted, in time order.
+    let Some(mf_chan) = mf_chan else {
+        return demod_channel(plain(), f_off, None, coarse).into_iter().map(|(_, b)| b).collect();
+    };
+    let mf = demod_channel(mf_chan, f_off, None, coarse);
+    let mf_valid: Vec<bool> = mf.iter().map(|(_, b)| crate::bits_valid(&b.bits)).collect();
+    let failed: Vec<f64> = mf.iter().zip(&mf_valid).filter(|(_, &v)| !v).map(|((p, _), _)| *p).collect();
+    if !mf.is_empty() && failed.is_empty() {
+        return mf.into_iter().map(|(_, b)| b).collect();
+    }
+    // No valid matched-filter frame at all: its slots may be false locks,
+    // so scan the whole burst unfiltered rather than only those slots.
+    let chan = plain();
+    let plain = if failed.len() == mf.len() {
+        demod_channel(chan, f_off, None, coarse)
+    } else {
+        demod_channel(chan, f_off, Some(&failed), coarse)
+    };
+    // Same frame from both filters: unique words within a few symbols.
+    let same_slot = |a: f64, b: f64| (a - b).abs() < 4.0 * CHANNEL_RATE / crate::demod::SYMBOL_RATE;
+    let mut keep: Vec<(f64, bool, WidebandBurst)> = Vec::new();
+    for ((pos, b), ok) in mf.into_iter().zip(mf_valid) {
+        keep.push((pos, ok, b));
+    }
+    for (pos, b) in plain {
+        let ok = crate::bits_valid(&b.bits);
+        match keep.iter().position(|(p, ..)| same_slot(*p, pos)) {
+            // The matched filter's frame for this slot failed; take this one if it decodes.
+            Some(i) if !keep[i].1 && ok => keep[i] = (pos, true, b),
+            Some(_) => {}
+            // A slot only the unfiltered demod found.
+            None => keep.push((pos, ok, b)),
         }
-        // gr-iridium-style: decode every frame in the already-detected burst
-        // window (handle_multiple_frames_per_burst), no gate. `burst_start` is
-        // the pre-roll length in channel samples. XNG_IRIDIUM_STREAMING=1 falls
-        // back to the gated streaming demod.
-        let bursts = if let Some(ts) = targets {
-            demod.acquire_at(&chan, PRE_S * CHANNEL_RATE, ts)
-        } else if std::env::var("XNG_IRIDIUM_STREAMING").is_ok() {
-            demod.process(&chan)
-        } else {
-            demod.acquire_multi(&chan, PRE_S * CHANNEL_RATE)
-        };
-        bursts
-            .into_iter()
-            .map(|b| {
-                (b.uw_pos, WidebandBurst { offset_hz: f_off + b.cfo_hz, bits: b.bits, alt_bits: None, soft: b.soft })
-            })
-            .collect()
+    }
+    keep.sort_by(|a, b| a.0.total_cmp(&b.0));
+    keep.into_iter().map(|(_, _, b)| b).collect()
+}
+
+/// Seed the per-burst noise floor and run the single-channel demodulator on
+/// one (optionally matched-filtered) channel segment; returns every frame it
+/// recovers with its unique word's position, offset back to the capture
+/// center. `targets`: only the slots near these unique-word positions.
+fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, targets: Option<&[f64]>, coarse: bool) -> Vec<(f64, WidebandBurst)> {
+    // Robust noise-floor estimate (20th percentile of channel power): the
+    // segment is pre-roll + burst + post, so a low order statistic lands in
+    // the noise regardless of burst length. Seeds the demod, whose own EMA
+    // floor would not converge within this short isolated segment.
+    let noise_floor = if chan.is_empty() {
+        1.0
+    } else {
+        let mut powers: Vec<f32> = chan.iter().map(|s| s.norm_sqr()).collect();
+        let k = powers.len() / 5;
+        powers.select_nth_unstable_by(k, |a, b| a.total_cmp(b));
+        powers[k]
+    };
+    // Quiet tail so the demod's burst-end detection and lookahead complete.
+    chan.extend(std::iter::repeat(Complex::new(0.0f32, 0.0)).take((CHANNEL_RATE * 0.15) as usize));
+    let mut demod = IridiumDemod::new(CHANNEL_RATE);
+    demod.seed_noise(noise_floor);
+    if coarse {
+        demod.set_coarse_cfo();
+    }
+    // gr-iridium-style: decode every frame in the already-detected burst
+    // window (handle_multiple_frames_per_burst), no gate. `burst_start` is
+    // the pre-roll length in channel samples. XNG_IRIDIUM_STREAMING=1 falls
+    // back to the gated streaming demod.
+    let bursts = if let Some(ts) = targets {
+        demod.acquire_at(&chan, PRE_S * CHANNEL_RATE, ts)
+    } else if std::env::var("XNG_IRIDIUM_STREAMING").is_ok() {
+        demod.process(&chan)
+    } else {
+        demod.acquire_multi(&chan, PRE_S * CHANNEL_RATE)
+    };
+    bursts
+        .into_iter()
+        .map(|b| {
+            (b.uw_pos, WidebandBurst { offset_hz: f_off + b.cfo_hz, bits: b.bits, alt_bits: None, soft: b.soft })
+        })
+        .collect()
 }
 
 #[cfg(test)]
