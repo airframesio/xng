@@ -302,11 +302,27 @@ each to baseband, and feeds the per-burst demod — no channel list needed. It
 runs multi-threaded over a real off-air capture (Airspy R2 / SAWbird+IR /
 Maxtena PN100) at up to 10 MS/s. Design points the live decode depends on:
 
-- **Channelize with the DDC, not a boxcar.** Each burst goes through
-  `xng_dsp::Ddc` (the same two-stage windowed-sinc the single-channel path
+- **Channelize with a real filter, not a boxcar.** The channel response is
+  `xng_dsp::Ddc`'s (the same two-stage windowed-sinc the single-channel path
   uses), one-sided passband **28 kHz**. A boxcar-of-decim averager folds ~8 dB
   of wideband noise into the channel (measured peak/noise 8.5 dB vs 16.6 dB
   through a real FIR on the same burst).
+- **One overlap-save channelizer for every burst.** The capture is cut into
+  overlapping blocks and each block is FFT'd once; a burst takes the bins
+  around its frequency from each block and one small inverse FFT per block
+  gives its 250 kS/s samples, already through the channel filter (and, for
+  the legacy demod, the RRC matched filter). Blocks are transformed on first
+  use, by the burst workers, so blocks no burst touches are never computed.
+- **Burst workers.** Finished bursts are demodulated as jobs on a fixed set of
+  worker threads (`--decode-threads`) and released in detection order; the
+  reader thread only runs the detector, and waits only when too many bursts
+  are in flight. Live sessions shed the legacy demod's residual-CFO grid when
+  decoding falls behind (`set_shed_load`).
+- **Detector details.** No burst opens on the 3 bins either side of DC (LO
+  leakage and ADC offset). An uplink burst, whose alternating preamble puts
+  its energy in two lines ±12.5 kHz from the carrier, is centred between the
+  two lines rather than on one of them. Identical bits are treated as a
+  duplicate detection only within 100 ms, so real retransmissions count.
 - **Seed the demod noise floor.** The demod's asymmetric noise EMA needs
   ~1400 quiet samples to converge; a wideband-extracted burst has only ~1000
   channel samples of pre-roll, so an unseeded floor freezes ~18 dB high and
@@ -360,11 +376,11 @@ Chain:
 - **Validation** — differential access-code gate at the random-match boundary
   (≤12 of 24 bits; the 24-bit CRC, false-pass ≈ 6e-8, is the real arbiter) →
   BCH (matches iridium-toolkit exactly) → CRC.
-- **Two-filter union** — every burst is demodulated both unfiltered and through
-  the RRC matched filter; the two recover largely *disjoint* populations
-  (strong vs weak: 182 vs 758 CRC-OK alone), so both are emitted and deduped
-  by decoded content (the SBD reassembler is fed exactly once per burst,
-  preferring the matched-filter alternate when it yields a valid frame).
+- **Two filters, one frame per slot** — the RRC matched filter and the
+  unfiltered signal recover largely *disjoint* populations (weak vs strong:
+  758 vs 182 CRC-OK alone). The matched-filter demod runs over the whole
+  burst; the unfiltered demod then retries only the slots whose
+  matched-filter frame failed validation, and each slot emits one frame.
 
 **Tested and rejected** (standing warnings): lowering the detector threshold
 floods with noise detections that starve the demod slots; a preamble
@@ -373,6 +389,27 @@ the optimal phase). `MIN_BURST_SPAN=0` (extracting single-frame bursts, as gr
 does) adds frames offline but **floods the per-channel decode queues on the
 live station** and grows `chan_dropped`; the default (2,
 `XNG_IRIDIUM_MIN_BURST_SPAN`) keeps the soak drop-free at 10 MS/s.
+
+### burstdemod (`burstdemod.rs`, the default)
+
+The wideband path demodulates with `burstdemod` unless
+`XNG_IRIDIUM_DEMOD=legacy` selects the chain above. Per burst window: a 20 kHz
+windowed-sinc channel filter; the burst start at 0.45 of its smoothed peak
+power; frequency from the squared signal (16× zero-padded FFT); an RRC matched
+filter; FFT correlation against the downlink and uplink preamble + UW (with a
+retry from a 0.28 start when the sync lands late); symbols every 10 samples
+from the sync peak through a decision-directed carrier loop; frame end after
+3 symbols below 1/8 of peak; a UW check. Windows run from 2 detector frames
+before the first detection to the band's longest frame (191 symbols duplex,
+444 simplex), with a 16 ms hold.
+
+There is no symbol-timing loop: the sync correlation sets the sampling phase
+to ±0.05 symbol, and Doppler drift of the symbol clock (≤2.3e-5) moves it
+about 0.01 symbol over the longest frame. A Gardner loop changed no output on
+20,000 recorded bursts.
+
+`XNG_IRIDIUM_EMIT_TIME=1` adds `t_s`, the burst's time in seconds from the
+start of the stream, to each frame's details (for comparing replays).
 
 ### Soft-decision weak-frame recovery (IRID-5, opt-in `XNG_IRIDIUM_MAX_EFFORT`)
 

@@ -9,7 +9,7 @@ use crate::CHANNEL_RATE;
 use num_complex::Complex;
 use rustfft::Fft;
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use xng_dsp::Ddc;
 
@@ -56,6 +56,15 @@ const MAX_BURST_S: f64 = 0.092;
 /// Measured: 12→24 ms lifts 300s CRC-OK IDA 463→489 (beyond 24 ms total IDA
 /// still rises but CRC-OK plateaus). Tunable via XNG_IRIDIUM_POST_MS.
 const POST_S: f64 = 0.024;
+/// burstdemod windows: hold after the last active frame, detector frames
+/// before the first detection, the frames a window spans at least before the
+/// frame itself, and frames past the last detection.
+const BD_HOLD_S: f64 = 0.016;
+const BD_PRE_FRAMES: u64 = 2;
+const BD_SPAN_FRAMES: u64 = 5;
+const BD_TAIL_FRAMES: u64 = 8;
+/// Long preamble, symbols.
+const PRE_LONG_SYMS: usize = 64;
 /// Pre-burst samples to include (preamble ramp).
 const PRE_S: f64 = 0.004;
 /// One-sided channel passband for the per-burst DDC. gr-iridium's input_fir is
@@ -395,7 +404,8 @@ impl IridiumWideband {
                 let db = crate::demod::env_f32("XNG_IRIDIUM_THRESHOLD_DB", THRESHOLD_DB);
                 10f32.powf(db / 10.0) / ENBW
             },
-            min_burst_span: crate::demod::env_f32("XNG_IRIDIUM_MIN_BURST_SPAN", 2.0) as u64,
+            // burstdemod rejects false detections itself: no minimum span.
+            min_burst_span: crate::demod::env_f32("XNG_IRIDIUM_MIN_BURST_SPAN", if burst_demod() { 0.0 } else { 2.0 }) as u64,
             half_width_bins: {
                 // ±20 kHz mask around each burst (gr-iridium burst_width 40 kHz).
                 // Duplex channels are ~41.7 kHz apart, so neighbours are not
@@ -419,6 +429,7 @@ impl IridiumWideband {
             passband_hz: crate::demod::env_f32("XNG_IRIDIUM_PASSBAND_HZ", WIDEBAND_PASSBAND_HZ as f32) as f64,
             mf_taps,
             lightened: AtomicBool::new(false),
+            centre_hz: AtomicU64::new(0),
             }),
             shed_load: false,
             load: 0.0,
@@ -433,8 +444,11 @@ impl IridiumWideband {
     /// it on for demod effort Live (live sessions, and the TUI, which plays
     /// files in real time); `xng decode` uses Max and never sheds, so its
     /// results don't depend on the machine's speed.
+    ///
+    /// burstdemod has no residual-CFO grid, so with it (the default) there is
+    /// nothing to drop and shedding stays off.
     pub fn set_shed_load(&mut self, on: bool) {
-        self.shed_load = on;
+        self.shed_load = on && !burst_demod();
         if !on {
             self.cfg.lightened.store(false, Ordering::Relaxed);
         }
@@ -443,6 +457,12 @@ impl IridiumWideband {
     /// True while the per-burst work is lightened to keep up.
     pub fn lightened(&self) -> bool {
         self.cfg.lightened.load(Ordering::Relaxed)
+    }
+
+    /// The capture's centre frequency, Hz. burstdemod needs it to tell the
+    /// simplex channels (longer frames) from the duplex ones.
+    pub fn set_capture_center(&mut self, hz: f64) {
+        self.cfg.centre_hz.store(hz.to_bits(), Ordering::Relaxed);
     }
 
     /// Feed wideband IQ and wait for every burst it finishes; returns the
@@ -518,7 +538,8 @@ impl IridiumWideband {
             })
             .collect();
 
-        let post_s = crate::demod::env_f32("XNG_IRIDIUM_POST_MS", (POST_S * 1000.0) as f32) as f64 / 1000.0;
+        let post_default = if burst_demod() { BD_HOLD_S } else { POST_S };
+        let post_s = crate::demod::env_f32("XNG_IRIDIUM_POST_MS", (post_default * 1000.0) as f32) as f64 / 1000.0;
         let post_frames = (post_s * self.input_rate / frame_len as f64).ceil() as u64;
         let max_frames = (MAX_BURST_S * self.input_rate / frame_len as f64).ceil() as u64;
         let hw = self.half_width_bins as i64;
@@ -701,7 +722,8 @@ impl IridiumWideband {
             .min()
             .unwrap_or(self.next_frame)
             * frame_len;
-        let pre = (PRE_S * self.input_rate) as u64;
+        // Keep everything a burst's window can reach back to.
+        let pre = if burst_demod() { BD_PRE_FRAMES * frame_len } else { (PRE_S * self.input_rate) as u64 };
         let mut keep_from = earliest.saturating_sub(pre).max(self.start_abs);
         if let (Some(os), Some(sh)) = (self.os.as_mut(), self.cfg.os.as_ref()) {
             // Blocks ending before any burst can start are no longer needed.
@@ -807,12 +829,6 @@ impl IridiumWideband {
         let post = (self.cfg.post_s * self.input_rate) as u64;
         let mut jobs = Vec::new();
         for b in bursts {
-            let s0 = (b.start_frame * frame_len).saturating_sub(pre).max(self.start_abs);
-            let s1 = ((b.last_frame + 1) * frame_len + post)
-                .min(self.start_abs + self.buf.len() as u64);
-            if s1 <= s0 {
-                continue;
-            }
             // Bin → signed frequency offset.
             let bin = b.bin;
             let f_off = if bin <= self.nfft / 2 {
@@ -820,6 +836,26 @@ impl IridiumWideband {
             } else {
                 (bin as f64 - self.nfft as f64) * self.input_rate / self.nfft as f64
             };
+            let buf_end = self.start_abs + self.buf.len() as u64;
+            let (s0, s1) = if burst_demod() {
+                // Sized to the frame: from 2 detector frames before the first
+                // detection to the longer of a full frame (5 frames + the
+                // long preamble + the band's longest frame) and 8 frames past
+                // the last detection.
+                let start = b.start_frame.saturating_sub(BD_PRE_FRAMES) * frame_len;
+                let syms = (PRE_LONG_SYMS + crate::burstdemod::max_frame_symbols(self.cfg.freq_hz(f_off))) as f64;
+                let frame_end = start + BD_SPAN_FRAMES * frame_len + (syms * self.input_rate / crate::demod::SYMBOL_RATE) as u64;
+                let seen_end = (b.last_frame + BD_TAIL_FRAMES) * frame_len;
+                (start.max(self.start_abs), frame_end.max(seen_end).min(buf_end))
+            } else {
+                (
+                    (b.start_frame * frame_len).saturating_sub(pre).max(self.start_abs),
+                    ((b.last_frame + 1) * frame_len + post).min(buf_end),
+                )
+            };
+            if s1 <= s0 {
+                continue;
+            }
             if self.debug {
                 eprintln!(
                     "burst: bin {bin}, offset {f_off:+.0} Hz, frames {}..{} (t={:.4}s, {} frames)",
@@ -966,6 +1002,17 @@ struct ExtractCfg {
     /// Live load shedding: the legacy demod drops its residual-CFO grid
     /// while set (`set_shed_load`).
     lightened: AtomicBool,
+    /// The capture's centre frequency (Hz, f64 bits; 0 = unknown), which
+    /// tells burstdemod which band, and so which frame lengths, a burst is in.
+    centre_hz: AtomicU64,
+}
+
+impl ExtractCfg {
+    /// Absolute frequency of a burst at `f_off` from the capture centre.
+    fn freq_hz(&self, f_off: f64) -> Option<f64> {
+        let c = f64::from_bits(self.centre_hz.load(Ordering::Relaxed));
+        (c > 0.0).then_some(c + f_off)
+    }
 }
 
 /// One `process` call's finished bursts, released together once all are done.
@@ -1165,7 +1212,6 @@ fn xlat_decimate(x: &[Complex<f32>], taps: &[f32], decim: usize, f_off: f64, fs:
     out
 }
 
-/// Downmix one finished burst to the channel rate and demodulate.
 /// A burst job's input: its samples at the capture rate, or its share of the
 /// channelizer's block spectra.
 enum JobInput {
@@ -1173,11 +1219,31 @@ enum JobInput {
     Blocks { blocks: Vec<Arc<Block>>, b0: u64, s0: u64, count: usize, c: i64 },
 }
 
+/// The burst demodulator (burstdemod.rs) on the unfiltered channel, by
+/// default; XNG_IRIDIUM_DEMOD=legacy runs the previous one (matched-filter
+/// pass, unfiltered retry) for comparison.
+pub(crate) fn burst_demod() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("XNG_IRIDIUM_DEMOD").is_ok_and(|v| v == "legacy"))
+}
+
+/// Every frame the burst demodulator finds in one window.
+fn burst_extract(cfg: &ExtractCfg, chan: &[Complex<f32>], f_off: f64) -> Vec<WidebandBurst> {
+    crate::burstdemod::demod_burst(chan, cfg.freq_hz(f_off), true)
+        .into_iter()
+        .map(|f| WidebandBurst { offset_hz: f_off + f.cfo_hz, bits: f.bits, alt_bits: None, soft: None })
+        .collect()
+}
+
+/// Downmix one finished burst to the channel rate and demodulate.
 fn extract(cfg: &ExtractCfg, input: JobInput, f_off: f64) -> Vec<WidebandBurst> {
     let samples = match input {
         JobInput::Samples(s) => s,
         JobInput::Blocks { blocks, b0, s0, count, c } => {
             let os = cfg.os.as_ref().expect("block job without channelizer");
+            if burst_demod() {
+                return burst_extract(cfg, &os.extract(&blocks, b0, s0, count, c, false), f_off);
+            }
             let plain = || os.extract(&blocks, b0, s0, count, c, false);
             if os.h_mf.is_none() {
                 return extract_chan(None, plain, f_off, coarse(cfg));
@@ -1187,27 +1253,30 @@ fn extract(cfg: &ExtractCfg, input: JobInput, f_off: f64) -> Vec<WidebandBurst> 
         }
     };
     let samples = &samples[..];
-        // Mix to baseband and decimate with a proper windowed-sinc DDC.
-        // A boxcar-of-decim averager is a poor anti-alias filter: its sinc
-        // sidelobes fold ~8 dB of wideband noise into the 250 kHz channel
-        // (measured peak/mean 8.5 dB vs 16.6 dB through a real anti-alias
-        // FIR on the same burst) — enough to push a marginal burst below
-        // the demod's acquisition gate. The DDC's two-stage Blackman-Harris
-        // FIR rejects the out-of-channel noise the same way the
-        // single-channel decoder does.
-        let chan = match &cfg.xlat {
-            Some((taps, decim)) => xlat_decimate(samples, taps, *decim, f_off, cfg.input_rate),
-            None => {
-                let Ok(mut ddc) = Ddc::new(cfg.input_rate, CHANNEL_RATE, f_off, cfg.passband_hz) else {
-                    return Vec::new();
-                };
-                let mut chan: Vec<Complex<f32>> = Vec::new();
-                ddc.process(samples, &mut chan);
-                chan
-            }
-        };
-        let mf = (!cfg.mf_taps.is_empty()).then(|| matched_filter(&chan, &cfg.mf_taps));
-        extract_chan(mf, move || chan, f_off, coarse(cfg))
+    // Mix to baseband and decimate with a proper windowed-sinc DDC.
+    // A boxcar-of-decim averager is a poor anti-alias filter: its sinc
+    // sidelobes fold ~8 dB of wideband noise into the 250 kHz channel
+    // (measured peak/mean 8.5 dB vs 16.6 dB through a real anti-alias
+    // FIR on the same burst) — enough to push a marginal burst below
+    // the demod's acquisition gate. The DDC's two-stage Blackman-Harris
+    // FIR rejects the out-of-channel noise the same way the
+    // single-channel decoder does.
+    let chan = match &cfg.xlat {
+        Some((taps, decim)) => xlat_decimate(samples, taps, *decim, f_off, cfg.input_rate),
+        None => {
+            let Ok(mut ddc) = Ddc::new(cfg.input_rate, CHANNEL_RATE, f_off, cfg.passband_hz) else {
+                return Vec::new();
+            };
+            let mut chan: Vec<Complex<f32>> = Vec::new();
+            ddc.process(samples, &mut chan);
+            chan
+        }
+    };
+    if burst_demod() {
+        return burst_extract(cfg, &chan, f_off);
+    }
+    let mf = (!cfg.mf_taps.is_empty()).then(|| matched_filter(&chan, &cfg.mf_taps));
+    extract_chan(mf, move || chan, f_off, coarse(cfg))
 }
 
 /// Live load shedding is on: the legacy demod skips its residual-CFO grid.

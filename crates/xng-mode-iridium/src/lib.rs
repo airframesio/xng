@@ -15,6 +15,7 @@ pub mod sbd;
 pub mod u3;
 pub mod voice;
 pub mod wideband;
+pub mod burstdemod;
 pub mod modulate;
 
 use chrono::Utc;
@@ -428,6 +429,11 @@ impl IridiumWidebandDecoder {
     /// True while the decoder lightens its work to keep up.
     pub fn lightened(&self) -> bool {
         self.wb.lightened()
+    }
+
+    /// See [`wideband::IridiumWideband::set_capture_center`].
+    pub fn set_capture_center(&mut self, hz: f64) {
+        self.wb.set_capture_center(hz);
     }
 
     /// The per-sample level average, a whole block at a time where it can be:

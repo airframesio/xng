@@ -535,6 +535,7 @@ impl ModeChannel {
                 // SBD/ACARS traffic, which hops across duplex channels.
                 if offset.abs() < 1e-6 {
                     let mut d = IridiumWidebandDecoder::new(sample_rate)?;
+                    d.set_capture_center(freq as f64);
                     // Live: lighten the work rather than fall behind the radio.
                     d.set_shed_load(effort == DemodEffort::Live);
                     Ok(Self::IridiumWide(d))
