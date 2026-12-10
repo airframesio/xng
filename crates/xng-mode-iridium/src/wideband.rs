@@ -7,7 +7,6 @@
 use crate::demod::IridiumDemod;
 use crate::CHANNEL_RATE;
 use num_complex::Complex;
-use rayon::prelude::*;
 use rustfft::Fft;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -239,15 +238,42 @@ impl Drop for Workers {
     }
 }
 
+/// One channelizer block: its input samples until a burst first needs it,
+/// then its spectrum. Transformed lazily, by whichever burst job asks first,
+/// so blocks no burst touches are never transformed and the transforms run
+/// on the burst workers rather than the reader thread.
+struct Block {
+    inner: std::sync::Mutex<(bool, Vec<Complex<f32>>)>,
+}
+
+impl Block {
+    fn new(x: Vec<Complex<f32>>) -> Self {
+        Self { inner: std::sync::Mutex::new((false, x)) }
+    }
+
+    /// Run `f` on the block's spectrum, transforming it first if no job has.
+    fn with_spectrum<R>(&self, fft: &Arc<dyn Fft<f32>>, f: impl FnOnce(&[Complex<f32>]) -> R) -> R {
+        let mut g = self.inner.lock().unwrap();
+        if !g.0 {
+            with_scratch(fft.get_inplace_scratch_len(), |s| fft.process_with_scratch(&mut g.1, s));
+            g.0 = true;
+        }
+        f(&g.1)
+    }
+
+    fn into_buffer(self) -> Vec<Complex<f32>> {
+        self.inner.into_inner().unwrap().1
+    }
+}
+
 /// Overlap-save block FFTs of the whole capture, shared by every burst
 /// (ka9q-radio style fast convolution). Block b transforms input
 /// [b·L - V, b·L + L); its last L positions are the linear convolution with
 /// the channel filter, so a burst reads its M bins from each block and one
 /// M-point inverse FFT gives L/D output samples at the channel rate.
 struct OsState {
-    fft: Arc<dyn Fft<f32>>,
     next_block: u64,
-    blocks: VecDeque<(u64, Arc<Vec<Complex<f32>>>)>,
+    blocks: VecDeque<(u64, Arc<Block>)>,
     /// Spent block buffers for reuse (a fresh 320 KB allocation per block
     /// costs page faults and zeroing).
     pool: Vec<Vec<Complex<f32>>>,
@@ -272,6 +298,8 @@ struct OsShared {
     h_mf: Option<Vec<Complex<f32>>>,
     mf_adv: i64,
     ifft: Arc<dyn Fft<f32>>,
+    /// The N-point forward transform of each block.
+    fft: Arc<dyn Fft<f32>>,
 }
 
 /// Lighten the per-burst work above this share of real time, and go back to
@@ -337,8 +365,7 @@ impl IridiumWideband {
             }
         };
         let os_shared = xlat.as_ref().and_then(|(h, d)| OsShared::new(h, *d, nfft, &mf_taps));
-        let os = os_shared.as_ref().map(|s| OsState {
-            fft: rustfft::FftPlanner::new().plan_fft_forward(s.n),
+        let os = os_shared.as_ref().map(|_| OsState {
             next_block: 0,
             blocks: VecDeque::new(),
             pool: Vec::new(),
@@ -547,7 +574,11 @@ impl IridiumWideband {
                 // strongest first (by relative magnitude over the mean).
                 let mut peaks: Vec<(usize, f32)> = Vec::new();
                 let (half, hwu) = (self.nfft / 2, hw as usize);
-                for k in 0..self.nfft {
+                for (k, &h) in hot.iter().enumerate() {
+                    // Few bins are hot: test that first, the rest only for them.
+                    if !h {
+                        continue;
+                    }
                     // Bins are in FFT order (0 = capture centre): skip
                     // burst_width/2 at the band edges, around nfft/2, where
                     // the anti-alias filter rolls off, not around the centre.
@@ -617,11 +648,14 @@ impl IridiumWideband {
                 let row = &mut self.base_hist[self.base_row * n..(self.base_row + 1) * n];
                 let sum = &mut self.base_sum[..n];
                 let (m, keep) = (&mag[..n], &mask[..n]);
-                for k in 0..n {
-                    let held = if self.base_n > 0 { sum[k] * inv_n } else { m[k] };
-                    let v = if keep[k] { m[k] } else { held };
-                    sum[k] += v - row[k];
-                    row[k] = v;
+                // Zipped, so there are no bounds checks and it vectorizes: a
+                // kept bin takes its magnitude, a masked one its current mean.
+                let have_mean = self.base_n > 0;
+                for (((s, r), &mk), &kp) in sum.iter_mut().zip(row.iter_mut()).zip(m).zip(keep) {
+                    let held = if have_mean { *s * inv_n } else { mk };
+                    let v = if kp { mk } else { held };
+                    *s += v - *r;
+                    *r = v;
                 }
                 self.base_row = (self.base_row + 1) % HISTORY;
                 self.base_n = (self.base_n + 1).min(HISTORY as u32);
@@ -674,9 +708,9 @@ impl IridiumWideband {
             while os.blocks.front().is_some_and(|(b, _)| (b + 1) * sh.l as u64 <= keep_from) {
                 let (_, blk) = os.blocks.pop_front().unwrap();
                 // Reuse the buffer unless a burst job still holds it.
-                if let Ok(v) = Arc::try_unwrap(blk) {
+                if let Ok(b) = Arc::try_unwrap(blk) {
                     if os.pool.len() < 64 {
-                        os.pool.push(v);
+                        os.pool.push(b.into_buffer());
                     }
                 }
             }
@@ -736,8 +770,8 @@ impl IridiumWideband {
         (m > DC_NOTCH_BINS && m + DC_NOTCH_BINS < self.nfft).then_some(m)
     }
 
-    /// Block FFTs for every complete block the buffer now holds (in
-    /// parallel), kept for the bursts that will read them.
+    /// Queue every complete block the buffer now holds, for the bursts that
+    /// will read them; each is transformed on first use (see `Block`).
     fn channelize(&mut self) {
         let (Some(os), Some(sh)) = (self.os.as_mut(), self.cfg.os.as_ref()) else { return };
         let buf_end = self.start_abs + self.buf.len() as u64;
@@ -750,27 +784,17 @@ impl IridiumWideband {
         if todo.is_empty() {
             return;
         }
-        let bufs: Vec<Vec<Complex<f32>>> = todo
-            .iter()
-            .map(|_| os.pool.pop().unwrap_or_else(|| vec![Complex::new(0.0f32, 0.0); n]))
-            .collect();
-        let (buf, start_abs, fft) = (&self.buf, self.start_abs, &os.fft);
-        let one = |(b, mut x): (u64, Vec<Complex<f32>>)| {
+        let (buf, start_abs) = (&self.buf, self.start_abs);
+        for b in todo {
+            let mut x = os.pool.pop().unwrap_or_else(|| vec![Complex::new(0.0f32, 0.0); n]);
             // Samples before the buffer (only block 0's overlap) are zero.
             let start = (b * l) as i64 - v as i64;
             let skip = (start_abs as i64 - start).clamp(0, n as i64) as usize;
             let from = (start + skip as i64 - start_abs as i64) as usize;
             x[..skip].fill(Complex::new(0.0, 0.0));
             x[skip..].copy_from_slice(&buf[from..from + n - skip]);
-            with_scratch(fft.get_inplace_scratch_len(), |s| fft.process_with_scratch(&mut x, s));
-            (b, Arc::new(x))
-        };
-        // A read chunk usually completes one or two blocks: not worth a
-        // fork-join on the pool.
-        let work: Vec<(u64, Vec<Complex<f32>>)> = todo.into_iter().zip(bufs).collect();
-        let done: Vec<(u64, Arc<Vec<Complex<f32>>>)> =
-            if work.len() <= 2 { work.into_iter().map(one).collect() } else { work.into_par_iter().map(one).collect() };
-        os.blocks.extend(done);
+            os.blocks.push_back((b, Arc::new(Block::new(x))));
+        }
     }
 
     /// Queue one group of finished bursts (everything one `process` call
@@ -822,7 +846,7 @@ impl IridiumWideband {
                 if count > 0 && n0 / l >= front {
                     let b0 = n0 / l;
                     let b1 = (n0 + d * (count as u64 - 1) + adv) / l;
-                    let blocks: Vec<Arc<Vec<Complex<f32>>>> =
+                    let blocks: Vec<Arc<Block>> =
                         (b0..=b1).map(|b| Arc::clone(&os.blocks[(b - front) as usize].1)).collect();
                     let signed = if bin <= self.nfft / 2 { bin as i64 } else { bin as i64 - self.nfft as i64 };
                     jobs.push((JobInput::Blocks { blocks, b0, s0, count, c: signed * sh.bin_ratio }, f_off));
@@ -1018,13 +1042,14 @@ impl OsShared {
             h_mf: (!h_mf.is_empty()).then(|| resp(&h_mf)),
             mf_adv: (mf.len().saturating_sub(1) / 2 * d) as i64,
             ifft: rustfft::FftPlanner::new().plan_fft_inverse(m),
+            fft: rustfft::FftPlanner::new().plan_fft_forward(n),
         })
     }
 
     /// The channel-rate samples y[j] at input positions s0 + d - 1 + d·j,
     /// j < count (the same instants and filter as the per-burst FIR), mixed
     /// down by `c` channelizer bins. `blocks[i]` is block `b0 + i`.
-    fn extract(&self, blocks: &[Arc<Vec<Complex<f32>>>], b0: u64, s0: u64, count: usize, c: i64, mf: bool) -> Vec<Complex<f32>> {
+    fn extract(&self, blocks: &[Arc<Block>], b0: u64, s0: u64, count: usize, c: i64, mf: bool) -> Vec<Complex<f32>> {
         let (n, l, v, m, d) = (self.n as i64, self.l as i64, self.v as i64, self.m, self.d as i64);
         let (resp, adv) = match (&self.h_mf, mf) {
             (Some(h), true) => (h, self.mf_adv),
@@ -1053,10 +1078,12 @@ impl OsShared {
             if lo >= hi {
                 continue;
             }
-            for (kk, zk) in z.iter_mut().enumerate() {
-                let k = if kk < m / 2 { kk as i64 } else { kk as i64 - m as i64 };
-                *zk = blk[(c + k).rem_euclid(n) as usize] * ht[kk];
-            }
+            blk.with_spectrum(&self.fft, |spec| {
+                for (kk, zk) in z.iter_mut().enumerate() {
+                    let k = if kk < m / 2 { kk as i64 } else { kk as i64 - m as i64 };
+                    *zk = spec[(c + k).rem_euclid(n) as usize] * ht[kk];
+                }
+            });
             with_scratch(self.ifft.get_inplace_scratch_len(), |s| self.ifft.process_with_scratch(&mut z, s));
             // The block's mix is referenced to its own start; turn it to the
             // burst's (as the per-burst FIR mixes from s0).
@@ -1143,7 +1170,7 @@ fn xlat_decimate(x: &[Complex<f32>], taps: &[f32], decim: usize, f_off: f64, fs:
 /// channelizer's block spectra.
 enum JobInput {
     Samples(Vec<Complex<f32>>),
-    Blocks { blocks: Vec<Arc<Vec<Complex<f32>>>>, b0: u64, s0: u64, count: usize, c: i64 },
+    Blocks { blocks: Vec<Arc<Block>>, b0: u64, s0: u64, count: usize, c: i64 },
 }
 
 fn extract(cfg: &ExtractCfg, input: JobInput, f_off: f64) -> Vec<WidebandBurst> {
