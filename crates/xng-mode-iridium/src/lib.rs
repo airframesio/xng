@@ -340,14 +340,28 @@ impl IridiumWidebandDecoder {
         })
     }
 
-    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(f64, ira::IridiumFrame)> {
+    /// Feed wideband IQ. Bursts demodulate on the worker pool, so the frames
+    /// returned may come from earlier calls; each carries the signal level
+    /// (dBFS) of the call that finished its burst. `finish` returns the rest.
+    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(f64, f32, ira::IridiumFrame)> {
         for x in input {
             self.level += 1e-5 * (x.norm_sqr() - self.level);
         }
         self.samples_seen += input.len() as u64;
         let time = self.samples_seen as f64 / self.input_rate;
+        let bursts = self.wb.process_stamped(input, (time, self.level_dbfs()));
+        self.decode(bursts)
+    }
+
+    /// End of stream: wait for the bursts still demodulating and decode them.
+    pub fn finish(&mut self) -> Vec<(f64, f32, ira::IridiumFrame)> {
+        let bursts = self.wb.finish();
+        self.decode(bursts)
+    }
+
+    fn decode(&mut self, bursts: Vec<(wideband::Stamp, wideband::WidebandBurst)>) -> Vec<(f64, f32, ira::IridiumFrame)> {
         let mut out = Vec::new();
-        for burst in self.wb.process(input) {
+        for ((time, level), burst) in bursts {
             // Prefer the matched-filter alternate whenever it yields a valid
             // frame — that's where the weak-burst IDA yield comes from. Fall
             // back to the unfiltered primary when the alternate is invalid
@@ -370,7 +384,17 @@ impl IridiumWidebandDecoder {
                 &mut self.pager,
                 &mut frames,
             );
-            out.extend(frames.into_iter().map(|f| (burst.offset_hz, f)));
+            // Diagnostics: XNG_IRIDIUM_EMIT_TIME puts the burst's sample time
+            // (seconds from stream start, to the read chunk) in its details.
+            let emit_time = std::env::var("XNG_IRIDIUM_EMIT_TIME").is_ok();
+            out.extend(frames.into_iter().map(|mut f| {
+                if emit_time {
+                    if let Some(d) = f.details.as_object_mut() {
+                        d.insert("t_s".into(), serde_json::json!(time));
+                    }
+                }
+                (burst.offset_hz, level, f)
+            }));
         }
         out
     }

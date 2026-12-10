@@ -132,7 +132,9 @@ fn wideband_decoder_emits_frames_with_offsets() {
     for chunk in sig.chunks(65_536) {
         frames.extend(dec.process(chunk));
     }
-    let (o, f) = frames.first().expect("frame decoded");
+    // Bursts demodulate off-thread; collect the ones still in flight.
+    frames.extend(dec.finish());
+    let (o, _level, f) = frames.first().expect("frame decoded");
     // The burst offset (detector bin + fine carrier estimate) is precise
     // enough for ring-alert Doppler positioning.
     assert!((o - off).abs() < 20.0, "offset {o}");
