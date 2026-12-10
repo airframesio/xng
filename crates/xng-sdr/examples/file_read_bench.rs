@@ -32,6 +32,8 @@ const FORMATS: &[(IqFormat, &str)] = &[
     (IqFormat::Cs8, "cs8"),
     (IqFormat::Cs16, "cs16"),
     (IqFormat::Cf32, "cf32"),
+    #[cfg(feature = "airspy")]
+    (IqFormat::U16r, "u16"),
 ];
 
 fn noise_bytes(format: IqFormat, samples: usize) -> Vec<u8> {
