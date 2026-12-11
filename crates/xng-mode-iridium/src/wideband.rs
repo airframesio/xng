@@ -205,29 +205,31 @@ struct Workers {
 }
 
 impl Workers {
-    fn new(n: usize) -> Self {
+    fn new(n: usize) -> Result<Self, String> {
         let (tx, rx) = mpsc::channel::<Job>();
         let rx = Arc::new(std::sync::Mutex::new(rx));
-        let threads = (0..n.max(1))
-            .map(|i| {
-                let rx = Arc::clone(&rx);
-                std::thread::Builder::new()
-                    .name(format!("iridium-burst-{i}"))
-                    .spawn(move || loop {
-                        // Hold the lock only to take one job.
-                        let job = match rx.lock() {
-                            Ok(r) => r.recv(),
-                            Err(_) => return,
-                        };
-                        match job {
-                            Ok(f) => f(),
-                            Err(_) => return,
-                        }
-                    })
-                    .expect("spawn burst worker")
-            })
-            .collect();
-        Self { tx: Some(tx), threads }
+        // On a spawn failure, dropping `workers` closes the queue and joins
+        // the threads already started.
+        let mut workers = Self { tx: Some(tx), threads: Vec::new() };
+        for i in 0..n.max(1) {
+            let rx = Arc::clone(&rx);
+            let t = std::thread::Builder::new()
+                .name(format!("iridium-burst-{i}"))
+                .spawn(move || loop {
+                    // Hold the lock only to take one job.
+                    let job = match rx.lock() {
+                        Ok(r) => r.recv(),
+                        Err(_) => return,
+                    };
+                    match job {
+                        Ok(f) => f(),
+                        Err(_) => return,
+                    }
+                })
+                .map_err(|e| format!("iridium: can't start burst worker: {e}"))?;
+            workers.threads.push(t);
+        }
+        Ok(workers)
     }
 
     fn run(&self, job: Job) {
@@ -420,7 +422,7 @@ impl IridiumWideband {
             pending: BTreeMap::new(),
             next_group: 0,
             os,
-            workers: Workers::new(rayon::current_num_threads()),
+            workers: Workers::new(rayon::current_num_threads())?,
             cfg: Arc::new(ExtractCfg {
             input_rate,
             xlat,
@@ -468,17 +470,14 @@ impl IridiumWideband {
     /// Feed wideband IQ and wait for every burst it finishes; returns the
     /// demodulated bursts (bit streams with their frequency offsets).
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<WidebandBurst> {
-        // Stamp with the stream time at the end of this input, which the
-        // duplicate filter's time window needs.
-        let t = (self.start_abs + (self.buf.len() + input.len()) as u64) as f64 / self.cfg.input_rate;
-        let mut out: Vec<WidebandBurst> = self.process_stamped(input, (t, 0.0)).into_iter().map(|(_, b)| b).collect();
+        let mut out: Vec<WidebandBurst> = self.process_stamped(input, (0.0, 0.0)).into_iter().map(|(_, b)| b).collect();
         out.extend(self.finish().into_iter().map(|(_, b)| b));
         out
     }
 
     /// Feed wideband IQ without waiting: bursts it finishes are demodulated
     /// on the burst worker threads, and each call returns those that have completed
-    /// since, in detection order, tagged with the `stamp` of the call that
+    /// since, in submission order, tagged with the `stamp` of the call that
     /// finished them. `finish` returns the rest at end of stream.
     pub fn process_stamped(&mut self, input: &[Complex<f32>], stamp: Stamp) -> Vec<(Stamp, WidebandBurst)> {
         let started = self.shed_load.then(std::time::Instant::now);
@@ -570,12 +569,11 @@ impl IridiumWideband {
             }
 
             // Extend active bursts whose center still carries energy.
+            let n = self.nfft as i64;
             for a in &mut self.active {
                 let c = a.bin as i64;
-                if (-1..=1).any(|d| {
-                    let b = c + d;
-                    b >= 0 && (b as usize) < self.nfft && hot[b as usize]
-                }) {
+                // Bins are in FFT order: bin 0 (DC) neighbours bin nfft-1.
+                if (-1..=1).any(|d| hot[(c + d).rem_euclid(n) as usize]) {
                     a.last_frame = self.next_frame;
                 }
             }
@@ -585,9 +583,7 @@ impl IridiumWideband {
             // bins are frozen out of the baseline below.
             let mut mask = vec![true; self.nfft];
             for a in &self.active {
-                let lo = (a.bin as i64 - hw).max(0) as usize;
-                let hi = (a.bin as i64 + hw).min(self.nfft as i64 - 1) as usize;
-                mask[lo..=hi].fill(false);
+                mask_around(&mut mask, a.bin, hw);
             }
 
             if detecting {
@@ -633,9 +629,7 @@ impl IridiumWideband {
                         start_frame: self.next_frame,
                         last_frame: self.next_frame,
                     });
-                    let lo = (center as i64 - hw).max(0) as usize;
-                    let hi = (center as i64 + hw).min(self.nfft as i64 - 1) as usize;
-                    mask[lo..=hi].fill(false);
+                    mask_around(&mut mask, center, hw);
                 }
             }
 
@@ -869,40 +863,40 @@ impl IridiumWideband {
             if let (Some(os), Some(sh)) = (self.os.as_ref(), self.cfg.os.as_ref()) {
                 let (d, l) = (sh.d as u64, sh.l as u64);
                 let n0 = s0 + d - 1;
-                // The matched-filter stream reads up to mf_adv samples later.
-                let adv = if sh.h_mf.is_some() { sh.mf_adv as u64 } else { 0 };
+                // The matched-filter stream reads up to mf_adv samples later
+                // (legacy demod only: burstdemod filters the plain channel).
+                let adv = if sh.h_mf.is_some() && !burst_demod() { sh.mf_adv as u64 } else { 0 };
                 let cover = (os.next_block * l).saturating_sub(adv);
-                let mut count = ((s1 - s0) / d) as usize;
-                if n0 >= cover {
-                    count = 0;
-                } else {
-                    count = count.min(((cover - n0).div_ceil(d)) as usize);
-                }
+                let covered = if n0 >= cover { 0 } else { (cover - n0).div_ceil(d) as usize };
+                let count = (((s1 - s0) / d) as usize).min(covered);
+                // The blocks must reach the end of the last detector frame
+                // with burst energy; past it the window is only a frame-length
+                // allowance, which they may cut short. Otherwise the raw
+                // samples below cover it.
+                let seen = (((b.last_frame + 1) * frame_len).min(s1).saturating_sub(s0) / d) as usize;
                 let front = os.blocks.front().map(|(b, _)| *b).unwrap_or(u64::MAX);
-                if count > 0 && n0 / l >= front {
+                if count > 0 && count >= seen && n0 / l >= front {
                     let b0 = n0 / l;
                     let b1 = (n0 + d * (count as u64 - 1) + adv) / l;
                     let blocks: Vec<Arc<Block>> =
                         (b0..=b1).map(|b| Arc::clone(&os.blocks[(b - front) as usize].1)).collect();
                     let signed = if bin <= self.nfft / 2 { bin as i64 } else { bin as i64 - self.nfft as i64 };
-                    jobs.push((JobInput::Blocks { blocks, b0, s0, count, c: signed * sh.bin_ratio }, f_off));
-                    continue;
-                }
-                if count == 0 {
+                    jobs.push((JobInput::Blocks { blocks, b0, s0, count, c: signed * sh.bin_ratio }, f_off, s0));
                     continue;
                 }
             }
             let rel0 = (s0 - self.start_abs) as usize;
             let rel1 = (s1 - self.start_abs) as usize;
-            jobs.push((JobInput::Samples(self.buf[rel0..rel1].to_vec()), f_off));
+            jobs.push((JobInput::Samples(self.buf[rel0..rel1].to_vec()), f_off, s0));
         }
         if jobs.is_empty() {
             return;
         }
         let g = self.next_group;
         self.next_group += 1;
-        self.pending.insert(g, Group { stamp, parts: (0..jobs.len()).map(|_| None).collect(), remaining: jobs.len() });
-        for (i, (input, f_off)) in jobs.into_iter().enumerate() {
+        let starts = jobs.iter().map(|j| j.2 as f64 / self.cfg.input_rate).collect();
+        self.pending.insert(g, Group { stamp, parts: (0..jobs.len()).map(|_| None).collect(), starts, remaining: jobs.len() });
+        for (i, (input, f_off, _)) in jobs.into_iter().enumerate() {
             let cfg = Arc::clone(&self.cfg);
             let tx = self.tx.clone();
             self.workers.run(Box::new(move || {
@@ -930,9 +924,11 @@ impl IridiumWideband {
                     break;
                 }
                 let group = e.remove();
-                for b in group.parts.into_iter().flatten().flatten() {
-                    if self.fresh(&b, group.stamp.0) {
-                        out.push((group.stamp, b));
+                for (part, t) in group.parts.into_iter().zip(group.starts) {
+                    for b in part.into_iter().flatten() {
+                        if self.fresh(&b, t) {
+                            out.push((group.stamp, b));
+                        }
                     }
                 }
             }
@@ -1019,7 +1015,18 @@ impl ExtractCfg {
 struct Group {
     stamp: Stamp,
     parts: Vec<Option<Vec<WidebandBurst>>>,
+    /// Each part's window start, seconds of stream time (duplicate filter).
+    starts: Vec<f64>,
     remaining: usize,
+}
+
+/// Clear `mask` over `c` ± `hw` bins. Bins are in FFT order, so the range
+/// wraps across DC (bin 0 neighbours bin nfft-1).
+fn mask_around(mask: &mut [bool], c: usize, hw: i64) {
+    let n = mask.len() as i64;
+    for k in c as i64 - hw..=c as i64 + hw {
+        mask[k.rem_euclid(n) as usize] = false;
+    }
 }
 
 /// Run `f` with this thread's reusable FFT scratch of at least `len`
