@@ -498,7 +498,7 @@ fn print_capture_health(
                 100.0 * scan.clip_im as f64 / scan.samples as f64,
             );
         }
-        None => println!("ADC clipping: not meaningful for cf32 (arbitrary-range floats)"),
+        None => println!("ADC clipping: not measured for this format (no fixed full-scale rails)"),
     }
 
     let Some(health) = &default_result.health else {

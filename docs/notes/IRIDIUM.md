@@ -314,7 +314,7 @@ Maxtena PN100) at up to 10 MS/s. Design points the live decode depends on:
   the legacy demod, the RRC matched filter). Blocks are transformed on first
   use, by the burst workers, so blocks no burst touches are never computed.
 - **Burst workers.** Finished bursts are demodulated as jobs on a fixed set of
-  worker threads (`--decode-threads`) and released in detection order; the
+  worker threads (`--decode-threads`) and released in submission order; the
   reader thread only runs the detector, and waits only when too many bursts
   are in flight. Live sessions shed the legacy demod's residual-CFO grid when
   decoding falls behind (`set_shed_load`).
@@ -420,7 +420,9 @@ access-code error-correction pre-classify that snaps a near-threshold
 differential access code to its exact DL/UL word, and (2) **Chase-2 soft-decision
 BCH** (`bch_repair_soft`: flip the `p` least-reliable bits over `2^p` test
 patterns, hard-decode each via the existing `bch_repair`, keep the minimum
-reliability-weighted distance) on the RA/IBC/MS blocks. With `soft = None` the
+reliability-weighted distance) on the RA/IBC/MS blocks. The wideband path
+gets soft values only from the legacy demod, so there it also needs
+`XNG_IRIDIUM_DEMOD=legacy`; burstdemod emits hard bits. With `soft = None` the
 path is **bit-identical** to the default decode (`decode_bits_soft(bits, None) ==
 decode_bits(bits)`, pinned by `chase_p0_equals_hard`), so enabling the flag can
 only add frames, never drop them.

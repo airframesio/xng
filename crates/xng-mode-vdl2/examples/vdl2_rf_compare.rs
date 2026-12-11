@@ -273,7 +273,7 @@ impl Health {
                     self.clip_lo, self.clip_hi
                 )
             }
-            None => "clip=n/a (cf32)".to_string(),
+            None => "clip=n/a".to_string(),
         };
         format!(
             "rms={rms_dbfs:>6.1} dBFS  dc=({dc_re:+.4},{dc_im:+.4}) |dc|={dc_mag_db:>6.1} dBFS  {clip}"
