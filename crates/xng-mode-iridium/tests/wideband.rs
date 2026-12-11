@@ -144,6 +144,46 @@ fn wideband_decoder_emits_frames_with_offsets() {
     assert_eq!(f.details["sat"], 77);
 }
 
+/// The same frame sent twice, `gap_s` apart (start to start), fed as one read:
+/// how many copies come out.
+fn repeats_decoded(gap_s: f64) -> usize {
+    let fs = 2_000_000.0;
+    let bits = ira_bits(77);
+    // Off -450 kHz: the duplicate filter's 60 kHz frequency buckets meet there.
+    let burst = modulate::modulate(&bits, 64, fs, -420_000.0, 0.4);
+    let mut sig = vec![Complex::new(0.0f32, 0.0); (0.6 * fs) as usize];
+    for t in [0.1, 0.1 + gap_s] {
+        let at = (t * fs) as usize;
+        for (o, s) in sig[at..].iter_mut().zip(&burst) {
+            *o += *s;
+        }
+    }
+    let mut noise = 0x1234_5678_9abc_def1u64;
+    for s in &mut sig {
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        let n1 = (noise as f32 / u64::MAX as f32) - 0.5;
+        noise ^= noise << 13;
+        noise ^= noise >> 7;
+        noise ^= noise << 17;
+        let n2 = (noise as f32 / u64::MAX as f32) - 0.5;
+        *s += Complex::new(n1 * 0.01, n2 * 0.01);
+    }
+    let mut wb = IridiumWideband::new(fs).unwrap();
+    let mut out = wb.process(&sig);
+    out.extend(wb.finish().into_iter().map(|(_, b)| b));
+    out.iter().filter(|b| decode_bits(&b.bits).is_some_and(|f| f.kind == "ring-alert")).count()
+}
+
+#[test]
+fn duplicate_filter_times_each_frame() {
+    // Both copies arrive in one read. Within 100 ms of each other they are
+    // one frame seen twice; further apart, two transmissions.
+    assert_eq!(repeats_decoded(0.05), 1);
+    assert_eq!(repeats_decoded(0.15), 2);
+}
+
 // IGNORED: zero-order-hold ×8 upsampling synthesizes strong spectral images at
 // ±250 kHz that the per-peak detector (gr-iridium fft_burst_tagger style) tags as
 // separate bursts; the image cluster confuses the fundamental's recovery. This is

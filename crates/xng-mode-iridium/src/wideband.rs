@@ -177,8 +177,8 @@ pub struct IridiumWideband {
     /// Per-burst extraction settings, shared with the worker jobs.
     cfg: Arc<ExtractCfg>,
     /// Finished jobs come back on this channel as (group, index, bursts).
-    tx: mpsc::Sender<(u64, usize, Vec<WidebandBurst>)>,
-    rx: mpsc::Receiver<(u64, usize, Vec<WidebandBurst>)>,
+    tx: mpsc::Sender<(u64, usize, Vec<Found>)>,
+    rx: mpsc::Receiver<(u64, usize, Vec<Found>)>,
     /// Groups submitted but not yet released, by submission order.
     pending: BTreeMap<u64, Group>,
     next_group: u64,
@@ -924,9 +924,10 @@ impl IridiumWideband {
                     break;
                 }
                 let group = e.remove();
-                for (part, t) in group.parts.into_iter().zip(group.starts) {
-                    for b in part.into_iter().flatten() {
-                        if self.fresh(&b, t) {
+                for (part, t0) in group.parts.into_iter().zip(group.starts) {
+                    for (uw, b) in part.into_iter().flatten() {
+                        // Each frame's own time: window start + its unique word.
+                        if self.fresh(&b, t0 + uw / CHANNEL_RATE) {
                             out.push((group.stamp, b));
                         }
                     }
@@ -943,7 +944,7 @@ impl IridiumWideband {
         }
     }
 
-    fn store(pending: &mut BTreeMap<u64, Group>, g: u64, i: usize, r: Vec<WidebandBurst>) {
+    fn store(pending: &mut BTreeMap<u64, Group>, g: u64, i: usize, r: Vec<Found>) {
         if let Some(group) = pending.get_mut(&g) {
             group.parts[i] = Some(r);
             group.remaining -= 1;
@@ -1014,11 +1015,15 @@ impl ExtractCfg {
 /// One `process` call's finished bursts, released together once all are done.
 struct Group {
     stamp: Stamp,
-    parts: Vec<Option<Vec<WidebandBurst>>>,
+    parts: Vec<Option<Vec<Found>>>,
     /// Each part's window start, seconds of stream time (duplicate filter).
     starts: Vec<f64>,
     remaining: usize,
 }
+
+/// A demodulated frame and where its unique word starts, in channel samples
+/// from the start of its burst window.
+type Found = (f64, WidebandBurst);
 
 /// Clear `mask` over `c` ± `hw` bins. Bins are in FFT order, so the range
 /// wraps across DC (bin 0 neighbours bin nfft-1).
@@ -1235,15 +1240,15 @@ pub(crate) fn burst_demod() -> bool {
 }
 
 /// Every frame the burst demodulator finds in one window.
-fn burst_extract(cfg: &ExtractCfg, chan: &[Complex<f32>], f_off: f64) -> Vec<WidebandBurst> {
+fn burst_extract(cfg: &ExtractCfg, chan: &[Complex<f32>], f_off: f64) -> Vec<Found> {
     crate::burstdemod::demod_burst(chan, cfg.freq_hz(f_off), true)
         .into_iter()
-        .map(|f| WidebandBurst { offset_hz: f_off + f.cfo_hz, bits: f.bits, alt_bits: None, soft: None })
+        .map(|f| (f.uw_pos, WidebandBurst { offset_hz: f_off + f.cfo_hz, bits: f.bits, alt_bits: None, soft: None }))
         .collect()
 }
 
 /// Downmix one finished burst to the channel rate and demodulate.
-fn extract(cfg: &ExtractCfg, input: JobInput, f_off: f64) -> Vec<WidebandBurst> {
+fn extract(cfg: &ExtractCfg, input: JobInput, f_off: f64) -> Vec<Found> {
     let samples = match input {
         JobInput::Samples(s) => s,
         JobInput::Blocks { blocks, b0, s0, count, c } => {
@@ -1298,7 +1303,7 @@ fn extract_chan(
     plain: impl FnOnce() -> Vec<Complex<f32>>,
     f_off: f64,
     coarse: bool,
-) -> Vec<WidebandBurst> {
+) -> Vec<Found> {
     // Two candidate demods, one per filter: the RRC matched filter rescues
     // weak bursts, the unfiltered path keeps clean strong ones the matched
     // filter would corrupt, and only the frame decode (BCH/CRC) can tell
@@ -1308,13 +1313,13 @@ fn extract_chan(
     // search around each), or the whole burst if the matched filter found
     // no valid frame. One frame per slot is emitted, in time order.
     let Some(mf_chan) = mf_chan else {
-        return demod_channel(plain(), f_off, None, coarse).into_iter().map(|(_, b)| b).collect();
+        return demod_channel(plain(), f_off, None, coarse);
     };
     let mf = demod_channel(mf_chan, f_off, None, coarse);
     let mf_valid: Vec<bool> = mf.iter().map(|(_, b)| crate::bits_valid(&b.bits)).collect();
     let failed: Vec<f64> = mf.iter().zip(&mf_valid).filter(|(_, &v)| !v).map(|((p, _), _)| *p).collect();
     if !mf.is_empty() && failed.is_empty() {
-        return mf.into_iter().map(|(_, b)| b).collect();
+        return mf;
     }
     // No valid matched-filter frame at all: its slots may be false locks,
     // so scan the whole burst unfiltered rather than only those slots.
@@ -1341,14 +1346,14 @@ fn extract_chan(
         }
     }
     keep.sort_by(|a, b| a.0.total_cmp(&b.0));
-    keep.into_iter().map(|(_, _, b)| b).collect()
+    keep.into_iter().map(|(p, _, b)| (p, b)).collect()
 }
 
 /// Seed the per-burst noise floor and run the single-channel demodulator on
 /// one (optionally matched-filtered) channel segment; returns every frame it
 /// recovers with its unique word's position, offset back to the capture
 /// center. `targets`: only the slots near these unique-word positions.
-fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, targets: Option<&[f64]>, coarse: bool) -> Vec<(f64, WidebandBurst)> {
+fn demod_channel(mut chan: Vec<Complex<f32>>, f_off: f64, targets: Option<&[f64]>, coarse: bool) -> Vec<Found> {
     // Robust noise-floor estimate (20th percentile of channel power): the
     // segment is pre-roll + burst + post, so a low order statistic lands in
     // the noise regardless of burst length. Seeds the demod, whose own EMA
