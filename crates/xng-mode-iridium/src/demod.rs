@@ -62,8 +62,10 @@ pub struct DemodBurst {
     /// (`XNG_IRIDIUM_MAX_EFFORT`); `None` on the default hard path. Derived
     /// from each QPSK symbol's distance from its decision boundary (IRID-5).
     pub soft: Option<Vec<f32>>,
-    /// Where the frame's unique word starts, in channel samples from the start
-    /// of the demodulated segment (pairs up the same frame from two filters).
+    /// Where the frame's unique word starts, in channel samples (pairs up the
+    /// same frame from two filters). From `process`: counted from the start
+    /// of the stream, across buffer drains. From `acquire_multi` and
+    /// `acquire_at`: counted from the start of the `chan` slice passed in.
     pub uw_pos: f64,
 }
 
@@ -934,20 +936,25 @@ impl IridiumDemod {
         // gr's multi-frame loop is unbounded; cap generously (a 90 ms burst holds
         // ~11 duplex slots; long IRA/simplex frames fewer).
         let mut next_target = 0;
-        for _ in 0..32 {
+        // Targeted: one pass per target, however many.
+        let attempts = targets.map_or(32, <[f64]>::len);
+        for _ in 0..attempts {
             let hi = match targets {
                 Some(ts) => {
                     let Some(&t) = ts.get(next_target) else { break };
                     next_target += 1;
                     // Sync (preamble) start of this slot, ± the window; the
                     // frame's CFO is estimated at its own preamble.
+                    // Both bounds come from the target before clipping, so
+                    // a slot near the start keeps its centre.
                     let w = target_syms * self.sps;
-                    search_lo = (t - 16.0 * self.sps - w).max(0.0).floor();
+                    let lo = (t - 16.0 * self.sps - w).floor();
+                    search_lo = lo.max(0.0);
                     cfo_pos = search_lo + w;
                     if search_lo + min_frame > end {
                         continue;
                     }
-                    (search_lo + 2.0 * w + 1.0).min(end)
+                    (lo + 2.0 * w + 1.0).min(end)
                 }
                 None => {
                     if search_lo + min_frame > end {
