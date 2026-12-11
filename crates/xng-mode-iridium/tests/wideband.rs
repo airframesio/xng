@@ -32,7 +32,9 @@ fn ira_bits(sat: u32) -> Vec<u8> {
         padded.push(0);
     }
     let mut nblk = padded.len() / 21;
-    while (nblk - 3) % 2 != 0 {
+    // Pad to at least 9 blocks (24 + 9 * 31 bits = 152 symbols): real ring
+    // alerts are longer than the shortest duplex frame burstdemod accepts.
+    while (nblk - 3) % 2 != 0 || nblk < 9 {
         padded.extend(std::iter::repeat(0).take(21));
         nblk += 1;
     }

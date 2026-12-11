@@ -684,6 +684,12 @@ fn attempt(w: &mut Work, filt: &[C32], band: Band, reanchor: bool) -> Attempt {
     } else {
         w.extend_mf(uw + span_len);
         tr.run(&w.mf[uw..], span_len, band.max_syms, &mut syms);
+        // The span check above counted samples; the frame may have ended
+        // well inside them.
+        if syms.len() < band.min_syms {
+            w.syms = syms;
+            return Attempt::Rejected { uw: uw_abs };
+        }
         let last = syms[syms.len() - 1];
         let resid_hz = last.phase / TAU * SYMBOL_RATE / syms.len() as f64;
         Attempt::Frame(Frame {
@@ -987,6 +993,22 @@ mod tests {
         add_noise(&mut x, 1e-5, &mut Rng(12));
         assert!(demod_burst(&x, Some(CENTRE), false).is_empty());
         assert!(demod_burst(&x, Some(CENTRE), true).is_empty());
+    }
+
+    #[test]
+    fn short_burst() {
+        // 20 payload symbols, then silence: below the duplex minimum whether
+        // the window ends with the burst or runs on past it.
+        let mut rng = Rng(15);
+        let b = burst(false, frame_bits(false, 20, &mut rng));
+        for pad in [0, 200] {
+            let mut x = window_for(&b);
+            x.resize(x.len() + pad * SPS, C32::default());
+            add_burst(&mut x, &b);
+            add_noise(&mut x, 1e-5, &mut Rng(16));
+            assert!(demod_burst(&x, Some(CENTRE), false).is_empty(), "pad {pad}");
+            assert!(demod_burst(&x, Some(CENTRE), true).is_empty(), "pad {pad} multi");
+        }
     }
 
     #[test]
