@@ -46,6 +46,24 @@ label's two octets into group, major and minor (it reproduces the Siemens
 values and S-5800's label numbers), and the extra `00` octet in Union
 Pacific indications. The code says so where it relies on them.
 
+## Label names (`labels.rs`) and field layouts (`fields.rs`)
+
+From ATCS Specification 250 "Message Formats" revision 3.0 (1993),
+appendices B and C, and Specification 200 revision 3.0, read from an
+archived public copy that is not redistributed (AAR documents). Facts
+only: message names and numbers, the label formula, field order, sizes,
+units and code values. Names are reworded into plain lower case; no text
+or record definitions are copied. The copy is cut short (no main body),
+so the byte order of integers is inferred from the note that the label is
+the exception sent most significant octet first.
+
+None of these layouts has been checked against a real recording; each is
+applied only on an exact length match. The code line layouts seen on air
+differ from revision 3.0's (no time stamp, one-octet counters).
+
+`tests/siemens_manual.rs`: three packets printed as hex dumps in the
+public Siemens manual COM-00-21-02 (A53682 Airlink base communications).
+
 Nothing comes from ATCS Monitor: it is closed source and was not run.
 
 ## Demodulator (`demod.rs`)
