@@ -64,8 +64,10 @@ def main():
     if not args.data and os.environ.get("XNG_CORPUS"):
         args.data = os.path.join(os.environ["XNG_CORPUS"], "iq", "dronerf")
     # Enrolment excerpts are needed only when no profile database is given.
+    # With profiles given, one set with excerpts is enough (empty sets are
+    # skipped below).
     need = ["enr"] if not args.profiles else [s for s in args.sets.split(",") if s]
-    if not args.data or not all(glob.glob(os.path.join(args.data, s, "*.cf32")) for s in need):
+    if not args.data or not any(glob.glob(os.path.join(args.data, s, "*.cf32")) for s in need):
         print("drone-rf bench: no excerpts (pass DATA or set XNG_CORPUS); skipped")
         return
 
