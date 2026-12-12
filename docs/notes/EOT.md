@@ -213,10 +213,10 @@ external reference; the off-air recording is.
 - **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
   S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
   units. The battery charge, spare and turbine names follow PyEOT.
-- **HOT commands checked on synthetic IQ only.** No real HOT -> EOT
-  recording yet. The parity bit order is not stated in S-5701, so both
-  orders are accepted (`parity_msb_first` shows up in the JSON if the
-  unexpected one matched).
+- **HOT check-bit order.** The standard sends the 33 check bits LSB
+  first, and only that order is accepted. All 91 commands
+  decoded from two off-air HOT recordings (not public) used it; accepting
+  both orders doubled the noise words that pass.
 - **No position output.** EOT carries no fix.
 
 ## S-5701 check (2026-12-09)
@@ -239,8 +239,11 @@ HOT -> EOT (new, `hot.rs`): 456 bits of bit sync, a 24-bit frame sync
 is BCH(63,30) (generator 0x37CD0EB67, no mask) plus an odd parity bit. The
 30 information bits are chaining (11), message type (000), the 17-bit unit
 ID of the target EOT and an 8-bit command (0x55 status request, 0xAA
-emergency), both LSB first. xng checks each copy (repairing up to two bit
-errors), then a bitwise majority.
+emergency), both LSB first. xng decodes each copy as an extended (64,30)
+code (BCH repair plus the parity bit, at most two bits fixed in all), takes
+the information word most good copies agree on, and falls back to a bitwise
+majority of the three. A constant information word (all 0 or all 1, which
+is what a frame sync followed by dead air repairs to) is rejected.
 
 ## Gotchas
 

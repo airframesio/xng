@@ -15,14 +15,25 @@
 //!
 //! The 33 parity bits are the remainder of the information polynomial
 //! (first-sent bit = highest power) times x^33, divided by the generator
-//! 0x37CD0EB67, with no mask. The spec does not say in which order the
-//! remainder goes out. The EOT -> HOT check (`bch.rs`, confirmed on real
-//! packets) works out to the remainder sent lowest power first, so that is
-//! the order tried first; the other order is also accepted until a real HOT
-//! recording settles it.
+//! 0x37CD0EB67, with no mask, sent lowest power first: the standard sends
+//! the BCH code LSB first, the same as the EOT -> HOT check
+//! (`bch.rs`), and every command in two off-air HOT recordings (91 of 91)
+//! used that order. The other order is not accepted: it would double the
+//! words that pass.
 //!
-//! Decoding: each of the three copies is checked (and repaired up to two bit
-//! errors), then a bitwise majority of the three. The first good one wins.
+//! Decoding treats each 64-bit block as an extended (64,30) code, distance 8:
+//! the BCH repair and the odd parity bit together, with a wrong parity bit
+//! counted as one more bit fixed. A copy is good with at most two bits fixed
+//! in all, which leaves every pattern of up to five errors detected. The
+//! copies that agree most (then the one with the fewest fixes) win; if no
+//! copy is good, the bitwise majority of the three is tried the same way.
+//!
+//! The all-zero and all-one words are codewords too, so a frame sync followed
+//! by dead air (a constant run of bits) would decode as a command to unit 0.
+//! An information word that is all one value is rejected: a real command
+//! always mixes chaining 11 with message type 000. Such a copy is dropped
+//! before the copies are compared, so dead air after one good copy cannot
+//! outvote it.
 
 use serde::Serialize;
 use std::collections::HashMap;
@@ -65,14 +76,10 @@ pub struct HotCommand {
     pub command_text: &'static str,
     /// How many of the three copies checked out on their own.
     pub copies_ok: u8,
-    /// Bits the BCH repair flipped in the copy that was used.
+    /// Bits fixed in the copy that was used, the parity bit included.
     pub corrected: u32,
-    /// Whether that copy's odd parity bit was right.
+    /// Whether that copy's odd parity bit was right as received.
     pub parity_ok: bool,
-    /// True when the parity went out highest power first (the order the
-    /// spec does not fix; false is the expected one).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub parity_msb_first: bool,
 }
 
 fn info_value(info: &[u8]) -> u64 {
@@ -100,33 +107,24 @@ pub fn encode(info: &[u8]) -> Vec<u8> {
     out
 }
 
-fn received_parity(word: &[u8], msb_first: bool) -> u64 {
-    (0..PARITY_BITS).fold(0u64, |v, k| {
-        let bit = word[INFO_BITS + k] as u64 & 1;
-        if msb_first {
-            v | bit << (PARITY_BITS - 1 - k)
-        } else {
-            v | bit << k
-        }
-    })
+fn received_parity(word: &[u8]) -> u64 {
+    (0..PARITY_BITS).fold(0u64, |v, k| v | (word[INFO_BITS + k] as u64 & 1) << k)
 }
 
-fn syndrome(word: &[u8], msb_first: bool) -> u64 {
-    remainder(&word[..INFO_BITS]) ^ received_parity(word, msb_first)
+fn syndrome(word: &[u8]) -> u64 {
+    remainder(&word[..INFO_BITS]) ^ received_parity(word)
 }
 
-/// Syndromes of every one- and two-bit error, for each parity order.
-fn table(msb_first: bool) -> &'static HashMap<u64, (u8, u8)> {
-    static LSB: OnceLock<HashMap<u64, (u8, u8)>> = OnceLock::new();
-    static MSB: OnceLock<HashMap<u64, (u8, u8)>> = OnceLock::new();
-    let cell = if msb_first { &MSB } else { &LSB };
-    cell.get_or_init(|| {
+/// Syndromes of every one- and two-bit error.
+fn table() -> &'static HashMap<u64, (u8, u8)> {
+    static TABLE: OnceLock<HashMap<u64, (u8, u8)>> = OnceLock::new();
+    TABLE.get_or_init(|| {
         let zero = vec![0u8; CODE_BITS];
         let single: Vec<u64> = (0..CODE_BITS)
             .map(|i| {
                 let mut w = zero.clone();
                 w[i] = 1;
-                syndrome(&w, msb_first)
+                syndrome(&w)
             })
             .collect();
         let mut t = HashMap::new();
@@ -141,28 +139,22 @@ fn table(msb_first: bool) -> &'static HashMap<u64, (u8, u8)> {
 }
 
 /// Check and repair (up to two bit errors) a 63-bit codeword. Returns the
-/// bits flipped and the parity order that matched.
-pub fn repair(word: &mut [u8]) -> Option<(u32, bool)> {
+/// bits flipped.
+pub fn repair(word: &mut [u8]) -> Option<u32> {
     if word.len() != CODE_BITS {
         return None;
     }
-    for msb_first in [false, true] {
-        if syndrome(word, msb_first) == 0 {
-            return Some((0, msb_first));
-        }
+    let s = syndrome(word);
+    if s == 0 {
+        return Some(0);
     }
-    for msb_first in [false, true] {
-        let s = syndrome(word, msb_first);
-        if let Some(&(i, j)) = table(msb_first).get(&s) {
-            word[i as usize] ^= 1;
-            if j == u8::MAX {
-                return Some((1, msb_first));
-            }
-            word[j as usize] ^= 1;
-            return Some((2, msb_first));
-        }
+    let &(i, j) = table().get(&s)?;
+    word[i as usize] ^= 1;
+    if j == u8::MAX {
+        return Some(1);
     }
-    None
+    word[j as usize] ^= 1;
+    Some(2)
 }
 
 fn field_lsb_first(bits: &[u8]) -> u32 {
@@ -177,8 +169,29 @@ fn command_text(c: u8) -> &'static str {
     }
 }
 
-/// A repaired codeword: bits, bits flipped, parity order, odd parity good.
-type Repaired = (Vec<u8>, u32, bool, bool);
+/// Most bits fixed in one 64-bit block, the parity bit included.
+pub const MAX_FIXED: u32 = 2;
+
+/// A decoded block: the 63 codeword bits, bits fixed (parity bit included),
+/// and whether the received parity bit was right.
+type Decoded = (Vec<u8>, u32, bool);
+
+/// Decode one 64-bit block (codeword plus odd parity bit).
+fn decode_block(block: &[u8]) -> Option<Decoded> {
+    let mut w = block[..CODE_BITS].to_vec();
+    let mut fixed = repair(&mut w)?;
+    let ones = w.iter().map(|&x| x as u32).sum::<u32>() + block[CODE_BITS] as u32;
+    let parity_ok = ones % 2 == 1;
+    if !parity_ok {
+        fixed += 1;
+    }
+    (fixed <= MAX_FIXED).then_some((w, fixed, parity_ok))
+}
+
+/// Whether an information word is all one value (dead air, not a command).
+fn constant(w: &[u8]) -> bool {
+    w[..INFO_BITS].iter().all(|&b| b == w[0])
+}
 
 /// Decode the [`BODY_BITS`] bits that follow the frame sync.
 pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
@@ -186,25 +199,27 @@ pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
         return None;
     }
     let blocks: Vec<&[u8]> = body[..BODY_BITS].chunks(BLOCK_BITS).collect();
-    let mut repaired: Vec<Option<Repaired>> = Vec::new();
-    for b in &blocks {
-        let mut w = b[..CODE_BITS].to_vec();
-        let parity_ok = b.iter().map(|&x| x as u32).sum::<u32>() % 2 == 1;
-        repaired.push(repair(&mut w).map(|(n, msb)| (w, n, msb, parity_ok)));
-    }
-    let copies_ok = repaired.iter().filter(|r| r.is_some()).count() as u8;
-    let mut best = repaired.into_iter().flatten().min_by_key(|r| r.1);
-    if best.is_none() {
-        let mut vote: Vec<u8> = (0..BLOCK_BITS)
-            .map(|i| (blocks.iter().map(|b| b[i] as u32).sum::<u32>() >= 2) as u8)
-            .collect();
-        let parity_ok = vote.iter().map(|&x| x as u32).sum::<u32>() % 2 == 1;
-        if let Some((n, msb)) = repair(&mut vote[..CODE_BITS]) {
-            vote.truncate(CODE_BITS);
-            best = Some((vote, n, msb, parity_ok));
+    let good: Vec<Decoded> = blocks
+        .iter()
+        .filter_map(|b| decode_block(b))
+        .filter(|d| !constant(&d.0))
+        .collect();
+    let copies_ok = good.len() as u8;
+    // The information word most copies agree on, then the fewest fixes.
+    let agree = |d: &Decoded| good.iter().filter(|o| o.0[..INFO_BITS] == d.0[..INFO_BITS]).count();
+    let best = match good.iter().max_by_key(|d| (agree(d), std::cmp::Reverse(d.1))) {
+        Some(d) => d.clone(),
+        None => {
+            let vote: Vec<u8> = (0..BLOCK_BITS)
+                .map(|i| (blocks.iter().map(|b| b[i] as u32).sum::<u32>() >= 2) as u8)
+                .collect();
+            decode_block(&vote)?
         }
+    };
+    let (w, corrected, parity_ok) = best;
+    if constant(&w) {
+        return None;
     }
-    let (w, corrected, parity_msb_first, parity_ok) = best?;
     let message_type = field_lsb_first(&w[2..5]) as u8;
     let command = field_lsb_first(&w[22..30]) as u8;
     Some(HotCommand {
@@ -216,7 +231,6 @@ pub fn parse_body(body: &[u8]) -> Option<HotCommand> {
         copies_ok,
         corrected,
         parity_ok,
-        parity_msb_first,
     })
 }
 
@@ -268,7 +282,6 @@ mod tests {
         assert_eq!(c.message_type, 0);
         assert_eq!(c.copies_ok, 3);
         assert!(c.parity_ok);
-        assert!(!c.parity_msb_first);
     }
 
     #[test]
@@ -303,12 +316,80 @@ mod tests {
     }
 
     #[test]
-    fn accepts_msb_first_parity_and_rejects_noise() {
+    fn parity_bit_counts_as_a_fix() {
+        // Only the parity bit wrong, in every copy: one fix.
+        let mut bits = frame_bits(31_337, CMD_STATUS_REQUEST);
+        for copy in 0..3 {
+            bits[24 + copy * BLOCK_BITS + CODE_BITS] ^= 1;
+        }
+        let c = parse_body(&bits[24..]).unwrap();
+        assert_eq!(c.unit_addr, 31_337);
+        assert_eq!(c.corrected, 1);
+        assert!(!c.parity_ok);
+        assert_eq!(c.copies_ok, 3);
+
+        // Two codeword errors plus a wrong parity bit is three fixes, over
+        // the budget, in every copy (and so in the majority too).
+        let mut bits = frame_bits(31_337, CMD_STATUS_REQUEST);
+        for copy in 0..3 {
+            for i in [4, 44, CODE_BITS] {
+                bits[24 + copy * BLOCK_BITS + i] ^= 1;
+            }
+        }
+        assert_eq!(parse_body(&bits[24..]), None);
+    }
+
+    #[test]
+    fn rejects_constant_bodies() {
+        // A frame sync then dead air: the slicer gives a constant run, which
+        // is within reach of the all-zero or all-one codeword.
+        assert_eq!(parse_body(&[0; BODY_BITS]), None);
+        assert_eq!(parse_body(&[1; BODY_BITS]), None);
+        let mut body = [0u8; BODY_BITS];
+        for i in [5, 70, 150] {
+            body[i] = 1;
+        }
+        assert_eq!(parse_body(&body), None);
+    }
+
+    #[test]
+    fn dead_air_does_not_outvote_a_good_copy() {
+        // One good copy, then the carrier drops: copies 2 and 3 are zeros,
+        // which decode (one parity fix each) and agree with each other.
+        let mut bits = frame_bits(31337, CMD_STATUS_REQUEST);
+        for b in &mut bits[24 + BLOCK_BITS..24 + BODY_BITS] {
+            *b = 0;
+        }
+        let c = parse_body(&bits[24..]).unwrap();
+        assert_eq!(c.unit_addr, 31337);
+        assert_eq!(c.command, CMD_STATUS_REQUEST);
+        assert_eq!(c.copies_ok, 1);
+    }
+
+    #[test]
+    fn copies_that_agree_win() {
+        // Copy 1 is a clean but different command; copies 2 and 3 each need
+        // one fix and agree. Agreement beats fewer fixes.
+        let other = frame_bits(1000, CMD_EMERGENCY);
+        let mut bits = frame_bits(2000, CMD_STATUS_REQUEST);
+        bits[24..24 + BLOCK_BITS].copy_from_slice(&other[24..24 + BLOCK_BITS]);
+        bits[24 + BLOCK_BITS + 9] ^= 1;
+        bits[24 + 2 * BLOCK_BITS + 33] ^= 1;
+        let c = parse_body(&bits[24..]).unwrap();
+        assert_eq!(c.unit_addr, 2000);
+        assert_eq!(c.corrected, 1);
+        assert_eq!(c.copies_ok, 3);
+    }
+
+    #[test]
+    fn rejects_msb_first_parity_and_noise() {
+        // The check bits sent highest power first are not a codeword (and
+        // are more than two bits from one).
         let info = info_bits(777, CMD_STATUS_REQUEST);
         let r = remainder(&info);
         let mut w = info.clone();
         w.extend((0..PARITY_BITS).map(|k| (r >> (PARITY_BITS - 1 - k) & 1) as u8));
-        assert_eq!(repair(&mut w.clone()), Some((0, true)));
+        assert_eq!(repair(&mut w.clone()), None);
 
         let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
         let mut hits = 0;

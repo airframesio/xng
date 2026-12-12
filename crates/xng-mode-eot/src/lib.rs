@@ -226,7 +226,8 @@ impl EotChannelDecoder {
 }
 
 /// Convert a decoded HOT -> EOT command into the normalized bus message
-/// (`kind` "hot"; `crc_ok` means a copy passed BCH(63,30)).
+/// (`kind` "hot"; `crc_ok` means a copy, or the majority of the three,
+/// passed BCH(63,30) and its parity bit).
 pub fn command_to_message(c: &HotCommand, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
     let details = serde_json::to_value(c).unwrap_or(serde_json::Value::Null);
     Message {
