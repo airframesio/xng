@@ -18,8 +18,8 @@ use std::collections::HashMap;
 
 use num_complex::Complex;
 use xng_dsp::Ddc;
-use xng_mode_bluetooth::BleChannelDecoder;
 use xng_mode_dronelink::features::BurstFeatures;
+use xng_mode_rid_bt::RidBtChannelDecoder;
 use xng_mode_rid_wifi::RidWifiSdrDecoder;
 use xng_types::{Message, Provenance};
 
@@ -47,7 +47,8 @@ struct WifiSlot {
 
 struct BleSlot {
     freq_hz: u64,
-    dec: BleChannelDecoder,
+    /// Bluetooth LE advertising receiver with the Remote ID decoder on top.
+    dec: RidBtChannelDecoder,
     last_ok_s: f64,
 }
 
@@ -171,7 +172,7 @@ impl FrameHandoff {
                     continue;
                 }
                 let off = ch as f64 - self.center_hz as f64;
-                let Ok(dec) = BleChannelDecoder::new(self.rate, off, ch) else {
+                let Ok(dec) = RidBtChannelDecoder::new(self.rate, off, ch) else {
                     self.holdoff.insert(ch, f64::INFINITY);
                     continue;
                 };
@@ -183,8 +184,8 @@ impl FrameHandoff {
     }
 
     /// Feed one capture block and the bursts the link detector found in it.
-    /// Returns drone messages: Remote ID and maker sightings from Wi-Fi
-    /// beacons, maker sightings from Bluetooth advertisements.
+    /// Returns drone messages: Remote ID and maker sightings, from Wi-Fi
+    /// beacons and from Bluetooth advertisements.
     pub fn process(&mut self, iq: &[Complex<f32>], bursts: &[BurstFeatures], source: &Provenance) -> Vec<Message> {
         self.note(bursts);
         self.samples += iq.len() as u64;
@@ -202,14 +203,17 @@ impl FrameHandoff {
             out.extend(msgs);
         }
         for s in &mut self.ble {
-            let frames = s.dec.process(iq);
-            let noise = s.dec.noise_dbfs();
+            let src = slot_source(source, s.freq_hz, s.dec.channel_rate());
+            let (frames, rid) = s.dec.process_frames(iq, &src);
             if !frames.is_empty() {
                 s.last_ok_s = now;
                 self.stats.ble_frames_ok += frames.len() as u64;
             }
+            out.extend(rid);
+            let ble = s.dec.ble_mut();
+            let noise = ble.noise_dbfs();
             for f in &frames {
-                out.extend(s.dec.drone_sighting(f, s.freq_hz, noise, slot_source(source, s.freq_hz, s.dec.channel_rate())));
+                out.extend(ble.drone_sighting(f, s.freq_hz, noise, src.clone()));
             }
         }
         self.stats.messages += out.len() as u64;
@@ -241,11 +245,14 @@ impl FrameHandoff {
     pub fn finish(&mut self, source: &Provenance) -> Vec<Message> {
         let mut out = Vec::new();
         for s in &mut self.ble {
-            let frames = s.dec.flush();
-            let noise = s.dec.noise_dbfs();
+            let src = slot_source(source, s.freq_hz, s.dec.channel_rate());
+            let (frames, rid) = s.dec.flush_frames(&src);
             self.stats.ble_frames_ok += frames.len() as u64;
+            out.extend(rid);
+            let ble = s.dec.ble_mut();
+            let noise = ble.noise_dbfs();
             for f in &frames {
-                out.extend(s.dec.drone_sighting(f, s.freq_hz, noise, slot_source(source, s.freq_hz, s.dec.channel_rate())));
+                out.extend(ble.drone_sighting(f, s.freq_hz, noise, src.clone()));
             }
         }
         self.stats.messages += out.len() as u64;
@@ -321,6 +328,49 @@ mod tests {
         h.samples += (61.0 * h.rate) as u64;
         h.process(&quiet, &all[..3], &prov());
         assert_eq!(h.active().0.len(), 3, "tried again after the hold-off");
+    }
+
+    /// Remote ID over Bluetooth 4 comes through the hand-off: a synthetic
+    /// Basic ID advertisement on 2402 MHz in a 4 MS/s capture.
+    #[test]
+    fn bluetooth_remote_id_comes_through() {
+        use xng_mode_bluetooth::ble::{build_adv_pdu, demod::air_bits, PduType};
+        use xng_types::MessageBody;
+        // ASTM F3411 Basic ID: serial number, helicopter/multirotor.
+        let mut msg = vec![0x02, 0x12];
+        msg.extend_from_slice(b"XNGTEST0000000000001");
+        msg.extend_from_slice(&[0, 0, 0]);
+        let mut ad = vec![0x1E, 0x16, 0xFA, 0xFF, 0x0D, 0x01];
+        ad.extend_from_slice(&msg);
+        let pdu = build_adv_pdu(PduType::AdvNonconnInd, true, &[0xC0, 0xFF, 0xEE, 0x12, 0x34, 0x56], &ad);
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut noise = |n: usize| -> Vec<Complex<f32>> {
+            (0..n)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let a = ((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
+                    Complex::new(a * 0.01, -a * 0.007)
+                })
+                .collect()
+        };
+        let mut iq = noise(16_000);
+        iq.extend(xng_mode_bluetooth::gfsk::modulate(&air_bits(37, &pdu), 4, 0.5, 0.5));
+        iq.extend(noise(16_000));
+        let mut h = FrameHandoff::new(4e6, 2_402_000_000);
+        let mut msgs = h.process(&iq, &[burst(0.0, 1.0e6, 376e-6)], &prov());
+        msgs.extend(h.finish(&prov()));
+        assert_eq!(h.active(), (vec![], vec![2_402_000_000]));
+        assert_eq!(h.stats.ble_frames_ok, 1);
+        let ids: Vec<String> = msgs
+            .iter()
+            .filter_map(|m| match &m.body {
+                MessageBody::Drone { details, .. } => details["id"].as_str().map(String::from),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, vec!["XNGTEST0000000000001".to_string()]);
     }
 
     #[test]

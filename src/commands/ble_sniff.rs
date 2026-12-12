@@ -54,7 +54,37 @@ pub fn messages(
     session
         .push(rec)
         .into_iter()
-        .filter_map(|d| match d {
+        .flat_map(|d| one(d, when, rec.ts, bt5_only, &source))
+        .collect()
+}
+
+/// Whether a drone sighting for `addr` is due: one per address every
+/// [`xng_mode_bluetooth::DRONE_REPORT_S`] seconds of capture time, however
+/// many advertising channels the sniffer hears it on.
+fn sighting_due(addr: [u8; 6], ts: f64) -> bool {
+    static LAST: std::sync::Mutex<Option<std::collections::HashMap<[u8; 6], f64>>> = std::sync::Mutex::new(None);
+    let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let last = guard.get_or_insert_with(Default::default);
+    if last.len() > 1024 {
+        last.clear();
+    }
+    match last.get(&addr) {
+        Some(&t) if ts >= t && ts - t < xng_mode_bluetooth::DRONE_REPORT_S => false,
+        _ => {
+            last.insert(addr, ts);
+            true
+        }
+    }
+}
+
+fn one(
+    d: Decoded,
+    when: DateTime<Utc>,
+    ts: f64,
+    bt5_only: bool,
+    source: &dyn Fn() -> Provenance,
+) -> Vec<Message> {
+    match d {
             Decoded::Bt5(r) => {
                 let mut m = xng_mode_ble5::to_message(&r, when, source());
                 let rssi = (r.packet.rssi_dbfs != 0.0).then_some(r.packet.rssi_dbfs);
@@ -62,7 +92,7 @@ pub fn messages(
                 // Measurements only xng's own demodulator makes.
                 let (MessageBody::Bluetooth { details, .. } | MessageBody::Drone { details, .. }) = &mut m.body
                 else {
-                    return Some(m);
+                    return vec![m];
                 };
                 let strip = |v: &mut serde_json::Value| {
                     if let Some(o) = v.as_object_mut() {
@@ -74,20 +104,26 @@ pub fn messages(
                 if let Some(link) = details.get_mut("link") {
                     strip(link);
                 }
-                Some(m)
+                vec![m]
             }
             Decoded::Legacy(a, channel) => {
                 if bt5_only {
-                    return None;
+                    return Vec::new();
                 }
                 let freq = xng_mode_ble5::ll::channel_freq_hz(channel).unwrap_or(0);
                 let signal = SignalQuality { rssi_db: a.rssi_db, ..Default::default() };
-                let mut m = xng_mode_bluetooth::ble_report_to_message(&a, freq, signal, None, source());
+                let mut m = xng_mode_bluetooth::ble_report_to_message(&a, freq, signal.clone(), None, source());
                 m.timestamp = when;
-                Some(m)
+                // A drone flown over Bluetooth, named by what it advertises.
+                let sighting = xng_mode_bluetooth::ble_drone_sighting(&a, freq, signal, source())
+                    .filter(|_| a.adv_addr.is_some_and(|addr| sighting_due(addr, ts)))
+                    .map(|mut s| {
+                        s.timestamp = when;
+                        s
+                    });
+                std::iter::once(m).chain(sighting).collect()
             }
-        })
-        .collect()
+    }
 }
 
 fn open(opts: &BleSniffOpts) -> anyhow::Result<(Box<dyn Read + Send>, Option<std::process::Child>)> {
@@ -205,6 +241,30 @@ mod tests {
     /// A real nRF Sniffer capture of long-range Remote ID (see
     /// crates/xng-mode-ble5/tests/sniffer.rs for its origin).
     const SLICE: &[u8] = include_bytes!("../../crates/xng-mode-ble5/tests/fixtures/odid_bt5_lr_slice.pcapng");
+
+    /// A real Parrot Mambo advertisement (see
+    /// crates/xng-mode-bluetooth/tests/drone_name.rs for its origin).
+    #[test]
+    fn a_drone_advertising_its_name_is_a_sighting_once_per_interval() {
+        use xng_mode_bluetooth::ble::{AdvReport, Phy};
+        let hex = "422322e6a5a83ad00201060bff4300cf190b09030001000d094d616d626f5f363735333933";
+        let pdu: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+        let report = || AdvReport::from_pdu(&pdu, 37, Phy::Le1M, true, Some(-60.0)).unwrap();
+        let source = || Provenance { station: StationIdentity::new("T"), app: AppInfo::xng(), sdr: None, channel: None };
+        let when = Utc::now();
+        let kinds = |ts: f64| -> Vec<bool> {
+            one(Decoded::Legacy(Box::new(report()), 37), when, ts, false, &source)
+                .iter()
+                .map(|m| matches!(&m.body, MessageBody::Drone { protocol, .. } if protocol == "ble_drone"))
+                .collect()
+        };
+        // The Bluetooth message, then the sighting; again a second later
+        // (another channel) only the Bluetooth message; then both again.
+        assert_eq!(kinds(1_700_000_000.0), vec![false, true]);
+        assert_eq!(kinds(1_700_000_001.0), vec![false]);
+        assert_eq!(kinds(1_700_000_006.0), vec![false, true]);
+        assert!(one(Decoded::Legacy(Box::new(report()), 37), when, 1_700_000_020.0, true, &source).is_empty());
+    }
 
     #[test]
     fn sniffer_capture_reaches_the_bus_as_drone_messages() {
