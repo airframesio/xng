@@ -210,3 +210,17 @@ fn weak_signals_degrade_gracefully() {
 fn too_low_a_sample_rate_is_refused() {
     assert!(DroneRfDecoder::new(1.0e6).is_err());
 }
+
+/// One long slice gives the same answer as small chunks (the decoder cuts
+/// it up itself).
+#[test]
+fn one_long_slice_matches_small_chunks() {
+    let iq = generate(&SimConfig { sample_rate: FS, duration_s: 2.3, noise_rms: 0.005, seed: 12, emitters: vec![fsk_hopper()] });
+    let a = run(&iq, ProfileDb::default(), false, iq.len());
+    let b = run(&iq, ProfileDb::default(), false, 200_000);
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(x.emitter, y.emitter);
+        assert_eq!(x.window_end_s, y.window_end_s);
+    }
+}

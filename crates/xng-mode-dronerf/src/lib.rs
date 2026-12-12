@@ -209,16 +209,21 @@ impl DroneRfDecoder {
             self.power_acc = 0.0;
             self.power_n = 0;
         }
-        self.iq.extend_from_slice(iq);
-        self.total += iq.len() as u64;
-        let bursts = self.seg.process(iq);
-        self.measure(&bursts, &mut bursts_out);
-        self.trim();
-        // A window is closed only once no later burst can start in it:
-        // a burst still open at the window end is measured after it, and
-        // belongs to the window it started in.
-        let settled = self.seg.earliest_needed_sample().min(self.total);
-        self.close_settled(settled, &mut out);
+        // In pieces of a quarter second, so a caller handing over a long
+        // slice does not make the kept IQ grow by all of it before a trim.
+        let piece = ((0.25 * self.fs) as usize).max(1);
+        for part in iq.chunks(piece) {
+            self.iq.extend_from_slice(part);
+            self.total += part.len() as u64;
+            let bursts = self.seg.process(part);
+            self.measure(&bursts, &mut bursts_out);
+            self.trim();
+            // A window is closed only once no later burst can start in it:
+            // a burst still open at the window end is measured after it,
+            // and belongs to the window it started in.
+            let settled = self.seg.earliest_needed_sample().min(self.total);
+            self.close_settled(settled, &mut out);
+        }
         out
     }
 
@@ -247,7 +252,9 @@ impl DroneRfDecoder {
     fn close_settled(&mut self, settled: u64, out: &mut Vec<Detection>) {
         loop {
             let end_s = self.window_start_s + WINDOW_S;
-            if ((end_s * self.fs) as u64) > settled {
+            // Rounded up: at a fractional rate the sample just under the
+            // boundary still starts inside this window.
+            if ((end_s * self.fs).ceil() as u64) > settled {
                 break;
             }
             self.close_window(end_s, out);
