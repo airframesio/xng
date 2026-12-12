@@ -9,6 +9,12 @@ the packet type.
 No AAR specification (S-9202 family or other) and no Meteorcomm document
 was read for this crate.
 
+Both monitors were run on the real recording for the comparison in
+docs/notes/ITC.md (itcmon's `s2p` binary under emulation, OpenITC's
+decoder built from source). That was after this decoder was written and
+only compared outputs; nothing was taken from the runs except that the
+decoded bytes agree.
+
 ## Sources of facts
 
 - itcmon documentation, https://github.com/katsojuna/itcmon (`doc/`):

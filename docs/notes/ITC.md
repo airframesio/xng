@@ -60,12 +60,32 @@ Not checked on a real signal (generated signals only):
 
 ## Against itcmon and OpenITC
 
-Not measured. itcmon (the reference monitor, Windows and Raspberry Pi
-binaries; its receiver has no source) and OpenITC (GPL-2.0, Windows) were
-not run on the recording, so there is no bursts-decoded comparison.
+Measured 2026-12-12 on the one real recording (3.1 s, half rate, wayside
+status only). Distinct CRC-good messages:
+
+| Decoder | Messages | How it was run |
+|---|---|---|
+| xng | **13** | `xng decode -m itc` |
+| itcmon v1.1 receiver (`s2p`) | 9 in its best run, 10 over 24 runs | aarch64 build under qemu, fed over UDP as its front end does; 4 levels, 3 tunings (-100, 0, +100 Hz), two ways of cutting the stream into bursts |
+| OpenITC (native decoder, commit b7d3e9d) | 6 | its `itc.cpp` over the same baseband, 7 tunings from -300 to +300 Hz |
+
+Every message either reference decodes, xng decodes too, with the same
+bytes. xng alone decodes three more (`...4105`, `...4107`, `...3101`), all
+of which needed Reed-Solomon corrections. OpenITC decodes none of the
+length-16 bursts: its header decoder starts from state zero, and the code
+is tail-biting.
+
+Limits of this comparison: one short recording that went through a
+12 kHz sideband receiver; itcmon's receiver was fed by our script
+(`bench/itc/feed_s2p.py`), not by its own front end `mcr`, and ran
+under emulation; nothing here says anything about full rate or the other
+packet types. Tools and steps: `bench/itc/`.
+
 On features: both draw from user-maintained files to name each unit's
 bits (itcmon also guesses the layout of new units and feeds ATCS Monitor
-displays); xng reports the raw status bytes and whether they changed.
+displays), and itcmon joins unicast fragments and decodes message
+headers inside them; xng reports the raw status bytes and whether they
+changed.
 
 ## What is readable on the air
 
