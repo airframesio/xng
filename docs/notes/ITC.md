@@ -7,16 +7,17 @@ in 220-222 MHz: base stations, locomotives and wayside interface units
 lines; the radio, the coding and the messages are different (see
 [ATCS.md](ATCS.md) for the older system).
 
-## Status: decodes a real recording
+## Status: decodes two real recordings
 
 | Recording (xng-corpus `iq/itc/`) | Bursts with a valid header | CRC good | Contents |
 |---|---|---|---|
 | `ietms_sigidwiki_usb_96k.cs16` (from the Signal Identification Wiki I-ETMS sample, 3.1 s) | 21 | 13 | 13 wayside status messages from 13 units of two railroad numbers (731 and 707), half rate |
+| `ptc_sigidwiki_ch114_96k.cs16` (from the Signal Identification Wiki PTC IQ sample, 21.9 s of channel 114, recorded 2015-12-13) | 106 | 102 | one base (radio 185872), full rate: 101 slot control packets, sequence 9 to 109 with none missing, and one time packet |
 
-Bench gate (private corpus only): `itc_real_sigidwiki >= 13` CRC-good
-bursts (`bench/run.sh`).
+Bench gates (private corpus only): `itc_real_sigidwiki >= 13` and
+`itc_real_sigidwiki_base >= 102` CRC-good bursts (`bench/run.sh`).
 
-The 8 bursts that fail are 4 more wayside messages, 3 short type 01
+In the first recording the 8 bursts that fail are 4 more wayside messages, 3 short type 01
 bursts and one long unicast burst. They are weak or overlapped in this
 recording: the same bursts give different bytes when the tuning is moved
 by a few hundred hertz.
@@ -29,11 +30,22 @@ by a few hundred hertz.
 (The frequency in that example is a placeholder: the recording does not
 say which channel it is from.)
 
+The second recording is a strong, clean base signal:
+
+```
+[itc] 220.438 MHz ITC control FR base=185872 seq=10 slots=00004040c0f00000
+[itc] 220.438 MHz ITC time FR base=185872 2015-12-13T20:36:06+00:00
+```
+
+Its four failures are three control bursts and one half rate type 01
+burst from a distant remote.
+
 ## What is checked against real signals, and what is not
 
-Checked on the real recording:
+Checked on the real recordings:
 
-- Modulation, bit mapping and spectrum sense (pi/4-DQPSK, 8000 symbols/s).
+- Modulation, bit mapping and spectrum sense (pi/4-DQPSK), at half rate
+  (8000 symbols/s) and at full rate (16000 symbols/s, 102 bursts).
 - The unique word (0 bit errors on the clean bursts).
 - The header code, including that it is tail-biting, and the header
   layout for types 0x33, 0x01 and 0x70.
@@ -41,16 +53,24 @@ Checked on the real recording:
   pass the CRC, 8 of them with no correction at all. One is a unit test
   (`link::tests::real_wayside_burst`): our encoder reproduces the on-air
   bytes from the decoded data.
-- The 4-byte trailer before the CRC on type 0x33.
+- The 4-byte trailer before the CRC on types 0x33 and 0x06, and its
+  absence on type 0x05.
+- The time packet: it reads 2015-12-13 20:36:06 UTC. The recording's
+  file name gives a start of 20:35:48 and the packet is about 10 s in,
+  so the two clocks agree to within 8 s.
+- The control packet's radio id and sequence byte: the sequence counts
+  9 to 109 without a gap. The slot plan after it is shown raw; its
+  meaning is not checked.
 
 Not checked on a real signal (generated signals only):
 
-- **Full rate (16000 symbols/s, 32 kbit/s).** No recording.
-- **Base beacon, time, control and unicast packet layouts.** They follow
-  the notes of the open monitors; the recording has none of them with a
-  good CRC. The parser has unit tests for all four (the beacon one uses
-  field values those notes publish for a real base); only the beacon
-  also goes through the generated-signal test.
+- **Base beacon and unicast packet layouts.** They follow the notes of
+  the open monitors; neither recording has one with a good CRC. The
+  parser has unit tests for both (the beacon one uses field values those
+  notes publish for a real base); only the beacon also goes through the
+  generated-signal test.
+- Full rate from anything but one base, and any full rate burst longer
+  than 30 bytes.
 - The receive filter. The transmit pulse shape is in no public source;
   the filter is root raised cosine with roll-off 0.5, chosen from the
   width of the real signal.
@@ -61,8 +81,8 @@ Not checked on a real signal (generated signals only):
 
 ## Against itcmon and OpenITC
 
-Measured 2026-12-12 on the one real recording (3.1 s, half rate, wayside
-status only). Distinct CRC-good messages:
+Measured 2026-12-12. First recording (3.1 s, half rate, wayside status
+only, weak and overlapped bursts), distinct CRC-good messages:
 
 | Decoder | Messages | How it was run |
 |---|---|---|
@@ -76,11 +96,15 @@ of which needed Reed-Solomon corrections. OpenITC decodes none of the
 length-16 bursts: its header decoder starts from state zero, and the code
 is tail-biting.
 
-Limits of this comparison: one short recording that went through a
-12 kHz sideband receiver; itcmon's receiver was fed by our script
-(`bench/itc/feed_s2p.py`), not by its own front end `mcr`, and ran
-under emulation; nothing here says anything about full rate or the other
-packet types. Tools and steps: `bench/itc/`.
+Second recording (21.9 s, full rate, one strong base): all three decode
+the same 102 packets, byte for byte (xng; `s2p -m FR` fed at 192 kS/s;
+OpenITC at 6 samples per symbol). A clean signal does not separate them.
+
+Limits of this comparison: two recordings, one short and through a
+12 kHz sideband receiver, one clean; itcmon's receiver was fed by our
+script (`bench/itc/feed_s2p.py`), not by its own front end `mcr`, and
+ran under emulation; there is no weak full rate signal, no beacon and no
+unicast traffic in either. Tools and steps: `bench/itc/`.
 
 On features: both draw from user-maintained files to name each unit's
 bits (itcmon also guesses the layout of new units and feeds ATCS Monitor
@@ -181,8 +205,8 @@ Wayside details:
 ## Sources
 
 See `crates/xng-mode-itc/PROVENANCE.md`. In short: the notes of itcmon
-and OpenITC, the FRA report DOT/FRA/ORD-23/39 (public), and the real
-recording. No AAR or Meteorcomm specification was used, and no code from
+and OpenITC, the FRA report DOT/FRA/ORD-23/39 (public), and the two real
+recordings. No AAR or Meteorcomm specification was used, and no code from
 either monitor.
 
 ## Not done

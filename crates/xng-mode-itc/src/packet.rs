@@ -391,6 +391,34 @@ mod tests {
         assert!(railroad_mark(w.railroad()).is_none());
     }
 
+    /// Two packets from the off-air base channel recording in the corpus
+    /// (`ptc_sigidwiki_ch114_96k.cs16`, recorded 2015-12-13 from 20:35:48 UTC).
+    #[test]
+    fn real_base_packets() {
+        let Packet::Time { radio_id, time } = Packet::parse(&burst(
+            6,
+            vec![0x18, 0x58, 0x72, 0x0F, 0x0C, 0x0D, 0x14, 0x24, 0x06],
+        )) else {
+            panic!()
+        };
+        assert_eq!(radio_id, 0x185872);
+        assert_eq!(time.unwrap().to_rfc3339(), "2015-12-13T20:36:06+00:00");
+        let Packet::Control {
+            radio_id,
+            sequence,
+            data,
+        } = Packet::parse(&burst(
+            5,
+            vec![
+                0x18, 0x58, 0x72, 0x0A, 0x00, 0x00, 0x40, 0x40, 0xC0, 0xF0, 0x00, 0x00,
+            ],
+        ))
+        else {
+            panic!()
+        };
+        assert_eq!((radio_id, sequence, data.len()), (0x185872, 10, 8));
+    }
+
     #[test]
     fn time_and_tracker() {
         let Packet::Time { radio_id, time } =

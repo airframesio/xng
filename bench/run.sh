@@ -201,6 +201,13 @@ ITC_REC="${XNG_CORPUS:-}/iq/itc/ietms_sigidwiki_usb_96k.cs16"
 if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_REC" ]; then
   check itc_real_sigidwiki "$(count_crc "$ITC_REC" cs16 itc 96000 220137500 220137500)"
 fi
+# Second ITC recording (Signal Identification Wiki PTC IQ sample, 21.9 s of
+# a base on channel 114, resampled to 96 kS/s; private corpus only): 102
+# full rate bursts, 101 base control and one time packet.
+ITC_BASE="${XNG_CORPUS:-}/iq/itc/ptc_sigidwiki_ch114_96k.cs16"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_BASE" ]; then
+  check itc_real_sigidwiki_base "$(count_crc "$ITC_BASE" cs16 itc 96000 220438000 220437500)"
+fi
 
 # Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
 # sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at

@@ -32,6 +32,7 @@
   "atcs_real_spec200": 4,
   "atcs_real_sample1": 2,
   "itc_real_sigidwiki": 13,
+  "itc_real_sigidwiki_base": 102,
   "pocsag_offair": 3,
   "pocsag_offair_max": 3,
   "flex_p2000": 34,

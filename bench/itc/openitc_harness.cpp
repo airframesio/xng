@@ -10,13 +10,14 @@ using namespace openitc;
 int main(int argc, char** argv) {
     std::ifstream in(argv[1], std::ios::binary);
     int max_errors = argc > 2 ? atoi(argv[2]) : 8;
+    int sps = argc > 3 ? atoi(argv[3]) : 12;  // 12 = half rate, 6 = full rate
     std::vector<cf> y; float b[2];
     while (in.read((char*)b, 8)) y.push_back(cf(b[0], b[1]));
     std::set<std::string> seen; int headers = 0;
     std::set<size_t> hdrpos;
-    for (int o = 0; o < 12; ++o) {
+    for (int o = 0; o < sps; ++o) {
         std::vector<uint8_t> bits;
-        pi4dqpsk_demod(y, 12, o, bits);
+        pi4dqpsk_demod(y, sps, o, bits);
         for (auto h : find_sync(bits, max_errors)) {
             auto bytes = pack_bits_msb(bits, h.bit_pos, 64 + 48 + 256 * 8);
             if (bytes.size() < 14) continue;

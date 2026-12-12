@@ -9,7 +9,7 @@ the packet type.
 No AAR specification (S-9202 family or other) and no Meteorcomm document
 was read for this crate.
 
-Both monitors were run on the real recording for the comparison in
+Both monitors were run on the two real recordings for the comparison in
 docs/notes/ITC.md (itcmon's `s2p` binary under emulation, OpenITC's
 decoder built from source). That was after this decoder was written and
 only compared outputs; nothing was taken from the runs except that the
@@ -49,12 +49,15 @@ decoded bytes agree.
 - `fec.rs`: the two published header code words; CRC-16/ARC check value
   0xBB3D; Reed-Solomon errors and erasures round trips.
 - `link.rs`: a real wayside burst, byte for byte through our encoder.
-- The corpus recording: 13 CRC-good bursts (docs/notes/ITC.md).
+- `packet.rs`: a real time packet and a real control packet from the
+  base channel recording.
+- The corpus recordings: 13 CRC-good half rate wayside bursts and 102
+  CRC-good full rate base bursts (docs/notes/ITC.md).
 
 ## Synthetic tests
 
 `modulate.rs` is our own modulator. Loopback through it shows the
-demodulator and the coding agree with each other. It is the only test of
-full rate. Of the base packets, only the beacon goes through it; time,
-control and unicast have parser unit tests in `packet.rs` built from the
-open monitors' layouts.
+demodulator and the coding agree with each other. Of the base packets,
+only the beacon goes through it. Beacon and unicast have no real example:
+their parser unit tests in `packet.rs` are built from the open monitors'
+layouts.

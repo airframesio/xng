@@ -16,3 +16,8 @@ vendored; fetch them yourself.
   `feed_s2p.py file.cf32 <port> window 0.003 8000` (or `gate 0.003`).
 
 The baseband file is the corpus `.cs16` converted to cf32.
+
+Full rate: `openitc_harness file.cf32 8 6` (third argument is samples per
+symbol, 6 at 96 kS/s). `s2p -m FR` wants 12 samples per symbol, so feed it
+the recording resampled to 192 kS/s (the corpus `SOURCES.md` says how the
+96 kS/s file was made from the IQ WAV; do the same at 192000).
