@@ -75,6 +75,17 @@ pub struct FrameHandoff {
     pub stats: HandoffStats,
 }
 
+/// `source` as it applies to one hand-off receiver: its own channel
+/// frequency and the rate it decodes at.
+fn slot_source(source: &Provenance, freq_hz: u64, rate: f64) -> Provenance {
+    let mut p = source.clone();
+    if let Some(c) = &mut p.channel {
+        c.frequency_hz = freq_hz;
+        c.sample_rate = rate;
+    }
+    p
+}
+
 /// The Wi-Fi channel centre (Hz) a burst at `freq_hz` belongs to, if any:
 /// 2.4 GHz channels 1-14, 5 GHz channels on the 5 MHz raster.
 fn wifi_channel_hz(freq_hz: f64) -> Option<u64> {
@@ -182,7 +193,8 @@ impl FrameHandoff {
         for s in &mut self.wifi {
             s.buf.clear();
             s.ddc.process(iq, &mut s.buf);
-            let (msgs, _seen, ok) = s.dec.process(&s.buf, s.freq_hz, source);
+            let src = slot_source(source, s.freq_hz, WIFI_RATE);
+            let (msgs, _seen, ok) = s.dec.process(&s.buf, s.freq_hz, &src);
             if ok > 0 {
                 s.last_ok_s = now;
                 self.stats.wifi_frames_ok += ok;
@@ -197,7 +209,7 @@ impl FrameHandoff {
                 self.stats.ble_frames_ok += frames.len() as u64;
             }
             for f in &frames {
-                out.extend(s.dec.drone_sighting(f, s.freq_hz, noise, source.clone()));
+                out.extend(s.dec.drone_sighting(f, s.freq_hz, noise, slot_source(source, s.freq_hz, s.dec.channel_rate())));
             }
         }
         self.stats.messages += out.len() as u64;
@@ -233,7 +245,7 @@ impl FrameHandoff {
             let noise = s.dec.noise_dbfs();
             self.stats.ble_frames_ok += frames.len() as u64;
             for f in &frames {
-                out.extend(s.dec.drone_sighting(f, s.freq_hz, noise, source.clone()));
+                out.extend(s.dec.drone_sighting(f, s.freq_hz, noise, slot_source(source, s.freq_hz, s.dec.channel_rate())));
             }
         }
         self.stats.messages += out.len() as u64;
@@ -347,7 +359,10 @@ mod tests {
                 eprintln!("{file}: not on disk, skipped");
                 continue;
             };
+            // Only cs16 is read here (all the stored rows are). A row in
+            // another format that expects sightings must not pass unread.
             if row["format"].as_str() != Some("cs16") {
+                assert!(want.is_empty(), "{file}: expects {want:?} but this test reads cs16 only");
                 continue;
             }
             let rate = row["rate"].as_f64().unwrap();

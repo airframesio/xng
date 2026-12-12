@@ -224,8 +224,9 @@ The fourth recording, Parrot Mambo control, is a Bluetooth LE link; the
 `ble` mode names it the same way (see BLUETOOTH.md).
 
 `drone-link` starts this decoder by itself on any Wi-Fi channel where it
-sees Wi-Fi bursts, so a wide capture does not have to be re-run per channel
-(DRONELINK.md, hand-off).
+sees Wi-Fi bursts, so a wide capture usually does not have to be re-run per
+channel. It runs at most three such receivers at once and only on channels
+that fit inside the capture (DRONELINK.md, hand-off).
 
 The address blocks in the table were checked against the IEEE registry file
 on 2026-12-12 (5 Parrot, 10 DJI, 1 Skydio). Of the name rows not seen off

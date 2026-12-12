@@ -204,15 +204,23 @@ Wi-Fi on a Wi-Fi channel starts an 802.11 beacon receiver for that channel
 (the `rid-wifi` decoder, cut out of the wide capture at 20 MS/s), and a burst
 shaped like a Bluetooth advertisement on 2402, 2426 or 2480 MHz starts a
 Bluetooth LE advertising receiver there (the `ble` decoder). What they
-produce comes out of `drone-link` as ordinary drone messages: Remote ID, and
-`wifi_drone` / `ble_drone` sightings for access points and devices whose
-name or address block is a drone maker's (RID-WIFI.md, BLUETOOTH.md). Other
+produce comes out of `drone-link` as ordinary drone messages: Remote ID and
+`wifi_drone` sightings from Wi-Fi beacons, and `ble_drone` sightings from
+Bluetooth advertisements (Remote ID over Bluetooth is not passed on yet),
+for access points and devices whose name or address block is a drone
+maker's (RID-WIFI.md, BLUETOOTH.md). Other
 Wi-Fi and Bluetooth traffic is decoded and dropped.
 
 The cost is bounded: at most three Wi-Fi receivers at once, a receiver that
 decodes no good frame for 5 s (Wi-Fi) or 10 s (Bluetooth) is stopped and its
 channel left alone for a minute, and a capture narrower than 20 MS/s starts
-no Wi-Fi receiver. The code is `src/drone_handoff.rs`.
+no Wi-Fi receiver. The whole channel has to be inside the capture (its
+centre plus 9.5 MHz for Wi-Fi within 49% of the rate either side), so a
+20 MS/s capture must be centred on the Wi-Fi channel and a wider one covers
+the channels that fit. A fourth busy Wi-Fi channel waits until one of the
+three receivers goes idle. A receiver sees the capture from the block in
+which its first burst was measured, so a beacon or advertisement that is
+sent once and never again can be missed; these repeat many times a second. The code is `src/drone_handoff.rs`.
 
 With the hand-off, the four recordings come out of `drone-link` as:
 
@@ -227,8 +235,11 @@ All 19 recordings are now named in one pass: 15 by the link rules and 4 by
 the hand-off. On the other 15 the hand-off started a receiver in 8 (other
 people's Wi-Fi and Bluetooth, and DJI video that is 10 to 20 MHz wide) and
 reported nothing, which is the wanted result. A test in
-`src/drone_handoff.rs` checks every row's `sightings` in the manifest when
-`XNG_CORPUS` is set. Decoding a recording costs about the same as before
+`src/drone_handoff.rs` checks each row's `sightings` in the manifest when
+`XNG_CORPUS` is set. It skips rows whose recording is not on disk, so a
+pass only covers the files that were fetched (all 19 for the numbers here),
+and it reads cs16 only: a row in another format that expects sightings
+fails rather than passes unread. Decoding a recording costs about the same as before
 (8 to 24 s per file on four cores; these files are 120 and 200 MS/s).
 
 ### A second set: UCLA UAVSig
