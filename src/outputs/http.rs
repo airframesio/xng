@@ -64,6 +64,11 @@ struct Dash {
     beacons: HashMap<String, Value>,
     /// Rail EOT/HOT telemetry units, keyed by unit address (no position).
     trains: HashMap<String, Value>,
+    /// ITC rail control radios, keyed by "role:id": base stations (with
+    /// position once their beacon is heard), wayside units with their
+    /// switch and signal state, and remotes (locomotives and others) seen
+    /// asking for or being granted capacity.
+    rail: HashMap<String, Value>,
     /// Drones from every source (Remote ID, vendor telemetry, RF and video
     /// detections), keyed by "protocol:id". Positioned ones are mapped; the
     /// rest are listed only.
@@ -552,6 +557,124 @@ fn mesh_update(d: &mut Dash, proto: &str, kind: &str, details: &Value) {
     o.insert("seen".into(), json!(now_s()));
     let n = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
     o.insert("msgs".into(), json!(n + 1));
+}
+
+/// Most ITC radios kept; past this, new ones are not added until old ones
+/// expire (a receiver hears a few hundred).
+const RAIL_MAX: usize = 5000;
+
+/// One ITC radio's entry, created on first sight. `None` when the table
+/// is full.
+fn rail_entry<'a>(
+    d: &'a mut Dash,
+    role: &str,
+    id: &str,
+) -> Option<&'a mut serde_json::Map<String, Value>> {
+    let key = format!("{role}:{id}");
+    if d.rail.len() >= RAIL_MAX && !d.rail.contains_key(&key) {
+        return None;
+    }
+    let o = d.rail.entry(key).or_insert_with(|| json!({})).as_object_mut().unwrap();
+    o.insert("role".into(), json!(role));
+    o.insert("id".into(), json!(id));
+    o.insert("seen".into(), json!(now_s()));
+    let n = o.get("msgs").and_then(Value::as_u64).unwrap_or(0);
+    o.insert("msgs".into(), json!(n + 1));
+    Some(o)
+}
+
+/// Fold an ITC (220 MHz rail control) message into the rail table: the
+/// base that sent it, the wayside unit and its switch and signal state,
+/// or the remotes it names.
+fn itc_update(d: &mut Dash, kind: &str, details: &Value) {
+    let text = |k: &str| details.get(k).and_then(Value::as_str);
+    match kind {
+        "beacon" | "time" | "control" => {
+            let Some(id) = text("radio_id") else { return };
+            // Remotes a control packet grants capacity to.
+            let grants: Vec<(String, u64)> = details
+                .get("grants")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|g| Some((g["radio_id"].as_str()?.to_string(), g["amount"].as_u64()?)))
+                .collect();
+            if let Some(o) = rail_entry(d, "base", id) {
+                if let (Some(lat), Some(lon)) = (
+                    details.get("latitude").and_then(Value::as_f64),
+                    details.get("longitude").and_then(Value::as_f64),
+                ) {
+                    if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) {
+                        o.insert("lat".into(), json!(lat));
+                        o.insert("lon".into(), json!(lon));
+                    }
+                }
+                if let Some(ch) = details.get("channel") {
+                    o.insert("channel".into(), ch.clone());
+                }
+                if let Some(t) = text("time_utc") {
+                    o.insert("utc".into(), json!(t));
+                }
+                if kind == "control" {
+                    let frames = o.get("frames").and_then(Value::as_u64).unwrap_or(0) + 1;
+                    let busy = o.get("busy_frames").and_then(Value::as_u64).unwrap_or(0)
+                        + u64::from(!grants.is_empty());
+                    o.insert("frames".into(), json!(frames));
+                    o.insert("busy_frames".into(), json!(busy));
+                }
+            }
+            for (radio, amount) in grants {
+                if let Some(o) = rail_entry(d, "remote", &radio) {
+                    o.insert("base".into(), json!(id));
+                    o.insert("state".into(), json!(format!("granted {amount}")));
+                }
+            }
+        }
+        "wayside" | "wayside_response" => {
+            let Some(id) = text("wayside") else { return };
+            let Some(o) = rail_entry(d, "wayside", id) else { return };
+            for (k, dk) in [
+                ("railroad_mark", "railroad"),
+                ("unit_name", "name"),
+                ("status", "status"),
+                ("summary", "state"),
+                ("layout", "layout"),
+                ("indications", "indications"),
+            ] {
+                if let Some(v) = details.get(k) {
+                    o.insert(dk.into(), v.clone());
+                }
+            }
+            if !o.contains_key("railroad") {
+                if let Some(n) = details.get("railroad") {
+                    o.insert("railroad".into(), json!(n.to_string()));
+                }
+            }
+            if details.get("changed").and_then(Value::as_bool) == Some(true) {
+                o.insert("changed".into(), json!(now_s()));
+            }
+        }
+        "unicast" | "slot_request" | "ack" | "acquisition" => {
+            let (Some(tx), Some(rx)) = (text("transmitter"), text("receiver")) else { return };
+            // Which end is the base is not marked in the packet; a radio
+            // already known as a base is one.
+            let tx_is_base = d.rail.contains_key(&format!("base:{tx}"));
+            let (remote, base) = if tx_is_base { (rx, tx) } else { (tx, rx) };
+            if let Some(o) = rail_entry(d, "remote", remote) {
+                o.insert("base".into(), json!(base));
+                if let Some(l) = text("locomotive") {
+                    o.insert("name".into(), json!(l));
+                }
+                let what = match (kind, text("message_name")) {
+                    ("unicast", Some(n)) => n.to_string(),
+                    ("unicast", None) => "message".to_string(),
+                    (k, _) => k.replace('_', " "),
+                };
+                o.insert("state".into(), json!(what));
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Fold a [`MessageBody::Drone`] into its entity (`xng_types::drone` schema).
@@ -1680,6 +1803,7 @@ fn update(d: &mut Dash, m: &Message) {
         }
         // Rail EOT/HOT telemetry → a "train" entity keyed by unit address (no
         // GPS position — table-only). kind = eot (telemetry) | hot (command).
+        MessageBody::Itc { kind, details } => itc_update(d, kind, details),
         MessageBody::Eot { kind, details } => {
             let unit = details
                 .get("unit_addr")
@@ -1795,6 +1919,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     // Names repeat every few minutes; keep one for a day.
     d.fanet_names.retain(|_, (_, seen)| *seen + 86_400 >= now_s());
     d.trains.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    d.rail.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     d.drones.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let live = &d.drones;
     d.drone_senders.retain(|_, key| live.contains_key(key));
@@ -1829,6 +1954,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "vessels": d.vessels.values().collect::<Vec<_>>(),
         "beacons": d.beacons.values().collect::<Vec<_>>(),
         "trains": d.trains.values().collect::<Vec<_>>(),
+        "rail": d.rail.values().collect::<Vec<_>>(),
         "drones": d.drones.values().collect::<Vec<_>>(),
         "pagers": d.pagers.values().collect::<Vec<_>>(),
         "mesh_nodes": d.mesh_nodes.values().collect::<Vec<_>>(),
@@ -1999,6 +2125,9 @@ fn geo_entities(d: &Dash) -> Vec<(&'static str, &Value)> {
     }
     for e in d.drones.values().filter(|e| e.get("lat").is_some()) {
         out.push(("drone", e));
+    }
+    for e in d.rail.values().filter(|e| e.get("lat").is_some()) {
+        out.push(("rail", e));
     }
     // Iridium mobile-terminal positions (mt-position fixes) — IRID-6 export.
     for e in d.iridium_devices.values() {
@@ -3347,5 +3476,34 @@ mod tests {
         let protos: Vec<&str> = snap["pagers"].as_array().unwrap().iter()
             .map(|p| p["proto"].as_str().unwrap()).collect();
         assert!(protos.contains(&"flex") && protos.contains(&"pocsag"));
+    }
+    #[test]
+    fn itc_messages_build_the_rail_table() {
+        let mut d = Dash::default();
+        let itc = |kind: &str, details: Value| {
+            msg(Mode::Itc, MessageBody::Itc { kind: kind.into(), details })
+        };
+        update(&mut d, &itc("beacon", json!({"radio_id": "185872", "latitude": 41.5, "longitude": -93.6, "channel": 114})));
+        update(&mut d, &itc("control", json!({"radio_id": "185872", "sequence": 9,
+            "grants": [{"radio_id": "1d4419", "amount": 6}]})));
+        update(&mut d, &itc("wayside", json!({"wayside": "7731800115901", "railroad": 731,
+            "status": "7def00", "summary": "sw1=normal sig1=stop", "layout": "guessed"})));
+        update(&mut d, &itc("wayside", json!({"wayside": "7731800115901", "railroad": 731,
+            "status": "bdef00", "summary": "sw1=reverse sig1=stop", "layout": "guessed", "changed": true})));
+        update(&mut d, &itc("slot_request", json!({"transmitter": "a38073", "receiver": "185872"})));
+        let snap: Value = serde_json::from_str(&snapshot(&mut d)).unwrap();
+        let find = |role: &str, id: &str| {
+            snap["rail"].as_array().unwrap().iter().find(|e| e["role"] == role && e["id"] == id).cloned().unwrap()
+        };
+        let base = find("base", "185872");
+        assert_eq!((base["lat"].as_f64(), base["channel"].as_u64(), base["frames"].as_u64()), (Some(41.5), Some(114), Some(1)));
+        let w = find("wayside", "7731800115901");
+        assert_eq!(w["state"], "sw1=reverse sig1=stop");
+        assert_eq!(w["msgs"], 2);
+        assert!(w["changed"].as_u64().is_some());
+        assert_eq!(find("remote", "1d4419")["state"], "granted 6");
+        assert_eq!(find("remote", "a38073")["base"], "185872");
+        // The located base is exported with the other positioned entities.
+        assert!(export_geojson(&d).contains("-93.6"));
     }
 }

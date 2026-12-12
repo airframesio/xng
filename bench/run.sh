@@ -195,7 +195,7 @@ fi
 
 # ITC 220 MHz real recording (Signal Identification Wiki I-ETMS sample,
 # converted to 96 kS/s baseband; private corpus only). Counts bursts whose
-# CRC passes: 13 wayside status messages. The center frequency is a
+# CRC passes: 13 wayside status messages and 2 slot requests. The center frequency is a
 # placeholder, the recording does not say its channel.
 ITC_REC="${XNG_CORPUS:-}/iq/itc/ietms_sigidwiki_usb_96k.cs16"
 if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_REC" ]; then

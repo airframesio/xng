@@ -731,8 +731,17 @@ pub fn summary(msg: &Message) -> String {
                     if let Some(rr) = text("railroad_mark") {
                         s.push_str(&format!(" rr={rr}"));
                     }
+                    if let Some(n) = text("unit_name") {
+                        s.push_str(&format!(" \"{n}\""));
+                    }
                     if let Some(st) = text("status") {
                         s.push_str(&format!(" status={st}"));
+                    }
+                    if let Some(sum) = text("summary").filter(|t| !t.is_empty()) {
+                        s.push_str(&format!(" {sum}"));
+                        if text("layout") == Some("guessed") {
+                            s.push_str(" (layout guessed)");
+                        }
                     }
                     match details.get("changed").and_then(|v| v.as_bool()) {
                         Some(true) => s.push_str(" changed"),
@@ -747,15 +756,43 @@ pub fn summary(msg: &Message) -> String {
                 }
                 "control" => {
                     if let Some(id) = text("radio_id") {
-                        s.push_str(&format!(" base={id} seq={} slots={}", num("sequence").unwrap_or(0.0), text("slot_data").unwrap_or("")));
+                        s.push_str(&format!(" base={id} seq={}", num("sequence").unwrap_or(0.0)));
+                    }
+                    match details.get("grants").and_then(|v| v.as_array()) {
+                        Some(g) if !g.is_empty() => {
+                            let list: Vec<String> = g
+                                .iter()
+                                .map(|e| format!("{}:{}", e["radio_id"].as_str().unwrap_or("?"), e["amount"]))
+                                .collect();
+                            s.push_str(&format!(" grants={}", list.join(",")));
+                        }
+                        Some(_) => s.push_str(" no grants"),
+                        None => s.push_str(&format!(" slots={}", text("slot_data").unwrap_or(""))),
                     }
                 }
                 "unicast" => {
                     if let (Some(t), Some(r)) = (text("transmitter"), text("receiver")) {
                         s.push_str(&format!(" {t}>{r}"));
                     }
+                    if let Some(l) = text("locomotive") {
+                        s.push_str(&format!(" loco={l}"));
+                    }
+                    if let Some(n) = num("message_number") {
+                        s.push_str(&format!(" msg={n}"));
+                        if let Some(name) = text("message_name") {
+                            s.push_str(&format!(" ({name})"));
+                        }
+                        if details.get("message_complete").and_then(|v| v.as_bool()) == Some(false) {
+                            s.push_str(" first part");
+                        }
+                    }
                     if let Some(t) = text("text") {
                         s.push_str(&format!(" · {t}"));
+                    }
+                }
+                "slot_request" | "ack" | "acquisition" => {
+                    if let (Some(t), Some(r)) = (text("transmitter"), text("receiver")) {
+                        s.push_str(&format!(" {t}>{r}"));
                     }
                 }
                 _ => {

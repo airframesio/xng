@@ -2058,6 +2058,7 @@ const flightLayer = L.layerGroup().addTo(map);
 const shipLayer = L.layerGroup().addTo(map);
 const beaconLayer = L.layerGroup().addTo(map);
 const meshLayer = L.layerGroup().addTo(map);
+const railLayer = L.layerGroup().addTo(map);
 // Drones from every source (Remote ID, vendor telemetry, RF detections) and
 // their operators. Listed in the layer control once the first one is heard.
 const droneLayer = L.layerGroup().addTo(map);
@@ -2107,6 +2108,8 @@ function buildLayerControl(s) {
     overlays['<i class="lyr-ic">📡</i>Beacons'] = beaconLayer;
   if (any('meshtastic', 'meshcore') || (s.mesh_nodes || []).length)
     overlays['<i class="lyr-ic">📶</i>Mesh nodes'] = meshLayer;
+  if (any('itc') || (s.rail || []).length)
+    overlays['<i class="lyr-ic">🚦</i>Rail control'] = railLayer;
   const irid = any('iridium') || (s.iridium_sats || []).length
     || (s.iridium_rings || []).length || (s.iridium_devices || []).length;
   if (irid) {
@@ -3299,6 +3302,24 @@ function render() {
     const p = upsert('m' + n.proto + ':' + n.id, n.lat, n.lon, icon, label, popup, n.trail, color, meshLayer);
     if (p) pts.push(p);
   }
+  // ITC base stations, placed from their beacons.
+  for (const r of (s.rail || [])) {
+    if (r.lat == null || r.lon == null) continue;
+    const label = 'ITC base ' + escapeHtml(String(r.id || ''));
+    const served = (s.rail || []).filter(x => x.role === 'remote' && x.base === r.id).length;
+    const popup = entityPopup('', label, [
+      ['radio id', escapeHtml(String(r.id || ''))],
+      ['channel', r.channel != null ? escapeHtml(String(r.channel)) : null],
+      ['base time', r.utc ? escapeHtml(String(r.utc)) : null],
+      ['frames with grants', r.frames ? `${escapeHtml(String(r.busy_frames || 0))} of ${escapeHtml(String(r.frames))}` : null],
+      ['remotes heard', served || null],
+      ['msgs', r.msgs],
+      ['seen', `${fmtAge(s.now - r.seen)} ago`],
+    ]);
+    const icon = L.divIcon({ className: 'beacon-ic', html: '📡', iconSize: [16, 16] });
+    const p = upsert('r' + r.role + ':' + r.id, r.lat, r.lon, icon, `📡 ${label}`, popup, null, '#e0af68', railLayer);
+    if (p) pts.push(p);
+  }
   droneIndex = {};
   for (const d of (s.drones || [])) {
     const key = droneKey(d);
@@ -3453,6 +3474,25 @@ function render() {
       f: { unit: escapeHtml(u), class: escapeHtml(String(t.kind || '')), pressure: safe(t.pressure), motion: safe(t.motion), marker: safe(t.marker), msgs: safe(t.msgs) },
     });
   }
+  // ITC rail control: bases, wayside units (switch and signal state) and remotes.
+  for (const r of (s.rail || [])) {
+    const id = String(r.id || '');
+    const role = String(r.role || '');
+    const emoji = role === 'base' ? '📡' : role === 'wayside' ? '🚦' : '🚆';
+    const nm = String(r.name || '');
+    const state = role === 'base'
+      ? [r.channel != null ? 'ch ' + r.channel : '', r.frames ? `${r.busy_frames || 0}/${r.frames} frames with grants` : '', r.utc ? String(r.utc).slice(11, 19) + 'Z' : ''].filter(Boolean).join(' · ')
+      : String(r.state || r.status || '') + (r.layout === 'guessed' && r.state ? ' (guessed)' : '');
+    ents.push({
+      k: 'r' + role + ':' + id, id, type: 'rail', lat: r.lat ?? null, lon: r.lon ?? null, srcs: [], expandable: false,
+      color: '#e0af68', name: `${ic(emoji)}${escapeHtml(nm || id)}`, seen: r.seen,
+      sv: { id, flight: '', icao: '', reg: String(r.railroad || ''), type: role, alt: undefined, kt: undefined, msgs: r.msgs, seen: r.seen || 0 },
+      cols: ['', '', escapeHtml(String(r.railroad || '')), 'ITC ' + escapeHtml(role), '', '', safe(r.msgs)],
+      f: { role: escapeHtml(role), unit: escapeHtml(id), name: escapeHtml(nm), rr: escapeHtml(String(r.railroad || '')),
+        state: escapeHtml(state.slice(0, 90)), changed: r.changed ? fmtAge(s.now - r.changed) + ' ago' : '',
+        base: escapeHtml(String(r.base || '')), msgs: safe(r.msgs) },
+    });
+  }
   for (const p of (s.pagers || [])) {
     const cap = String(p.capcode ?? '');
     const txt = p.text ? String(p.text).trim() : '';
@@ -3567,6 +3607,8 @@ function render() {
         ['operator', 'operator'], ['note', 'note'], ['rssi', 'rssi', 1], ['msgs', 'msgs', 1]] },
     { key: 'trains', label: '🚆 Trains', types: ['train'],
       cols: [['unit', 'unit'], ['class', 'class'], ['pressure', 'psi', 1], ['motion', 'motion', 1], ['marker', 'marker', 1], ['msgs', 'msgs', 1]] },
+    { key: 'rail', label: '🚦 Rail control', types: ['rail'],
+      cols: [['role', 'role'], ['unit', 'id'], ['rr', 'railroad'], ['state', 'state'], ['changed', 'last change'], ['base', 'base'], ['msgs', 'msgs', 1]] },
     { key: 'pagers', label: '📟 Pagers', types: ['pager'],
       cols: [['proto', 'proto'], ['capcode', 'capcode', 1], ['function', 'fn', 1], ['baud', 'baud', 1], ['text', 'text'], ['msgs', 'msgs', 1]] },
     { key: 'mesh', label: '📶 Mesh', types: ['mesh'],

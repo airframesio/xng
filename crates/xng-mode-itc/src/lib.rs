@@ -18,6 +18,7 @@ pub mod fec;
 pub mod link;
 pub mod modulate;
 pub mod packet;
+pub mod wayside;
 
 use chrono::Utc;
 use num_complex::Complex;
@@ -46,6 +47,8 @@ pub struct ItcDecoded {
     /// For wayside status: whether the status bytes differ from the last
     /// ones heard from that wayside unit. `None` for the first.
     pub changed: Option<bool>,
+    /// For wayside status: the indication bits read into named fields.
+    pub reading: Option<wayside::Reading>,
 }
 
 impl ItcDecoded {
@@ -83,7 +86,7 @@ impl ItcChannelDecoder {
             ddc,
             half: BurstDemod::new(12, HALF_RATE_SYMBOLS),
             full: BurstDemod::new(6, FULL_RATE_SYMBOLS),
-            tracker: WaysideTracker::default(),
+            tracker: WaysideTracker::with_book(wayside_book()),
             channel_buf: Vec::new(),
             level: 0.0,
         })
@@ -108,15 +111,16 @@ impl ItcChannelDecoder {
         for (rate, demod) in [("HR", &mut self.half), ("FR", &mut self.full)] {
             for burst in demod.process(channel) {
                 let packet = burst.burst.crc_ok.then(|| Packet::parse(&burst.burst));
-                let changed = match &packet {
-                    Some(Packet::Wayside(w)) => self.tracker.update(w),
-                    _ => None,
+                let (changed, reading) = match &packet {
+                    Some(Packet::Wayside(w)) => self.tracker.observe(w),
+                    _ => (None, None),
                 };
                 out.push(ItcDecoded {
                     burst,
                     rate,
                     packet,
                     changed,
+                    reading,
                 });
             }
         }
@@ -127,6 +131,21 @@ impl ItcChannelDecoder {
     pub fn level_dbfs(&self) -> f32 {
         10.0 * self.level.max(1e-20).log10()
     }
+}
+
+/// Environment variable naming a file or directory of per-unit wayside
+/// field lists (see [`wayside::WaysideBook`]).
+pub const WAYSIDE_FILES_ENV: &str = "XNG_ITC_WAYSIDES";
+
+/// The book named by [`WAYSIDE_FILES_ENV`], loaded once.
+fn wayside_book() -> wayside::WaysideBook {
+    static BOOK: std::sync::OnceLock<wayside::WaysideBook> = std::sync::OnceLock::new();
+    BOOK.get_or_init(|| {
+        std::env::var_os(WAYSIDE_FILES_ENV)
+            .map(|p| wayside::WaysideBook::load(std::path::Path::new(&p)))
+            .unwrap_or_default()
+    })
+    .clone()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -160,6 +179,9 @@ pub fn details(d: &ItcDecoded) -> serde_json::Value {
     if d.burst.combined > 0 {
         // Decoded only after adding this many earlier failed repeats.
         obj.insert("combined_repeats".into(), d.burst.combined.into());
+    }
+    if let Some(r) = &d.reading {
+        r.fill_details(obj);
     }
     if let Some(changed) = d.changed {
         obj.insert("changed".into(), changed.into());

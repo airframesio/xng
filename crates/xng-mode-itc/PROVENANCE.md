@@ -35,7 +35,17 @@ decoded bytes agree.
   Operations", DOT/FRA/ORD-23/39 (public FRA report): what is and is not
   authenticated or encrypted, wayside status repetition.
 
-## Found here, from the real recording
+- itcmon's published data files and gateway source (no license; read
+  for facts, nothing copied): the three bytes before a wayside unit's
+  indication bits, the field widths (switch 2 bits, signal 5 bits sent
+  low bit first, hazard 1 bit), the per-unit file format (read as a
+  format so users can reuse their files), that slot request,
+  acknowledgement and acquisition packets start with two radio ids, the
+  unicast field order for subtypes 1 and 0xE, the form of locomotive
+  routing names, and inner message numbers and titles (a short list of
+  them is in `packet.rs`). Its signal aspect tables are not included.
+
+## Found here, from the real recordings
 
 - The header code is tail-biting. The published tap masks with a zero
   start state do not reproduce the published code words; starting in the
@@ -43,6 +53,11 @@ decoded bytes agree.
 - The wayside identifier is 40 bits (not 24), and the status bytes start
   with two bytes of unknown meaning.
 - Receive filter roll-off 0.5 (assumption from the signal's width).
+- The layout of the base control packet's list of remotes (total, entry
+  count, radio id and amount per entry), from the 101 real control
+  packets; see docs/notes/ITC.md.
+- Aspect 15 as "stop": the value most real signals show, and the one
+  the public tables agree on.
 
 ## Checks
 
@@ -51,8 +66,13 @@ decoded bytes agree.
 - `link.rs`: a real wayside burst, byte for byte through our encoder.
 - `packet.rs`: a real time packet and a real control packet from the
   base channel recording.
-- The corpus recordings: 13 CRC-good half rate wayside bursts and 102
-  CRC-good full rate base bursts (docs/notes/ITC.md).
+- `packet.rs`, `wayside.rs`: real control packets with entries, a real
+  slot request, real wayside indication bits.
+- The corpus recordings: 15 CRC-good half rate bursts and 102 CRC-good
+  full rate base bursts (docs/notes/ITC.md).
+- The detection and decoding methods (coherent detection, erasure
+  search, adding repeats) are standard techniques written here; neither
+  monitor's receiver code was a source (itcmon's is closed).
 
 ## Synthetic tests
 
