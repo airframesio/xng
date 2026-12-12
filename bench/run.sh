@@ -195,11 +195,18 @@ fi
 
 # ITC 220 MHz real recording (Signal Identification Wiki I-ETMS sample,
 # converted to 96 kS/s baseband; private corpus only). Counts bursts whose
-# CRC passes: 13 wayside status messages. The center frequency is a
+# CRC passes: 13 wayside status messages and 2 slot requests. The center frequency is a
 # placeholder, the recording does not say its channel.
 ITC_REC="${XNG_CORPUS:-}/iq/itc/ietms_sigidwiki_usb_96k.cs16"
 if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_REC" ]; then
   check itc_real_sigidwiki "$(count_crc "$ITC_REC" cs16 itc 96000 220137500 220137500)"
+fi
+# Second ITC recording (Signal Identification Wiki PTC IQ sample, 21.9 s of
+# a base on channel 114, resampled to 96 kS/s; private corpus only): 102
+# full rate bursts, 101 base control and one time packet.
+ITC_BASE="${XNG_CORPUS:-}/iq/itc/ptc_sigidwiki_ch114_96k.cs16"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_BASE" ]; then
+  check itc_real_sigidwiki_base "$(count_crc "$ITC_BASE" cs16 itc 96000 220438000 220437500)"
 fi
 
 # Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ

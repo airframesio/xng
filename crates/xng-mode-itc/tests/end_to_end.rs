@@ -64,7 +64,7 @@ fn check_wayside(d: &ItcDecoded, rate: &str) {
     };
     assert_eq!(w.address, "7731800115801");
     assert_eq!(w.railroad(), 731);
-    assert_eq!(w.status, REAL_WAYSIDE[5..]);
+    assert_eq!(w.status, REAL_WAYSIDE[8..]);
     assert_eq!(d.burst.burst.trailer, Some(REAL_TRAILER));
 }
 
@@ -146,9 +146,12 @@ fn wideband_capture_two_channels_in_noise() {
 #[test]
 fn repeated_wayside_status_reports_change() {
     let mut changed = REAL_WAYSIDE;
-    changed[7] ^= 0x40;
+    // A change in the message counter alone is not a change of status.
+    let mut counted = REAL_WAYSIDE;
+    counted[7] ^= 0x40;
+    changed[8] ^= 0xC0;
     let mut iq = silence(300);
-    for payload in [REAL_WAYSIDE, REAL_WAYSIDE, changed] {
+    for payload in [REAL_WAYSIDE, counted, changed] {
         iq.extend(modulate_iq(
             &burst_bits(0x33, &payload, REAL_TRAILER),
             8000.0,
@@ -164,5 +167,7 @@ fn repeated_wayside_status_reports_change() {
     let v = xng_mode_itc::details(&found[2]);
     assert_eq!(v["wayside"], "7731800115801");
     assert_eq!(v["changed"], true);
+    assert_eq!(v["layout"], "guessed");
+    assert_eq!(v["summary"], "sw1=reverse sig1=stop sig2=stop sig3=stop");
     assert_eq!(v["packet_type"], "33");
 }

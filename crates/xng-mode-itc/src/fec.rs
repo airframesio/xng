@@ -386,8 +386,9 @@ pub struct DecodedData {
 
 /// Undoes [`encode_data`]: de-interleave, Reed-Solomon, CRC. `coded` holds
 /// at least `coded_len(len)` bytes. `confidence`, when given, has one
-/// value per coded byte (larger is surer); a block that fails plain
-/// decoding is retried with its 2, then 4, least sure bytes as erasures.
+/// value per coded byte (larger is surer). Each block is decoded plainly
+/// and with sets of its least sure bytes as erasures; when the first
+/// choices fail the CRC, a few other combinations are tried.
 pub fn decode_data(coded: &[u8], len: usize, confidence: Option<&[f32]>) -> Option<DecodedData> {
     let blocks = block_count(len);
     let total = coded_len(len);
@@ -419,38 +420,153 @@ pub fn decode_data(coded: &[u8], len: usize, confidence: Option<&[f32]>) -> Opti
             sure[from] = f32::INFINITY;
         }
     }
-    let mut data = Vec::with_capacity(blocks * RS_K);
-    let mut corrected = 0;
+    // Candidate code words per block, cheapest first. The cost of a
+    // candidate is the confidence of the bytes it changes.
+    let mut lists: Vec<Vec<Candidate>> = Vec::with_capacity(blocks);
     let mut failed_blocks = 0;
     for b in 0..blocks {
-        let mut blk = [0u8; RS_N];
-        blk.copy_from_slice(&laid[b * RS_N..(b + 1) * RS_N]);
-        let mut result = rs_decode(&mut blk);
-        if result.is_none() && confidence.is_some() {
+        let hard: [u8; RS_N] = laid[b * RS_N..(b + 1) * RS_N].try_into().unwrap();
+        let conf = &sure[b * RS_N..(b + 1) * RS_N];
+        let mut list: Vec<Candidate> = Vec::new();
+        let add = |blk: [u8; RS_N], list: &mut Vec<Candidate>| {
+            let mut cost = 0f32;
+            let mut changed = 0;
+            for i in 0..RS_N {
+                if blk[i] != hard[i] {
+                    // The zero fill of a short block is never wrong.
+                    if conf[i].is_infinite() {
+                        return;
+                    }
+                    cost += conf[i];
+                    changed += 1;
+                }
+            }
+            if !list.iter().any(|c| c.block == blk) {
+                list.push(Candidate {
+                    block: blk,
+                    cost,
+                    changed,
+                });
+            }
+        };
+        let mut blk = hard;
+        let plain = rs_decode(&mut blk).is_some();
+        if plain {
+            add(blk, &mut list);
+        }
+        if confidence.is_some() {
             let mut order: Vec<usize> = (0..RS_N).collect();
-            order.sort_by(|&x, &y| sure[b * RS_N + x].total_cmp(&sure[b * RS_N + y]));
-            for count in [2, 4] {
-                blk.copy_from_slice(&laid[b * RS_N..(b + 1) * RS_N]);
-                result = rs_decode_erasures(&mut blk, &order[..count]);
-                if result.is_some() {
-                    break;
+            order.sort_by(|&x, &y| conf[x].total_cmp(&conf[y]));
+            let doubtful = order.iter().filter(|&&i| conf[i].is_finite()).count();
+            let try_set = |set: &[usize], list: &mut Vec<Candidate>| {
+                let mut blk = hard;
+                if rs_decode_erasures(&mut blk, set).is_some() {
+                    add(blk, list);
+                }
+            };
+            // The first choices, as before: the 2, then the 4 least sure.
+            if doubtful >= 2 {
+                try_set(&order[..2], &mut list);
+            }
+            if doubtful >= 4 {
+                try_set(&order[..4], &mut list);
+            }
+            // More sets, for the search below: pairs among the 4 least
+            // sure bytes and fours among the 6 least sure.
+            let pool2 = doubtful.min(4);
+            for i in 0..pool2 {
+                for j in i + 1..pool2 {
+                    try_set(&[order[i], order[j]], &mut list);
+                }
+            }
+            if doubtful >= 6 {
+                for skip_a in 0..6 {
+                    for skip_b in skip_a + 1..6 {
+                        let set: Vec<usize> = (0..6)
+                            .filter(|&i| i != skip_a && i != skip_b)
+                            .map(|i| order[i])
+                            .collect();
+                        try_set(&set, &mut list);
+                    }
                 }
             }
         }
-        match result {
-            Some(n) => corrected += n,
-            None => failed_blocks += 1,
+        if list.is_empty() {
+            failed_blocks += 1;
+            list.push(Candidate {
+                block: hard,
+                cost: 0.0,
+                changed: 0,
+            });
+        } else {
+            // Keep the first choice first; order the rest by cost.
+            list[1..].sort_by(|x, y| x.cost.total_cmp(&y.cost));
+            list.truncate(MAX_CANDIDATES);
         }
-        data.extend_from_slice(&blk[..RS_K]);
+        lists.push(list);
     }
-    data.truncate(len);
-    let crc_ok = failed_blocks == 0 && crc16(&data) == 0;
+    let assemble = |pick: &[usize]| -> (Vec<u8>, usize) {
+        let mut data = Vec::with_capacity(blocks * RS_K);
+        let mut corrected = 0;
+        for (list, &i) in lists.iter().zip(pick) {
+            data.extend_from_slice(&list[i].block[..RS_K]);
+            corrected += list[i].changed;
+        }
+        data.truncate(len);
+        (data, corrected)
+    };
+    let first = vec![0usize; blocks];
+    let (mut data, mut corrected) = assemble(&first);
+    let mut crc_ok = failed_blocks == 0 && crc16(&data) == 0;
+    if !crc_ok && failed_blocks == 0 {
+        // Other combinations of candidates, cheapest first, a few only:
+        // each one tried is one more chance for a wrong packet to pass
+        // the 16-bit CRC.
+        let mut combos: Vec<(f32, Vec<usize>)> = vec![(0.0, Vec::new())];
+        for list in &lists {
+            let mut next = Vec::with_capacity(combos.len() * list.len());
+            for (cost, pick) in &combos {
+                for (i, c) in list.iter().enumerate() {
+                    let mut p = pick.clone();
+                    p.push(i);
+                    next.push((cost + c.cost, p));
+                }
+            }
+            next.sort_by(|x, y| x.0.total_cmp(&y.0));
+            next.truncate(64);
+            combos = next;
+        }
+        for (_, pick) in combos
+            .iter()
+            .filter(|c| c.1 != first)
+            .take(MAX_COMBINATIONS)
+        {
+            let (d, n) = assemble(pick);
+            if crc16(&d) == 0 {
+                data = d;
+                corrected = n;
+                crc_ok = true;
+                break;
+            }
+        }
+    }
     Some(DecodedData {
         data,
         corrected,
         failed_blocks,
         crc_ok,
     })
+}
+
+/// Candidate code words kept per block, and combinations of them tried
+/// against the CRC after the first choice fails.
+const MAX_CANDIDATES: usize = 4;
+const MAX_COMBINATIONS: usize = 8;
+
+struct Candidate {
+    block: [u8; RS_N],
+    cost: f32,
+    changed: usize,
 }
 
 #[cfg(test)]

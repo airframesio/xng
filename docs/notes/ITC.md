@@ -7,33 +7,47 @@ in 220-222 MHz: base stations, locomotives and wayside interface units
 lines; the radio, the coding and the messages are different (see
 [ATCS.md](ATCS.md) for the older system).
 
-## Status: decodes a real recording
+## Status: decodes two real recordings
 
 | Recording (xng-corpus `iq/itc/`) | Bursts with a valid header | CRC good | Contents |
 |---|---|---|---|
-| `ietms_sigidwiki_usb_96k.cs16` (from the Signal Identification Wiki I-ETMS sample, 3.1 s) | 21 | 13 | 13 wayside status messages from 13 units of two railroad numbers (731 and 707), half rate |
+| `ietms_sigidwiki_usb_96k.cs16` (from the Signal Identification Wiki I-ETMS sample, 3.1 s) | 21 | 15 | 13 wayside status messages from 13 units of two railroad numbers (731 and 707) and 2 slot requests from remotes to base 1857a7, half rate |
+| `ptc_sigidwiki_ch114_96k.cs16` (from the Signal Identification Wiki PTC IQ sample, 21.9 s of channel 114, recorded 2015-12-13) | 106 | 102 | one base (radio 185872), full rate: 101 slot control packets, sequence 9 to 109 with none missing, and one time packet |
 
-Bench gate (private corpus only): `itc_real_sigidwiki >= 13` CRC-good
-bursts (`bench/run.sh`).
+Bench gates (private corpus only): `itc_real_sigidwiki >= 15` and
+`itc_real_sigidwiki_base >= 102` CRC-good bursts (`bench/run.sh`).
 
-The 8 bursts that fail are 4 more wayside messages, 3 short type 01
-bursts and one long unicast burst. They are weak or overlapped in this
+In the first recording the 6 bursts that fail are 4 more wayside
+messages, one short type 01 burst and one long unicast burst. They are weak or overlapped in this
 recording: the same bursts give different bytes when the tuning is moved
 by a few hundred hertz.
 
 ```
-[itc] 220.137 MHz ITC wayside HR wiu=7707648404605 status=82065d6f78
-[itc] 220.137 MHz ITC wayside HR wiu=7731800115901 status=8207877def00
+[itc] 220.137 MHz ITC wayside HR wiu=7707648404605 status=6f78 sw1=normal sw2=reverse sig1=stop sig2=stop (layout guessed)
+[itc] 220.137 MHz ITC wayside HR wiu=7731800115901 status=7def00 sw1=normal sig1=stop sig2=stop sig3=stop (layout guessed)
+[itc] 220.137 MHz ITC slot_request HR a38073>1857a7
 ```
 
 (The frequency in that example is a placeholder: the recording does not
 say which channel it is from.)
 
+The second recording is a strong, clean base signal:
+
+```
+[itc] 220.438 MHz ITC control FR base=185872 seq=9 grants=190f25:4,190fb9:4,191b2e:4,191bef:4
+[itc] 220.438 MHz ITC control FR base=185872 seq=10 no grants
+[itc] 220.438 MHz ITC time FR base=185872 2015-12-13T20:36:06+00:00
+```
+
+Its four failures are three control bursts and one half rate type 01
+burst from a distant remote.
+
 ## What is checked against real signals, and what is not
 
-Checked on the real recording:
+Checked on the real recordings:
 
-- Modulation, bit mapping and spectrum sense (pi/4-DQPSK, 8000 symbols/s).
+- Modulation, bit mapping and spectrum sense (pi/4-DQPSK), at half rate
+  (8000 symbols/s) and at full rate (16000 symbols/s, 102 bursts).
 - The unique word (0 bit errors on the clean bursts).
 - The header code, including that it is tail-biting, and the header
   layout for types 0x33, 0x01 and 0x70.
@@ -41,52 +55,101 @@ Checked on the real recording:
   pass the CRC, 8 of them with no correction at all. One is a unit test
   (`link::tests::real_wayside_burst`): our encoder reproduces the on-air
   bytes from the decoded data.
-- The 4-byte trailer before the CRC on type 0x33.
+- The 4-byte trailer before the CRC on types 0x33 and 0x06, and its
+  absence on type 0x05.
+- The time packet: it reads 2015-12-13 20:36:06 UTC. The recording's
+  file name gives a start of 20:35:48 and the packet is about 10 s in,
+  so the two clocks agree to within 8 s.
+- The control packet's radio id and sequence byte: the sequence counts
+  9 to 109 without a gap.
+- The control packet's list of remotes (worked out here from these 101
+  packets, see below): in every one the length matches the entry count
+  and the total matches the sum of the entries.
+- The slot request's two radio ids (2 real packets), and the three
+  bytes before a wayside unit's indication bits.
 
 Not checked on a real signal (generated signals only):
 
-- **Full rate (16000 symbols/s, 32 kbit/s).** No recording.
-- **Base beacon, time, control and unicast packet layouts.** They follow
-  the notes of the open monitors; the recording has none of them with a
-  good CRC. The parser has unit tests for all four (the beacon one uses
-  field values those notes publish for a real base); only the beacon
-  also goes through the generated-signal test.
+- **Base beacon and unicast packet layouts.** They follow the notes of
+  the open monitors; neither recording has one with a good CRC. The
+  parser has unit tests for both (the beacon one uses field values those
+  notes publish for a real base); only the beacon also goes through the
+  generated-signal test.
+- Full rate from anything but one base, and any full rate burst longer
+  than 30 bytes.
 - The receive filter. The transmit pulse shape is in no public source;
   the filter is root raised cosine with roll-off 0.5, chosen from the
   width of the real signal.
-- Sensitivity. `--example itc_sens` gives 85% of bursts at 10 dB and
-  99% at 12 dB signal to noise (in the symbol rate bandwidth), with our
-  own modulator. It is not a measurement against a real radio or against
-  another decoder.
+- The content of unicast packets (names, inner message header): built
+  from the layout itcmon publishes, no real packet with a good CRC.
+- Which wayside bits are which switch or signal, when the layout is a
+  guess (see "Wayside indications").
+- Adding repeats together: tested by playing the real base recording
+  twice with different noise. Whether real units repeat a message bit
+  for bit (the counter byte may change) is not known, so it may rarely
+  apply to wayside status.
+- Sensitivity on generated signals. `--example itc_sens` gives 84% of
+  bursts at 8 dB and 99% at 10 dB signal to noise (in the symbol rate
+  bandwidth) with our own modulator. The comparison with the other
+  decoders below uses a real recording with noise added instead.
 
 ## Against itcmon and OpenITC
 
-Measured 2026-12-12 on the one real recording (3.1 s, half rate, wayside
-status only). Distinct CRC-good messages:
+Measured 2026-12-12. First recording (3.1 s, half rate, weak and
+overlapped bursts), distinct CRC-good messages:
 
 | Decoder | Messages | How it was run |
 |---|---|---|
-| xng | **13** | `xng decode -m itc` |
+| xng | **15** | `xng decode -m itc` |
 | itcmon v1.1 receiver (`s2p`) | 9 in its best run, 10 over 24 runs | aarch64 build under qemu, fed over UDP as its front end does; 4 levels, 3 tunings (-100, 0, +100 Hz), two ways of cutting the stream into bursts |
 | OpenITC (native decoder, commit b7d3e9d) | 6 | its `itc.cpp` over the same baseband, 7 tunings from -300 to +300 Hz |
 
 Every message either reference decodes, xng decodes too, with the same
-bytes. xng alone decodes three more (`...4105`, `...4107`, `...3101`), all
-of which needed Reed-Solomon corrections. OpenITC decodes none of the
+bytes. xng alone decodes five more: three wayside messages (`...4105`,
+`...4107`, `...3101`) that needed Reed-Solomon corrections, and two slot
+requests that only coherent detection recovers. OpenITC decodes none of the
 length-16 bursts: its header decoder starts from state zero, and the code
 is tail-biting.
 
-Limits of this comparison: one short recording that went through a
-12 kHz sideband receiver; itcmon's receiver was fed by our script
-(`bench/itc/feed_s2p.py`), not by its own front end `mcr`, and ran
-under emulation; nothing here says anything about full rate or the other
-packet types. Tools and steps: `bench/itc/`.
+Second recording (21.9 s, full rate, one strong base): all three decode
+the same 102 packets, byte for byte (xng; `s2p -m FR` fed at 192 kS/s;
+OpenITC at 6 samples per symbol). A clean signal does not separate them.
 
-On features: both draw from user-maintained files to name each unit's
-bits (itcmon also guesses the layout of new units and feeds ATCS Monitor
-displays), and itcmon joins unicast fragments and decodes message
-headers inside them; xng reports the raw status bytes and whether they
-changed.
+So the same recording with white noise added (`bench/itc/add_noise.py`;
+the level is burst power over noise in 16 kHz). Packets decoded out of
+102:
+
+| Signal to noise | 16 dB | 14 | 13 | 12 | 11 | 10 | 9 | 8 | 7 | 6 |
+|---|---|---|---|---|---|---|---|---|---|---|
+| xng | 102 | 102 | 102 | 102 | 102 | 102 | 99 | 77 | 51 | 14 |
+| itcmon `s2p` | 100 | 81 | 50 | 23 | 3 | 0 | 0 | 0 | 0 | not run |
+| OpenITC | 75 | 29 | 12 | 3 | 0 | 0 | 0 | 0 | 0 | 0 |
+
+xng decodes half the packets at about 7 dB, itcmon at 13 dB, OpenITC
+between 14 and 15 dB: about 6 dB and 7 dB in xng's favor. Before coherent
+detection xng's half point was 9.3 dB. xng gave no wrong packet at any
+level (every packet was checked against the clean decode). `s2p` was
+given the burst boundaries from the clean recording, which favors it:
+its own front end would have to find the bursts in the noise.
+
+Limits of this comparison: two recordings, one short and through a
+12 kHz sideband receiver, one clean; the weak full rate signals are that
+clean recording with computed noise, not a weak signal off the air
+(no fading, no interference); itcmon's receiver was fed by our script
+(`bench/itc/feed_s2p.py`) at one input level, not by its own front end
+`mcr`, and ran under emulation; there is no beacon and no unicast
+traffic in either recording. Tools and steps: `bench/itc/`.
+
+On features: itcmon names each unit's bits from user-maintained files,
+guesses the layout of new units and feeds ATCS Monitor displays; xng
+reads the same files, guesses too (from every message a unit has sent,
+not just one), and has no ATCS Monitor feed. itcmon joins unicast
+fragments (its receiver is closed, and how fragments are marked is not
+published); xng reads names and the inner message header from the first
+burst and says when the message is longer than the burst. Neither
+reference's published material reads the base control packet's list of
+remotes; xng does, and shows bases, wayside units and remotes in the
+web dashboard.
 
 ## What is readable on the air
 
@@ -111,10 +174,14 @@ Common: `packet_type`, `packet_type_name`, `rate` (HR or FR), `length`,
 |---|---|---|
 | `beacon` | 02 | `radio_id`, `latitude`, `longitude`, `channel` and its frequency, `channel_list` (six nearby channels), `utilization`, `base_rate`, `flags` |
 | `time` | 06 | `radio_id`, `time_utc` |
-| `control` | 05 | `radio_id`, `sequence`, `slot_data` (raw slot plan) |
-| `wayside`, `wayside_response` | 33 (31), 34 | `wayside` (13 digits), `railroad`, `line`, `railroad_mark` when known, `status` (hex), `bits_set`, `changed` |
-| `unicast` | 70 | `transmitter`, `receiver`, `serial`, `priority`, `subtype`, `flags`, `data`, `text` |
-| `slot_request`, `ack`, `acquisition`, `other` | 01, 03, 04, others | raw payload only |
+| `control` | 05 | `radio_id`, `sequence`, `slot_data` (raw), `grants` (list of `radio_id`, `amount`), `granted_total` |
+| `wayside`, `wayside_response` | 33 (31), 34 | `wayside` (13 digits), `railroad`, `line`, `railroad_mark` when known, `sequence`, `status` (hex, the indication bits only), `bits_set`, `changed`, and when the bits can be read: `indications`, `summary`, `layout` (`file` or `guessed`), `unit_name` |
+| `unicast` | 70 | `transmitter`, `receiver`, `serial`, `priority`, `subtype`, `flags`, `data`, `text`, and for subtypes 1 and 0xE: `names`, `locomotive`, `declared_length`, `message_number`, `message_name`, `message_time_utc`, `message_length`, `message_complete`, `message_body` |
+| `slot_request`, `ack`, `acquisition` | 01, 03, 04 | `transmitter`, `receiver`, `data` |
+| `other` | others | raw payload only |
+
+A burst decoded only after earlier failed copies of it were added in
+carries `combined_repeats`.
 
 Wayside details:
 
@@ -128,31 +195,96 @@ Wayside details:
   340, UP 802). The old ATCS railroad list is not used: newer numbers
   differ from it. The two numbers in the recording (731, 707) are not
   identified.
-- `status` is everything after the identifier. In all 13 real messages
-  it starts with 0x82 and a small number (5 to 8); what those two bytes
-  mean is not known. After them come the packed fields (per the open
-  monitors: 2 bits per switch, 5 bits per signal aspect, 1 bit per
-  hazard detector), in an order each railroad sets per unit. xng does not
-  split them.
-- `changed` compares with the last status from the same unit. It is
-  absent the first time a unit is heard.
+- After the identifier come three bytes: 0x82 in all 13 real messages
+  (the open monitors read its top bit as a flag), a small number (5 to
+  8, which they treat as a time field) and a message counter
+  (`sequence`). `status` is what follows: the indication bits.
+- `changed` compares the indication bits with the last ones from the
+  same unit (the counter is left out, so a repeat is not a change). It
+  is absent the first time a unit is heard.
 - On unicast packets `text` is present only when the data holds a run
   of four or more printable characters.
+
+## Wayside indications
+
+The indication bits are fields packed from the first bit: 2 bits per
+switch (1 = normal, 2 = reverse), 5 bits per signal aspect (least
+significant bit first), 1 bit per hazard detector or other input. The
+order is set per unit by the railroad and is not sent.
+
+- With a file: set `XNG_ITC_WAYSIDES` to a JSON file or a directory of
+  them. The format is the one itcmon uses for its per-unit files, so
+  those work as they are: `{"7802077509103": {"name": "Oak E", "sig":
+  "UP", "ind": [{"switch": ""}, {"signal": "WN"}, {"signal": "WR"},
+  {"signal": "E"}]}}`, and optionally `"signal_tables": {"UP": {"15":
+  "Stop", ...}}` to name aspects. Then `layout` is `file`.
+- Without one, xng guesses: of the shapes "n switches then m signals"
+  and "m signals then n switches", it keeps those that fit every message
+  the unit has sent (switches normal or reverse, plausible aspects, less
+  than a byte left over) and shows the best. `layout` is `guessed`, and
+  the console says so. Of the 13 real units, 7 give a reading that looks
+  right (for example one switch and three signals at stop); the others
+  are open (`1080` can be two signals at aspect 8 or something else).
+  A guess cannot find hazard bits and can be wrong.
+- Aspect numbers are per railroad. Only 15 is named without a table
+  (stop on every railroad whose table is public except KCS, which does
+  not use 15); xng ships no aspect tables.
+
+## Base control packets: who is being served
+
+Worked out from the 101 real control packets, and not described in
+either open monitor's notes. After the radio id and the sequence byte:
+
+| Bytes | Content |
+|---|---|
+| 1 | not known (zero in 99 of the 101; `04` and `09` once each) |
+| 1 | total: the sum of the entries' amounts |
+| 2 | not known (`0000`, `4040`, once `1616`) |
+| 1 | top two bits set; low six bits = number of entries |
+| 3 | not known (first byte `00`, `80`, `c0` or `f0`) |
+| 4 per entry | 24-bit radio id of a remote, 1 byte amount |
+
+The length fits the entry count and the total fits the sum in all 101
+(67 with entries, 34 without).
+What the amount counts is not confirmed (slots is the likely reading;
+values seen: 4, 6, 8, 22, 28). The recording shows 22 remotes, one of
+them (`49058a`) granted 8 in 53 of the 101 frames. xng reads a packet
+this way only when both checks pass.
+
+## Dashboard
+
+`--http` shows a "Rail control" tab: bases (channel, base clock, share
+of frames with grants), wayside units (switch and signal state, time of
+the last change) and remotes (the base they talk to, locomotive name
+when a unicast names it). A base whose beacon was heard is placed on
+the map. Checked in a browser with the two recordings and a generated
+beacon; no real beacon has been through it.
 
 ## Pipeline
 
 1. `lib.rs`: DDC to 96 kS/s per channel, then two demodulators, 12
    samples per symbol (half rate) and 6 (full rate).
-2. `demod.rs`: root raised cosine filter, differential detection. The
-   32 differential symbols of the unique word are correlated at every
-   sample; the peak gives the burst and its timing, the angle of the sum
-   gives the carrier offset (about +/-3 kHz at half rate), which is then
-   tracked from the decisions. The header is decoded from soft bits and
-   gives the number of data symbols.
-3. `fec.rs`, `link.rs`: header Viterbi decoder, de-interleaver, RS(16,12)
-   with errors, then with the 2 and the 4 least sure bytes as erasures,
-   CRC.
-4. `packet.rs`: packet layouts, wayside change tracking.
+2. `demod.rs`: root raised cosine filter. The 32 differential symbols
+   of the unique word are correlated at every sample; the peak gives the
+   burst and its timing, the angle of the sum gives the carrier offset
+   (about +/-3 kHz at half rate). The header is decoded from
+   differential soft bits and gives the number of data symbols. The data
+   is then detected coherently: the unique word and the decoded header
+   are 56 known symbols that give the carrier phase, a finer offset and
+   the amplitude; a decision-directed loop follows the phase, and each
+   symbol is compared with the decided point before it. The differential
+   bits are the fallback when that fails the CRC.
+3. `fec.rs`, `link.rs`: header Viterbi decoder, de-interleaver,
+   RS(16,12). Each block is decoded plainly and with sets of its least
+   sure bytes as erasures (2 of the 4 least sure, 4 of the 6 least
+   sure); if the first choices fail the CRC, up to 8 other combinations
+   are tried, cheapest first. The limit keeps the chance of a wrong
+   packet passing the 16-bit CRC small.
+4. `demod.rs`: a burst that still fails is kept for 90 s. A later failed
+   burst with the same header whose soft bits agree with it (correlation
+   above 0.5) is added to it and the sum decoded.
+5. `packet.rs`, `wayside.rs`: packet layouts, wayside change tracking
+   and indication fields.
 
 ## Radio link (facts, in our words)
 
@@ -181,15 +313,16 @@ Wayside details:
 ## Sources
 
 See `crates/xng-mode-itc/PROVENANCE.md`. In short: the notes of itcmon
-and OpenITC, the FRA report DOT/FRA/ORD-23/39 (public), and the real
-recording. No AAR or Meteorcomm specification was used, and no code from
+and OpenITC, the FRA report DOT/FRA/ORD-23/39 (public), and the two real
+recordings. No AAR or Meteorcomm specification was used, and no code from
 either monitor.
 
 ## Not done
 
-- Messages inside unicast packets (the EMP header and message numbers)
-  and joining of fragments.
-- Naming wayside bits (needs per-unit files, as itcmon has).
-- Layouts of types 01, 03, 04 and 07.
-- Coherent detection, which would gain 2 to 3 dB over differential.
-- A dashboard view (bases on the map from beacons, a wayside board).
+- Joining unicast fragments, and the bodies of the inner messages.
+- Hazard bits and aspect names without a file; a way to save guessed
+  layouts for editing.
+- The unknown bytes of the control packet and of types 01, 03, 04, 07.
+- Symbol timing finer than one sample (6 samples per symbol at full
+  rate), and a soft-decision Reed-Solomon decoder.
+- An ATCS Monitor feed like itcmon's.

@@ -2,12 +2,16 @@
 mcr front end does (UDP datagrams of at most 511 complex float32 with a
 4-byte header: flag, 0, sequence big-endian; sequence 0 starts a burst,
 flag bit 0 marks its last datagram), and collect the packets s2p publishes
-on ZeroMQ. Usage: feed_s2p.py file.cf32 udp_port mode(window|gate) scale"""
+on ZeroMQ. Usage: feed_s2p.py file.cf32 udp_port mode(window|gate) scale [arg]
+For window, arg is the window length in samples. For gate, arg is a second
+file to find the bursts in (the clean recording, when the fed file has noise
+added); a negative scale is then used as it is, without normalizing, so the
+burst level stays the same at every noise level."""
 import sys, socket, struct, time, numpy as np, zmq
 path, port, mode, scale = sys.argv[1], int(sys.argv[2]), sys.argv[3], float(sys.argv[4])
 x = np.fromfile(path, dtype='<f4').reshape(-1, 2)
 c = (x[:, 0] + 1j * x[:, 1])
-c = c / np.sqrt(np.mean(np.abs(c) ** 2)) * scale
+c = c * -scale if scale < 0 else c / np.sqrt(np.mean(np.abs(c) ** 2)) * scale
 ctx = zmq.Context(); sub = ctx.socket(zmq.SUB); sub.connect(f"tcp://127.0.0.1:{port+1000}")
 sub.setsockopt(zmq.SUBSCRIBE, b""); sub.setsockopt(zmq.RCVTIMEO, 50)
 time.sleep(1.0)
@@ -19,7 +23,11 @@ if mode == 'window':
 elif mode == 'whole':
     segs.append((0, len(c)))
 else:  # energy gate: runs above threshold, with margins
-    p = np.convolve(np.abs(c) ** 2, np.ones(96) / 96, 'same')
+    g = c
+    if len(sys.argv) > 5:
+        g = np.fromfile(sys.argv[5], dtype='<f4').reshape(-1, 2)
+        g = g[:, 0] + 1j * g[:, 1]
+    p = np.convolve(np.abs(g) ** 2, np.ones(96) / 96, 'same')
     on = p > np.median(p) * 4
     idx = np.flatnonzero(np.diff(on.astype(int)))
     edges = [0] + list(idx) + [len(c)]

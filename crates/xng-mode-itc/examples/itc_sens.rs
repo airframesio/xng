@@ -48,12 +48,18 @@ fn main() {
                 *x += Complex::new(re, im) * sigma;
             }
             let mut dec = ItcChannelDecoder::new(CHANNEL_RATE, 0.0).unwrap();
-            let good = iq
+            let good: Vec<_> = iq
                 .chunks(8192)
                 .flat_map(|c| dec.process(c))
                 .filter(|d| d.crc_ok() && d.rate == name)
-                .count();
-            println!("{name} {snr_db:>4} dB: {good}/{trials}");
+                .collect();
+            // Every burst here carries the same message, so failed ones
+            // can be added together; count those apart.
+            let alone = good.iter().filter(|d| d.burst.combined == 0).count();
+            println!(
+                "{name} {snr_db:>4} dB: {alone}/{trials} on their own, {} more by adding repeats",
+                good.len() - alone
+            );
         }
     }
 }
