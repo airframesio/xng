@@ -39,6 +39,8 @@ pub enum Mode {
     AdsL,
     /// ATCS — Advanced Train Control System rail data radio (AAR Spec-200).
     Atcs,
+    /// ITC — Interoperable Train Control, the 220 MHz rail PTC radio network.
+    Itc,
     /// APRS / AX.25 packet radio (AFSK1200 Bell 202, 144.39 MHz et al.).
     Aprs,
     /// POCSAG radio paging (2-FSK, CCIR 584 / ITU-R M.584).
@@ -129,6 +131,7 @@ impl Mode {
             Mode::Sonde => "sonde",
             Mode::AdsL => "ads-l",
             Mode::Atcs => "atcs",
+            Mode::Itc => "itc",
             Mode::Aprs => "aprs",
             Mode::Pocsag => "pocsag",
             Mode::Eot => "eot",
@@ -175,6 +178,7 @@ impl Mode {
             Mode::Sonde,
             Mode::AdsL,
             Mode::Atcs,
+            Mode::Itc,
             Mode::Aprs,
             Mode::Pocsag,
             Mode::Eot,
@@ -228,6 +232,7 @@ impl std::str::FromStr for Mode {
             "sonde" | "radiosonde" | "rs41" => Ok(Mode::Sonde),
             "ads-l" | "adsl" | "ads-k" => Ok(Mode::AdsL),
             "atcs" => Ok(Mode::Atcs),
+            "itc" | "ptc" | "itcnet" | "i-etms" => Ok(Mode::Itc),
             "aprs" | "ax25" | "ax.25" | "packet" => Ok(Mode::Aprs),
             "pocsag" | "pager" | "paging" => Ok(Mode::Pocsag),
             "eot" | "hot" | "eotd" | "dpu" => Ok(Mode::Eot),

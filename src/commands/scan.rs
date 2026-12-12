@@ -80,6 +80,12 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::AdsL => (2_000_000.0, k(&[868_200, 868_400, 869_525])),
         // ATCS rail data radio (900 MHz band, representative channels).
         Mode::Atcs => (2_400_000.0, k(&[896_000, 900_000])),
+        // ITC 220 MHz rail PTC: the nationwide wayside channels (101, 113,
+        // 114, 125-127) and the common channel (102), where bases beacon.
+        Mode::Itc => (
+            1_200_000.0,
+            [101u32, 102, 113, 114, 125, 126, 127].iter().map(|&c| xng_mode_itc::channels::frequency_hz(c)).collect(),
+        ),
         // APRS / AX.25 packet — the whole 2-meter channel cluster fits one
         // 2.4 MHz window: 144.390 (NA/SA), 144.575 (NZ), 144.640 (CN/TW),
         // 144.660 (JP), 144.800 (EU/RU), 144.990 (NA event), 145.175 (AU), and
@@ -190,6 +196,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::Sonde => xng_mode_sonde::CHANNEL_PASSBAND_HZ,
         Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
         Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
+        Mode::Itc => xng_mode_itc::CHANNEL_PASSBAND_HZ,
         Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
         Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
         Mode::Eot => xng_mode_eot::CHANNEL_PASSBAND_HZ,
@@ -223,6 +230,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::Sonde => xng_mode_sonde::CHANNEL_RATE,
         Mode::AdsL => xng_mode_adsl::CHANNEL_RATE,
         Mode::Atcs => xng_mode_atcs::CHANNEL_RATE,
+        Mode::Itc => xng_mode_itc::CHANNEL_RATE,
         Mode::Aprs => xng_mode_aprs::CHANNEL_RATE,
         Mode::Pocsag => xng_mode_pocsag::CHANNEL_RATE,
         Mode::Eot => xng_mode_eot::CHANNEL_RATE,

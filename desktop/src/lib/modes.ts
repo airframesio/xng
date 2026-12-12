@@ -42,6 +42,7 @@ export const MODES: ModeMeta[] = [
   { id: "flex", name: "FLEX", what: "Radio paging", family: "ground" },
   { id: "eot", name: "EOT / HOT", what: "End-of-train telemetry", family: "ground" },
   { id: "atcs", name: "ATCS", what: "Rail control data radio", family: "ground" },
+  { id: "itc", name: "ITC", what: "Rail train control (PTC) on 220 MHz", family: "ground" },
   { id: "time", name: "Time signals", what: "WWV, CHU, DCF77 and others", family: "ground" },
   { id: "meshtastic", name: "Meshtastic", what: "LoRa mesh messages and node positions", family: "ground" },
   { id: "meshcore", name: "MeshCore", what: "LoRa mesh adverts and channel messages", family: "ground" },

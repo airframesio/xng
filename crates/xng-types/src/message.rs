@@ -215,6 +215,12 @@ pub enum MessageBody {
         kind: String,
         details: serde_json::Value,
     },
+    /// ITC 220 MHz rail PTC link packet; `kind` = beacon / time / control /
+    /// wayside / unicast / ..., `details` = decoded fields.
+    Itc {
+        kind: String,
+        details: serde_json::Value,
+    },
     /// APRS / AX.25 packet; `kind` = packet/data type (position/weather/message/
     /// status/telemetry/…), `details` = decoded AX.25 addresses + APRS fields.
     Aprs {

@@ -32,7 +32,7 @@ struct Cli {
 #[derive(Args, Clone)]
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
-    /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
+    /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
     /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel), dji-droneid (DJI drones, 15.36 MS/s),
     /// fpv (analog FPV video transmitter detection),
@@ -618,7 +618,7 @@ enum Command {
         #[arg(short, long)]
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
-        /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot,
+        /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot,
         /// flex, vdes, time, meshtastic, meshcore, fanet, ble, bt-classic
         #[arg(short, long, default_value = "acars")]
         mode: String,

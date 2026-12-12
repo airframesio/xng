@@ -1,0 +1,15 @@
+[package]
+name = "xng-mode-itc"
+description = "Native ITC (Interoperable Train Control, the 220 MHz rail PTC radio network) decode core for xng: pi/4-DQPSK bursts at 8 and 16 ksym/s, unique word, convolutional header, RS(16,12) blocks, CRC, link packets (beacon, time, control, wayside status)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+chrono.workspace = true
+num-complex.workspace = true
+xng-dsp.workspace = true
+xng-types.workspace = true
