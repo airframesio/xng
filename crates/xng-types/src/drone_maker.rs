@@ -55,6 +55,7 @@ const SSIDS: &[SsidRow] = &[
     row("Skycontroller", "Parrot", "Skycontroller", false),
     row("CGO3_", "Yuneec", "CGO3 camera", false),
     row("CGOET_", "Yuneec", "CGOET camera", false),
+    // In the maker's quick start guide ("Tello-XXXXXX"); not seen off air.
     row("TELLO-", "Ryze / DJI", "Tello", false),
     row("Spark-", "DJI", "Spark", false),
     row("Mavic-", "DJI", "Mavic (Wi-Fi link)", false),
@@ -62,16 +63,28 @@ const SSIDS: &[SsidRow] = &[
     row("Skydio", "Skydio", "Skydio", false),
 ];
 
-/// IEEE address blocks registered to drone makers. Parrot also built car
-/// kits and headphones, so a block alone is weak evidence.
+/// IEEE address blocks (MA-L) registered to drone makers, checked against
+/// the IEEE registry file `oui.txt` on 2026-12-12 (PARROT SA, SZ DJI
+/// TECHNOLOGY CO.,LTD, Skydio Inc.). DJI's gimbal and camera subsidiaries
+/// are left out. Parrot also built car kits and headphones, so a block
+/// alone is weak evidence.
 const OUIS: &[([u8; 3], &str)] = &[
     ([0xa0, 0x14, 0x3d], "Parrot"),
     ([0x90, 0x03, 0xb7], "Parrot"),
+    ([0x90, 0x3a, 0xe6], "Parrot"),
     ([0x00, 0x12, 0x1c], "Parrot"),
     ([0x00, 0x26, 0x7e], "Parrot"),
     ([0x60, 0x60, 0x1f], "DJI"),
     ([0x34, 0xd2, 0x62], "DJI"),
     ([0x48, 0x1c, 0xb9], "DJI"),
+    ([0x04, 0xa8, 0x5a], "DJI"),
+    ([0x0c, 0x9a, 0xe6], "DJI"),
+    ([0x4c, 0x43, 0xf6], "DJI"),
+    ([0x58, 0xb8, 0x58], "DJI"),
+    ([0x88, 0x29, 0x85], "DJI"),
+    ([0x8c, 0x58, 0x23], "DJI"),
+    ([0xe4, 0x7a, 0x2c], "DJI"),
+    ([0x38, 0x1d, 0x14], "Skydio"),
 ];
 
 fn by_name(name: &str) -> Option<&'static SsidRow> {

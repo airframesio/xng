@@ -38,6 +38,10 @@ part when it is absent. One capture per line; `expect` is the family slug, or
 `format` (`cf32`, `cs16`, `cs8`, `cu8`) overrides the file extension, and a
 row whose file is not on disk is skipped.
 
+A row may also carry `sightings`, a list of `protocol:manufacturer:model`
+strings the Wi-Fi and Bluetooth hand-off must report for that file (an empty
+list means none); the test in `src/drone_handoff.rs` checks them.
+
 The manifest lists the Tampere University recordings (19 files, 8.6 GB,
 CC BY 4.0, doi:10.5281/zenodo.4264467). They are not stored in the corpus
 repository; fetch them with

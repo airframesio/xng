@@ -175,6 +175,10 @@ three. The real packet is the fixture in `tests/drone_name.rs`. A device
 name can be set by anyone and LE addresses are usually random, so this is a
 sighting with a confidence, not proof.
 
+`drone-link` starts this receiver by itself on an advertising channel where
+it sees Bluetooth-shaped bursts and passes on the drone sightings only
+(DRONELINK.md, hand-off).
+
 ## Reference decoders
 
 Projects that receive or parse the same signals, and how each was used.

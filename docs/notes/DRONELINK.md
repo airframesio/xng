@@ -182,14 +182,14 @@ an anechoic chamber, 16-bit IQ, 120 MS/s for 1 s at 2.44 GHz and 200 MS/s for
 | DJI Mavic Pro | OcuSync | `dji-ocusync`, video (18 MHz, 15 kHz spacing) and control side | no alarm |
 | DJI Mavic Mini | Wi-Fi in a 5 MHz channel | `wifi`, 5 MHz channel | no alarm |
 | Yuneec Typhoon H at 2.4 GHz (2 files) | control link hopping over IEEE 802.15.4 channels | `yuneec` in both | no alarm |
-| Parrot Disco, Parrot Mambo video, Yuneec Typhoon H at 5.7 GHz | ordinary 20 MHz Wi-Fi | nothing | no alarm |
-| Parrot Mambo control | Bluetooth Low Energy connection | nothing | no alarm |
+| Parrot Disco, Parrot Mambo video, Yuneec Typhoon H at 5.7 GHz | ordinary 20 MHz Wi-Fi | no link; named from the beacon by the hand-off (below) | no alarm |
+| Parrot Mambo control | Bluetooth Low Energy connection | no link; named from the advertised name by the hand-off (below) | no alarm |
 
-xng named the link in 15 of 19 recordings; the baseline alarmed on 11 and
-names none. One recording (Inspire 2 at 2.4 GHz) also gave a second,
+The link rules name 15 of 19 recordings, and the hand-off to the frame
+decoders names the other four; the baseline alarmed on 11 and names none. One recording (Inspire 2 at 2.4 GHz) also gave a second,
 unexplained report: 0.3 ms bursts on a 3.5 ms clock as `fhss-control`.
 
-The four it does not name cannot be named by this mode. Their signals are
+The four the link rules do not name cannot be named from the signal shape. Their signals are
 standard 802.11 OFDM in a 20 MHz channel and a standard Bluetooth LE
 connection (7.5 ms interval over the 37 data channels): the same shape,
 clock and width as a laptop or a headset, so a rule that fired on them would
@@ -199,14 +199,74 @@ the network name (Parrot's access points announce the model). That is a job
 for the Wi-Fi and Bluetooth decoders, which read frames; this mode's part is
 to recognise the traffic as Wi-Fi or Bluetooth and stay quiet.
 
-Those decoders now do it. Cut down to one Wi-Fi channel at 20 MS/s, `rid-wifi`
-reports the Parrot Disco, the Parrot Mambo's video link and the Typhoon H's
-camera as `wifi_drone` sightings from their beacons, and `ble` reports the
-Mambo's control link as a `ble_drone` sighting from its advertised name
-(RID-WIFI.md and BLUETOOTH.md have the numbers). Between the three modes all
-19 recordings are named; `drone-link` on its own still names 15, because it
-does not yet hand the Wi-Fi and Bluetooth traffic it sets aside to those
-decoders. A capture has to be re-run in the other mode today.
+So the mode hands that traffic over. While it runs, a burst shaped like
+Wi-Fi on a Wi-Fi channel starts an 802.11 beacon receiver for that channel
+(the `rid-wifi` decoder, cut out of the wide capture at 20 MS/s), and a burst
+shaped like a Bluetooth advertisement on 2402, 2426 or 2480 MHz starts a
+Bluetooth LE advertising receiver there (the `ble` decoder). What they
+produce comes out of `drone-link` as ordinary drone messages: Remote ID, and
+`wifi_drone` / `ble_drone` sightings for access points and devices whose
+name or address block is a drone maker's (RID-WIFI.md, BLUETOOTH.md). Other
+Wi-Fi and Bluetooth traffic is decoded and dropped.
+
+The cost is bounded: at most three Wi-Fi receivers at once, a receiver that
+decodes no good frame for 5 s (Wi-Fi) or 10 s (Bluetooth) is stopped and its
+channel left alone for a minute, and a capture narrower than 20 MS/s starts
+no Wi-Fi receiver. The code is `src/drone_handoff.rs`.
+
+With the hand-off, the four recordings come out of `drone-link` as:
+
+| Recording | Receivers started | Frames with a good check | Reported |
+|---|---|---|---|
+| Parrot Disco | Wi-Fi ch 6 | 548 | `wifi_drone` Parrot Disco |
+| Parrot Mambo video | Wi-Fi ch 1, Bluetooth x3 | 1535 Wi-Fi, 17 Bluetooth | `wifi_drone` and `ble_drone` Parrot Mambo |
+| Parrot Mambo control | Wi-Fi ch 1, Bluetooth x3 | 78 Wi-Fi, 45 Bluetooth | `wifi_drone` and `ble_drone` Parrot Mambo |
+| Yuneec Typhoon H at 5.7 GHz | Wi-Fi ch 136 | 207 | `wifi_drone` Yuneec CGO3+ camera |
+
+All 19 recordings are now named in one pass: 15 by the link rules and 4 by
+the hand-off. On the other 15 the hand-off started a receiver in 8 (other
+people's Wi-Fi and Bluetooth, and DJI video that is 10 to 20 MHz wide) and
+reported nothing, which is the wanted result. A test in
+`src/drone_handoff.rs` checks every row's `sightings` in the manifest when
+`XNG_CORPUS` is set. Decoding a recording costs about the same as before
+(8 to 24 s per file on four cores; these files are 120 and 200 MS/s).
+
+### A second set: UCLA UAVSig
+
+The Lightbridge rules were written from the Tampere files, so they needed a
+set they had not seen. UAVSig (UCLA, doi:10.25346/S6/LVRRAE, CC0, 50 MS/s at
+2443.5 MHz, 1 s files) has four DJI Matrice 100 and their controllers. Six
+files were run (empty band, one and four controllers, one and two drones):
+
+| File | On air | xng |
+|---|---|---|
+| no transmitter | nothing | nothing (no false alarm) |
+| 1 controller, 4 controllers | Lightbridge control uplink, 1.2 MHz bursts | nothing |
+| 1 drone (two files) | Lightbridge video, 9.5 MHz | `ofdm-video` at 9.47 MHz, not named Lightbridge |
+| 2 drones | two Lightbridge videos side by side | one `ofdm-video` 19.5 MHz wide |
+
+So on this set the drone video is found but not named, and the controller is
+missed. The widths match the Tampere measurements (9.5 and 1.2 MHz). The
+timing does not: every named family here is confirmed by its packet clock,
+and these files have none. The authors note that the receiver dropped
+sample segments at random, and it shows: the controller's bursts are 6.3 to
+8 ms apart with no period that more than 10% of them fold onto, where a
+real hopping clock is exact. A rule loose enough to pass here would also
+fire on Bluetooth, so none was added. Two things follow: a radio that drops
+samples will make this mode miss control links, and the Lightbridge rules
+still have no clean second recording behind them.
+
+### Control links with no recording
+
+ExpressLRS, Crossfire, FrSky, FlySky and Spektrum are still tested on
+synthetic signals only. A second search (2026-12-12) found no public IQ
+recording that can be fetched: the sets that include hobby transmitters are
+either short vectors (Noisy Drone RF, 16384 samples), spectrogram images
+(Mendeley LoRa controller set), oscilloscope captures behind a login (IEEE
+DataPort) or on request (CageDroneRF). A recording from a real transmitter
+is still the way to close this: 5 to 10 s at 20 MS/s or more, centred near
+2440 MHz (or 915/868 MHz for Crossfire and ExpressLRS 900), transmitter
+bound and on.
 
 Read this with care too:
 

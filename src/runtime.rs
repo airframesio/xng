@@ -450,7 +450,9 @@ pub(crate) enum ModeChannel {
     /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
     DjiDroneid(Box<DroneIdDecoder>),
     /// Encrypted drone link detection over the whole capture.
-    DroneLink(Box<DroneLinkDecoder>),
+    /// The link detector, and the receivers it hands Wi-Fi and Bluetooth
+    /// traffic to.
+    DroneLink(Box<DroneLinkDecoder>, Box<crate::drone_handoff::FrameHandoff>),
     /// Analog video on the whole capture: reports as messages, pictures to
     /// the video hub.
     AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
@@ -663,7 +665,10 @@ impl ModeChannel {
                 if offset.abs() > 1e-6 {
                     return Err("drone link detection watches the whole capture: pass the capture centre as the one channel (e.g. -c 2440M --channels 2440)".into());
                 }
-                Ok(Self::DroneLink(Box::new(DroneLinkDecoder::new(sample_rate, freq)?)))
+                Ok(Self::DroneLink(
+                    Box::new(DroneLinkDecoder::new(sample_rate, freq)?),
+                    Box::new(crate::drone_handoff::FrameHandoff::new(sample_rate, freq)),
+                ))
             }
             // Analog video is as wide as the capture: tuned to the carrier.
             Mode::AnalogVideo => {
@@ -772,7 +777,7 @@ impl ModeChannel {
             Self::DroneRf(d) => d.sample_rate(),
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
-            Self::DroneLink(d) => d.sample_rate(),
+            Self::DroneLink(d, _) => d.sample_rate(),
             Self::AnalogVideo(d) => d.work_rate(),
             Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
@@ -824,7 +829,7 @@ impl ModeChannel {
             Self::DroneRf(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::DjiDroneid(d) => d.level_dbfs(),
-            Self::DroneLink(d) => d.level_dbfs(),
+            Self::DroneLink(d, _) => d.level_dbfs(),
             Self::AnalogVideo(d) => d.level_dbfs(),
             Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
@@ -979,12 +984,16 @@ impl ModeChannel {
             }
             // Each confirmed link is one message per evaluation; all count
             // as good (nothing is decoded, so nothing can fail a check).
-            Self::DroneLink(dec) => {
-                let msgs: Vec<Message> = dec
-                    .process(iq)
+            Self::DroneLink(dec, hand) => {
+                let mut bursts = Vec::new();
+                let mut msgs: Vec<Message> = dec
+                    .process_with_bursts(iq, Some(&mut bursts))
                     .iter()
                     .filter_map(|e| drone_link_message(e, freq, prov))
                     .collect();
+                // Wi-Fi and Bluetooth are not links to this detector; the
+                // frame decoders name the drones among them.
+                msgs.extend(hand.process(iq, &bursts, prov));
                 let seen = msgs.len() as u64;
                 (msgs, seen, seen)
             }
@@ -1421,14 +1430,15 @@ impl ModeChannel {
             out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
             return;
         }
-        if let Self::DroneLink(dec) = self {
+        if let Self::DroneLink(dec, hand) = self {
             let freq = freqs[0];
             let prov = base.for_channel(base_index, freq, dec.sample_rate());
-            let msgs: Vec<Message> = dec
+            let mut msgs: Vec<Message> = dec
                 .finish(None)
                 .iter()
                 .filter_map(|e| drone_link_message(e, freq, &prov))
                 .collect();
+            msgs.extend(hand.finish(&prov));
             let seen = msgs.len() as u64;
             out.push(ChannelOut { freq, level: dec.level_dbfs(), msgs, seen, ok: seen });
             return;
