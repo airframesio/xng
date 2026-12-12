@@ -176,6 +176,8 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Ble5 => k(&[2_402_000, 2_426_000, 2_480_000]),
         Mode::Fanet => k(&[868_200, 920_800]),
         Mode::Ble => k(&[2_402_000]),
+        // The common channel (bases beacon there) and a nationwide wayside channel.
+        Mode::Itc => vec![xng_mode_itc::channels::frequency_hz(102), xng_mode_itc::channels::frequency_hz(101)],
         Mode::BtClassic => k(&[2_425_000]),
         _ => Vec::new(),
     }

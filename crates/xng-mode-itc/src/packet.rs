@@ -54,6 +54,8 @@ pub struct Beacon {
 pub struct Wayside {
     /// True for type 0x34, sent in answer to a status request.
     pub response: bool,
+    /// The 40-bit identifier on the air.
+    pub id: u64,
     /// The unit's identifier as the open monitors write it: 7, then the
     /// 40-bit number on the air as 12 decimal digits (railroad, line,
     /// unit).
@@ -141,6 +143,7 @@ impl Packet {
                 let id = p[..5].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
                 Packet::Wayside(Wayside {
                     response: ptype == 0x34,
+                    id,
                     address: format!("7{id:012}"),
                     status: p[5..].to_vec(),
                 })
@@ -255,20 +258,16 @@ pub fn railroad_mark(number: u16) -> Option<&'static str> {
 }
 
 impl Wayside {
-    /// Railroad number: the three digits after the leading 7.
+    /// Railroad number: the three digits after the leading 7. Taken
+    /// from the number, so an identifier too large for 12 digits (not
+    /// seen so far) gives a number above 999 and no reporting mark.
     pub fn railroad(&self) -> u16 {
-        self.address
-            .get(1..4)
-            .and_then(|d| d.parse().ok())
-            .unwrap_or(0)
+        (self.id / 1_000_000_000) as u16
     }
 
     /// The three digits after the railroad (a line or area of it).
     pub fn line(&self) -> u16 {
-        self.address
-            .get(4..7)
-            .and_then(|d| d.parse().ok())
-            .unwrap_or(0)
+        (self.id / 1_000_000 % 1000) as u16
     }
 
     /// Positions of the status bits that are 1; bit 0 is the most
@@ -310,7 +309,9 @@ impl WaysideTracker {
     /// differs from the previous one.
     pub fn update(&mut self, w: &Wayside) -> Option<bool> {
         // Bound the table: a receiver hears a few hundred units at most.
-        if self.last.len() > 20_000 {
+        // Only a unit not heard before can push it over, and then the
+        // rest is dropped (their next status counts as a first one).
+        if self.last.len() >= 20_000 && !self.last.contains_key(&w.address) {
             self.last.clear();
         }
         self.last
@@ -358,6 +359,38 @@ mod tests {
         assert_eq!(b.channel_list, [167, 166, 165, 153, 142, 127]);
     }
 
+    /// Control and unicast layouts as the open monitors describe them
+    /// (not seen with a good CRC in the real recording).
+    #[test]
+    fn control_and_unicast_fields() {
+        let Packet::Control {
+            radio_id,
+            sequence,
+            data,
+        } = Packet::parse(&burst(5, vec![0x38, 0x28, 0x2D, 7, 0xAA, 0xBB]))
+        else {
+            panic!()
+        };
+        assert_eq!((radio_id, sequence, data), (0x38282D, 7, vec![0xAA, 0xBB]));
+        let mut p = vec![1, 2, 3, 4, 5, 6, 0x80, 9, 0x3E];
+        p.extend_from_slice(b"\x00\x01itc.b.loco\x00\x02");
+        let Packet::Unicast(u) = Packet::parse(&burst(0x70, p)) else {
+            panic!()
+        };
+        assert_eq!((u.transmitter, u.receiver), (0x010203, 0x040506));
+        assert_eq!(
+            (u.flags, u.serial, u.priority, u.subtype),
+            (0x80, 9, 3, 0xE)
+        );
+        assert_eq!(printable_runs(&u.data), "itc.b.loco");
+        // An identifier too large for 12 digits keeps a consistent railroad.
+        let Packet::Wayside(w) = Packet::parse(&burst(0x33, vec![0xFF; 6])) else {
+            panic!()
+        };
+        assert_eq!(w.railroad(), 1099);
+        assert!(railroad_mark(w.railroad()).is_none());
+    }
+
     #[test]
     fn time_and_tracker() {
         let Packet::Time { radio_id, time } =
@@ -370,9 +403,11 @@ mod tests {
         let mut t = WaysideTracker::default();
         let mut w = Wayside {
             response: false,
+            id: 802_077_509_103,
             address: "7802077509103".into(),
             status: vec![0xBD, 0xEF, 0],
         };
+        assert_eq!((w.railroad(), w.line()), (802, 77));
         assert_eq!(t.update(&w), None);
         assert_eq!(t.update(&w), Some(false));
         w.status[0] = 0x3D;

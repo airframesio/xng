@@ -241,7 +241,16 @@ impl BurstDemod {
                         bits.push(s0);
                         bits.push(s1);
                     }
-                    if let Some(burst) = link::decode_burst(h, &bits) {
+                    let decoded = link::decode_burst(h, &bits);
+                    // After a good burst, skip it. After a bad one the
+                    // header may have been wrong (or the burst cut short),
+                    // so look for the next unique word right after this one.
+                    self.pos = if decoded.as_ref().is_some_and(|b| b.crc_ok) {
+                        last + 1
+                    } else {
+                        n0 + sps
+                    };
+                    if let Some(burst) = decoded {
                         out.push(DemodBurst {
                             burst,
                             freq_offset_hz: rot.arg() * self.symbol_rate / std::f32::consts::TAU,
@@ -249,7 +258,6 @@ impl BurstDemod {
                             level_dbfs: 10.0 * (power / symbols as f32).max(1e-20).log10(),
                         });
                     }
-                    self.pos = last + 1;
                     self.state = State::Search { best: None };
                 }
             }

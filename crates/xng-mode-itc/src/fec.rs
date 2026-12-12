@@ -302,6 +302,14 @@ pub fn rs_decode_erasures(block: &mut [u8; RS_N], erasures: &[usize]) -> Option<
     if s == [0; 4] {
         return Some(0);
     }
+    // At most four distinct positions inside the block.
+    let distinct = erasures
+        .iter()
+        .enumerate()
+        .all(|(k, i)| *i < RS_N && !erasures[..k].contains(i));
+    if erasures.len() > 4 || !distinct {
+        return None;
+    }
     let locator = |i: usize| alpha(RS_N - 1 - i);
     let apply = |block: &mut [u8; RS_N], pos: &[usize], e: &[u8]| {
         for (&i, &v) in pos.iter().zip(e) {
@@ -524,6 +532,9 @@ mod tests {
         for i in [1, 6, 9, 14] {
             b[i] ^= 0x3C;
         }
+        assert!(rs_decode_erasures(&mut b.clone(), &[0, 1, 2, 3, 4]).is_none());
+        assert!(rs_decode_erasures(&mut b.clone(), &[1, 1]).is_none());
+        assert!(rs_decode_erasures(&mut b.clone(), &[16, 1]).is_none());
         assert!(rs_decode_erasures(&mut b, &[1, 6, 9, 14]).is_some());
         assert_eq!(b, clean);
         // Two known places and one unknown error.

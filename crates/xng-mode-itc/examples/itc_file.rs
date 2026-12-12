@@ -7,6 +7,20 @@
 use num_complex::Complex;
 use xng_mode_itc::{details, ItcChannelDecoder};
 
+/// Offset of the samples in a WAV file: walks the RIFF chunks to `data`.
+fn wav_data_offset(bytes: &[u8]) -> usize {
+    let mut at = 12;
+    while at + 8 <= bytes.len() {
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]])
+            as usize;
+        if &bytes[at..at + 4] == b"data" {
+            return at + 8;
+        }
+        at += 8 + size + (size & 1);
+    }
+    44
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let path = a.get(1).expect("file");
@@ -36,10 +50,7 @@ fn main() {
             .collect(),
         "cs16" | "wav" => {
             let skip = if format == "wav" {
-                bytes
-                    .windows(4)
-                    .position(|w| w == b"data")
-                    .map_or(44, |p| p + 8)
+                wav_data_offset(&bytes)
             } else {
                 0
             };

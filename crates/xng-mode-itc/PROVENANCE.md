@@ -55,4 +55,6 @@ decoded bytes agree.
 
 `modulate.rs` is our own modulator. Loopback through it shows the
 demodulator and the coding agree with each other. It is the only test of
-full rate and of the beacon, time, control and unicast packets.
+full rate. Of the base packets, only the beacon goes through it; time,
+control and unicast have parser unit tests in `packet.rs` built from the
+open monitors' layouts.

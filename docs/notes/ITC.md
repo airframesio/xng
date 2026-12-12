@@ -48,8 +48,9 @@ Not checked on a real signal (generated signals only):
 - **Full rate (16000 symbols/s, 32 kbit/s).** No recording.
 - **Base beacon, time, control and unicast packet layouts.** They follow
   the notes of the open monitors; the recording has none of them with a
-  good CRC. The beacon test uses field values those notes publish for a
-  real base.
+  good CRC. The parser has unit tests for all four (the beacon one uses
+  field values those notes publish for a real base); only the beacon
+  also goes through the generated-signal test.
 - The receive filter. The transmit pulse shape is in no public source;
   the filter is root raised cosine with roll-off 0.5, chosen from the
   width of the real signal.
@@ -133,7 +134,10 @@ Wayside details:
   monitors: 2 bits per switch, 5 bits per signal aspect, 1 bit per
   hazard detector), in an order each railroad sets per unit. xng does not
   split them.
-- `changed` compares with the last status from the same unit.
+- `changed` compares with the last status from the same unit. It is
+  absent the first time a unit is heard.
+- On unicast packets `text` is present only when the data holds a run
+  of four or more printable characters.
 
 ## Pipeline
 

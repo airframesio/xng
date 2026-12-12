@@ -48,7 +48,10 @@ impl Header {
         };
         let high = h.ptype >> 4;
         let type_ok = h.ptype != 0 && matches!(high, 0 | 3 | 5 | 7);
-        (type_ok && h.mode == 1 && (1..=MAX_LENGTH).contains(&h.length)).then_some(h)
+        // The data must at least hold the CRC, and the trailer where the
+        // type has one.
+        let min = if has_trailer(h.ptype) { 6 } else { 2 };
+        (type_ok && h.mode == 1 && (min..=MAX_LENGTH).contains(&h.length)).then_some(h)
     }
 
     /// Symbols that follow the header for this length.
@@ -81,7 +84,9 @@ pub fn has_trailer(ptype: u8) -> bool {
 
 /// Builds the bits of a burst (unique word, header, data) for a packet.
 /// `payload` excludes trailer and CRC; `trailer` is added for the types
-/// that carry one.
+/// that carry one. Panics when the packet is longer than a header can
+/// say ([`MAX_LENGTH`] bytes with trailer and CRC); this is a test and
+/// example helper.
 pub fn burst_bits(ptype: u8, payload: &[u8], trailer: [u8; 4]) -> Vec<u8> {
     let mut data = payload.to_vec();
     if has_trailer(ptype) {
@@ -94,6 +99,11 @@ pub fn burst_bits(ptype: u8, payload: &[u8], trailer: [u8; 4]) -> Vec<u8> {
         mode: 1,
         ptype,
     };
+    assert!(
+        Header::from_value(header.to_value()) == Some(header),
+        "type {ptype:02x} or length {} cannot be sent",
+        data.len()
+    );
     let mut bits: Vec<u8> = (0..UNIQUE_WORD_BITS)
         .rev()
         .map(|i| ((UNIQUE_WORD >> i) & 1) as u8)
@@ -151,7 +161,7 @@ mod tests {
         assert_eq!((h.length, h.mode, h.ptype), (29, 1, 2));
         assert_eq!(h.to_value(), 0x0E8810);
         for ptype in [1u8, 2, 5, 6, 0x33, 0x34, 0x70] {
-            for length in [3usize, 29, 100, 192] {
+            for length in [6usize, 29, 100, 192] {
                 let h = Header {
                     length,
                     mode: 1,
@@ -160,6 +170,16 @@ mod tests {
                 assert_eq!(Header::from_value(h.to_value()), Some(h));
             }
         }
+        let short = |ptype| {
+            Header {
+                length: 5,
+                mode: 1,
+                ptype,
+            }
+            .to_value()
+        };
+        assert!(Header::from_value(short(0x33)).is_none());
+        assert!(Header::from_value(short(0x02)).is_some());
         assert!(Header::from_value(
             Header {
                 length: 20,
