@@ -44,6 +44,8 @@
 //!   [53]     motion                 (1 bit)
 //!   [54]     marker light battery   (1 bit)
 //!   [55]     marker light status    (1 bit)
+//!   [74]     trailer                (1 bit, after the check, unprotected):
+//!                                    0 = sent by a repeater
 //! ```
 //!
 //! (*) bits 11..13 fall inside the BCH-protected data block but neither cited
@@ -120,6 +122,11 @@ pub struct EotFrame {
     /// Arm status text, only meaningful for message type `0b111`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm_status: Option<String>,
+    /// From the trailer bit (`packet[74]`), which follows the check bits and
+    /// is not covered by them: later revisions of the standard send 0 from
+    /// a repeater and 1 otherwise (the initial standard always sent 1).
+    /// `None` when the slice ends before the trailer.
+    pub repeater: Option<bool>,
 }
 
 /// Read a multi-bit field from `bits[start..end]`, reversed (LSB-first) to an
@@ -134,7 +141,8 @@ fn field_rev(bits: &[u8], start: usize, end: usize) -> u32 {
     v
 }
 
-/// Parse a 74-bit decoded packet into an [`EotFrame`].
+/// Parse a 74-bit decoded packet, optionally followed by the trailer bit,
+/// into an [`EotFrame`].
 ///
 /// Returns `None` if the slice is too short or the frame sync word is wrong.
 /// `bch_ok` reflects the documented ciphered BCH check over `packet[11:56]`.
@@ -200,6 +208,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<EotFrame> {
         marker_light_batt,
         marker_light,
         arm_status,
+        repeater: packet.get(PACKET_BITS).map(|&t| t == 0),
     })
 }
 

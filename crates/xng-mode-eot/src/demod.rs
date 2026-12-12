@@ -18,8 +18,26 @@
 //!   tilts one tone well below the other),
 //! - [`PHASES`] bit-clock phases per slicer, free running at 1200 bit/s (a
 //!   packet is 91 bits, so crystal clock error never slips a bit inside one),
-//! - each lane hunts `101010` + the 11-bit frame sync and hands the 74-bit
-//!   packet to the BCH check, which may repair up to two bit errors.
+//! - each lane hunts `101010` + the 11-bit frame sync (one error allowed in
+//!   each) and hands the 74-bit packet to the BCH check, which may repair up
+//!   to two bit errors. Hunt errors and repaired bits share one budget of
+//!   two.
+//!
+//! A packet that is not exact (a hunt error or a repaired bit) must also pass
+//! two more checks, because every lane tries every bit offset and so hands the
+//! BCH decoder a steady stream of words, some of which land within two bits
+//! of a codeword:
+//!
+//! - a real bit sync behind it: an alternating run of at least
+//!   [`MIN_BIT_SYNC_RUN`] bits somewhere in the [`PREAMBLE_BITS`] before the
+//!   frame sync (a repeater heard off air sends a short non-alternating
+//!   pattern between the two, so the run need not touch the frame sync);
+//! - for a repair of two bits, both bits flipped must be among the
+//!   [`WEAK_BITS`] least confident of the 63 (by the slicer output over the
+//!   last half bit). A random word's nearest codeword is reached through
+//!   confident bits as often as not; real noise errors sit on weak bits.
+//!   One-bit repairs are exempt: real single errors on confident bits
+//!   (interference) are common off air.
 //!
 //! The same packet seen by several lanes is reported once.
 
@@ -35,21 +53,33 @@ pub const SPACE_HZ: f64 = 1800.0;
 pub const PHASES: usize = 8;
 /// Slicers per phase (raw and envelope-normalised).
 const SLICERS: usize = 2;
-/// Bits a lane keeps: the 17-bit hunt run + the 63 packet bits after the sync.
-const WINDOW: usize = 6 + frame::PACKET_BITS;
+/// Bits before the frame sync searched for the bit-sync run.
+pub const PREAMBLE_BITS: usize = 96;
+/// Shortest alternating run that counts as a bit sync for a packet that is
+/// not exact.
+pub const MIN_BIT_SYNC_RUN: usize = 16;
+/// A two-bit repair must only flip bits among this many least confident.
+pub const WEAK_BITS: usize = 16;
+/// Bits a lane keeps: the preamble searched, the packet, then the trailer bit.
+const WINDOW: usize = PREAMBLE_BITS + frame::PACKET_BITS + 1;
 /// Peak-envelope decay per sample (per-tone normalisation), as a time
 /// constant in bits.
 const ENV_BITS: f64 = 24.0;
-/// Most hunt-run bits allowed to differ (the 6-bit clock tail is often bent by
-/// the receiver's squelch opening).
+/// Most bit-sync tail bits allowed to differ (the 6-bit clock tail is often
+/// bent by the receiver's squelch opening).
 const HUNT_MAX_ERR: u32 = 1;
+/// Most frame sync bits allowed to differ.
+const SYNC_MAX_ERR: u32 = 1;
+/// Most hunt errors plus repaired bits in one packet.
+const MAX_FIXED: u32 = 2;
 /// A packet seen again within this many seconds is the same transmission.
 const DEDUP_SECONDS: f64 = 0.5;
 
 /// One packet the demod recovered.
 #[derive(Debug, Clone)]
 pub struct DemodPacket {
-    /// The 74 packet bits (frame sync + data + check), after any BCH repair.
+    /// The 74 packet bits (frame sync + data + check), after any BCH repair,
+    /// then the trailer bit as received.
     pub bits: Vec<u8>,
     /// Bits the BCH repair flipped (0 when the check verified as received).
     pub corrected: u32,
@@ -60,6 +90,8 @@ pub struct DemodPacket {
 struct Lane {
     clock: f64,
     bits: Vec<u8>,
+    /// Slicer margin of each bit in `bits` (its confidence).
+    margin: Vec<f32>,
     /// Last 24 bits, for the HOT -> EOT frame sync.
     sync: u32,
     /// HOT command bodies being collected after a frame sync.
@@ -100,6 +132,10 @@ pub struct AfskDemod {
     recent: Vec<(Vec<u8>, u64)>,
     recent_hot: Vec<(hot::HotCommand, u64)>,
     commands: Vec<DemodCommand>,
+    /// The last half bit of slicer outputs, and their sum: a bit's margin.
+    half: Vec<[f64; SLICERS]>,
+    half_sum: [f64; SLICERS],
+    half_pos: usize,
 }
 
 impl AfskDemod {
@@ -116,6 +152,7 @@ impl AfskDemod {
             .map(|i| Lane {
                 clock: spb * (i % PHASES) as f64 / PHASES as f64,
                 bits: Vec::new(),
+                margin: Vec::new(),
                 sync: 0,
                 hot: Vec::new(),
             })
@@ -141,6 +178,9 @@ impl AfskDemod {
             recent: Vec::new(),
             recent_hot: Vec::new(),
             commands: Vec::new(),
+            half: vec![[0.0; SLICERS]; (win / 2).max(1)],
+            half_sum: [0.0; SLICERS],
+            half_pos: 0,
         }
     }
 
@@ -181,6 +221,15 @@ impl AfskDemod {
             self.env_m = (self.env_m * self.env_decay).max(mm);
             self.env_s = (self.env_s * self.env_decay).max(ms);
             let soft = [mm - ms, mm / self.env_m - ms / self.env_s];
+            let old = self.half[self.half_pos];
+            for k in 0..SLICERS {
+                self.half_sum[k] += soft[k] - old[k];
+            }
+            self.half[self.half_pos] = soft;
+            self.half_pos = (self.half_pos + 1) % self.half.len();
+            if self.n.is_multiple_of(8192) {
+                self.half_sum = self.half.iter().fold([0.0; SLICERS], |s, v| [s[0] + v[0], s[1] + v[1]]);
+            }
             self.n += 1;
 
             for li in 0..self.lanes.len() {
@@ -192,6 +241,10 @@ impl AfskDemod {
                 lane.clock -= self.spb;
                 let bit = (soft[li / PHASES] > 0.0) as u8;
                 lane.bits.push(bit);
+                // Margin: the slicer output over the last half bit, signed
+                // so that it is negative when it disagrees with the bit.
+                let sum = self.half_sum[li / PHASES];
+                lane.margin.push(if bit == 1 { sum } else { -sum } as f32);
                 // HOT -> EOT commands: collect the three blocks after each
                 // frame sync and decode them.
                 for body in lane.hot.iter_mut() {
@@ -215,23 +268,26 @@ impl AfskDemod {
                     lane.hot.push(Vec::with_capacity(hot::BODY_BITS));
                 }
                 if lane.bits.len() > 4 * WINDOW {
-                    lane.bits.drain(..lane.bits.len() - WINDOW);
+                    let cut = lane.bits.len() - WINDOW;
+                    lane.bits.drain(..cut);
+                    lane.margin.drain(..cut);
                 }
-                if lane.bits.len() < WINDOW {
+                if lane.bits.len() < frame::BIT_SYNC_TAIL.len() + frame::PACKET_BITS + 1 {
                     continue;
                 }
-                let w = &lane.bits[lane.bits.len() - WINDOW..];
-                if let Some(p) = check_window(w) {
+                // The newest bit is the trailer, which follows the packet and
+                // is outside the check.
+                let end = lane.bits.len() - 1;
+                let at = lane.bits.len().saturating_sub(WINDOW);
+                if let Some((mut bits, corrected)) = check_window(&lane.bits[at..end], &lane.margin[at..end]) {
+                    bits.push(lane.bits[end]);
                     let n = self.n;
                     let horizon = (DEDUP_SECONDS * self.rate) as u64;
                     self.recent.retain(|(_, at)| n - at < horizon);
-                    if !self.recent.iter().any(|(b, _)| *b == p.0) {
-                        self.recent.push((p.0.clone(), n));
-                        out.push(DemodPacket {
-                            bits: p.0,
-                            corrected: p.1,
-                            sample: n,
-                        });
+                    let packet = &bits[..frame::PACKET_BITS];
+                    if !self.recent.iter().any(|(b, _)| b[..frame::PACKET_BITS] == *packet) {
+                        self.recent.push((bits.clone(), n));
+                        out.push(DemodPacket { bits, corrected, sample: n });
                     }
                 }
             }
@@ -246,23 +302,58 @@ impl AfskDemod {
     }
 }
 
-/// Test a 80-bit window (hunt run + packet tail): returns the repaired packet
-/// bits and the number of bits fixed.
-fn check_window(w: &[u8]) -> Option<(Vec<u8>, u32)> {
-    let tail_err = w[..6]
-        .iter()
-        .zip(frame::BIT_SYNC_TAIL.iter())
-        .filter(|(a, b)| a != b)
-        .count() as u32;
-    if tail_err > HUNT_MAX_ERR || w[6..17] != frame::FRAME_SYNC {
+/// Test the newest bits of a lane (up to [`PREAMBLE_BITS`] searched for the
+/// bit sync, then the packet) and the slicer margin of each bit: returns the
+/// repaired packet bits and the number of bits fixed.
+fn check_window(w: &[u8], margin: &[f32]) -> Option<(Vec<u8>, u32)> {
+    let sync_at = w.len() - frame::PACKET_BITS;
+    let tail = &w[sync_at - frame::BIT_SYNC_TAIL.len()..sync_at];
+    let tail_err = hamming(tail, &frame::BIT_SYNC_TAIL);
+    if tail_err > HUNT_MAX_ERR {
         return None;
     }
-    let mut packet = w[6..].to_vec();
-    let corrected = bch::repair(&mut packet[frame::DATA_START..frame::PACKET_BITS])?;
-    if corrected + tail_err > 2 {
+    let sync_err = hamming(&w[sync_at..sync_at + frame::FRAME_SYNC.len()], &frame::FRAME_SYNC);
+    if sync_err > SYNC_MAX_ERR || tail_err + sync_err > MAX_FIXED {
         return None;
+    }
+    let mut packet = w[sync_at..].to_vec();
+    packet[..frame::FRAME_SYNC.len()].copy_from_slice(&frame::FRAME_SYNC);
+    let protected = frame::DATA_START..frame::PACKET_BITS;
+    let corrected = bch::repair(&mut packet[protected.clone()])?;
+    if corrected + tail_err + sync_err > MAX_FIXED {
+        return None;
+    }
+    if corrected + tail_err + sync_err > 0 {
+        if longest_alternating_run(&w[..sync_at]) < MIN_BIT_SYNC_RUN {
+            return None;
+        }
+        if corrected >= 2 {
+            let start = sync_at + frame::DATA_START;
+            let mut order: Vec<usize> = (0..protected.len()).collect();
+            order.sort_by(|&a, &b| margin[start + a].total_cmp(&margin[start + b]));
+            let weak = &order[..WEAK_BITS];
+            let flipped = |i: &usize| packet[frame::DATA_START + i] != w[start + i];
+            if (0..protected.len()).filter(flipped).any(|i| !weak.contains(&i)) {
+                return None;
+            }
+        }
     }
     Some((packet, corrected))
+}
+
+fn hamming(a: &[u8], b: &[u8]) -> u32 {
+    a.iter().zip(b).filter(|(x, y)| x != y).count() as u32
+}
+
+/// Length of the longest run of alternating bits (`0101...`) in `bits`.
+fn longest_alternating_run(bits: &[u8]) -> usize {
+    let mut best = bits.len().min(1);
+    let mut run = 1;
+    for i in 1..bits.len() {
+        run = if bits[i] != bits[i - 1] { run + 1 } else { 1 };
+        best = best.max(run);
+    }
+    best
 }
 
 fn cmul(a: (f64, f64), b: (f64, f64)) -> (f64, f64) {
@@ -277,6 +368,109 @@ fn unit(a: (f64, f64)) -> (f64, f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A valid 74-bit packet with pseudo-random data.
+    fn packet() -> Vec<u8> {
+        let mut x: u32 = 0x2545_F491;
+        let data: Vec<u8> = (0..45)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x & 1) as u8
+            })
+            .collect();
+        let mut p = frame::FRAME_SYNC.to_vec();
+        p.extend(&data);
+        p.extend(bch::ciphered_check(&data));
+        p
+    }
+
+    /// `lead` (bit sync and anything after it), then `p`; every bit at
+    /// margin 1, except the protected bits listed in `weak` at 0.1.
+    fn window(lead: &[u8], p: &[u8], weak: &[usize]) -> (Vec<u8>, Vec<f32>) {
+        let mut w = lead.to_vec();
+        w.extend_from_slice(p);
+        let mut m = vec![1.0; w.len()];
+        for &i in weak {
+            m[lead.len() + frame::DATA_START + i] = 0.1;
+        }
+        (w, m)
+    }
+
+    /// `n` bits of alternating bit sync ending `...1010`.
+    fn bit_sync(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (n - i).is_multiple_of(2) as u8).collect()
+    }
+
+    fn flip(p: &[u8], at: &[usize]) -> Vec<u8> {
+        let mut p = p.to_vec();
+        for &i in at {
+            p[i] ^= 1;
+        }
+        p
+    }
+
+    #[test]
+    fn exact_packet_needs_only_the_hunt_tail() {
+        let p = packet();
+        let (w, m) = window(&bit_sync(6), &p, &[]);
+        assert_eq!(check_window(&w, &m), Some((p, 0)));
+    }
+
+    #[test]
+    fn sync_error_needs_a_bit_sync() {
+        let p = packet();
+        let bad = flip(&p, &[4]);
+        let (w, m) = window(&bit_sync(6), &bad, &[]);
+        assert_eq!(check_window(&w, &m), None);
+        let (w, m) = window(&bit_sync(40), &bad, &[]);
+        // Reported with the frame sync as it should be, at cost 1.
+        assert_eq!(check_window(&w, &m), Some((p, 0)));
+    }
+
+    #[test]
+    fn bit_sync_may_end_before_the_hunt_tail() {
+        // A repeater heard off air sends 16 non-alternating bits between the
+        // bit sync and the frame sync; the hunt tail is the last 6 of them.
+        let mut lead = bit_sync(40);
+        lead.extend([0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 0]);
+        let p = packet();
+        let (w, m) = window(&lead, &flip(&p, &[30]), &[]);
+        assert_eq!(check_window(&w, &m), Some((p, 1)));
+    }
+
+    #[test]
+    fn two_bit_repair_must_flip_weak_bits() {
+        let p = packet();
+        let at = frame::DATA_START;
+        let bad = flip(&p, &[at + 5, at + 50]);
+        let (w, m) = window(&bit_sync(40), &bad, &[5, 50]);
+        assert_eq!(check_window(&w, &m), Some((p.clone(), 2)));
+        // The same errors on confident bits.
+        let (w, m) = window(&bit_sync(40), &bad, &[5]);
+        assert_eq!(check_window(&w, &m), None);
+        // A one-bit repair on a confident bit is fine.
+        let (w, m) = window(&bit_sync(40), &flip(&p, &[at + 5]), &[]);
+        assert_eq!(check_window(&w, &m), Some((p, 1)));
+    }
+
+    #[test]
+    fn hunt_errors_and_repairs_share_the_budget() {
+        let p = packet();
+        let at = frame::DATA_START;
+        let bad = flip(&p, &[2, at + 5, at + 50]);
+        let (w, m) = window(&bit_sync(40), &bad, &[5, 50]);
+        assert_eq!(check_window(&w, &m), None);
+    }
+
+    #[test]
+    fn alternating_run() {
+        assert_eq!(longest_alternating_run(&[]), 0);
+        assert_eq!(longest_alternating_run(&[1]), 1);
+        assert_eq!(longest_alternating_run(&[1, 1, 0, 1, 0, 0, 1]), 4);
+        assert_eq!(longest_alternating_run(&bit_sync(69)), 69);
+    }
 
     #[test]
     fn tones_and_rate_match_pyeot() {

@@ -258,7 +258,31 @@ fn channel_decoder_recovers_clean_synth_iq() {
     assert_eq!(f.unit_addr, unit);
     assert_eq!(f.pressure_psi, 90);
     assert_eq!(f.marker_light, 1);
+    assert_eq!(f.repeater, Some(false), "burst_bits sends trailer 1");
     assert!(dec.level_dbfs().is_finite());
+}
+
+#[test]
+fn trailer_zero_marks_a_repeater() {
+    let p = build_spec_packet(0, 0b11, 0, 12345, 90, 0, 0, 0, 0, 0, 0, 0, 0);
+    assert_eq!(frame::parse_packet(&p).unwrap().repeater, None);
+    for (trailer, repeater) in [(1u8, false), (0, true)] {
+        let mut q = p.clone();
+        q.push(trailer);
+        assert_eq!(frame::parse_packet(&q).unwrap().repeater, Some(repeater));
+    }
+}
+
+#[test]
+fn channel_decoder_reads_the_trailer_synth_iq() {
+    let mut p = build_spec_packet(0, 0b11, 0, 12345, 90, 0, 0, 0, 0, 0, 0, 0, 0);
+    p.push(0);
+    let iq = modulate::burst_iq(&p, CHANNEL_RATE, 0.0, 0.8);
+    let mut dec = EotChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
+    let frames = dec.process(&iq);
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].frame.repeater, Some(true));
+    assert_eq!(frames[0].packet_bits.len(), frame::PACKET_BITS + 1);
 }
 
 #[test]
