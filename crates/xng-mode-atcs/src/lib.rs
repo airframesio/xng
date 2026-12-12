@@ -16,12 +16,17 @@
 //!   label, and the code line controls, indications and recalls, with the
 //!   bits that changed since a control point's last indication.
 //!
-//! Messages with other labels (locomotive, network management, vendor
-//! ones) carry their label number, raw data and any printable text.
+//! * [`fields`]: named fields of about 60 other messages (health reports,
+//!   location reports, radio status, transport signalling).
+//!
+//! Every label of the published message list has a name; messages without
+//! a layout here (lists, vendor ones) carry raw data and printable text.
 
 pub mod address;
 pub mod app;
 pub mod demod;
+pub mod fields;
+mod labels;
 pub mod modulate;
 pub mod radio;
 pub mod railroads;
@@ -259,6 +264,15 @@ pub fn details(d: &AtcsDecoded) -> serde_json::Value {
             obj.insert("code_line_bytes".into(), json!(hex));
             obj.insert("bit_count".into(), json!(c.bit_count));
             obj.insert("bits_set".into(), json!(c.bits_set));
+            if let Some(a) = c.address {
+                obj.insert("code_line_address".into(), json!(a));
+            }
+            if let Some(t) = &c.time {
+                obj.insert("code_line_time".into(), json!(t));
+            }
+        }
+        if let Some(f) = &a.fields {
+            obj.insert("fields".into(), json!(f));
         }
         if let Some(ch) = &d.change {
             obj.insert("bits_turned_on".into(), json!(ch.turned_on));

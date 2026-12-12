@@ -842,6 +842,15 @@ pub fn summary(msg: &Message) -> String {
                     _ => {}
                 }
             }
+            if let Some(a) = details.get("code_line_address") {
+                s.push_str(&format!(" line={a}"));
+            }
+            // Named fields of the other messages: scalars only, the rest is in the JSON.
+            if let Some(fields) = details.get("fields").and_then(|v| v.as_object()) {
+                for (k, v) in fields.iter().filter(|(_, v)| !v.is_null() && !v.is_object()) {
+                    s.push_str(&format!(" {k}={}", v.as_str().map(|x| x.to_string()).unwrap_or_else(|| v.to_string())));
+                }
+            }
             if let Some(t) = details.get("text").and_then(|v| v.as_str()).filter(|t| !t.is_empty()) {
                 s.push_str(&format!(" · {t}"));
             }

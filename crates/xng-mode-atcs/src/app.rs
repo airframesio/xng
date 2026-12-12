@@ -16,17 +16,34 @@
 //! The first three octets are the S-5800 transport header. S-5800 does not
 //! say how the label's two octets split; the split used here reproduces
 //! the three published values below and every label number S-5800 quotes.
-//! Message names are the ones S-5800 mentions, about fifty; the rest of
-//! the list is in the AAR message formats specification.
+//! The 1993 message formats specification (ATCS Specification 250,
+//! revision 3.0) confirms it: label = group * 512 + subgroup * 64 + number.
+//! Message names come from that list ([`crate::labels`]).
 //!
 //! The label values and the code line layouts below are the ones the public
 //! Siemens R/Link manual (COM-00-94-03, appendix A) prints: controls
 //! 9.0.1 (`1201`), indications 9.2.11 (`128B`) and recalls 9.1.8 (`1248`),
 //! each followed by a version octet, and for controls and indications a
 //! byte count, the number of bits used in the last byte, and the bytes.
-//! Union Pacific indications on the real recordings carry one more octet
-//! (00) between the version and the byte count; both layouts are accepted
-//! when the lengths agree and nothing is guessed when they do not.
+//! Four layouts are accepted, each only when its lengths agree, and
+//! nothing is guessed when none does:
+//!
+//! ```text
+//! count, bits in last byte, bytes                    R/Link manual
+//! address, count, bits, bytes                        Union Pacific
+//!                                                    indications (address
+//!                                                    00), Siemens controls
+//! count (2 octets, low first), bits, bytes           Siemens version 4
+//!                                                    indications
+//! [address,] time (5), count (2), bits (2), bytes    Specification 250
+//!                                                    revision 3.0; address
+//!                                                    on controls only
+//! ```
+//!
+//! The first three are what is seen on air and in the Siemens manuals;
+//! they look like the specification's layout with the time left out and
+//! the counters shortened. The octet before the count is the code line
+//! address of the specification's control layout.
 //!
 //! What each control or indication bit means (a switch, a signal, a track
 //! circuit) is wired per location by the railroad and is not in any
@@ -59,64 +76,10 @@ impl Label {
         ]
     }
 
-    /// Name of the message, for the labels xng knows.
+    /// Name of the message: the published ATCS message list (groups 3 to
+    /// 22, 106 and 107), about 360 labels.
     pub fn name(self) -> Option<&'static str> {
-        Some(match (self.group, self.major, self.minor) {
-            (4, 1, 1) => "query for self test",
-            (4, 1, 2) => "query for health report",
-            (4, 1, 4) => "query health list",
-            (4, 1, 5) => "query self test list",
-            (4, 1, 6) => "device reset request",
-            (4, 2, 1) => "self test results",
-            (4, 2, 2) => "health report",
-            (4, 2, 3) => "malfunction report",
-            (4, 2, 8) => "graceful shutdown notice",
-            (4, 2, 11) => "health list",
-            (4, 2, 12) => "self test list",
-            (4, 3, 1) => "set health reporting rate",
-            (9, 0, 1) => "code line control",
-            (9, 1, 8) => "code line recall",
-            (9, 2, 11) => "code line indication",
-            (17, 1, 1) => "query frequency",
-            (17, 2, 1) => "frequency response",
-            (17, 2, 2) => "lost contact",
-            (17, 2, 3) => "regained contact",
-            (17, 3, 1) => "coverage status",
-            (17, 3, 3) => "set frequency",
-            (17, 3, 4) => "reset radio",
-            (17, 3, 5) => "request radio reset",
-            (17, 3, 6) => "define capabilities",
-            (21, 3, 1) => "protocol test command",
-            (21, 4, 1) => "protocol test result",
-            (106, 4, 1) => "end-to-end acknowledgement",
-            (106, 4, 2) => "selective non-acknowledgement",
-            (106, 4, 3) => "receiver abort",
-            (106, 4, 4) => "receiver reject",
-            (106, 4, 5) => "transmitter abort",
-            (106, 4, 6) => "receiver delay request",
-            (106, 4, 7) => "session control",
-            (106, 4, 8) => "presentation reject",
-            (106, 4, 9) => "enter RF polled mode",
-            (106, 4, 11) => "RF poll",
-            (106, 4, 12) => "base turn off transmitter",
-            (106, 4, 13) => "global search",
-            (106, 4, 14) => "contact notice",
-            (106, 4, 15) => "stop traffic for time mark",
-            (106, 4, 16) => "deny control",
-            (106, 4, 17) => "pull control",
-            (106, 4, 18) => "push control",
-            (106, 4, 19) => "request directory assistance",
-            (106, 4, 20) => "directory assistance",
-            (106, 4, 21) => "request shared assistance",
-            (106, 4, 22) => "shared assistance",
-            (106, 4, 23) => "global notice",
-            (106, 4, 24) => "no contact",
-            (106, 4, 25) => "cluster controller control list",
-            (107, 1, 1) => "address table request",
-            (107, 4, 1) => "address table reply",
-            (107, 4, 3) => "send cluster controller identification",
-            _ => return None,
-        })
+        crate::labels::lookup(self.group, self.major, self.minor)
     }
 
     /// What the major number says about a message: S-5800's labels use 1
@@ -152,6 +115,12 @@ pub struct CodeLine {
     pub bit_count: u16,
     /// Bits that are 1 (bit 0 = least significant bit of the first byte).
     pub bits_set: Vec<u16>,
+    /// Code line address octet, in the layouts that carry one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<u8>,
+    /// Time stamp (month-day hour:minute:second), in the full layout.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub time: Option<String>,
 }
 
 /// A decoded application message.
@@ -174,7 +143,10 @@ pub struct AppMessage {
     pub version: Option<u8>,
     /// Decoded code line message, when the label is one.
     pub code_line: Option<CodeLine>,
-    /// Octets after the version that are not decoded further.
+    /// Named fields, for the labels with a known layout ([`crate::fields`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fields: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Octets after the version (empty for code line messages).
     #[serde(with = "crate::hex_bytes")]
     pub data: Vec<u8>,
 }
@@ -186,22 +158,52 @@ pub fn bits_set(bytes: &[u8], bit_count: u16) -> Vec<u16> {
         .collect()
 }
 
-/// Byte count, bits in the last byte, then exactly that many bytes; with
-/// or without one leading octet.
-fn code_line_bytes(d: &[u8]) -> Option<(Vec<u8>, u16)> {
-    for skip in [0usize, 1] {
-        let Some(&[n, last]) = d.get(skip..skip + 2) else {
-            continue;
-        };
-        let (n, last) = (n as usize, last as u16);
-        let body = &d[skip + 2..];
-        if body.len() != n || !(1..=8).contains(&last) {
-            continue;
+struct CodeLineBody {
+    bytes: Vec<u8>,
+    bit_count: u16,
+    address: Option<u8>,
+    time: Option<String>,
+}
+
+/// The code line layouts listed in the module documentation, tried in
+/// that order. `control` selects the full layout with an address octet.
+fn code_line_bytes(d: &[u8], control: bool) -> Option<CodeLineBody> {
+    let body = |bytes: &[u8], n: usize, last: usize, address, time| {
+        if bytes.len() != n || n > 98 || !(1..=8).contains(&last) {
+            return None;
         }
-        if n == 0 {
-            return Some((Vec::new(), 0));
+        Some(CodeLineBody {
+            bytes: bytes.to_vec(),
+            bit_count: if n == 0 {
+                0
+            } else {
+                ((n - 1) * 8 + last) as u16
+            },
+            address,
+            time,
+        })
+    };
+    if d.len() >= 2 {
+        if let Some(b) = body(&d[2..], d[0] as usize, d[1] as usize, None, None) {
+            return Some(b);
         }
-        return Some((body.to_vec(), (n as u16 - 1) * 8 + last));
+    }
+    if d.len() >= 3 {
+        if let Some(b) = body(&d[3..], d[1] as usize, d[2] as usize, Some(d[0]), None) {
+            return Some(b);
+        }
+        let n = u16::from_le_bytes([d[0], d[1]]) as usize;
+        if let Some(b) = body(&d[3..], n, d[2] as usize, None, None) {
+            return Some(b);
+        }
+    }
+    let skip = control as usize;
+    if d.len() >= skip + 9 {
+        let t = &d[skip..];
+        let n = u16::from_le_bytes([t[5], t[6]]) as usize;
+        let last = u16::from_le_bytes([t[7], t[8]]) as usize;
+        let time = crate::fields::time(&t[..5]).as_str().map(str::to_string);
+        return body(&t[9..], n, last, control.then(|| d[0]), time);
     }
     None
 }
@@ -235,14 +237,22 @@ pub fn decode_app(user_data: &[u8]) -> Option<AppMessage> {
             bytes: Vec::new(),
             bit_count: 0,
             bits_set: Vec::new(),
+            address: None,
+            time: None,
         }),
-        Some(kind) => code_line_bytes(&data).map(|(bytes, bit_count)| CodeLine {
+        Some(kind) => code_line_bytes(&data, kind == "control").map(|b| CodeLine {
             kind,
-            bits_set: bits_set(&bytes, bit_count),
-            bytes,
-            bit_count,
+            bits_set: bits_set(&b.bytes, b.bit_count),
+            bytes: b.bytes,
+            bit_count: b.bit_count,
+            address: b.address,
+            time: b.time,
         }),
         None => None,
+    };
+    let fields = match code_line {
+        Some(_) => None,
+        None => crate::fields::decode_fields(label, &data),
     };
     Some(AppMessage {
         message_number: user_data[0] >> 1,
@@ -253,6 +263,7 @@ pub fn decode_app(user_data: &[u8]) -> Option<AppMessage> {
         vital,
         label,
         version,
+        fields,
         data: if code_line.is_some() {
             Vec::new()
         } else {
@@ -417,6 +428,38 @@ mod tests {
             (l.name(), l.class()),
             (Some("health report"), Some("report"))
         );
+    }
+
+    #[test]
+    fn specification_layout_with_time_stamp() {
+        // Indication: time, 16-bit count, 16-bit bits in last octet.
+        let a = decode_app(&hex("180202128b03051e0c090702000500a11f")).unwrap();
+        let c = a.code_line.unwrap();
+        assert_eq!(c.time.as_deref(), Some("07-09 12:30:05"));
+        assert_eq!((c.bytes.clone(), c.bit_count), (vec![0xA1, 0x1F], 13));
+        assert_eq!(c.address, None);
+        // Control: the same after a code line address octet.
+        let a = decode_app(&hex("18020212010307051e0c09070100080080")).unwrap();
+        let c = a.code_line.unwrap();
+        assert_eq!((c.address, c.bit_count, c.bits_set), (Some(7), 8, vec![7]));
+    }
+
+    #[test]
+    fn other_labels_get_named_fields() {
+        // 17.2.1 frequency response, channel 3.
+        let a = decode_app(
+            &hex("1802022281")
+                .iter()
+                .copied()
+                .chain([1, 3])
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(a.label.to_string(), "17.2.1");
+        assert_eq!(a.fields.unwrap()["channel"], serde_json::json!(3));
+        // The vendor message on the real recordings has no layout.
+        let a = decode_app(&hex("180202c483035a5a01")).unwrap();
+        assert!(a.fields.is_none() && a.code_line.is_none());
     }
 
     #[test]

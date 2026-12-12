@@ -31,9 +31,21 @@ Bench gates (private corpus only): `atcs_real_spec200 >= 4`,
   (510 carriers, `railroads.rs`).
 - The application message (`app.rs`): message number, part and part
   count, the more, end-to-end acknowledgement and vital flags, label,
-  layout version. About fifty labels have names (health and self test,
-  radio frequency and contact, session and network control), with a class
-  from the label's major number (query, report, command, network).
+  layout version. 362 labels have names (`labels.rs`): every message of
+  groups 3 to 22 (databases, health, locomotive status, authorities and
+  location, track forces, wayside and code line, track bulletins, work
+  orders, radio and coverage, end-of-train) and the network groups 106 and
+  107, with a class from the label's major number (query, report, command,
+  network).
+- Named fields (`fields.rs`, JSON `fields`) for about 60 of those labels,
+  from the 1993 message formats specification: health, self test and
+  malfunction reports (equipment, status, revisions, serial number,
+  description), control point status bits, train location reports
+  (railroad, line, track, milepost, speed, authority limits, reason),
+  radio channel and contact status, end-of-train reports, transport
+  acknowledgements and rejects with their reason, address tables and
+  time. A message is decoded this way only when its length is exactly
+  what the layout gives.
 - Priority 0-7 and its use (emergency, time critical, operational, normal,
   long messages, low priority) from the channel group.
 - On locomotives and other vehicles, what the addressed device is (radio,
@@ -42,7 +54,9 @@ Bench gates (private corpus only): `atcs_real_spec200 >= 4`,
   office to field), indications (9.2.11, field to office) and recalls
   (9.1.8). Controls and indications carry their bytes, the number of bits in
   use and the list of bits that are 1. The message kind is `control`,
-  `indication` or `recall`.
+  `indication` or `recall`. Four layouts are accepted (see below),
+  including the version 4 indication and the control with a code line
+  address (`code_line_address`) that Siemens equipment sends.
 - For indications, the bits that turned on and off since the same control
   point's last indication (`bits_turned_on`, `bits_turned_off`; both empty
   shows as `unchanged`). Control points repeat their state about once a
@@ -57,10 +71,15 @@ Not done:
   Monitor gets it from layout and MCP files its users maintain per
   territory, and draws track diagrams from them; xng has no such database
   and reports bit numbers.
-- Field layouts of labels other than the three code line ones. They are
-  in the AAR message formats specification (the old Specification 250),
-  which is not in MSRP Section K or K-II; those messages show their name
-  where S-5800 gives one, raw data and text.
+- The field layouts are those of Specification 250 revision 3.0 (1993).
+  None of them has been seen on a real recording yet (the six real frames
+  are code line indications and one vendor message), and equipment on the
+  air sends revision 4 layouts for at least some messages. Revision 4.0 of
+  the specification, its main body, the recall message 9.1.8 and the
+  vendor group 98 are not in the copy that was read. Lists (health lists,
+  defect and hot box records, locomotive status records, databases) and
+  the track forces and work order messages are named but not split into
+  fields.
 - The 4-octet CRC of a vital message is cut off, not checked.
 - Bit numbering is xng's own: bit 0 is the least significant bit of the
   first byte. It has not been lined up with ATCS Monitor's numbering.
@@ -153,11 +172,28 @@ its territory files.
   `12 8B` = 9.2.11 (the three values the Siemens R/Link manual prints).
   S-5800 does not spell the split out; this one also fits every label
   number it quotes.
-- Octet 6: layout version (3).
-- Controls and indications: byte count, bits used in the last byte, the
-  bytes. The Union Pacific indications on the recording have one more
-  octet (00) before the byte count; both forms are accepted when the
-  lengths agree, otherwise the data is left raw.
+  Specification 250 revision 3.0 confirms it: label = group * 512 +
+  subgroup * 64 + number, most significant octet first.
+- Octet 6: revision level, the earliest specification version whose layout
+  the message follows (3 or 4 on the traffic seen).
+- Other integers are least significant octet first. Time is second,
+  minute, hour, day, month (no year). Addresses inside a message are 8
+  octets of BCD with zero written as A and the digit count in the last
+  nibble. A location is railroad, line, track and a milepost in feet
+  scaled to 5280 per mile. Speed is in tenths of a mile per hour.
+- Controls and indications, four layouts, each accepted only when its
+  lengths agree (otherwise the data is left raw):
+  1. byte count, bits used in the last byte, bytes (R/Link manual);
+  2. one octet, then the same: Union Pacific indications on the recording
+     (octet 00) and the control in the Siemens Airlink manual (octet 01);
+  3. two-octet count, bits, bytes: the version 4 indication in the
+     Airlink manual (`04 01 00 08 B4`);
+  4. the Specification 250 revision 3.0 layout: on controls a code line
+     address octet, then time (5), count (2), bits in the last octet (2),
+     bytes (up to 98).
+  Layouts 1 to 3 look like layout 4 with the time left out and the
+  counters shortened, which makes the leading octet of layout 2 the code
+  line address. That reading is ours; no document read so far states it.
 
 ## Sources
 
@@ -171,6 +207,15 @@ its territory files.
   Line System" appendix A (labels and layouts of controls, indications and
   recalls, address layouts) and COM-00-97-10 "A53105 Wayside Communication
   Module" appendix A and B (address layouts, railroad number list).
+- ATCS Specification 250 "Message Formats" revision 3.0 (1993), appendix
+  C (message list and layouts) and appendix B (data types), and
+  Specification 200 revision 3.0, from an archived public copy. AAR
+  documents: only names, numbers, field order, sizes, units and code
+  values are used, and the files are in no repository. The archive copy
+  is cut short: the main body and the appendices after N are missing.
+- Siemens COM-00-21-02 "A53682 Airlink Base Communications" manual: hex
+  dumps of a real indication, control and acknowledgement, used as tests
+  (`tests/siemens_manual.rs`).
 - Real recordings: Signal Identification Wiki ATCS page (xng-corpus
   `iq/atcs/SOURCES.md`).
 - No GPL code (ATCS Monitor is closed source anyway; nothing was copied).
@@ -219,3 +264,6 @@ uncalibrated RTL-SDR.
 - Outbound base frames (continuous transmission, busy bits toggling) have not
   been seen on a real recording yet.
 - Application layer: code line messages only, bits unnamed (see above).
+- 2026-12-12: full label list (362 names) and field layouts for about 60
+  labels from Specification 250 revision 3.0; code line layouts 3 and 4;
+  the Airlink manual's three real packets decode and are kept as tests.
