@@ -128,24 +128,48 @@ impl QuicSettings {
 /// ingest format: `{"v":1,"station_id":..,"message":<Message>}`.
 pub const XNG_FORMAT: &str = "xng";
 
+/// Set by `--airframes-drones` / `[outputs.airframes] drones = true`.
+static FEED_DRONES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Let drone detections go to the gateway (see [`is_drone_mode`]). Off
+/// unless the operator asks: a drone report says where a person nearby is
+/// flying, and for Remote ID where the pilot stands.
+pub fn set_feed_drones(on: bool) {
+    FEED_DRONES.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether drone detections may go to the gateway.
+pub fn feed_drones() -> bool {
+    FEED_DRONES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The modes whose whole output is drone detections. They are fed only
+/// when the operator opts in. (`ble` and `ble5` are general Bluetooth and
+/// are not counted here.)
+pub fn is_drone_mode(mode: Mode) -> bool {
+    matches!(
+        mode,
+        Mode::RidWifi | Mode::RidBt | Mode::DjiDroneid | Mode::DroneLink | Mode::DroneRf | Mode::Fpv
+    )
+}
+
 /// Whether a mode may go to the gateway at all. ADS-B and UAT never go to
 /// Airframes (they belong on ADS-B networks) and airband audio goes to the
-/// ATC ingest. Navaid monitoring (VOR, ILS), time signals and drone link
-/// detections stay local until Airframes has an ingest for them.
+/// ATC ingest. Navaid monitoring (VOR, ILS) and time signals stay local
+/// until Airframes has an ingest for them. Drone detections go only when
+/// the operator has asked for it ([`set_feed_drones`]).
 pub fn gateway_eligible(mode: Mode) -> bool {
+    gateway_eligible_with(mode, feed_drones())
+}
+
+/// [`gateway_eligible`] for a given drone opt-in.
+pub fn gateway_eligible_with(mode: Mode, drones: bool) -> bool {
+    if is_drone_mode(mode) {
+        return drones;
+    }
     !matches!(
         mode,
-        Mode::Adsb
-            | Mode::Uat
-            | Mode::Airband
-            | Mode::Extern
-            | Mode::Time
-            | Mode::Vor
-            | Mode::Ils
-            // Drone Remote ID stays local until the gateway has an ingest.
-            | Mode::RidWifi
-            // Drone link detections stay local.
-            | Mode::DroneLink
+        Mode::Adsb | Mode::Uat | Mode::Airband | Mode::Extern | Mode::Time | Mode::Vor | Mode::Ils
     )
 }
 
@@ -1304,6 +1328,22 @@ fn command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drone_modes_are_fed_only_on_request() {
+        for m in [Mode::RidWifi, Mode::RidBt, Mode::DjiDroneid, Mode::DroneLink, Mode::DroneRf, Mode::Fpv] {
+            assert!(is_drone_mode(m));
+            assert!(!gateway_eligible_with(m, false), "{}", m.as_str());
+            assert!(gateway_eligible_with(m, true), "{}", m.as_str());
+        }
+        // The opt-in changes nothing else.
+        for on in [false, true] {
+            assert!(!gateway_eligible_with(Mode::Adsb, on));
+            assert!(!gateway_eligible_with(Mode::Vor, on));
+            assert!(gateway_eligible_with(Mode::Hfdl, on));
+            assert!(gateway_eligible_with(Mode::Ble, on));
+        }
+    }
 
     #[test]
     fn frames_round_trip() {
