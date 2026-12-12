@@ -6,7 +6,7 @@ exclude = ["legacy", "desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.35.8"
+version = "0.36.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/airframesio/xng"
@@ -51,6 +51,7 @@ xng-mode-sonde = { path = "crates/xng-mode-sonde" }
 xng-mode-adsl = { path = "crates/xng-mode-adsl" }
 xng-mode-rid-bt = { path = "crates/xng-mode-rid-bt" }
 xng-mode-atcs = { path = "crates/xng-mode-atcs" }
+xng-mode-itc = { path = "crates/xng-mode-itc" }
 xng-mode-aprs = { path = "crates/xng-mode-aprs" }
 xng-mode-pocsag = { path = "crates/xng-mode-pocsag" }
 xng-mode-eot = { path = "crates/xng-mode-eot" }
@@ -86,6 +87,13 @@ zeromq = { version = "0.6.0", default-features = false, features = ["tokio-runti
 # DSP loopback tests are too slow unoptimized.
 [profile.test]
 opt-level = 2
+
+# The xng crate itself (CLI, outputs, dashboard) has no DSP loops of its own:
+# the decoders it calls stay optimized as dependencies. Built unoptimized, its
+# tests compile about four times faster (it was the longest step of every
+# test build) and still run in seconds.
+[profile.test.package.xng]
+opt-level = 0
 
 [package]
 name = "xng"
@@ -161,6 +169,7 @@ xng-mode-sonde.workspace = true
 xng-mode-adsl.workspace = true
 xng-mode-rid-bt.workspace = true
 xng-mode-atcs.workspace = true
+xng-mode-itc.workspace = true
 xng-mode-aprs.workspace = true
 xng-mode-pocsag.workspace = true
 xng-mode-eot.workspace = true

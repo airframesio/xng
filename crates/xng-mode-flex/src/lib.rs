@@ -1145,7 +1145,9 @@ fn frame_pos(f: &FlexFrame) -> u32 {
 
 /// Frames from `from` forward to `to`, across the hourly wrap.
 fn frames_after(from: u32, to: u32) -> u32 {
-    (to + FRAMES_PER_HOUR - from) % FRAMES_PER_HOUR
+    // Positions come from the air: reduce both first so a bad cycle can't
+    // underflow the subtraction.
+    (to % FRAMES_PER_HOUR + FRAMES_PER_HOUR - from % FRAMES_PER_HOUR) % FRAMES_PER_HOUR
 }
 
 /// Joins pages split over frames and expands group messages.
@@ -1502,6 +1504,15 @@ pub fn to_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frames_after_survives_out_of_range_positions() {
+        // A cycle of 15 from a corrupt FIW puts the position past the hour.
+        let bad = 15 * 128 + 127;
+        assert!(frames_after(bad, 0) < FRAMES_PER_HOUR);
+        assert!(frames_after(0, bad) < FRAMES_PER_HOUR);
+        assert_eq!(frames_after(1910, 5), 15);
+    }
 
     /// Pack a FLEX alpha word: char0 (bits 0..=6), char1 (7..=13), char2 (14..=20).
     fn alpha_word(c0: u8, c1: u8, c2: u8) -> u32 {

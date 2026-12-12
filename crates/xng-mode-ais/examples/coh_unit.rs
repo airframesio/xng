@@ -1,6 +1,7 @@
 //! Clean-signal coherent unit check with bit diff.
 use num_complex::Complex;
 use xng_mode_ais::coherent::CoherentDemod;
+use xng_mode_ais::localphase::LocalPhaseDemod;
 use xng_mode_ais::modulate::{burst_iq_gmsk, hdlc_bits, wire_bytes_from_message_bits};
 use xng_mode_ais::nmea::payload_to_bits;
 
@@ -24,10 +25,14 @@ fn main() {
     }
     eprintln!("via DDC at 96k: {nf} frame(s)");
 
+    // The coherent path works behind the local-phase demod's squelch.
+    let mut squelch = LocalPhaseDemod::default();
+    let mut frames = Vec::new();
     let mut dec = CoherentDemod::new(48_000.0);
     let mut got = Vec::new();
     for chunk in iq.chunks(512) {
-        got.extend(dec.process(chunk));
+        squelch.process(chunk, &mut frames);
+        got.extend(dec.process(chunk, squelch.activity()));
     }
     eprintln!("bursts: {}", got.len());
     for bits in &got {

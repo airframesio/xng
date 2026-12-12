@@ -9,6 +9,7 @@ pub mod beam;
 pub mod bus;
 pub mod commands;
 pub mod doppler_locate;
+pub mod drone_handoff;
 pub mod engine;
 pub mod freq;
 pub mod outputs;

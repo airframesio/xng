@@ -16,25 +16,28 @@ loopback. Source: `crates/xng-mode-uat/src/`.
 > asf-2.0 output all exist. UAT is treated as **wideband like ADS-B** — it
 > consumes the whole capture, so the runtime forces offset 0 and refuses a
 > non-zero `-c` offset ("tune -c to 978.000M and pass --channels 978").
-> **Validated on a real 50 s off-air capture** (~879 CRC-OK frames, live GA
-> aircraft) reported this session; that capture is **not** a vendored CI
-> fixture (see *Validation*). The standalone `decode_frame` entry (corrected
-> payload bytes / raw with-parity frames) still exists and remains
-> independent of how the bits were recovered.
+> **Sensitivity is measured head-to-head with dump978-fa** on a generated
+> signal (no antenna recording of UAT is public): see *Validation*. An
+> earlier build decoded ~879 CRC-OK frames from a live 50 s capture; that
+> capture was not kept, and the demodulator has been rewritten since, so
+> the current demod has **not** run on a real antenna recording. The
+> standalone `decode_frame` entry (raw with-parity frames, hard decision)
+> still exists and is independent of how the bits were recovered.
 
 ## Pipeline
 
-wideband IQ @ capture rate → `Ddc` to `CHANNEL_RATE` (≈2 samples/bit, bypassed
-at an exact-rate capture) → `demod::FskDemod` (CPFSK discriminator + sync hunt
-+ bit slice) → candidate with-parity block(s) → `fec` (Reed-Solomon correct;
-uplink also deinterleave) → corrected payload → `UatDownlink::decode` /
+wideband IQ @ capture rate → `Ddc` to `CHANNEL_RATE` (2 samples/bit, bypassed
+at an exact-rate capture) → `demod::FskDemod` (channel filter, differential
+products, sync hunt, soft bits) → `fec` (Reed-Solomon with erasures on the
+least reliable octets; uplink deinterleaves octets and their confidences) →
+corrected payload → `UatDownlink::decode` /
 `UatUplink::decode` → `UatMessage` → `to_message` → `xng_types::Message`.
 
 `UatChannelDecoder::new(input_rate).process(&[Complex<f32>]) -> Vec<UatFrame>`
 mirrors the ADS-B wideband interface (single 978 MHz signal, offset 0,
 `level_dbfs()`). Each `UatFrame` carries the decoded `UatMessage`, the RS
-symbols corrected, the with-parity wire bytes, and the channel level at
-detection. `to_message(frame, freq, source)` maps it to a normalized
+symbols corrected, the with-parity wire bytes as sliced, the corrected
+`payload`, and the burst level. `to_message(frame, freq, source)` maps it to a normalized
 `Message` (`Mode::Uat`, `crc_ok = true` since the frame passed RS, the
 corrected count surfaced as `fec_corrected`, `rssi_db` = the channel level,
 and `MessageBody::Uat { kind: "adsb"|"fisb", details: <decoded JSON> }`).
@@ -55,32 +58,45 @@ so the enum stays small.
 
 ## Front-end / demod (`demod.rs`)
 
-UAT is binary continuous-phase FSK at 1.041667 Mbit/s, h ≈ 0.6 (deviation
+UAT is binary continuous-phase FSK at 1.041667 Mbit/s, h ≥ 0.6 (deviation
 ≈ ±312.5 kHz): a `1` is the upper tone, `0` the lower. A burst is a 36-bit
 sync word then the FEC-coded block (no further line coding — recovered bits
-are the RS codeword octets, MSB-first). `FskDemod` runs in the
-frequency-discriminator domain:
+are the RS codeword octets, MSB-first). There is no preamble; the sync word
+is the first thing on the air. `FskDemod` works on soft values throughout:
 
-- **Discriminator** — per-sample `arg(x · conj(prev))` with a slow DC tracker
-  (`FREQ_ALPHA = 0.002`) absorbing carrier offset; channel power smoothed
-  (`LEVEL_ALPHA = 0.005`) for `level_dbfs`. (Reuses the AIS GFSK discriminator
-  idea at UAT's rate; no shared FSK primitive, so the pattern is local.)
-- **Sync hunt** — the buffered discriminator stream is searched at sample
-  resolution over a half-sample timing grid for the two 36-bit sync words
-  (downlink `0xEACDDA4E2`, uplink `0x153225B1D`), ≤ 4 bit errors tolerated
-  (`SYNC_MAX_ERRORS`). The half-sample grid is what makes 2-samples/bit robust
-  to arbitrary burst arrival phase; carry-over `disc` buffer recovers bursts
-  that straddle a chunk boundary.
-- **Slice + RS gate** — at a sync hit the symbol period is known, so message
-  bits are integrate-and-dumped at the matched phase, packed MSB-first, and
-  handed to `decode_frame`. A downlink burst is sliced at the long (48 B)
-  length and *also* offered as its 30-byte short prefix; the RS gate validates
-  whichever is correct. Hard-decision uplink deinterleave (via
-  `fec::correct_uplink`) already recovers clean uplinks; soft-bit deinterleave
-  is a possible refinement, not implemented.
+- **Channel filter** — an 11-tap low-pass at ±650 kHz. The signal sits
+  inside about ±600 kHz of the ±1.04 MHz the samples span; the rest is only
+  noise. Worth about 1.5 dB on its own in the bench below.
+- **Differential products** — `d[n] = x[n]·conj(x[n-1])`, kept complex and
+  unnormalized: the angle is the phase step (carrier offset ± πh/2), the
+  magnitude is the signal power, so a sample in a fade weighs less. A bit
+  cell is the sum of the two products inside the bit, on a half-sample
+  timing grid. (dump978 takes one phase difference per bit and discards the
+  amplitude; the previous xng demod took `arg(d)` and tracked the carrier
+  with a slow filter that needed a lead-in real bursts do not have.)
+- **Sync hunt** — at every sample and both grid phases. (An uplink sync
+  that matches before the whole uplink has arrived is set aside and retried
+  when it has; the scan carries on past it.) A hard-bit shift
+  register pre-gate (≤ 12 of 36 wrong, no carrier correction) keeps it
+  cheap; a near match gets the real test. The two sync words (downlink
+  `0xEACDDA4E2`, uplink `0x153225B1D`) are bit complements, so one pass over
+  the 36 cells gives the sums over the `1` cells and the `0` cells for both;
+  their bisector is the **per-burst carrier offset**, and the angle between
+  them the tone spacing. A hit is ≤ 5 wrong cells after that correction.
+  Hits at neighbouring timings are tried best first.
+- **Soft bits** — `Im(cell · e^{-jθ})` per message bit, with θ re-estimated
+  once from every sliced bit (decision-directed; the tone spacing comes from
+  the burst's own data when both tones have ≥ 48 bits behind them, else from
+  the sync word — an empty uplink is nearly all zeros).
+- **RS gate** — the caller (`decode_burst` in `lib.rs`) runs the soft FEC
+  and tells the demod whether the burst decoded. Only a decoded burst is
+  skipped, so a false sync in noise cannot hide a real frame behind it
+  (the old demod skipped a whole uplink length after any sync hit). An
+  all-zero payload is refused: it is a valid RS codeword and exactly what a
+  bare carrier slices to.
 
-`modulate.rs` is the inverse (CPFSK-modulate a known frame to IQ) used only to
-build the synthetic-IQ self-tests; it is not on the receive path.
+`modulate.rs` is the inverse (CPFSK-modulate a known frame to IQ) used only
+to build synthetic-IQ tests; it is not on the receive path.
 
 ## FEC (`fec.rs`)
 
@@ -105,6 +121,22 @@ the leading high-degree symbols held at zero:
 - **Correct** (`correct_block`) virtual-zero-fills the front to 255, runs
   `rs.correct`, then strips the pad and parity. Returns the number of
   corrected symbols.
+- **Soft decision** (`correct_block_soft`, `correct_downlink_soft`,
+  `correct_uplink_soft`) — each octet carries a confidence (its weakest
+  soft bit). Hard decision is tried first; if it fails, the 2, 4, 6, …
+  least reliable octets are erased and errors-and-erasures decoding is
+  retried. An erased octet costs one parity octet instead of two, so a
+  block with `e` erasures still corrects `(nparity − e)/2` unknown errors.
+  The budget stops at `nparity − 10` erasures (`ERASURE_RESERVE`: 2 for a
+  short downlink, 4 for a long one, 10 per uplink block): spending every
+  parity octet on erasures would let any word "decode". An erasure decode
+  is also refused if it changed an octet, outside the erased set, that was
+  received with above-median confidence: real errors sit on weak octets, a
+  miscorrection does not care. For the
+  uplink the confidences are **deinterleaved with the octets**, so a fade
+  across consecutive octets becomes a few known-weak octets in each of the
+  six blocks. The long downlink code is accepted only for a non-zero MDB
+  type and the short code only for type 0 (dump978's rule).
 - **Uplink** (`correct_uplink`) deinterleaves the 552-byte frame into six
   RS(92,72) blocks where frame byte `i*6 + b` belongs to block `b`
   (DO-282B §2.4.4.2 / dump978 `FEC::CorrectUplink`), corrects each, and
@@ -232,6 +264,40 @@ start:
 split into `reports`; otherwise `reports` is empty and the raw APDU payload is
 kept (not serialized).
 
+With the S flag, a 28-bit segmentation header follows the time (product
+file id 10 bits, file length 9, APDU number 9; fisb-decode
+`decodeApduHeader`) and is reported as `segment`. A segmented APDU is one
+piece of a larger product file; its payload is kept but not decoded on its
+own, and the pieces are **not reassembled**.
+
+### Graphical products (`fisb.rs`)
+
+- **NEXRAD global block** (63 regional, 64 CONUS) → `nexrad`: scale
+  (0/1/2 = bins ×1/×5/×9), and `blocks`, each with its number, north and
+  west edge, height and width in degrees, and for a run-length block the
+  128 intensity digits (32 west→east × 4 north→south). The empty-block
+  form (a bitmap of blocks with no echoes along one ring of latitude)
+  expands to one block each without `bins`; `fill` says what every bin of
+  those is (0 regional, 1 CONUS). Layout from dump978's legacy
+  `extract_nexrad.c`, except the bitmap length, which counts the octets
+  after the one that carries it (fisb-decode; the extractor is one short),
+  and the two-number step of the wide blocks north of 60°.
+- **Text with graphic overlay** (8 NOTAM/TFR, 11 AIRMET, 12 SIGMET, 13 SUA,
+  14 G-AIRMET, 15 CWA, 16/17 TRA/TMOA) → `overlay`: record format 2 gives
+  `text_records` (report number and year, active flag, the DLAC text);
+  format 8 gives `graphic_records` (report number, label, object type and
+  status, start/stop time, geometry `polygon` / `prism` / `point` /
+  `polyline` with MSL or AGL altitudes, and the vertices: lat/lon/altitude,
+  or for a circular prism the two centres, floor, ceiling and radii in NM).
+  A TFR ring or an AIRMET outline is therefore available as coordinates;
+  the dashboard does not draw them yet. Layout from fisb-decode
+  `apdu_twgo.py`.
+- **Service Status** (info frame type 15) → `service_status`: the aircraft
+  the ground station is sending TIS-B/ADS-R traffic for.
+
+Lightning, cloud tops, icing, turbulence and the CONUS-wide graphical
+products other than 64 are still named only.
+
 ### DLAC text + product table (`dlac.rs`)
 
 - **DLAC** ("Document Library and Application Codes") packs six bits per
@@ -268,6 +334,9 @@ an external decoder, never a self-loopback.
 | Uplink MDB layout, info-frame header, APDU header, time options, DLAC, product ids | dump978 `legacy/uat_decode.c` (`uat2text`) | one real 432-byte MDB: site pos, slot/site id, NOTAM (prod 8) framing + time, three product-413 Winds-Aloft reports (RKS/BAM/PRC, 250000Z) |
 | DLAC alphabet + TAB run-length + step machine | dump978 `decode_dlac` | a `METAR` word and a TAB-run sequence decode identically |
 | Product names | FAA AC 00-63B / DO-358 via dump978 `get_fisb_product_name` | table values asserted |
+| NEXRAD block numbering, empty-block bitmap | dump978 legacy `extract_nexrad` (built from git history, run here); bitmap length per fisb-decode `apdu_global_block.py` | every one of the 720 blocks it prints for the 200 NEXRAD APDUs in `sample-data.txt` is in xng's output (65 pinned in `tests/data/`). xng prints 1342: the extractor counts the bitmap one octet short, dropping the last octet and, for a length of 0, the header block. All 200 payloads are `4 + length` octets long, which settles it |
+| NEXRAD run-length form | `extract_nexrad.c` (read) | **no reference line**: the sample has no block with echoes; one hand-built block is tested |
+| Text/graphic overlay records, segmentation header, Service Status | fisb-decode `apdu_twgo.py`, `apdu_frame.py`, `service_status_frame.py` (read, **not run**) | internal agreement on real frames: SIGMET polygon vs the fixes its own text names, NOTAM point vs its airport, segments numbered 1–3 of 3, Service Status address = the receiving aircraft |
 
 Decode-core test vectors are real off-air UAT from dump978's published
 `sample-data.txt` (GA traffic near KPAO). `tests/vectors.rs` has 14 tests:
@@ -279,44 +348,95 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
 
 - **Decode core + FEC** — oracle-anchored against dump978 (table above);
   these are the strong guarantees.
-- **Front-end (in-repo, synthetic IQ)** — `modulate.rs` CPFSK-modulates the
-  two dump978-pinned known frames (short type-0, long type-1 N5130E) to IQ and
-  `UatChannelDecoder` recovers the *exact* with-parity frame and the pinned
-  decoded fields. Covered: clean at native `CHANNEL_RATE`, additive-noise
-  (deterministic xorshift, not a clean loopback), and through-DDC at 8 MS/s.
-  `to_message_emits_uat_adsb_variant` pins the `Message` mapping. There is
-  **no public UAT IQ oracle vector**, so these are self-generated — the decode
-  core stays oracle-anchored, the synthetic tests validate only the
-  discriminator + sync correlation + bit slicing.
-- **Front-end (real off-air, reported this session)** — a 50 s live 978 MHz
-  capture yielded ~879 CRC-OK frames from real GA aircraft through
-  `UatChannelDecoder`. This is a real-world result, **not** a vendored CI
-  fixture: there is no UAT IQ file in `bench/`, no `bench/baselines.json` UAT
-  entry, and no `tests/data/` directory (the CI-gated off-air fixtures are
-  sonde / navtex / sarsat, not UAT). It is not reproducible from the repo.
+- **Sensitivity, head-to-head with dump978-fa (generated signal)** —
+  `bench/uat-compare.sh` builds dump978-fa at a pinned commit and runs both
+  decoders on the same CU8 file. The file is **not an antenna recording**:
+  `examples/uat_synth.rs` re-modulates the 1143 real frames of dump978's
+  `sample-data.txt.gz` (439 downlinks, 704 uplinks) with a random
+  modulation index (0.60–0.68), carrier offset (±25 kHz) and timing per
+  burst, a smoothed frequency pulse, a two-bit power ramp and nothing else
+  ahead of the sync word, white noise and 8-bit samples. (With `--lead 0`
+  the ramp falls on the first two sync bits instead; seed 1 then gives
+  xng 1143 / 1142 / 1105 / 947 and dump978-fa 744 / 57 / 5 / 0 at
+  8 / 6 / 5 / 4 dB, so the result does not depend on the carrier-only
+  ramp.) Correct frames (payload equals one that was sent) / false
+  frames, two seeds, SNR = burst power over noise power in the 2.083 MHz
+  sample band (Eb/N0 is 3 dB higher):
+
+  | SNR | xng | dump978-fa |
+  |---|---|---|
+  | 30 dB | 1143, 1143 | 1141, 1141 |
+  | 12 dB | 1143, 1143 | 1141, 1141 |
+  | 9 dB | 1143, 1143 | 1118, 1117 |
+  | 8 dB | 1143, 1143 | 743, 733 |
+  | 7 dB | 1143, 1143 | 219, 223 |
+  | 6 dB | 1142, 1142 | 52, 48 |
+  | 5 dB | 1105, 1101 | 7, 5 |
+  | 4 dB | 919, 916 | 0, 0 |
+  | 3 dB | 242, 252 | 0, 0 |
+  | noise only | 0 false | 0 false |
+
+  Neither decoder printed a false frame in this sweep, and xng printed none
+  in a further 27,000 bursts at 2 to 5 dB (six seeds). xng holds half the
+  frames to about 3.5 dB, dump978-fa to about 7.7 dB: roughly 4 dB. The
+  demod this replaces decoded 447 of the 1143 at 30 dB and 385 at 9 dB (on
+  an earlier cut of the file, with two more bit periods of carrier ahead
+  of the sync word): it lost nearly every uplink, because its carrier
+  tracker needed a lead-in a transmitter does not send. With the
+  receiver's sample clock off by ±60 ppm the 6 dB result is unchanged to
+  within 5 frames (`uat_synth --ppm`); at 100 ppm xng drops about 5%.
+
+  An earlier setting of the erasure decoder (8 parity octets held back, no
+  check on which octets were changed) was about 1% more sensitive at 4 dB
+  but let through roughly one miscorrected frame per 3,000 bursts at 3 to
+  4 dB; the reserve of 10 and the confident-octet check removed them.
+
+  What this does and does not show: both decoders read identical bytes,
+  and the frames are real, but the channel is a model. Real captures add
+  multipath, co-channel bursts (a ground station under an aircraft) and
+  receiver spurs, which are not modelled. The comparison should be
+  repeated on an antenna recording (`bench/uat-compare.sh FILE.cu8`,
+  `rtl_sdr -f 978000000 -s 2083334`).
+- **CI gate** — `bench/run.sh` generates 408 bursts from the 51 frames in
+  `tests/data/uat_frames.txt` at 5 dB and requires ≥ 350 frames
+  (`uat_synth_5db`; xng decodes 379, dump978-fa 1), and requires zero
+  frames from the same run 40 dB under the noise (`uat_noise_max`).
+- **Front-end tests** — `tests/soft.rs`: all 51 fixture frames back to back
+  without a lead-in, each at its own carrier offset and level, in noise,
+  decode once each and nothing else; a bare carrier and noise decode
+  nothing; a 78-octet fade in an uplink decodes with erasures where hard
+  decision fails; 2000 random blocks with random confidences never decode.
+  The older `*_synth_iq` tests in `tests/vectors.rs` still pass.
+- **Real off-air** — none in the repo and none with the current demod (see
+  STATUS above).
 
 ## Limitations / deferred
 
-- **Front-end validated only synthetically in-repo.** The CPFSK demod + sync
-  hunt + bit slicing are pinned by self-generated modulate→demod tests; the
-  one real off-air validation (~879 CRC-OK / 50 s) is not vendored or
-  CI-gated, so the repo cannot reproduce a real-IQ pass.
-- **Uplink is hard-decision only.** No soft-bit deinterleave; clean uplinks
-  recover, but the marginal-SNR uplink path is untested off-air.
+- **No antenna recording.** Sensitivity is proven against dump978-fa only
+  on a generated signal. A real 978 MHz capture belongs in xng-corpus
+  under `iq/uat/` and in the bench.
+- **Speed.** The demod runs at about 4× real time on one x86 core (5 s of
+  samples in 1.1 s); dump978-fa is several times faster. Fine on a PC,
+  untested on a Raspberry Pi class board.
+- **No timing tracking inside a burst.** Fine to ±60 ppm of receiver clock
+  error; at 100 ppm long uplinks start to fail near the threshold.
 - **On-ground SV and Target State unpinned.** `sample-data.txt` carries only
   airborne GA downlinks, so the on-ground branch (ground speed,
   track-or-heading, aircraft size, GPS antenna offsets) and the Target-State
   element are **ported faithfully from `uat_message.cc` but have no pinned
   reference vector** — and no loopback test was fabricated for them.
-- **FIS-B graphical products not parsed.** Only type-0 FIS-B APDUs are
-  decoded, and only DLAC-text products are turned into `reports`. NEXRAD /
-  graphical / raster / vector / TFR-graphic products are named and their raw
-  APDU payload is preserved, but not interpreted (matching the scope of the
-  legacy text reference). Info `frame_type` 15 (Service Status) is framed but
-  not decoded.
+- **FIS-B graphics are decoded, not drawn.** NEXRAD blocks and overlay
+  shapes are in the JSON; the dashboard has no weather or TFR layer.
+  Segmented products are not reassembled. Overlay records are not pinned
+  to a reference decoder's output (see *Sourcing*), and the NEXRAD
+  run-length form has no reference line. Products 70/71/84/90/91/103
+  (icing, turbulence, cloud tops, lightning) are named only.
 
 ## Dashboard / output
 
+- The console line for a FIS-B uplink lists each product it carries: the
+  NEXRAD block count, an overlay's shape and vertex count, or the first
+  line of a report.
 - UAT downlinks (`kind: "adsb"`) plot as **aircraft** on the HTTP dashboard
   and **merge with 1090 ADS-B by ICAO** (`src/outputs/http.rs`), so an
   aircraft seen on both links is one track with two sources (`adsb` + `uat`).
@@ -367,6 +487,7 @@ ride the same path, always as native `Adsb`.)
 2. Shortened RS: encode feeds only the real data bytes; correct virtual-
    zero-fills the front to 255 and strips the pad.
 3. Uplink interleave is byte-of-six: frame byte `i*6 + b` → block `b`.
+   The soft decoder deinterleaves the per-octet confidences the same way.
 4. DLAC step 2 does **not** advance the byte index, and TAB (code 28) makes
    the *next* code a space run-length — both ported quirks of dump978.
 5. AUX-SV altitude is the *opposite* type (geo vs. pressure) to the SV's,
@@ -384,6 +505,9 @@ ride the same path, always as native `Adsb`.)
   test oracle: `uat_protocol.h`, `fec.cc` (FEC); `uat_message.cc` /
   `uat_message.h` (downlink); `legacy/uat_decode.c` (uplink FIS-B / DLAC /
   product table). BSD-2 / GPL-2; built and run as an oracle, not vendored.
+- **rand-projects/fisb-decode** (BSD-2-Clause-Patent) — layout reference for
+  the text/graphic overlay records, the segmentation header and the Service
+  Status frame; read, not run, not copied.
 - Shared DSP: `xng_dsp::rs::ReedSolomon`, `xng_dsp::Ddc`.
 - `crates/xng-mode-uat/PROVENANCE.md` — sourcing policy, FEC notes, the IQ
   front-end + synthetic-IQ validation, and the runtime-wiring scope.

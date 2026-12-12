@@ -32,7 +32,7 @@ struct Cli {
 #[derive(Args, Clone)]
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
-    /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot, flex,
+    /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot, flex,
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
     /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel), dji-droneid (DJI drones, 15.36 MS/s),
     /// fpv (analog FPV video transmitter detection),
@@ -256,6 +256,11 @@ struct OutputOpts {
     /// DANGEROUS: no certificate check for the feed gateway. Lab use only.
     #[arg(long)]
     airframes_quic_insecure: bool,
+    /// Also feed drone detections (Remote ID, DJI DroneID, drone links, RF
+    /// fingerprints, FPV video) to Airframes. Off by default; they go
+    /// through the feed gateway once it lists them.
+    #[arg(long)]
+    airframes_drones: bool,
     /// Stream asf-2.0 over gRPC to this ingest URL (e.g. http://127.0.0.1:6001)
     #[arg(long)]
     asf2_grpc: Option<String>,
@@ -340,6 +345,7 @@ impl OutputOpts {
     fn airframes_router(&self, station_ident: &str, modes: &[xng_types::Mode]) -> anyhow::Result<outputs::airframes::AirframesRouter> {
         let mut r = outputs::airframes::cli_router(self.feed_airframes, station_ident, modes);
         if self.feed_airframes {
+            outputs::airframes_quic::set_feed_drones(self.airframes_drones);
             r.quic = outputs::airframes_quic::QuicSettings::for_transport(
                 self.airframes_transport.as_deref(),
                 self.airframes_quic_endpoint.clone(),
@@ -612,7 +618,7 @@ enum Command {
         #[arg(short, long)]
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
-        /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, aprs, pocsag, eot,
+        /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot,
         /// flex, vdes, time, meshtastic, meshcore, fanet, ble, bt-classic
         #[arg(short, long, default_value = "acars")]
         mode: String,

@@ -42,8 +42,9 @@ wideband capture IQ
   → FM discriminator         arg(x · conj(x_prev)) = receiver audio
 receiver audio (or a WAV recording: EotAudioDecoder / xng decode FILE.wav)
   → demod::AfskDemod         1200/1800 Hz one-bit tone correlators, 2 slicers x 8 clock phases
-  → hunt                     101010 + 11-bit frame sync (one error allowed in the 6-bit tail)
-  → bch::repair              up to 2 bit errors over the 63 protected bits
+  → hunt                     101010 + 11-bit frame sync (one error allowed in each)
+  → bch::repair              up to 2 bit errors over the 63 protected bits (hunt errors + repairs <= 2)
+  → acceptance checks        inexact packets: bit sync behind them; 2-bit repairs on weak bits only
   → frame::parse_packet      LSB-first field map
   → frame::EotFrame          (serde JSON) → to_message → xng_types::Message bus form
 ```
@@ -74,17 +75,34 @@ Entry points:
   is about 100 bits, so crystal error never slips a bit inside one, and
   one of the eight phases always samples within 1/16 bit of the ideal
   point. No timing loop, so noise cannot walk the clock off.
-- Each of the 16 lanes checks every new bit: the last 80 bits must start
-  with the hunt run, then `bch::repair` must succeed with at most two
-  fixes in all (tail errors + BCH fixes).
-- A packet seen by several lanes within 0.5 s is reported once.
-  Identical packets further apart (a real retransmission) are reported
-  again.
+- Each of the 16 lanes treats every new bit as the possible end of a
+  packet: the 17 bits before the last 63 must be the hunt run (at most
+  one error in the 6-bit tail and one in the frame sync), then
+  `bch::repair` must succeed on the 63, with at most two fixes in all
+  (hunt errors + BCH fixes).
+- A packet that is not exact (any hunt error or repaired bit) must also
+  pass two checks. Every lane tries every bit offset, so the BCH decoder
+  sees a steady stream of words, and some land within two bits of a
+  codeword:
+  - a bit sync behind it: an alternating run of at least 16 bits in the
+    96 bits before the frame sync. The run need not touch the frame sync:
+    a repeater heard off air sends 16 non-alternating bits between the
+    two.
+  - for a two-bit repair, both flipped bits must be among the 16 least
+    confident of the 63. A bit's confidence is the slicer output summed
+    over the last half bit, signed so that it is negative when it
+    disagrees with the bit. One-bit repairs are exempt: off air, real
+    single errors on confident bits are common.
+- The same packet again within 0.5 s is reported once. Identical packets
+  further apart (a real retransmission) are reported again.
 
 Measured on PyEOT's recording, FM-modulated (±3 kHz) with complex noise
-added, 5 seeds per level, carrier-to-noise in 12.5 kHz: 15/15 packets at
-6 dB and above, 10/15 at 5 dB, 7/15 at 4 dB, 0 at 3 dB. No packet from a
-minute of pure noise.
+added, 40 seeds per level, carrier-to-noise in 12.5 kHz: 120/120 packets
+at 6 dB and above, 102/120 at 5 dB, 44/120 at 4 dB, 5/120 at 3 dB, and no
+wrong packet at any level. No packet from ten minutes of pure noise.
+Before the acceptance checks, the same run gave 118/120 at 6 dB, 98/120
+at 5 dB and 45/120 at 4 dB, and a wrong packet at each of 12, 8 and
+3 dB.
 
 ## Frame sync and packet hunt (`lib.rs` / `frame.rs`)
 
@@ -110,10 +128,30 @@ Both cited decoders model a **74-bit packet** after the bit sync:
   packet[ 0:11]  frame sync word  = 11100010010   (11 bits)
   packet[11:56]  data block       (45 bits, BCH-protected)
   packet[56:74]  BCH check word    (18 bits, ciphered)
+  packet[74]     trailer bit      (1 bit, not covered by the check)
 ```
 
 `DATA_START = 11`, `DATA_END = 56`, `PACKET_BITS = 74`. `parse_packet`
 returns `None` if the slice is short or the frame sync word is wrong.
+
+**Trailer.** The demod hands over the trailer as a 75th bit, one bit
+after the check ends. `EotFrame.repeater` is `Some(trailer == 0)`, or
+`None` when the slice stops at 74 bits. Later revisions of the standard
+send 1 from an EOT unit and 0 from a repeater; the initial standard
+always sent 1. The
+bit has no check of its own, so it is reported as read. Duplicates are
+matched on the 74 checked bits, so a misread trailer cannot make a second
+packet. In a 13-minute off-air EOT recording (January 2024):
+- **Repeater traffic.** 285 of the 288 packets xng decodes read 0, from
+  22 units. Those frames all carry one transmitter's marks: the same
+  discriminator DC level and deviation, the same nonstandard bit-sync
+  ending (`0100011001` then `101010`), and the same schedule of three
+  pairs 0.5 s apart.
+- **Direct traffic.** The one unit also heard directly has its own carrier
+  offset and a plain 73-bit alternating bit sync, and reads 1 on its
+  direct copies.
+- **Misreads.** Another decoder reads the trailer differently on 9 of
+  about 300 frames, all weak reads.
 
 ### Data-block field map
 
@@ -124,13 +162,13 @@ original slice LSB-first — reproduced here by `field_rev`.
 
 | Bits | Field | Notes |
 |---|---|---|
-| `[11:13]` | chaining | 2 bits, surfaced **raw** as `chaining` (`(p[11]<<1)\|p[12]`); meaning undocumented publicly |
-| `[13:15]` | battery condition | 2 bits, reversed; 11 OK, 10 Low, 01 Very Low, 00 Not Monitored |
+| `[11:13]` | chaining | 2 bits, reversed; MSB = first block, LSB = last block; 11 = a message of one block |
+| `[13:15]` | battery condition | 2 bits, reversed; 11 OK, 10 Low, 01 Dead, 00 Not Monitored (later revisions; the initial standard says "very weak", PyEOT "Very Low") |
 | `[15:18]` | message type | 3 bits; `0b111` ⇒ status/arm message |
 | `[18:35]` | unit address | 17 bits, reversed → integer (the device's programmed ID) |
 | `[35:42]` | brake-pipe pressure | 7 bits, reversed → psig integer |
-| `[42:49]` | battery charge | 7 bits, reversed → `raw/127·100` percent (rounded) |
-| `[49]` | spare | 1 bit |
+| `[42]` | spare | 1 bit (two-way units) |
+| `[43:50]` | battery charge used | 7 bits, reversed → percent of charge used: 0-100, 101-127 invalid data (two-way units) |
 | `[50]` | valve circuit / disconnect | 1 bit |
 | `[51]` | conf / arm indicator | 1 bit; with message type `0b111`: 0 Arming, 1 Armed |
 | `[52]` | turbine (charger running) | 1 bit |
@@ -144,8 +182,13 @@ original slice LSB-first — reproduced here by `field_rev`.
 every other message type.
 
 The 2 **chaining** bits (`[11:13]`) fall inside the BCH-protected data
-block, but **neither cited decoder names their meaning**, so they are
-surfaced raw and the gap is noted (see Known limitations).
+block. The standard defines them: the MSB flags the first
+block of a message and the LSB the last, so 11 is a message of one block
+(every frame seen off air) and a chain of three is 10, 00, 01. The
+initial standard and later revisions send them LSB first, like every
+other field, so `packet[11]` is the last-block flag. xng read them the
+other way round before December 2026, which only mattered for chained
+messages.
 
 ## BCH(63,45) ciphered check (`bch.rs`)
 
@@ -173,9 +216,11 @@ arithmetic exactly:
 protected bits (data + check), from a table of the syndromes of every one-
 and two-bit error pattern (the code is linear: XOR-ing the cipher back out
 leaves a plain BCH syndrome). BCH(63,45) has minimum distance 7, so three
-could be corrected; stopping at two keeps the chance that a noise word
-passes as a packet near 1 in 130 (after the 17-bit hunt run already
-matched).
+could be corrected; the demod stops at two, and needs the acceptance
+checks above for any packet that is not exact. Without them, off-air
+recordings gave wrong packets: a damaged reading repaired into a
+neighbouring codeword, 4-6 data bits from the real packet, or to a unit
+address that never occurs exactly.
 
 ## Bus message mapping
 
@@ -210,13 +255,24 @@ external reference; the off-air recording is.
 - **One public recording.** PyEOT's three bursts are clean; more off-air
   EOT and any HOT recording would widen the check (SIGIDWIKI has an MP3
   that the cloud build host cannot fetch).
+- **Two-way spare and battery charge.** The initial standard leaves data
+  bits 31-38 to the manufacturer. Later revisions define bit 31 as spare
+  and bits 32-38 as the percent of battery charge used (101-127 mean
+  invalid data; the field may no longer carry
+  a transmission count, which older units evidently did). PyEOT and EOTDecode
+  read the charge from bits 31-37 and a spare at 38, and so did xng
+  before December 2026. Off air, bit 31 was never set in 561 BCH-exact
+  frames from 22 units (all charge values even under the old reading);
+  bit 38 was set in 10. PyEOT's `demo3eot.wav` reads 90, 105 and 116, so
+  two of its three units report invalid data, or are older or one-way
+  units that use the bits their own way.
 - **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
   S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
   units. The battery charge, spare and turbine names follow PyEOT.
-- **HOT commands checked on synthetic IQ only.** No real HOT -> EOT
-  recording yet. The parity bit order is not stated in S-5701, so both
-  orders are accepted (`parity_msb_first` shows up in the JSON if the
-  unexpected one matched).
+- **HOT check-bit order.** The standard sends the 33 check bits LSB
+  first, and only that order is accepted. All 91 commands
+  decoded from two off-air HOT recordings (not public) used it; accepting
+  both orders doubled the noise words that pass.
 - **No position output.** EOT carries no fix.
 
 ## S-5701 check (2026-12-09)
@@ -239,8 +295,11 @@ HOT -> EOT (new, `hot.rs`): 456 bits of bit sync, a 24-bit frame sync
 is BCH(63,30) (generator 0x37CD0EB67, no mask) plus an odd parity bit. The
 30 information bits are chaining (11), message type (000), the 17-bit unit
 ID of the target EOT and an 8-bit command (0x55 status request, 0xAA
-emergency), both LSB first. xng checks each copy (repairing up to two bit
-errors), then a bitwise majority.
+emergency), both LSB first. xng decodes each copy as an extended (64,30)
+code (BCH repair plus the parity bit, at most two bits fixed in all), takes
+the information word most good copies agree on, and falls back to a bitwise
+majority of the three. A constant information word (all 0 or all 1, which
+is what a frame sync followed by dead air repairs to) is rejected.
 
 ## Gotchas
 

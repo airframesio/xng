@@ -122,6 +122,16 @@ impl Fir {
         Self::with_decimation(taps, 1)
     }
 
+    /// The filter's taps (tap 0 multiplies the newest sample).
+    pub fn taps(&self) -> &[f32] {
+        &self.taps
+    }
+
+    /// Output one sample per this many inputs.
+    pub fn decimation(&self) -> usize {
+        self.decim
+    }
+
     pub fn with_decimation(taps: Vec<f32>, decim: usize) -> Self {
         assert!(!taps.is_empty() && decim >= 1);
         let n = taps.len();

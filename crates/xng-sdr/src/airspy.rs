@@ -12,7 +12,7 @@
 //! whatever was asked and only report the advertised list if the device
 //! refuses.
 
-mod conv;
+pub(crate) mod conv;
 
 use crate::pump::{SamplePump, sample_channel};
 use crate::{IqSource, SdrError};

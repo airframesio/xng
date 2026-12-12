@@ -88,6 +88,20 @@ Weak-burst escalations, gated by `--demod-effort` (live vs max):
 The streaming and coherent paths dedup against each other (a `recent`
 ring keyed on message bits, expired after ~4 slots).
 
+**Squelch with lookahead (`localphase.rs`, 2026-12-09).** All three
+demods work behind one squelch (8-bit power ≥ 3.5× the tracked floor,
+48-bit hang). A squelch opening shorter than 200 bits cannot hold a
+frame (the shortest is 200 bits on the air), and on a real channel most
+openings are that short, so the local-phase lanes run `LOOKAHEAD` (200
+bits, 21 ms) behind the input and only inside openings that lasted that
+long; the coherent path hunts only inside those (`Activity`, counted
+from 16 bits before the squelch opened) and waits for the lanes to pass
+a burst before decoding its anchor, so a burst the lanes decoded is
+never rescue-decoded again; the discriminator runs while the squelch is
+open at all. Frames therefore arrive 21 ms later than before, and the
+last 21 ms of a file are not decoded by the lanes. Numbers are in
+BENCHMARKS.md.
+
 ## Framing (`frame.rs::HdlcDeframer`)
 
 ISO/IEC 13239 as profiled by ITU-R M.1371: 0x7E flag hunt, bit destuffing

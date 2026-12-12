@@ -85,6 +85,17 @@ else
   echo "skip: bench/data/hfdl_48k.cs16 not present (release asset)"
 fi
 
+# HFDL (second path): KuupaOrk's 6661 kHz off-air capture, 24 kS/s cs16,
+# 15 min of weak 300 bps downlinks. Head-to-head in LPDUs: xng 19 vs
+# dumphfdl 1.7.0 18. `xng decode` prints 26 frames (a logon resume and its
+# frequency data count as two). Release asset, published with KuupaOrk's OK.
+if [ -f bench/data/hfdl_6661khz_24k.cs16 ]; then
+  hfdl2=$(count bench/data/hfdl_6661khz_24k.cs16 cs16 hfdl 24000 6661000 6661k)
+  check hfdl_offair_6661 "$hfdl2"
+else
+  echo "skip: bench/data/hfdl_6661khz_24k.cs16 not present (release asset)"
+fi
+
 # VDL2: the sigidwiki off-air capture (release asset), 105 kS/s s16.
 if [ -f bench/data/vdl2_105k_conj.s16 ]; then
   vdl2=$(count bench/data/vdl2_105k_conj.s16 cs16 vdl2 105000 136975000 136.975)
@@ -180,6 +191,15 @@ if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v 
     check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
   done
   rm -rf "$tmp"
+fi
+
+# ITC 220 MHz real recording (Signal Identification Wiki I-ETMS sample,
+# converted to 96 kS/s baseband; private corpus only). Counts bursts whose
+# CRC passes: 13 wayside status messages. The center frequency is a
+# placeholder, the recording does not say its channel.
+ITC_REC="${XNG_CORPUS:-}/iq/itc/ietms_sigidwiki_usb_96k.cs16"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_REC" ]; then
+  check itc_real_sigidwiki "$(count_crc "$ITC_REC" cs16 itc 96000 220137500 220137500)"
 fi
 
 # Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
@@ -296,6 +316,26 @@ check rid_wifi_sdr_m2db "${rid_sdr:-0}"
 # vendored with the crate's tests). More in bench/bluetooth/run.sh.
 ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
 check ble_offair "$ble"
+
+# UAT 978: no antenna recording of UAT is public, so this gate is a
+# generated signal. The 51 real frames in crates/xng-mode-uat/tests/data
+# (dump978's sample data) are re-modulated eight times over by
+# examples/uat_synth.rs (random modulation index, carrier offset and timing
+# per burst, 8-bit samples) at 5 dB burst-to-noise in the 2.083 MHz sample
+# band, 408 bursts. dump978-fa decodes 1 of them at this level
+# (bench/uat-compare.sh). The second file is the same run with the bursts
+# 40 dB under the noise: nothing may decode.
+uat_tmp=$(mktemp -d)
+uat_frames=crates/xng-mode-uat/tests/data/uat_frames.txt
+cargo run --release -q -p xng-mode-uat --example uat_synth -- \
+  "$uat_frames" "$uat_tmp/uat_5db.cu8" --snr 5 --seed 1 --repeat 8 2>/dev/null
+uat=$(count "$uat_tmp/uat_5db.cu8" cu8 uat 2083334 978000000 978)
+check uat_synth_5db "$uat"
+cargo run --release -q -p xng-mode-uat --example uat_synth -- \
+  "$uat_frames" "$uat_tmp/uat_noise.cu8" --snr -40 --seed 2 --repeat 8 2>/dev/null
+uat_noise=$(count "$uat_tmp/uat_noise.cu8" cu8 uat 2083334 978000000 978)
+check_max uat_noise_max "$uat_noise"
+rm -rf "$uat_tmp"
 
 # Navaids (release assets): real VOR, localizer and DME recordings. VOR KLO
 # and ARL and the 110.70 localizer are voracious' off-air AM fixtures (MIT)

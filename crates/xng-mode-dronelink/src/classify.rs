@@ -247,6 +247,10 @@ struct LinkState {
     first_seen_s: f64,
     last_eval: u64,
     hits: u32,
+    family: String,
+    wide: bool,
+    center_hz: f64,
+    bandwidth_hz: f64,
 }
 
 /// Rolling classifier over the bursts of one capture.
@@ -327,8 +331,28 @@ impl LinkTracker {
     }
 
     /// Evaluate at end of stream, whatever the clock says.
+    ///
+    /// A stream that ended before a link could be seen `confirm` times in a
+    /// row (a recording of a second or so) is looked at again in `confirm`
+    /// equal parts, so a link that is there throughout is still confirmed
+    /// and one that shows in a single part is still not.
     pub fn flush(&mut self, now_s: f64) -> Vec<LinkReport> {
-        self.evaluate(now_s)
+        let parts = self.cfg.confirm.max(1);
+        if self.evals >= parts as u64 || now_s < 0.1 * parts as f64 || now_s > self.cfg.window_s {
+            return self.evaluate(now_s);
+        }
+        self.links.clear();
+        self.evals = 0;
+        let mut out = Vec::new();
+        for k in 1..=parts {
+            out = self.evaluate(now_s * k as f64 / parts as f64);
+        }
+        // The evaluations overlap (each sees everything up to its time),
+        // so a link confirmed here was found in the first part by itself.
+        // It must also still be on air in the last part.
+        let last_part_s = now_s * (parts - 1) as f64 / parts as f64;
+        out.retain(|r| parts == 1 || r.last_seen_s >= last_part_s);
+        out
     }
 
     fn evaluate(&mut self, now_s: f64) -> Vec<LinkReport> {
@@ -349,6 +373,15 @@ impl LinkTracker {
             verdicts.push(classify_narrow(&g, self.center_hz, self.rate, self.hop_s, span_s));
         }
         let mut out = Vec::new();
+        // Ids that a group of this evaluation carries exactly: a drifting
+        // neighbour must not take one of these over.
+        let exact: Vec<String> = verdicts
+            .iter()
+            .filter_map(|v| match v {
+                Verdict::Link(r) if self.links.contains_key(&r.id) => Some(r.id.clone()),
+                _ => None,
+            })
+            .collect();
         for v in verdicts {
             match v {
                 Verdict::Wifi => self.rejected[0] += 1,
@@ -361,11 +394,36 @@ impl LinkTracker {
                         continue;
                     }
                     let evals = self.evals;
+                    // The id carries the measured width and centre. A
+                    // carrier whose measured width moves by a megahertz
+                    // between evaluations (seen off air on DJI video in
+                    // flight) is still the same link: keep the id it had.
+                    if is_wide_hz(r.bandwidth_hz) && !self.links.contains_key(&r.id) {
+                        let (c, w) = (r.center_hz as f64, r.bandwidth_hz);
+                        let same = self.links.iter().find(|(id, l)| {
+                            l.last_eval != evals
+                                && !exact.contains(id)
+                                && l.last_eval + 2 >= evals
+                                && l.family == r.family
+                                && l.wide
+                                && (l.center_hz - c).abs() < 0.25 * l.bandwidth_hz.max(w)
+                                && (l.bandwidth_hz / w).ln().abs() < 0.3
+                        });
+                        if let Some((id, _)) = same {
+                            r.id = id.clone();
+                        }
+                    }
                     let st = self.links.entry(r.id.clone()).or_insert(LinkState {
                         first_seen_s: r.first_seen_s,
                         last_eval: 0,
                         hits: 0,
+                        family: r.family.clone(),
+                        wide: is_wide_hz(r.bandwidth_hz),
+                        center_hz: r.center_hz as f64,
+                        bandwidth_hz: r.bandwidth_hz,
                     });
+                    st.center_hz = r.center_hz as f64;
+                    st.bandwidth_hz = r.bandwidth_hz;
                     if st.last_eval == evals {
                         continue; // two groups of one evaluation gave the same id
                     }
@@ -385,6 +443,10 @@ impl LinkTracker {
         self.links.retain(|_, l| l.last_eval + 30 >= evals);
         out
     }
+}
+
+fn is_wide_hz(bandwidth_hz: f64) -> bool {
+    bandwidth_hz >= 4_000_000.0
 }
 
 fn is_wide(b: &BurstFeatures) -> bool {
@@ -654,6 +716,34 @@ pub fn classify_wide(g: &[&BurstFeatures], capture_hz: f64, rate: f64, span_s: f
                     id_tail,
                     format!(
                         "OFDM bursts with 15 kHz subcarrier spacing (cyclic prefix found in {:.0}% of bursts) in the {} band",
+                        share * 100.0,
+                        band.name
+                    ),
+                );
+            } else if (spacing - 30_000.0).abs() < 1.0 && !band.sub_ghz {
+                // Newer DJI aircraft (Mini 4 Pro, Mini 5 Pro, Mavic 3S in
+                // the DRFF-R2 recordings) send their downlink with twice
+                // the subcarrier spacing of the older OcuSync generations.
+                // Written from those recordings, so the confidence stays
+                // below the 15 kHz rule's.
+                let mut c = 0.55;
+                if s.n >= 10 {
+                    c += 0.1;
+                }
+                if share >= 0.8 {
+                    c += 0.1;
+                }
+                r = report(
+                    &s,
+                    capture_hz,
+                    band,
+                    family::DJI_OCUSYNC,
+                    c,
+                    "ofdm",
+                    Some(if s.clipped { "30 kHz spacing, wider than the capture".into() } else { format!("{mhz} MHz, 30 kHz spacing") }),
+                    id_tail,
+                    format!(
+                        "OFDM bursts with 30 kHz subcarrier spacing (cyclic prefix found in {:.0}% of bursts) in the {} band",
                         share * 100.0,
                         band.name
                     ),
@@ -1000,4 +1090,42 @@ fn refine_period(starts: &[f64], rough_s: f64) -> f64 {
 /// A measured burst length fits a table airtime (10 %, or four hops).
 fn airtime_fits(measured_s: f64, airtime_s: f64, hop_s: f64) -> bool {
     (measured_s - airtime_s).abs() <= (0.1 * airtime_s).max(4.0 * hop_s)
+}
+
+#[cfg(test)]
+mod id_tests {
+    use super::*;
+
+    /// A carrier whose measured width creeps between evaluations keeps the
+    /// id it was first given, and so is confirmed and stays one link.
+    #[test]
+    fn a_link_whose_measured_width_moves_keeps_its_id() {
+        let mut t = LinkTracker::new(5_745_000_000, 100e6, 0.0, TrackerConfig::default());
+        let mut ids = Vec::new();
+        for k in 0..40u32 {
+            let at = k as f64 * 0.1;
+            let bw = 29.0e6 + 0.12e6 * k as f64;
+            t.push(BurstFeatures {
+                t_start_s: at,
+                duration_s: 0.0999,
+                center_offset_hz: 4.0e6 + 0.06e6 * k as f64,
+                bandwidth_hz: bw,
+                snr_db: 40.0,
+                power_db: -20.0,
+                flatness: 0.2,
+                cp_lag_s: 1.0 / 30_000.0,
+                cp_corr: 0.06,
+                cp_ref: 0.02,
+                ..Default::default()
+            });
+            if k % 10 == 9 {
+                let (links, _) = t.advance(at + 0.1, -60.0, -20.0);
+                ids.push(links.iter().map(|l| l.id.clone()).collect::<Vec<_>>());
+            }
+        }
+        assert!(ids[0].is_empty(), "{ids:?}");
+        assert_eq!(ids[1].len(), 1, "{ids:?}");
+        assert_eq!(ids[1], ids[2], "{ids:?}");
+        assert_eq!(ids[1], ids[3], "{ids:?}");
+    }
 }

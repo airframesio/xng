@@ -302,7 +302,11 @@ pub fn drone_name_hint(name: &str) -> Option<&'static str> {
         ("skydio", "Skydio"),
         ("autel", "Autel Robotics"),
     ];
-    HINTS.iter().find(|(k, _)| n.contains(k)).map(|(_, v)| *v)
+    HINTS
+        .iter()
+        .find(|(k, _)| n.contains(k))
+        .map(|(_, v)| *v)
+        .or_else(|| xng_types::drone_maker::identify_name(name).map(|m| m.manufacturer))
 }
 
 /// Decode the AD structures into JSON fields, appending classification

@@ -1,12 +1,24 @@
-FROM rust:bookworm AS builder
+# Build stages follow cargo-chef: the third-party crates are compiled in a
+# layer of their own, keyed on the manifests and Cargo.lock only, so a change
+# to xng's source rebuilds xng and nothing else. CI builds each platform on a
+# runner of that architecture and keeps these layers in a registry cache
+# (.github/workflows/docker.yml).
+#
+# The build stages always run on the build machine's own architecture
+# ($BUILDPLATFORM). For amd64 and arm64 that is the image's architecture too.
+# The armv7 image is cross-compiled (on arm64 in CI, or on amd64), because
+# not every arm64 machine can run 32-bit ARM code and emulating the compiler
+# takes most of an hour. Only the final stage's two short RUN steps execute
+# armv7 code.
+FROM --platform=$BUILDPLATFORM rust:bookworm AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev libclang-dev protobuf-compiler cmake \
-    libsoapysdr-dev \
+    pkg-config libssl-dev libclang-dev clang protobuf-compiler cmake \
     && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --locked --version 0.1.78
 
 WORKDIR /usr/src/app
-COPY . .
+
 # Local speech-to-text (sherpa-onnx) so `--transcribe` works out of the box.
 # sherpa-onnx ships no 32-bit ARM library, so the armv7 image goes without it
 # (transcripts there need --whisper-url).
@@ -18,20 +30,56 @@ COPY . .
 # a prefix, and audiopus_sys looks in its lib/), and OPUS_STATIC from
 # .cargo/config.toml keeps it static, so the image still needs no libopus at
 # run time.
+#
+# /opt/xng-build-env holds the per-architecture settings; both cargo steps
+# below source it, so the dependencies and xng are built the same way. The
+# armv7 settings mirror packaging/build-linux-release.sh (armhf).
 ARG TARGETARCH
 RUN set -e; \
     if [ "$TARGETARCH" = "arm" ]; then \
+        dpkg --add-architecture armhf; \
         apt-get update; \
-        apt-get install -y --no-install-recommends libopus-dev; \
+        apt-get install -y --no-install-recommends \
+            gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
+            libsoapysdr-dev:armhf libopus-dev:armhf; \
         rm -rf /var/lib/apt/lists/*; \
+        rustup target add armv7-unknown-linux-gnueabihf; \
         mkdir -p /opt/libopus/lib; \
-        ln -s "/usr/lib/$(gcc -dumpmachine)/libopus.a" /opt/libopus/lib/; \
-        export LIBOPUS_LIB_DIR=/opt/libopus; \
-        FEATURES=""; \
+        ln -s /usr/lib/arm-linux-gnueabihf/libopus.a /opt/libopus/lib/; \
+        { \
+            echo 'export LIBOPUS_LIB_DIR=/opt/libopus'; \
+            echo 'export CC_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-gcc'; \
+            echo 'export CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++'; \
+            echo 'export AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar'; \
+            echo 'export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc'; \
+            echo 'export PKG_CONFIG_ALLOW_CROSS=1'; \
+            echo 'export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig'; \
+            echo 'export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="--target=arm-linux-gnueabihf --sysroot=/usr/arm-linux-gnueabihf -idirafter /usr/include"'; \
+            echo 'CARGO_ARGS="--target armv7-unknown-linux-gnueabihf"'; \
+            echo 'OUT=target/armv7-unknown-linux-gnueabihf/release/xng'; \
+        } > /opt/xng-build-env; \
     else \
-        FEATURES="--features sherpa"; \
-    fi; \
-    cargo build --release --bin xng $FEATURES
+        apt-get update; \
+        apt-get install -y --no-install-recommends libsoapysdr-dev; \
+        rm -rf /var/lib/apt/lists/*; \
+        { \
+            echo 'CARGO_ARGS="--features sherpa"'; \
+            echo 'OUT=target/release/xng'; \
+        } > /opt/xng-build-env; \
+    fi
+
+FROM chef AS planner
+COPY . .
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /usr/src/app/recipe.json recipe.json
+RUN . /opt/xng-build-env && \
+    cargo chef cook --release --recipe-path recipe.json --bin xng $CARGO_ARGS
+COPY . .
+RUN . /opt/xng-build-env && \
+    cargo build --release --bin xng $CARGO_ARGS && \
+    cp "$OUT" /usr/local/bin/xng
 
 FROM debian:bookworm-slim
 
@@ -39,7 +87,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libsoapysdr0.8 soapysdr-module-all ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=builder /usr/src/app/target/release/xng /usr/local/bin/xng
+COPY --from=builder /usr/local/bin/xng /usr/local/bin/xng
+# The binary starts on this architecture with the libraries installed above.
+RUN xng --version
 
 # Downloaded speech-to-text models live here; the volume keeps them across
 # container restarts (or mount your own: -v xng-models:/var/cache/xng).

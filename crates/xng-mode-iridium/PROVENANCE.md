@@ -230,3 +230,22 @@ decoding it is out of scope (iridium-toolkit likewise defers to an
 external ir77_ambe decoder). ITL time/location frames remain undecoded:
 the toolkit's itl.py is orbital-mechanics tooling rather than a frame
 parser, deferred.
+
+## Burst demodulator and detector changes (burstdemod, 2026-12)
+
+`burstdemod.rs` was written new for xng, not ported. Its techniques are
+textbook: squared-signal frequency estimation, a windowed-sinc channel
+filter, root-raised-cosine matched filtering, FFT correlation against the
+preamble and unique word, and a first-order decision-directed carrier loop.
+Its parameters (start threshold, late-sync retry, frame end at 1/8 of peak
+level, unique-word tolerances) follow gr-iridium's documented behaviour and
+were checked against recorded bursts.
+
+Detector ideas credited to other receivers, implemented in xng's own code:
+- the DC notch, from alphafox02's iridium-sniffer;
+- centring an uplink burst between its preamble sidebands, and burst windows
+  sized to the band's longest frame, from mebrown47's iridium-observatory;
+- the 16 ms hold, gr-iridium's documented detector behaviour.
+
+The peak-search range fix and the time-bounded duplicate filter correct xng's
+own code.

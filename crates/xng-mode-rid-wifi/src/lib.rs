@@ -24,6 +24,8 @@
 
 pub mod beacon;
 pub mod france;
+/// The maker table, shared with the Bluetooth receiver.
+pub use xng_types::drone_maker as maker;
 
 use beacon::{Payload, RidBeacon};
 use chrono::{DateTime, Duration, Utc};
@@ -37,6 +39,10 @@ use xng_wifi::{mac_to_string, WifiFrame};
 
 /// `protocol` of the drone messages built from the French beacon.
 pub const PROTOCOL_FRANCE: &str = "french_rid";
+/// Protocol of a Wi-Fi drone recognised by its maker (no Remote ID in the beacon).
+pub const PROTOCOL_WIFI_DRONE: &str = "wifi_drone";
+/// Seconds between reports of the same drone access point.
+pub const MAKER_REPORT_S: i64 = 5;
 /// 2.4 GHz channel 6, where most beacon Remote ID is sent.
 pub const DEFAULT_FREQUENCY_HZ: u64 = 2_437_000_000;
 /// Capture rate for the SDR path.
@@ -61,6 +67,9 @@ pub struct Stats {
     pub messages: u64,
     /// NAN Service Discovery Frames carrying the Remote ID service.
     pub nan_frames: u64,
+    /// Beacons without Remote ID whose network name or address block is a
+    /// drone maker's.
+    pub maker_sightings: u64,
 }
 
 /// Where a Remote ID payload was found, for the `link` details.
@@ -90,6 +99,8 @@ pub struct RidWifiDecoder {
     dedup: Option<Duration>,
     default_frequency_hz: u64,
     stats: Stats,
+    /// When each drone access point was last reported by its maker.
+    maker_seen: HashMap<[u8; 6], DateTime<Utc>>,
 }
 
 impl Default for RidWifiDecoder {
@@ -106,6 +117,7 @@ impl RidWifiDecoder {
             dedup: Some(Duration::milliseconds(900)),
             default_frequency_hz: 0,
             stats: Stats::default(),
+            maker_seen: HashMap::new(),
         }
     }
 
@@ -153,7 +165,9 @@ impl RidWifiDecoder {
         }
         self.stats.beacons += 1;
         let mut out = Vec::new();
+        let mut rid_elements = 0;
         for b in beacon::extract(frame) {
+            rid_elements += 1;
             self.stats.rid_elements += 1;
             let link = LinkInfo {
                 ssid: b.ssid.clone(),
@@ -197,7 +211,89 @@ impl RidWifiDecoder {
             };
             out.extend(msg);
         }
+        if rid_elements == 0 {
+            // No Remote ID in it: still a drone if a drone maker built it.
+            out.extend(self.handle_maker(frame, level_dbfs, source));
+        }
         out
+    }
+
+    /// A beacon from an access point a drone maker built (see [`maker`]).
+    /// Reported once per access point every [`MAKER_REPORT_S`] seconds.
+    fn handle_maker(&mut self, frame: &WifiFrame, level_dbfs: Option<f32>, source: &Provenance) -> Option<Message> {
+        let mac = frame.mac()?;
+        let ies = frame.beacon_ies()?;
+        let ssid = xng_wifi::ssid(ies);
+        let bssid = mac.addr3;
+        let m = maker::identify(ssid.as_deref(), &bssid)?;
+        if self.dedup.is_some() {
+            let now = frame.timestamp;
+            if self.maker_seen.len() > 4096 {
+                self.maker_seen.retain(|_, t| now.signed_duration_since(*t) < Duration::seconds(300));
+            }
+            if let Some(t) = self.maker_seen.get(&bssid) {
+                if now >= *t && now.signed_duration_since(*t) < Duration::seconds(MAKER_REPORT_S) {
+                    return None;
+                }
+            }
+            self.maker_seen.insert(bssid, now);
+        }
+        let ds_channel = xng_wifi::ds_channel(ies);
+        let link = LinkInfo {
+            ssid: ssid.clone(),
+            bssid: Some(bssid),
+            channel: frame.channel,
+            ds_channel,
+            rate_kbps: frame.rate_kbps,
+            frame: if mac.subtype == xng_wifi::SUBTYPE_PROBE_RESP { "probe_response" } else { "beacon" },
+            fcs_checked: frame.fcs_ok == Some(true),
+            rssi_unit: match (frame.rssi_dbm, level_dbfs) {
+                (Some(_), _) => Some("dBm"),
+                (None, Some(_)) => Some("dBFS"),
+                _ => None,
+            },
+        };
+        let name = match m.model {
+            Some(model) => format!("{} {}", m.manufacturer, model),
+            None => format!("{} device", m.manufacturer),
+        };
+        let description = match &ssid {
+            Some(s) if !s.is_empty() => format!("{name} (Wi-Fi network {s})"),
+            _ => name,
+        };
+        let mut d = Map::new();
+        d.insert("id".into(), json!(mac_to_string(&bssid)));
+        d.insert("transport".into(), json!(Transport::WifiBeacon.as_str()));
+        d.insert("sender".into(), json!(mac_to_string(&mac.addr2)));
+        d.insert("description".into(), json!(description));
+        d.insert("manufacturer".into(), json!(m.manufacturer));
+        if let Some(model) = m.model {
+            d.insert("model".into(), json!(model));
+        }
+        d.insert("matched_by".into(), json!(m.matched_by));
+        d.insert("confidence".into(), json!(m.confidence));
+        d.insert("emergency".into(), json!(false));
+        d.insert("link".into(), link_json(&link));
+        let frequency_hz = frame
+            .frequency_hz
+            .or_else(|| ds_channel.and_then(|c| xng_wifi::channels::channel_to_mhz(c as u16)).map(|m| m as u64 * 1_000_000))
+            .unwrap_or(self.default_frequency_hz);
+        self.stats.maker_sightings += 1;
+        self.stats.messages += 1;
+        Some(Message {
+            mode: Mode::RidWifi,
+            timestamp: frame.timestamp,
+            frequency_hz,
+            signal: SignalQuality { rssi_db: frame.rssi_dbm.map(f32::from).or(level_dbfs), ..Default::default() },
+            decode: DecodeQuality { crc_ok: true, ..Default::default() },
+            body: MessageBody::Drone {
+                protocol: PROTOCOL_WIFI_DRONE.into(),
+                kind: "sighting".into(),
+                details: Value::Object(d),
+            },
+            raw: Some(frame.data.clone()),
+            source: source.clone(),
+        })
     }
 
     /// Remote ID from a Wi-Fi NAN Service Discovery Frame. The outer

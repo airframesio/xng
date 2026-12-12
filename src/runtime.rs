@@ -432,6 +432,8 @@ pub(crate) enum ModeChannel {
     Adsl(AdslChannelDecoder, Option<Box<LoraChannelDecoder>>),
     RidBt(Box<xng_mode_rid_bt::RidBtChannelDecoder>),
     Atcs(AtcsChannelDecoder),
+    /// ITC 220 MHz rail PTC, both data rates; boxed, it holds two demodulators.
+    Itc(Box<xng_mode_itc::ItcChannelDecoder>),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
@@ -450,7 +452,9 @@ pub(crate) enum ModeChannel {
     /// DJI DroneID bursts (wideband OFDM; does its own tuning and resampling).
     DjiDroneid(Box<DroneIdDecoder>),
     /// Encrypted drone link detection over the whole capture.
-    DroneLink(Box<DroneLinkDecoder>),
+    /// The link detector, and the receivers it hands Wi-Fi and Bluetooth
+    /// traffic to.
+    DroneLink(Box<DroneLinkDecoder>, Box<crate::drone_handoff::FrameHandoff>),
     /// Analog video on the whole capture: reports as messages, pictures to
     /// the video hub.
     AnalogVideo(Box<xng_mode_atv::AtvDecoder>),
@@ -534,7 +538,11 @@ impl ModeChannel {
                 // burst hunter consumes the whole capture — needed for
                 // SBD/ACARS traffic, which hops across duplex channels.
                 if offset.abs() < 1e-6 {
-                    Ok(Self::IridiumWide(IridiumWidebandDecoder::new(sample_rate)?))
+                    let mut d = IridiumWidebandDecoder::new(sample_rate)?;
+                    d.set_capture_center(freq as f64);
+                    // Live: lighten the work rather than fall behind the radio.
+                    d.set_shed_load(effort == DemodEffort::Live);
+                    Ok(Self::IridiumWide(d))
                 } else {
                     Ok(Self::Iridium(IridiumChannelDecoder::new(sample_rate, offset)?))
                 }
@@ -593,6 +601,7 @@ impl ModeChannel {
             }
             Mode::RidBt => Ok(Self::RidBt(Box::new(xng_mode_rid_bt::RidBtChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
+            Mode::Itc => Ok(Self::Itc(Box::new(xng_mode_itc::ItcChannelDecoder::new(sample_rate, offset)?))),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG: all three rates (512/1200/2400) at once; networks often
             // mix two rates on one frequency.
@@ -660,7 +669,10 @@ impl ModeChannel {
                 if offset.abs() > 1e-6 {
                     return Err("drone link detection watches the whole capture: pass the capture centre as the one channel (e.g. -c 2440M --channels 2440)".into());
                 }
-                Ok(Self::DroneLink(Box::new(DroneLinkDecoder::new(sample_rate, freq)?)))
+                Ok(Self::DroneLink(
+                    Box::new(DroneLinkDecoder::new(sample_rate, freq)?),
+                    Box::new(crate::drone_handoff::FrameHandoff::new(sample_rate, freq)),
+                ))
             }
             // Analog video is as wide as the capture: tuned to the carrier.
             Mode::AnalogVideo => {
@@ -716,6 +728,7 @@ impl ModeChannel {
             Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
             Mode::RidBt => xng_mode_rid_bt::sdr::CHANNEL_PASSBAND_HZ,
             Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
+            Mode::Itc => xng_mode_itc::CHANNEL_PASSBAND_HZ,
             Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
             Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
             Mode::Eot => xng_mode_eot::CHANNEL_PASSBAND_HZ,
@@ -754,6 +767,7 @@ impl ModeChannel {
             Self::Adsl(..) => xng_mode_adsl::CHANNEL_RATE,
             Self::RidBt(d) => d.channel_rate(),
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
+            Self::Itc(_) => xng_mode_itc::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
             Self::Eot(_) => xng_mode_eot::CHANNEL_RATE,
@@ -769,7 +783,7 @@ impl ModeChannel {
             Self::DroneRf(d) => d.sample_rate(),
             Self::Navaid(_) => xng_mode_navaid::CHANNEL_RATE,
             Self::DjiDroneid(_) => xng_mode_droneid::CHANNEL_RATE,
-            Self::DroneLink(d) => d.sample_rate(),
+            Self::DroneLink(d, _) => d.sample_rate(),
             Self::AnalogVideo(d) => d.work_rate(),
             Self::Fpv(d) => d.sample_rate(),
             Self::AirbandPending | Self::AirbandSet(_) => xng_mode_airband::CHANNEL_RATE,
@@ -807,6 +821,7 @@ impl ModeChannel {
             Self::Adsl(d, _) => d.level_dbfs(),
             Self::RidBt(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
+            Self::Itc(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
             Self::Eot(d) => d.level_dbfs(),
@@ -821,7 +836,7 @@ impl ModeChannel {
             Self::DroneRf(d) => d.level_dbfs(),
             Self::Navaid(d) => d.level_dbfs(),
             Self::DjiDroneid(d) => d.level_dbfs(),
-            Self::DroneLink(d) => d.level_dbfs(),
+            Self::DroneLink(d, _) => d.level_dbfs(),
             Self::AnalogVideo(d) => d.level_dbfs(),
             Self::Fpv(d) => d.level_dbfs(),
             Self::AirbandPending => f32::NEG_INFINITY,
@@ -936,17 +951,21 @@ impl ModeChannel {
                 (msgs, seen, seen)
             }
             Self::IridiumWide(dec) => {
+                let was = dec.lightened();
                 let frames = dec.process(iq);
+                if dec.lightened() != was {
+                    if was {
+                        tracing::info!("iridium {:.3} MHz: keeping up again, full search back on", freq as f64 / 1e6);
+                    } else {
+                        tracing::warn!(
+                            "iridium {:.3} MHz: decoding can't keep up with {:.1} MS/s, skipping the fine CFO search (lower the sample rate or give xng more CPU)",
+                            freq as f64 / 1e6,
+                            dec.input_rate() / 1e6
+                        );
+                    }
+                }
                 let seen = frames.len() as u64;
-                let level = dec.level_dbfs();
-                let msgs = frames
-                    .iter()
-                    .map(|(off, f)| {
-                        let f_hz = (freq as i64 + off.round() as i64).max(0) as u64;
-                        xng_mode_iridium::to_message(f, f_hz, level, prov.clone())
-                    })
-                    .collect();
-                (msgs, seen, seen)
+                (iridium_wide_messages(&frames, freq, prov), seen, seen)
             }
             Self::Hfdl(dec) => {
                 let events = dec.process(iq);
@@ -964,12 +983,16 @@ impl ModeChannel {
             }
             // Each confirmed link is one message per evaluation; all count
             // as good (nothing is decoded, so nothing can fail a check).
-            Self::DroneLink(dec) => {
-                let msgs: Vec<Message> = dec
-                    .process(iq)
+            Self::DroneLink(dec, hand) => {
+                let mut bursts = Vec::new();
+                let mut msgs: Vec<Message> = dec
+                    .process_with_bursts(iq, Some(&mut bursts))
                     .iter()
                     .filter_map(|e| drone_link_message(e, freq, prov))
                     .collect();
+                // Wi-Fi and Bluetooth are not links to this detector; the
+                // frame decoders name the drones among them.
+                msgs.extend(hand.process(iq, &bursts, prov));
                 let seen = msgs.len() as u64;
                 (msgs, seen, seen)
             }
@@ -1102,6 +1125,19 @@ impl ModeChannel {
                     .collect();
                 (msgs, seen, crc_ok)
             }
+            Self::Itc(dec) => {
+                // Bursts with a valid header count as seen; only CRC-good
+                // ones become messages.
+                let decoded = dec.process(iq);
+                let seen = decoded.len() as u64;
+                let msgs: Vec<Message> = decoded
+                    .iter()
+                    .filter(|d| d.crc_ok())
+                    .map(|d| xng_mode_itc::to_message(d, freq, prov.clone()))
+                    .collect();
+                let ok = msgs.len() as u64;
+                (msgs, seen, ok)
+            }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
@@ -1201,10 +1237,12 @@ impl ModeChannel {
                 let seen_before = dec.frames_seen;
                 let frames = dec.process(iq);
                 let noise = dec.noise_dbfs();
-                let msgs: Vec<Message> = frames
-                    .iter()
-                    .map(|f| xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()))
-                    .collect();
+                let mut msgs: Vec<Message> = Vec::with_capacity(frames.len());
+                for f in &frames {
+                    msgs.push(xng_mode_bluetooth::ble_to_message(f, freq, noise, prov.clone()));
+                    // A drone flown over Bluetooth, named by what it advertises.
+                    msgs.extend(dec.drone_sighting(f, freq, noise, prov.clone()));
+                }
                 (msgs, dec.frames_seen - seen_before, frames.len() as u64)
             }
             Self::BtClassic(dec) => {
@@ -1353,11 +1391,37 @@ impl ModeChannel {
     }
 }
 
+/// Wideband Iridium frames as messages: each burst's offset from the capture
+/// centre and the signal level when its burst finished.
+fn iridium_wide_messages(
+    frames: &[(f64, f32, xng_mode_iridium::ira::IridiumFrame)],
+    freq: u64,
+    prov: &Provenance,
+) -> Vec<Message> {
+    frames
+        .iter()
+        .map(|(off, level, f)| {
+            let f_hz = (freq as i64 + off.round() as i64).max(0) as u64;
+            xng_mode_iridium::to_message(f, f_hz, *level, prov.clone())
+        })
+        .collect()
+}
+
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
     /// and an ident still being keyed, a sonde frame cut short, a navaid's
     /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        if let Self::IridiumWide(dec) = self {
+            // Bursts still demodulating on the worker pool at end of stream.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_iridium::CHANNEL_RATE);
+            let frames = dec.finish();
+            let seen = frames.len() as u64;
+            let msgs = iridium_wide_messages(&frames, freq, &prov);
+            out.push(ChannelOut { freq, level: dec.level_dbfs(), msgs, seen, ok: seen });
+            return;
+        }
         if let Self::AirbandSet(set) = self {
             let results = set.finish(|k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
             for (_k, freq, level, msgs, seen, ok) in results {
@@ -1404,14 +1468,15 @@ impl ModeChannel {
             out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
             return;
         }
-        if let Self::DroneLink(dec) = self {
+        if let Self::DroneLink(dec, hand) = self {
             let freq = freqs[0];
             let prov = base.for_channel(base_index, freq, dec.sample_rate());
-            let msgs: Vec<Message> = dec
+            let mut msgs: Vec<Message> = dec
                 .finish(None)
                 .iter()
                 .filter_map(|e| drone_link_message(e, freq, &prov))
                 .collect();
+            msgs.extend(hand.finish(&prov));
             let seen = msgs.len() as u64;
             out.push(ChannelOut { freq, level: dec.level_dbfs(), msgs, seen, ok: seen });
             return;

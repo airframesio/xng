@@ -1,0 +1,17 @@
+# Keep the build context to what `cargo build --bin xng` reads, so a change
+# to anything else (docs, the desktop app, CI, benchmarks) leaves the image's
+# compile layers cached.
+.git
+.github
+target
+build
+dist
+desktop
+docs
+bench
+packaging
+Dockerfile
+.dockerignore
+flake.nix
+flake.lock
+/*.md

@@ -54,30 +54,68 @@ impl GmskDemod {
     pub fn process(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>) {
         for &x in input {
             self.level += LEVEL_ALPHA * (x.norm_sqr() - self.level);
+            self.step(x, bits);
+        }
+    }
 
-            let raw = (x * self.prev_sample.conj()).arg();
-            self.prev_sample = x;
-            self.freq_offset += FREQ_ALPHA * (raw - self.freq_offset);
-            let disc = raw - self.freq_offset;
+    /// Like [`Self::process`], but only demodulates the index ranges in
+    /// `open` (the channel squelch, ranges in order): the arctangent
+    /// per sample was a fifth of the whole AIS decode on an idle
+    /// channel, and this path only ever delivers strong bursts. The
+    /// carrier and timing trackers hold their state while the squelch
+    /// is closed (tracking noise taught them nothing); the level
+    /// estimate keeps running.
+    pub fn process_gated(
+        &mut self,
+        input: &[Complex<f32>],
+        open: &[(usize, usize)],
+        bits: &mut Vec<u8>,
+    ) {
+        let mut at = 0;
+        for &(start, end) in open {
+            self.idle(&input[at..start]);
+            self.process(&input[start..end], bits);
+            at = end;
+        }
+        self.idle(&input[at..]);
+    }
 
-            // Level transitions cross zero at bit boundaries.
-            if disc != 0.0 && self.prev_disc != 0.0 && (disc < 0.0) != (self.prev_disc < 0.0) {
-                let spb = SAMPLES_PER_BIT as f64;
-                let err = self.timing - (self.timing / spb).round() * spb;
-                self.timing -= TIMING_GAIN * err;
-            }
-            self.prev_disc = disc;
+    /// Squelch closed: only the level estimate follows the channel.
+    fn idle(&mut self, input: &[Complex<f32>]) {
+        let mut level = self.level;
+        for x in input {
+            level += LEVEL_ALPHA * (x.norm_sqr() - level);
+        }
+        self.level = level;
+        if let Some(&last) = input.last() {
+            self.prev_sample = last;
+        }
+    }
 
-            self.acc += disc;
-            self.timing += 1.0;
-            if self.timing >= SAMPLES_PER_BIT as f64 {
-                self.timing -= SAMPLES_PER_BIT as f64;
-                let level: i8 = if self.acc < 0.0 { -1 } else { 1 };
-                self.acc = 0.0;
-                // NRZI: level change = 0, no change = 1.
-                bits.push((level == self.prev_level) as u8);
-                self.prev_level = level;
-            }
+    #[inline]
+    fn step(&mut self, x: Complex<f32>, bits: &mut Vec<u8>) {
+        let raw = (x * self.prev_sample.conj()).arg();
+        self.prev_sample = x;
+        self.freq_offset += FREQ_ALPHA * (raw - self.freq_offset);
+        let disc = raw - self.freq_offset;
+
+        // Level transitions cross zero at bit boundaries.
+        if disc != 0.0 && self.prev_disc != 0.0 && (disc < 0.0) != (self.prev_disc < 0.0) {
+            let spb = SAMPLES_PER_BIT as f64;
+            let err = self.timing - (self.timing / spb).round() * spb;
+            self.timing -= TIMING_GAIN * err;
+        }
+        self.prev_disc = disc;
+
+        self.acc += disc;
+        self.timing += 1.0;
+        if self.timing >= SAMPLES_PER_BIT as f64 {
+            self.timing -= SAMPLES_PER_BIT as f64;
+            let level: i8 = if self.acc < 0.0 { -1 } else { 1 };
+            self.acc = 0.0;
+            // NRZI: level change = 0, no change = 1.
+            bits.push((level == self.prev_level) as u8);
+            self.prev_level = level;
         }
     }
 

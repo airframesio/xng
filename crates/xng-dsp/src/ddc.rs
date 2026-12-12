@@ -123,6 +123,33 @@ impl Ddc {
         })
     }
 
+    /// The FIR cascade as one filter at the input rate plus its total
+    /// decimation, for callers that fold the mix into the taps
+    /// (a frequency-translating FIR). By the noble identity, filtering with
+    /// h1 then decimating by d1 then filtering with h2 equals filtering with
+    /// h1 * (h2 upsampled by d1) then decimating by d1·d2; output `j` sees
+    /// the input up to sample `(j + 1)·decim - 1`, as the cascade does.
+    /// `None` when a fractional resampler follows the stages.
+    pub fn single_stage_equivalent(&self) -> Option<(Vec<f32>, usize)> {
+        if self.resampler.is_some() {
+            return None;
+        }
+        let mut h: Vec<f64> = vec![1.0];
+        let mut step = 1usize;
+        for st in &self.stages {
+            let t = st.taps();
+            let mut out = vec![0.0f64; h.len() + (t.len() - 1) * step];
+            for (i, &a) in h.iter().enumerate() {
+                for (k, &b) in t.iter().enumerate() {
+                    out[i + k * step] += a * b as f64;
+                }
+            }
+            h = out;
+            step *= st.decimation();
+        }
+        Some((h.into_iter().map(|v| v as f32).collect(), step))
+    }
+
     /// Mix + filter + decimate `input` (resampling to the exact output rate
     /// when needed), appending baseband output to `out`.
     pub fn process(&mut self, input: &[IqSample], out: &mut Vec<IqSample>) {

@@ -1,6 +1,6 @@
 # Off-air decode benchmarks vs oracle decoders
 
-xng (v0.20.0) is benchmarked against the strongest open decoder for each
+xng (v0.36.0) is benchmarked against the strongest open decoder for each
 mode on real off-air captures.
 
 Method: one capture per mode, each decoder fed its native preferred
@@ -41,23 +41,42 @@ Per-mode coverage matrix (✓ = present):
 | ADS-B / Mode S | ✓ | — | ✓ | readsb / dump1090-fa / pyModeS |
 | ACARS | ✓ (BENCH-1) | — | ✓ | acarsdec / libacars |
 | VDL2 | ✓ | — | ✓ | dumpvdl2 2.6.0 |
-| HFDL | ✓ | — | ✓ | dumphfdl |
+| HFDL | ✓ (two captures) | ✓ | ✓ | dumphfdl 1.7.0 |
 | AIS | ✓ (local phase) | ✓ (MLSE) | ✓ | AIS-catcher / pyais |
-| UAT | ✓ (live) | — | ✓ | dump978 |
-| Radiosonde (RS41) | ✓ | — | ✓ | rs1729 rs41mod |
+| UAT | — (none public) | ✓ (real frames re-modulated) | ✓ | dump978-fa |
+| Radiosonde (RS41 and 9 more types) | ✓ | ✓ (noise added to the recordings) | ✓ | rs1729 rs41mod / radiosonde_auto_rx |
 | NAVTEX | ✓ | — | ✓ | fldigi / YaND |
-| SARSAT | — | ✓ | ✓ | amsa-code fgb-decoder |
+| SARSAT (first and second generation) | ✓ (real EPIRB, 2 SGB bursts) | ✓ | ✓ | amsa-code fgb-decoder / dec406 (published) |
+| DSC | ✓ (VHF channel 70) | ✓ | ✓ | vhf-dsc (published) |
 | STD-C | — | ✓ | ✓ | Scytale-C (facts) |
-| Aero | — | ✓ | ✓ | JAERO (facts) |
+| Aero (L-band P channel) | (cargo test, JAERO's samples) | ✓ (noise added to the recordings) | ✓ | JAERO, run headless |
+| Aero (C-band bursts) | (cargo test, JAERO's samples) | ✓ (noise added) | ✓ | JAERO (not run) |
 | Iridium | — | (follow-up) | ✓ | iridium-toolkit parser |
+| Airband voice | ✓ | ✓ (noise added) | — | RTLSDR-Airband 7.0.1 |
+| APRS | (WA8LMF TNC test CD, in xng-corpus) | ✓ | ✓ | Dire Wolf 1.7 / multimon-ng 1.3.0 |
 | POCSAG / FLEX 1600 | ✓ (audio WAV) | ✓ | ✓ | multimon-ng test expectations |
 | EOT | ✓ (audio WAV) | ✓ | ✓ | PyEOT recording, BCH |
-| DSC/ADS-L/ATCS/VDES | — | ✓ | ✓ | spec (facts) |
+| ATCS | ✓ (xng-corpus, when present) | ✓ | ✓ | AAR S-5800 (spec vectors) |
+| DME / VOR / ILS | ✓ | ✓ | ✓ | gr-dme, OnAir, vortrack, voracious, dumpils (synthetic IQ) |
+| LoRa (Meshtastic, MeshCore, FANET) | (EPFL LoRaIQ slice, not gated yet) | ✓ | ✓ | dataset payloads / gr-lora_sdr tables |
+| DJI DroneID | (DroneSecurity captures via `XNG_CORPUS`) | ✓ | ✓ | RUB-SysSec/DroneSecurity receiver |
+| Remote ID over Wi-Fi (beacon, NAN) | ✓ (pcap) | ✓ (DSSS from IQ) | ✓ | tshark 4.2 / opendroneid-core-c |
+| Remote ID over Bluetooth | (cargo test, real sniffer capture) | — | ✓ | opendroneid-core-c / Mattbusel remoteid |
+| BLE / Bluetooth Classic | ✓ (BLE) | ✓ | ✓ | tshark / libbtbb |
+| Bluetooth 5 (`ble5`) | — (sniffer capture only) | ✓ | ✓ | tshark 4.2.2 |
+| Drone RF fingerprinting | (RFUAV via `XNG_CORPUS`; 3 real bursts in cargo test) | ✓ | — | none run (RFUAV models not run) |
+| Encrypted drone links | (Tampere set via `XNG_CORPUS`) | ✓ | — | energy baseline written here |
+| Analog FPV detection / analog video | (one off-air NTSC clip, fetched) | ✓ | — | models of the documented methods |
+| ADS-L / FANET | — | ✓ | ✓ | independent Python encoders (spec) |
+| VDES | — | ✓ | ✓ | spec (facts) |
 
 Sensitivity targets, where measured: ADS-B ahead of readsb (185 vs 171 unique, at equal quiet-RF CPU); AIS ≥
-AIS-catcher (87 vs its default model's 80, the same 87 as its model 2); HFDL ~97% of dumphfdl; VDL2 leads dumpvdl2 on both
+AIS-catcher (87 vs its default model's 80, the same 87 as its model 2 in 60 % of its CPU); HFDL ahead of dumphfdl 1.7.0 on 21931 kHz (38 vs 37 frames, 198 vs 184 summed over the noise sweep) and on 6661 kHz (19 vs 18); VDL2 leads dumpvdl2 on both
 vendored captures; ACARS ahead of acarsdec (18 vs 18 as recorded, 13 vs 7 with +2 dB noise); Iridium IDA
-exceeds gr-iridium (+32%).
+exceeds gr-iridium (+32%); Aero ahead of JAERO at every noise level on JAERO's own 600 bps and 10.5 kbps
+samples; APRS ahead of Dire Wolf on the WA8LMF TNC test CD (1038 / 1026 vs 1035 / 1020 at its best
+settings); airband 23 of 23 calls vs RTLSDR-Airband's 11; DJI DroneID 14 of 14 bursts vs the DroneSecurity
+receiver's 8. The new sections at the end of this file carry those tables.
 
 ## Results
 
@@ -67,16 +86,38 @@ exceeds gr-iridium (+32%).
 | ADS-B / Mode S | 173 live / 176 max | dump1090-fa 162 | modes1 @2 MS/s | floor |
 | VDL2 | 44 | dumpvdl2 41 | sigidwiki | floor 42 |
 | VDL2 (2nd path) | 13 | dumpvdl2 2.6.0 12 | Opflasher 2.5 MS/s (105k slice) | floor 10 |
-| HFDL | 36 | dumphfdl 37 (97%) | 21931 kHz sigidwiki | floor 31 |
+| HFDL | 38 | dumphfdl 1.7.0 37 | 21931 kHz sigidwiki, 127 s, 48 kS/s | floor 52 session frames |
+| HFDL, six channels | 52 | dumphfdl 1.7.0 51 | same capture, 21925-21940 kHz | — |
+| HFDL (2nd path) | 19 LPDUs | dumphfdl 1.7.0 18 | 6661 kHz, KuupaOrk, 24 kS/s, 15 min | floor 24 session frames |
 | AIS | 87 (53 unique) | AIS-catcher v0.71 80 default (m12), 87 model 2 | 5 min, Sacramento, 96 kS/s | floor 85 |
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
 | NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
-| UAT 978 | 879 CRC-OK | (live; no oracle on this capture) | live 50 s, KSMF (not vendored) | — |
+| UAT 978 | 1142/1143 at 6 dB, 1105 at 5 dB | dump978-fa 52 at 6 dB, 7 at 5 dB | **generated**: 1143 real frames re-modulated, 8-bit, 2.083 MS/s | floor 350 of 408 at 5 dB, noise ceiling 0 |
 | ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
 | POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
 | FLEX 1600/2 | 34 pages, 7 of 7 FLEX_NEXT lines (split pages joined, group calls with members) | multimon-ng FLEX_NEXT 7 lines | multimon-ng P2000 sample (audio) | floor 34 |
 | EOT | 3/3 BCH-clean | PyEOT (no published counts) | PyEOT demo3eot.wav (audio) | floor 3, ceiling 3 |
+| Aero 600 bps P channel | 36 unique ISUs | JAERO 30 | JAERO's off-air sample, 78 s | cargo test (exact decode) |
+| Aero 10.5 kbps P channel | 372 unique ISUs | JAERO 366 | JAERO's off-air sample, 240 s | cargo test (exact decode) |
+| Aero C-band 1200 bps bursts | 2 of 2 recordings, every CRC good | JAERO (not run) | JAERO's two burst samples | cargo test (exact decode) |
+| APRS | 1038 / 1026 / 100 (tracks 1, 2, 3) | Dire Wolf 1.7 best settings 1035 / 1020 / 100 (default 1005 / 982 / 100); multimon-ng 958 / 533 / 100 | WA8LMF TNC Test CD v2 (audio, xng-corpus) | — |
+| Radiosonde, other types | at or above auto_rx on every sample (table below) | radiosonde_auto_rx 99a617a | auto_rx decoder-performance samples | floors per type |
+| SARSAT first gen | 1 of 1 real EPIRB; AMSA kit 114/114 | dec406 decodes it (published); AMSA fgb-decoder 114/114 | sigidwiki EPIRB; AMSA compliance kit | floor 1 |
+| SARSAT second gen | 2 of 2, bit-exact with dec406 | dec406 2/2 (published) | F4MLV bursts | floor 2 |
+| DSC VHF channel 70 | 5 of 5, ECC good | vhf-dsc 5/5 (published) | 5 real off-air calls | floor 5, ceiling 5 |
+| DME | ident CNR, 919 pairs/s | independent peak count 919/s | Colmenar VOR-DME, Estévez (CC BY) | ident, 950-1100 pp/s gate |
+| VOR | KLO 118.9°/119.6°, ARL 115.1°-115.3° | voracious ~119° / ~115° | voracious off-air fixtures rebuilt as IQ | radial within 2°, idents |
+| ILS localizer | DDM +0.129 | 0.128 from the envelope's own tones | voracious off-air fixture, 110.70 MHz | DDM within 0.010 |
+| ATCS | 6 of 6 frames, both CRCs good | — (no open decoder to run) | two sigidwiki recordings (xng-corpus) | floors 4 and 2 |
+| LoRa PHY | 14 of 14 frames, payloads match | dataset ground truth | EPFL LoRaIQ slice (SF7/125 k, SF10/250 k) | — |
+| DJI DroneID | 14 of 14 bursts | DroneSecurity receiver 8 of 14 | RUB-SysSec Mini 2 + Mavic Air 2 captures | corpus test (skips without `XNG_CORPUS`) |
+| Remote ID Wi-Fi beacon | 42 of 42 beacons; 3,383 across 7 captures, 0 field differences | tshark 4.2 (identical) | Open Drone ID samples + synthetic captures | floor 42 |
+| Remote ID Wi-Fi NAN | 21 of 21 | opendroneid-core-c 21; tshark field-identical | Open Drone ID sample (ESP32) | cargo test |
+| Remote ID Bluetooth | 244 of 244 frames, same accept/reject | opendroneid-core-c; Mattbusel/remoteid 225/225 | Open Drone ID long-range sniffer sample | cargo test |
+| BLE advertising | 3 of 3 packets | tshark agrees on all 51 written packets | BTLE project off-air sample | floor 3 |
+| Drone RF fingerprinting | 42 of 45 held-out, 42 of 45 validation | none run | RFUAV, 37 devices at 100 MS/s | corpus bench |
+| Encrypted drone links | 15 of 19 recordings named | energy baseline alarms on 11 | Tampere University chamber set | corpus test |
 | Airband voice | 23/23 calls, 98% of airtime | RTLSDR-Airband 7.0.1 11/23, 54% | SDRangel airband.zip, London, 3 MS/s | floor 15 / ceiling 18 / quiet 0 (1 MS/s cut) |
 
 ## ADS-B / Mode S
@@ -175,9 +216,40 @@ asset). Head-to-head on that fixture: **xng 13 vs dumpvdl2 2.6.0 12** (same
 ZK-NNB / C8274F→2138B7 traffic) — xng leads by one, confirming the parity
 generalizes across a second antenna/RF path. CI floor 10 (`vdl2_offair2`).
 
+Multi-channel VDL2 from a wide capture (v0.36.0, PR 225): the channelizer
+passband for VDL2 was narrowed from 10.5 kHz to 7.5 kHz. On a 5 minute
+Airspy R2 recording at 10 MS/s the same file went from **166 to 190 VDL2
+frames**, and the synthetic sweep shows about 1 dB better sensitivity (66%
+to 96% decoded at 19 dB). This is xng against its own previous build, not a
+head-to-head, and it applies only when VDL2 shares a wide capture. The
+single-channel path and both bench fixtures above are unchanged.
+
 ## HFDL
 
-Capture: the 21931 kHz sigidwiki capture. CI floor 31.
+Capture: the 21931 kHz sigidwiki capture. CI floor 52 session frames
+(the run gives 54).
+
+Head to head (2026-12-08, PR 341, dumphfdl 1.7.0, 4 vCPU x86). Frames
+are squitters plus LPDUs, CRC-good, one count per LPDU. Noise rows add
+white noise raising the floor by N dB:
+
+| noise added | dumphfdl 1.7.0 | xng 0.35.8 | xng now |
+|---|---|---|---|
+| none | 37 | 36 | 38 |
+| +3 dB | 35 | 32 | 36 |
+| +6 dB | 29 | 29 | 34 |
+| +9 dB | 30 | 27 | 32 |
+| +12 dB | 27 | 26 | 29 |
+| +15 dB | 26 | 23 | 29 |
+| sum | 184 | 173 | 198 |
+| CPU (clean) | 0.29-0.40 s | 0.96-1.18 s | 0.16-0.22 s |
+
+Six channels (21925-21940 kHz) from the same capture: xng 52 frames in
+1.24 s, dumphfdl 51 in 1.36 s. What changed (repetition gate ahead of the
+A correlator, peak search, coarse A1+A2 timing/carrier search, a
+selectivity filter after the DDC, Euclidean soft decisions) is in
+[HFDL.md](HFDL.md). The approach and the residual-gap paragraphs below
+describe the demod before that work and are kept for history.
 
 Approach: burst demod with a T/2-spaced 15-tap LMS feed-forward
 equalizer trained on the known T training segments, plus decision-
@@ -194,6 +266,27 @@ Residual gap: 1 frame vs dumphfdl. The frame-exact diff shows the data
 LPDUs match the oracle one-for-one; the misses are the weakest bursts
 (4.0-5.0 dB SNR at 300 bps), a sensitivity tail, not a convention bug.
 
+Second real-RF path (2026-12-09): KuupaOrk's 6661 kHz capture (24 kS/s
+cs16, 15 min, ground station 4 frequency, aircraft downlinks only, all
+300 bps at 2-5 dB). dumphfdl 1.7.0 decodes 18 LPDUs over the whole file.
+xng decoded 15: several bursts matched the preamble cleanly (M1 and T
+coherent metrics 0.5-0.8) yet their embedded-T EVM was ~0.5 dB and every
+CRC failed, i.e. the 7-tap / mu 0.10 equalizer and the 0.08 / 0.002
+decision-directed carrier loop were tracking noise. Retuned to 5 taps,
+mu 0.06, loop gains 0.04 / 0.0005 (a plateau: 0.02-0.04 and
+0.0002-0.0005 decode the same on both captures): **19 LPDUs vs
+dumphfdl's 18**, the 21931 kHz capture unchanged (26 bursts, 54 session
+frames), and the synthetic 1200 bps sweep at -5.8 dB goes from 1/40 to
+15/40. Frame-exact diff: dumphfdl alone gets UAL844 (performance data);
+xng alone gets AMX026 (performance data) and the UAL158 logon resume.
+Decoding 8 s slices with dumphfdl turns up three more (LPE248, ACA86, a
+B-LXN ACARS) that neither decoder gets on the whole file, so 23 LPDUs are
+known on it. xng's hunt never locks on the UAL844 and LPE248 bursts; the
+B-LXN and ACA86 bursts lock but fail CRC, as do seven bursts at
+50-872 s that dumphfdl gets nothing from either. Next levers: hunt
+sensitivity for the two unlocked bursts, and soft-decision work on the
+locked failures (embedded-T EVM ~0.8-1.1 dB on them).
+
 Standing falsifications: wider ±2/±3-sample retry shifts gain nothing;
 lowering the A1 detection threshold 0.4 → 0.32 is catastrophic (false A1
 anchors consume real bursts, dropping to 19 events).
@@ -205,13 +298,34 @@ inland, so mostly weak distant base stations: 3669712 and 3669146 sending
 type 4 every 10 s and type 20 every 20 s on both channels), stored as
 96 kS/s cs16 (`bench/data/ais_96k.cs16`). CI fixture floor.
 
-Result (2026-12-08, x86 4 vCPU, `xng decode ... --json`, messages counted
-from the printed NMEA): **87 messages (53 unique payloads), 2.9-3.6 s
-CPU**. AIS-catcher v0.71 (dd40d59) on the same file: default model 12
-80 messages (50 unique) in 1.8 s, all of them also in xng's 87; model 2
-87, the same set as xng's. xng 0.35.8 printed 61 (48 unique) and spent
-28 s (live) to 53 s (max). No false frames on the fixture, on 120 s of
-the sonde capture or on 20 s of quiet 1090 RF decoded as AIS.
+Result (2026-12-09, x86 4 vCPU, `xng decode ... --json`, messages counted
+from the printed NMEA, CPU = user + sys, best of 5 runs taken in turn on
+the same machine): **87 messages (53 unique payloads) in 1.18 s of CPU**
+at max effort (the file default; 0.94 s at live effort). AIS-catcher
+v0.71 (dd40d59) on the same file: model 2 87 messages, the same set as
+xng's, in 1.96 s; default model 12 80 messages (50 unique), all of them
+also in xng's 87, in 2.04 s. So xng decodes the five minutes in 60 % of
+the CPU AIS-catcher model 2 needs, for the same messages. The day
+before, xng took 3.59 s on this machine (34.2 billion instructions under
+callgrind, now 12.3); xng 0.35.8 printed 61 (48 unique) and spent 28 s
+(live) to 53 s (max). No false frames on the fixture, on 120 s of the
+sonde capture or on 20 s of quiet 1090 RF decoded as AIS.
+
+Where the 3.59 s went, and what changed (2026-12-09): a third of it was
+the coherent path hunting its template wherever 16 bits of noise held 3×
+the floor, a fifth the discriminator's arctangent on every sample, a
+fifth the local-phase lanes. All three were mostly working on squelch
+openings that cannot hold a frame: of the 4 250 openings in the five
+minutes, 3 600 lasted under 100 bits (a noise bump plus the 48-bit hang),
+and they were two thirds of the open time. The shortest AIS frame is 200
+bits on the air, so the squelch now looks ahead: the lanes run 200 bits
+behind the input and only inside openings that have lasted that long,
+the coherent path hunts only inside those (from 16 bits before, the
+squelch needs a few bits to open) and the discriminator only runs while
+the squelch is open. The coherent decode also makes its carrier and
+timing estimate once per anchor instead of once per hypothesis (60 per
+anchor), with the branch waveforms as a table instead of a sine and
+cosine per sample.
 
 Three paths run per channel:
 
@@ -225,21 +339,30 @@ Three paths run per channel:
    levels so far, so the NRZI data bit is `b_k == b_{k−2}`. Each of the 5
    sample phases is its own lane (no timing recovery), and a 17-step
    carrier-offset grid (±1200 Hz, 150 Hz steps) gives 85 lanes, each with
-   its own HDLC deframer. Lanes only run while a squelch (8-bit power ≥
-   3.5× floor, 48-bit hang) is open, so an idle channel costs only the
-   power bookkeeping. 85 lanes find random FCS-16 passes in noise (two in
+   its own HDLC deframer. Lanes only run inside squelch openings (8-bit
+   power ≥ 3.5× floor, 48-bit hang) that last at least 200 bits, the
+   shortest frame (they run 200 bits behind the input to know), so an
+   idle channel costs only the power bookkeeping. 85 lanes find random FCS-16 passes in noise (two in
    5 min here, one with message type 41), so a frame must carry ≥ 3× the
    noise floor over its own span (real frames: ≥ 5.2×, noise passes:
    ≤ 2.3×) and a message type 1-27.
-2. **Discriminator demod** (the old streaming path): nearly free, and its
-   DC tracker follows strong bursts beyond the offset grid.
+2. **Discriminator demod** (the old streaming path): nearly free now that
+   it only runs while the squelch is open, and its DC tracker follows
+   strong bursts beyond the offset grid.
 3. **Coherent MLSE** (`coherent.rs`): the weak-signal path for AWGN-like
    bursts, ~1.5 dB below the local-phase demod at the low end of the
    sweep. It now skips anchors inside bursts another path decoded (it
    cancels them once, so a colliding burst still gets a pass, and their
-   MMSIs count as confirmed), hunts only where 16 bits hold ≥ 3× the floor,
-   decodes only anchors whose next 64 bits hold ≥ 3× the floor, and
-   memoizes template metrics across overlapping hunts.
+   MMSIs count as confirmed), hunts only inside the squelch openings the
+   lanes run in and where 16 bits hold ≥ 3× the floor, decodes only
+   anchors whose next 64 bits hold ≥ 3× the floor (after a cancellation
+   too), and memoizes template metrics across overlapping hunts. A hunt
+   picks the highest template peak of its 64-bit span; when that anchor
+   does not decode, the best earlier peak over the threshold gets a
+   turn, because a stretch of a burst's own data can match the template
+   better than its noisy training sequence does (this was hidden while
+   hunts started at random places in the noise before a burst, and it
+   is where the sweep's extra decodes at max effort come from).
 
 What was wrong before: the discriminator's DC tracker is pulled by the
 data inside a burst, so weak bursts arrived with a residual offset the
@@ -262,6 +385,16 @@ Synthetic sweep (`cargo run --release -p xng-mode-ais --example sweep`,
 |---|---|---|---|---|---|---|
 | xng 0.35.8 | 6 | 9 | 27 | 50 | 59 | 72 |
 | this change | 6 | 9 | 34 | 63 | 81 | 89 |
+
+The 2026-12-09 CPU work against the day before, 400 bursts per point
+(`TRIALS=400`; `AIS_LIVE=1` for live effort):
+
+| SNR dB | 4 | 5 | 6 | 7 | 8 | 10 | sum |
+|---|---|---|---|---|---|---|---|
+| max, before | 3 | 42 | 137 | 258 | 362 | 399 | 1201 |
+| max, after | 3 | 44 | 141 | 260 | 366 | 398 | 1212 |
+| live, before | 2 | 33 | 109 | 219 | 350 | 397 | 1110 |
+| live, after | 2 | 33 | 110 | 219 | 350 | 397 | 1111 |
 
 Standing falsifications: a discriminator with five parallel timing lanes
 gets 8 of the 79 located bursts (the offset, not the timing, is what
@@ -410,10 +543,47 @@ squelch 6, RTLSDR-Airband 6 of the 15 on the full file. 118.400/118.600/
 
 ## UAT (978 MHz)
 
-No public UAT IQ exists (the canonical dump978 dataset is bits, not IQ), so this
-is validated on a **live** capture: tuner on the 1090 antenna at 978 MHz for 50 s
-→ **879 CRC-OK frames**, real GA aircraft (callsign/ICAO/position/track/altitude,
-e.g. N402AA, N316ME). Not CI-gated (live capture, not vendored).
+No antenna recording of UAT is public (the canonical dump978 dataset is
+decoded frames, not IQ), so the head-to-head is on a **generated signal**:
+the 1143 real frames of dump978's `sample-data.txt.gz` re-modulated by
+`crates/xng-mode-uat/examples/uat_synth.rs` (random modulation index,
+carrier offset and timing per burst, only a two-bit power ramp ahead of
+the sync word, white noise, 8-bit
+samples at 2.083334 MS/s). `bench/uat-compare.sh` builds dump978-fa at a
+pinned commit and runs both on the same file. Correct frames of 1143, two
+seeds; SNR is burst power over noise power in the sample band:
+
+| SNR | xng | dump978-fa |
+|---|---|---|
+| 12 dB and up | 1143, 1143 | 1141, 1141 |
+| 9 dB | 1143, 1143 | 1118, 1117 |
+| 8 dB | 1143, 1143 | 743, 733 |
+| 7 dB | 1143, 1143 | 219, 223 |
+| 6 dB | 1142, 1142 | 52, 48 |
+| 5 dB | 1105, 1101 | 7, 5 |
+| 4 dB | 919, 916 | 0, 0 |
+| 3 dB | 242, 252 | 0, 0 |
+
+No false frame from either decoder, including on noise alone, and none
+from xng in a further 27,000 bursts at 2 to 5 dB. That is about 4 dB of
+sensitivity (half the frames at 3.5 dB against 7.7 dB). The demod before
+this change decoded 447 of the 1143 at 30 dB: it needed a lead-in before
+the sync word that real bursts do not have.
+
+Limits of the claim: real frames, identical input bytes for both decoders,
+but a modelled channel. It has not been repeated on an antenna recording
+(`bench/uat-compare.sh FILE.cu8` does that when one exists). An earlier
+build decoded 879 CRC-OK frames from a live 50 s capture that was not kept.
+
+FIS-B: every one of the 720 NEXRAD blocks dump978's legacy
+`extract_nexrad` prints for the sample is in xng's output, which has 1342
+(the extractor reads the empty-block bitmap one octet short); dump978-fa itself no longer decodes FIS-B contents
+(the legacy tools were removed upstream). Details in
+[UAT.md](UAT.md).
+
+CI gate: 408 generated bursts at 5 dB, floor 350 (`uat_synth_5db`, xng
+379); the same run 40 dB under the noise must decode nothing
+(`uat_noise_max`).
 
 ## ACARS (POA)
 
@@ -464,6 +634,193 @@ xng decode bench/data/acars_100k.cs16 -f cs16 -m acars -r 100000 -c 131500000 --
 acarsdec -f acars_12k5.wav -o1     # channel-limited 12.5 kHz mono AM WAV (resample complex, then abs)
 ```
 
+## Inmarsat Aero vs JAERO
+
+JAERO's own off-air samples, both decoders on the same files (PR 339;
+`bench/aero-jaero/` builds JAERO's demodulators and AeroL headless). The
+metric is unique reassembled ISU user-data units, because JAERO merges
+multi-block ACARS and xng emits each block. Noise is the recording × 0.25
+plus white noise of σ (s16 units), summed over fixed seeds.
+
+600 bps (78 s, 3 seeds, max 36):
+
+| σ | xng 0.35.8 | xng now | JAERO |
+|---|---|---|---|
+| 0 | 36 | 36 | 30 |
+| 3000 | 24 | 32 | 28 |
+| 3500 | 5 | 32 | 26 |
+| 4000 | 0 | 33 | 22 |
+| 4500 | 0 | 25 | 8 |
+| 5000 | 0 | 11 | 0 |
+
+10.5 kbps (240 s, 2 seeds, max 372):
+
+| σ | xng 0.35.8 | xng now | JAERO |
+|---|---|---|---|
+| 0 | 372 | 372 | 366 |
+| 1500 | 356 | 370 | 364 |
+| 2000 | 165 | 368 | 328 |
+| 2500 | 35 | 220 | 0 |
+| 3000 | 0 | 12 | 0 |
+
+About 3.5 dB more sensitive than before at 600 bps and about 2.3 dB at
+10.5k. Decode CPU on the clean files (user seconds): 600 bps 1.46 vs
+JAERO 3.87; 10.5k 5.45 vs 10.68. xng runs all three rates per channel,
+JAERO one. Not measured off-air: 1200 bps continuous (no recording).
+
+C-band bursts (PR 359): JAERO's two 1200 bps burst recordings decode
+completely (every header and SU CRC good); with noise added, 6/6 up to
+σ 1000, 4/6 at 1500, 0/6 at 2000. JAERO was not run on them. The 10.5 kbps
+burst recording (an mp3) is not decoded. See [AERO.md](AERO.md).
+
+## APRS vs Dire Wolf
+
+WA8LMF TNC Test CD v2 (xng-corpus `iq/aprs/`), the same files for every
+decoder (PR 344, 2026-12-08; Dire Wolf 1.7 `atest`, multimon-ng 1.3.0):
+
+| Track | xng 0.35.8 | xng now | Dire Wolf default | Dire Wolf `-P A+ -F 1` | Dire Wolf `-P A+ -F 3` | multimon-ng |
+|---|---|---|---|---|---|---|
+| 1, 144.39 traffic | 951 | **1038** | 1005 | 1031 | 1035 | 958 |
+| 2, same traffic de-emphasized | 561 | **1026** | 982 | 1016 | 1020 | 533 |
+| 3, 100 Mic-E, flat | 100 | 100 | 100 | 100 | 100 | 100 |
+
+Dire Wolf's generated test (`gen_packets -n 100`, rising noise):
+
+| Set | xng 0.35.8 | xng now | Dire Wolf default | Dire Wolf `-P A+ -F 3` | multimon-ng |
+|---|---|---|---|---|---|
+| flat | 54 | **87** | 72 | 80 | 62 |
+| de-emphasized (75 us) | 55 | **84** | 71 | 79 | 56 |
+| pre-emphasized | 35 | **86** | 71 | 80 | 43 |
+| flat, 48 kHz | n/a | **89** | 70 | 83 | 67 |
+
+Through the IQ path the CD gives 1035 / 1027. Every frame only xng
+repaired on the CD was checked; 10 min of white noise gives 0 frames.
+About 225x real time per channel (Dire Wolf `atest` about 100x). See
+[APRS.md](APRS.md).
+
+## Radiosondes, other types vs radiosonde_auto_rx
+
+Eb/N0 where half of the clean capture's frames decode, the same noisy IQ
+for both decoders (auto_rx's noise method and thresholds; lower is
+better). Details in [SONDE.md](SONDE.md).
+
+| Type | xng | auto_rx |
+|---|---|---|
+| RS41 | 6.45 dB | 9.1 dB |
+| M10 | 7.5 dB | 8.9 dB |
+| M20 | 7.3 dB | 8.6 dB |
+| DFM-09 | 6.2 dB | 6.8 dB |
+| LMS6-403 | 4.5 dB | 4.85 dB |
+| MTS01 | 10.1 dB | about 11.0 dB |
+| iMet-4 | 14.3 dB | 18.9 dB |
+| iMet-54 | 6.4 dB | 8.7 dB |
+| MRZ | 7.9 dB | 10.6 dB |
+| LMS6-1680 | 13.3 dB | not measured |
+
+Frames on the clean samples: RS41 120 vs 118, RS92-SGP 120 vs 120, DFM-09
+96 vs 95, iMS-100 1287 vs 1079, RS-11G 1093 vs 585 (the Meisei counts are
+after the course and climb check of PR 360).
+
+## SARSAT and DSC
+
+Real recordings (PR 340). Rival numbers are their published results:
+dec406 and the vhf-dsc script were not rerun.
+
+| test | xng | rival (published) |
+|---|---|---|
+| Real first-gen EPIRB (sigidwiki) | 1 (National Location PLB, 1 PDF-2 bit corrected) | dec406: decodes |
+| AMSA compliance kit, all fields | 114/114 | AMSA fgb-decoder: 114/114 (it is the kit) |
+| First gen in noise, 180 Hz offset (SNR in 8 kHz) | 10/10 at −1 dB, 9/10 −2, 7/10 −3, 5/10 −4 | n/a |
+| Second-gen (T.018) beacons | 2/2 real F4MLV bursts, bit-exact with dec406 | dec406: 2/2 |
+| Second gen in noise (SNR in 153.6 kHz) | 10/10 at −14 dB, 0 at −16 | dec406: +2.5 dB at 192 kHz (~+3.5 dB at 153.6 kHz) |
+| False decodes, 10 min of noise | 0 | |
+| VHF DSC channel 70, 5 real off-air calls | 5/5, ECC good (audio and IQ paths) | vhf-dsc (Python): 5/5 |
+| VHF DSC, empty channel 6.5 s + 60 s noise | 0 decodes | vhf-dsc: 0 |
+| VHF DSC synthetic, AWGN (CNR in 25 kHz) | 20/20 down to 4 dB, 17/20 at 3 dB | n/a |
+
+MF/HF DSC is still synthetic only. See [SARSAT.md](SARSAT.md) and
+[DSC.md](DSC.md).
+
+## Navaids (DME, VOR, ILS)
+
+Real recordings, gated in `bench/run.sh` through
+`bench/navaid/offair_check.py` (PR 363):
+
+- DME, Colmenar (CNR) VOR-DME, Daniel Estévez's LimeSDR recording
+  (CC BY 4.0): ident CNR every 30 s, channel 120X, 919 strong pairs/s, the
+  same as an independent peak count. With noise added to the recording:
+  7.6 / 17 / 36 / 62 / 85 / 97 / 100 % of pairs at 3 / 4 / 5 / 6 / 7 / 8 /
+  10 dB, ident read at every level, within 2 points of the synthetic curve.
+- VOR, voracious' off-air fixtures rebuilt as IQ: KLO 114.85 radial 118.9°
+  and 119.6°, ARL 116.00 115.1° to 115.3° (voracious' own tests expect
+  about 119° and about 115°).
+- Localizer 110.70: DDM +0.129 (the envelope's own 90 and 150 Hz tones
+  give 0.128).
+
+The comparisons with gr-dme, OnAir, vortrack, voracious and dumpils are on
+synthetic IQ only (rivals were not rebuilt for the real files): DME 97 %
+of pairs at 8 dB against gr-dme 46 % and OnAir 0 %. See [DME.md](DME.md)
+and [NAVAID.md](NAVAID.md).
+
+## ATCS and LoRa
+
+- ATCS (PR 368): two real recordings decode with the AAR S-5800 radio
+  layer, ATCSspec200 4 of 4 frames and Atcssample1 2 of 2, header and
+  packet CRC good. Code line controls, indications and recalls are decoded
+  to bits and to changes since a control point's last indication; addresses
+  split into fields with the railroad named. Not run against ATCS Monitor
+  (closed source, no copy available), so there is no head-to-head. Against
+  its own previous version on noisy synthetic bursts: 88 % decoded at 8 dB
+  SNR (36 % before) and no loss up to 2.7 kHz of carrier error (71 % lost
+  at 10 dB before). See [ATCS.md](ATCS.md).
+- LoRa (PR 364): first check on real RF, a slice of the EPFL LoRaIQ
+  dataset (14 frames, SF7/125 kHz and SF10/250 kHz, known payloads):
+  14 of 14 with good CRC, payloads match (13 of 14 before). Meshtastic,
+  MeshCore and FANET traffic itself has not been received off-air.
+- FANET (PR 352): 175-frame corpus from an independent encoder over
+  synthetic IQ: 100 % at −5 dB SNR, 88 % at −7.5 dB (SF7, 250 kHz).
+
+## Drone and short-range modes
+
+Added in v0.36.0. Each note lists its references and what was not
+verified; the short version:
+
+| mode | result | reference | not verified |
+|---|---|---|---|
+| `dji-droneid` | 14 of 14 off-air bursts (Mini 2 10/10, Mavic Air 2 4/4); 10/10 with noise down to −8 dB SNR | DroneSecurity receiver 7/10 and 1/4; 0 below 10 dB | Wi-Fi DroneID element is synthetic only ([DRONEID.md](DRONEID.md)) |
+| `rid-wifi` (beacon) | sample captures 21/21 and 21/21; 3,383 beacons in 7 captures, 0 differences; DSSS from IQ 21/21 down to −2 dB SNR per sample | tshark 4.2 | the SDR receivers first met real signals in PR 377 (Parrot and Yuneec Wi-Fi, 558 of 858, 1627 of 1645 and 208 of 208 frames with a good check); no Remote ID beacon IQ yet ([RID-WIFI.md](RID-WIFI.md)) |
+| `rid-wifi` (NAN) | 21 of 21 frames of the real sample; 57 frames field-identical to tshark | opendroneid-core-c accepts the same 21; tshark 4.2.2 | OFDM from IQ is loopback only for Remote ID ([RID_NAN.md](RID_NAN.md)) |
+| `rid-bt` | 244 of 244 frames, byte-identical payloads, same accept/reject | opendroneid-core-c; Mattbusel/remoteid 225 / 188, every frame identical | Bluetooth 4 and host traces are synthetic; IQ path loopback only ([RID_BT.md](RID_BT.md)) |
+| `ble`, `bt-classic` | off-air BLE 3 of 3; generated corpus 48 of 48 BLE, 75 of 75 Classic at 30 dB | tshark (51 packets agree); libbtbb reads back 17 of 17 Classic vectors | no head-to-head with another SDR receiver; no off-air Classic ([BLUETOOTH.md](BLUETOOTH.md)) |
+| `ble5` | 400-packet corpus field-exact; real long-range Remote ID sniffer capture 244 of 274 packets pass as the sniffer's did, 225 drone messages; Coded S=8 100 % at −1 dB Es/N0 | tshark 4.2.2 | no real IQ demodulated ([BLE5.md](BLE5.md)) |
+| `drone-rf` | RFUAV, 37 devices: 42 of 45 held-out and 42 of 45 validation recordings identified; 42 and 40 with noise as strong as the recording; 29 and 28 at 10 dB more | none run | same recording session as enrolment; RFUAV's models not run ([DRONERF.md](DRONERF.md)) |
+| `drone-link` | 65 of 65 synthetic links, 0 false alarms; 15 of 19 Tampere chamber recordings named | energy baseline alarms on 11 | rules for 4 families were written from that set; ExpressLRS, Crossfire, FrSky, FlySky, Spektrum never met a recording ([DRONELINK.md](DRONELINK.md)) |
+| `fpv` | weakest carrier found 10/10 at −3 dB C/N (10 MHz); 0 of 5 Wi-Fi, OFDM and bare-carrier scenes reported; one off-air NTSC clip detected as E7 | models of the documented power rules: 0 dB and 9 dB; 5 of 5 false reports each | band scanning never retuned a real radio ([FPV.md](FPV.md)) |
+| `analog-video` | luma PSNR PAL 24.5 / 21.9 / 16.5 dB and NTSC 26.1 / 23.3 / 18.1 dB (clean / 12 dB / 6 dB CNR); off-air NTSC capture in color | reshape reference: PAL 22.5 / 20.5 / 12.6, NTSC 22.8 / 21.0 / 13.2 | no off-air PAL; other receivers not run ([ANALOG_VIDEO.md](ANALOG_VIDEO.md)) |
+| `ads-l` | independent Python corpus (12 packets, 3 IQ captures) decodes value for value; Traffic packet 87.6 % at 10 dB Eb/N0 on the M-band | specification | no off-air recording exists ([ADSL.md](ADSL.md)) |
+
+The four Tampere recordings `drone-link` cannot name (ordinary Wi-Fi and
+Bluetooth LE) are named from their frames by `rid-wifi` and `ble` instead
+(PR 377): Parrot Disco, Parrot Mambo (video and control) and the Yuneec
+CGO3+ camera.
+
+## ACARS message content (v0.36.0)
+
+PR 270 added decoders for message bodies that were previously passed
+through as text: label 16 position reports, label 32 and 17 `P,` CSV
+positions (with wind, SAT and TAS), H1 `*POS` reports, MIAM v1 Ack PDUs and
+label 5U weather requests. Counted on a sample of production Airframes
+traffic (not a comparison against another decoder):
+
+| body | decoded before | decoded now | of |
+|---|---|---|---|
+| label 16 position | 0 | 1,650 | 2,416 |
+| label 32 position | 0 | 1,632 | 2,489 |
+| H1 `*POS` | 0 | 316 | 331 |
+| label 5U weather request | 0 | 507 | 747 |
+
+The PR estimates roughly 90k more positions a day across the network.
+
 ## Synthetic demod validation (round 5/6)
 
 These are **not** off-air benchmark runs and carry no real-IQ frame counts.
@@ -501,7 +858,7 @@ Aero still lack vendorable off-air captures, see the Iridium section).
 |---|---|---|
 | adsb | `live` (default for SDR) | 16.6× (before the 2026-12-08 rewrite) |
 | adsb | `max` (default for files) | 5.3× (before the 2026-12-08 rewrite) |
-| ais | full | 8.6× (before 2026-12-08; now ~85× on 4 vCPU x86: 300 s in 3.6 s max, 3.1 s live) |
+| ais | full | 8.6× (before 2026-12-08; since 2026-12-09 ~250× on 4 vCPU x86: 300 s in 1.2 s max, 0.9 s live) |
 | vdl2 | full | 85× |
 | hfdl | full | 283× |
 
@@ -543,6 +900,22 @@ widest channel allows). Both front ends produce byte-identical decodes (a
 `cargo test` asserts it); the choice is purely CPU. The same `xng-dsp`
 front ends are intended for VDL2/AIS/Aero/STD-C next (all use the same
 per-channel offset DDC today).
+
+### Wide captures (v0.36.0)
+
+Two changes cut the cost of running narrowband modes from a wide capture.
+Both are xng against its own previous build.
+
+- **2x channelizer bin count (PR 223).** The channelizer now picks an
+  FFT-friendly bin count and no longer caps at 256 bins. The 16-channel US
+  ACARS plan dropped from 32.08% to 9.37% of a core at 8 MS/s and from
+  45.19% to 11.98% at 10 MS/s. Wide ACARS plans at 12.5 to 20 MS/s, which
+  failed to build a channelizer before, now run.
+- **Airspy R2/Mini sample conversion (PR 224).** The raw-sample conversion
+  moved from libairspy into Rust (79-tap halfband) and costs about a fifth
+  of what it did at 10 MS/s: 16.7% to 3.2% of a core on an i5-8500T, 7.2%
+  to 1.6% on an M3 Max. Tested on an R2; the Mini uses the same path but was
+  not tested.
 
 ## Live-capture authenticity: phantom frames and ICAO confirmation
 
