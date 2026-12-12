@@ -37,11 +37,14 @@ Each link is a drone message (`MessageBody::Drone`, see
 Links have no position, so they appear in the dashboard's Drones list and
 detail card, not on the map. A link is reported after it has been seen in two
 evaluations one second apart (about 2 s after it comes up), then every second
-while it lasts.
+while it lasts. A recording that ends before the second evaluation (a 1 s
+file, say) is looked at again when it ends: it is cut into equal parts and a
+link has to show in the first part by itself and still be on air in the last, so `xng decode -m drone-link` reports a
+link from a file of about a second too.
 
 | family | what | how it is recognised |
 |---|---|---|
-| `dji-ocusync` | DJI OcuSync / O3 / O4 video and control | OFDM with 15 kHz subcarrier spacing in the 2.4, 5.2 or 5.8 GHz band |
+| `dji-ocusync` | DJI OcuSync / O3 / O4 video and control | OFDM with 15 kHz (or, on newer aircraft, 30 kHz) subcarrier spacing in the 2.4, 5.2 or 5.8 GHz band |
 | `elrs` | ExpressLRS, 2.4 GHz and 868/915 MHz, every published packet rate | airtime and packet clock from the ExpressLRS table, width, band |
 | `crossfire` | TBS Crossfire | 150 Hz or 50 Hz clock at 868/915 MHz that is not an ExpressLRS airtime |
 | `frsky`, `flysky`, `spektrum` | FrSky ACCST, FlySky AFHDS / AFHDS 2A, Spektrum DSMX | frame clock (9 ms; 1.46 / 3.85 ms; 11 / 22 ms with each frame sent twice) |
@@ -116,9 +119,11 @@ The burst extractor is a library (`BurstExtractor::process` returns
 - Only ExpressLRS has a published airtime table. Crossfire, FrSky, FlySky and
   Spektrum are matched on clock, width and band, with lower confidence; two
   systems with the same frame clock cannot be told apart.
-- OcuSync is recognised as "LTE-like OFDM in a drone band". Its narrow
-  control side is reported as `dji-ocusync` too when it shows the 15 kHz
-  spacing; that rule is an assumption about its waveform.
+- OcuSync is recognised as "LTE-like OFDM in a drone band" (15 kHz
+  spacing, or 30 kHz on newer aircraft). Its narrow control side is
+  reported as `dji-ocusync` too when it shows the 15 kHz spacing; that rule
+  is an assumption about its waveform. Any other OFDM system with those
+  spacings in the same bands would get the same name.
 - OpenIPC / wfb-ng video is 802.11 OFDM and is left out as Wi-Fi.
 - A link that fills the capture and never pauses for more than a second
   looks like a higher noise floor and is lost. Video links pause every few
@@ -182,14 +187,14 @@ an anechoic chamber, 16-bit IQ, 120 MS/s for 1 s at 2.44 GHz and 200 MS/s for
 | DJI Mavic Pro | OcuSync | `dji-ocusync`, video (18 MHz, 15 kHz spacing) and control side | no alarm |
 | DJI Mavic Mini | Wi-Fi in a 5 MHz channel | `wifi`, 5 MHz channel | no alarm |
 | Yuneec Typhoon H at 2.4 GHz (2 files) | control link hopping over IEEE 802.15.4 channels | `yuneec` in both | no alarm |
-| Parrot Disco, Parrot Mambo video, Yuneec Typhoon H at 5.7 GHz | ordinary 20 MHz Wi-Fi | nothing | no alarm |
-| Parrot Mambo control | Bluetooth Low Energy connection | nothing | no alarm |
+| Parrot Disco, Parrot Mambo video, Yuneec Typhoon H at 5.7 GHz | ordinary 20 MHz Wi-Fi | no link; named from the beacon by the hand-off (below) | no alarm |
+| Parrot Mambo control | Bluetooth Low Energy connection | no link; named from the advertised name by the hand-off (below) | no alarm |
 
-xng named the link in 15 of 19 recordings; the baseline alarmed on 11 and
-names none. One recording (Inspire 2 at 2.4 GHz) also gave a second,
+The link rules name 15 of 19 recordings, and the hand-off to the frame
+decoders names the other four; the baseline alarmed on 11 and names none. One recording (Inspire 2 at 2.4 GHz) also gave a second,
 unexplained report: 0.3 ms bursts on a 3.5 ms clock as `fhss-control`.
 
-The four it does not name cannot be named by this mode. Their signals are
+The four the link rules do not name cannot be named from the signal shape. Their signals are
 standard 802.11 OFDM in a 20 MHz channel and a standard Bluetooth LE
 connection (7.5 ms interval over the 37 data channels): the same shape,
 clock and width as a laptop or a headset, so a rule that fired on them would
@@ -199,14 +204,122 @@ the network name (Parrot's access points announce the model). That is a job
 for the Wi-Fi and Bluetooth decoders, which read frames; this mode's part is
 to recognise the traffic as Wi-Fi or Bluetooth and stay quiet.
 
-Those decoders now do it. Cut down to one Wi-Fi channel at 20 MS/s, `rid-wifi`
-reports the Parrot Disco, the Parrot Mambo's video link and the Typhoon H's
-camera as `wifi_drone` sightings from their beacons, and `ble` reports the
-Mambo's control link as a `ble_drone` sighting from its advertised name
-(RID-WIFI.md and BLUETOOTH.md have the numbers). Between the three modes all
-19 recordings are named; `drone-link` on its own still names 15, because it
-does not yet hand the Wi-Fi and Bluetooth traffic it sets aside to those
-decoders. A capture has to be re-run in the other mode today.
+So the mode hands that traffic over. While it runs, a burst shaped like
+Wi-Fi on a Wi-Fi channel starts an 802.11 beacon receiver for that channel
+(the `rid-wifi` decoder, cut out of the wide capture at 20 MS/s), and a burst
+shaped like a Bluetooth advertisement on 2402, 2426 or 2480 MHz starts a
+Bluetooth LE advertising receiver there (the `ble` decoder). What they
+produce comes out of `drone-link` as ordinary drone messages: Remote ID and
+`wifi_drone` sightings from Wi-Fi beacons, and Remote ID (Bluetooth 4
+legacy advertising, through the `rid-bt` decoder) and `ble_drone` sightings
+from Bluetooth advertisements. Sightings are for access points and devices
+whose name or address block is a drone maker's (RID-WIFI.md, BLUETOOTH.md).
+Remote ID over Bluetooth long range (Coded PHY) is not received this way;
+the `ble5` mode does that. Other
+Wi-Fi and Bluetooth traffic is decoded and dropped.
+
+The cost is bounded: at most three Wi-Fi receivers at once, a receiver that
+decodes no good frame for 5 s (Wi-Fi) or 10 s (Bluetooth) is stopped and its
+channel left alone for a minute, and a capture narrower than 20 MS/s starts
+no Wi-Fi receiver. The whole channel has to be inside the capture (its
+centre plus 9.5 MHz for Wi-Fi within 49% of the rate either side), so a
+20 MS/s capture must be centred on the Wi-Fi channel and a wider one covers
+the channels that fit. A fourth busy Wi-Fi channel waits until one of the
+three receivers goes idle. A receiver sees the capture from the block in
+which its first burst was measured, so a beacon or advertisement that is
+sent once and never again can be missed; these repeat many times a second. The code is `src/drone_handoff.rs`.
+
+With the hand-off, the four recordings come out of `drone-link` as:
+
+| Recording | Receivers started | Frames with a good check | Reported |
+|---|---|---|---|
+| Parrot Disco | Wi-Fi ch 6 | 548 | `wifi_drone` Parrot Disco |
+| Parrot Mambo video | Wi-Fi ch 1, Bluetooth x3 | 1535 Wi-Fi, 17 Bluetooth | `wifi_drone` and `ble_drone` Parrot Mambo |
+| Parrot Mambo control | Wi-Fi ch 1, Bluetooth x3 | 78 Wi-Fi, 45 Bluetooth | `wifi_drone` and `ble_drone` Parrot Mambo |
+| Yuneec Typhoon H at 5.7 GHz | Wi-Fi ch 136 | 207 | `wifi_drone` Yuneec CGO3+ camera |
+
+All 19 recordings are now named in one pass: 15 by the link rules and 4 by
+the hand-off. On the other 15 the hand-off started a receiver in 8 (other
+people's Wi-Fi and Bluetooth, and DJI video that is 10 to 20 MHz wide) and
+reported nothing, which is the wanted result. A test in
+`src/drone_handoff.rs` checks each row's `sightings` in the manifest when
+`XNG_CORPUS` is set. It skips rows whose recording is not on disk, so a
+pass only covers the files that were fetched (all 19 for the numbers here),
+and it reads cs16 only: a row in another format that expects sightings
+fails rather than passes unread. Decoding a recording costs about the same as before
+(8 to 24 s per file on four cores; these files are 120 and 200 MS/s).
+
+### A second set: UCLA UAVSig
+
+The Lightbridge rules were written from the Tampere files, so they needed a
+set they had not seen. UAVSig (UCLA, doi:10.25346/S6/LVRRAE, CC0, 50 MS/s at
+2443.5 MHz, 1 s files) has four DJI Matrice 100 and their controllers. Six
+files were run (empty band, one and four controllers, one and two drones):
+
+| File | On air | xng |
+|---|---|---|
+| no transmitter | nothing | nothing (no false alarm) |
+| 1 controller, 4 controllers | Lightbridge control uplink, 1.2 MHz bursts | nothing |
+| 1 drone (two files) | Lightbridge video, 9.5 MHz | `ofdm-video` at 9.47 MHz, not named Lightbridge |
+| 2 drones | two Lightbridge videos side by side | one `ofdm-video` 19.5 MHz wide |
+
+So on this set the drone video is found but not named, and the controller is
+missed. The widths match the Tampere measurements (9.5 and 1.2 MHz). The
+timing does not: every named family here is confirmed by its packet clock,
+and these files have none. The authors note that the receiver dropped
+sample segments at random, and it shows: the controller's bursts are 6.3 to
+8 ms apart with no period that more than 10% of them fold onto, where a
+real hopping clock is exact. A rule loose enough to pass here would also
+fire on Bluetooth, so none was added. Two things follow: a radio that drops
+samples will make this mode miss control links, and the Lightbridge rules
+still have no clean second recording behind them.
+
+### A third set: DRFF-R2 (newer DJI aircraft)
+
+The OcuSync video rule (15 kHz spacing) was in place before any recording
+was seen, but had only one aircraft behind it (Mavic Pro). DRFF-R2 (Science
+Data Bank, doi:10.57760/sciencedb.36815, CC BY 4.0, 100 MS/s, 1.4 s files,
+outdoors at 5.745 GHz and indoors at 2.437 GHz) has eight newer DJI models.
+One hovering recording per model and the two empty-band recordings were run
+first, with nothing changed:
+
+| Recording | xng, as it was |
+|---|---|
+| Mavic 3, Mavic 3C, Mavic Air 2, Air 2S, Mini 3 Pro | `dji-ocusync` (15 kHz spacing, 9 to 25 MHz wide) |
+| Mavic 3S, Mini 4 Pro, Mini 5 Pro | found, but only as `ofdm-video`: 18 MHz wide with 30 kHz spacing |
+| indoor and outdoor, no drone | nothing (no false alarm; the indoor file has 1568 bursts of other traffic) |
+
+So five of eight were named blind and three were found without a name. The
+three all measure the same thing, a downlink with twice the subcarrier
+spacing, so a second rule now names OFDM with 30 kHz spacing in a drone band
+`dji-ocusync` (variant "... 30 kHz spacing", confidence 0.55 to 0.75). That
+rule is a fit to these three aircraft.
+
+It was then run on 13 recordings it was not written from (the same aircraft
+cruising and landing, and indoors at 2.437 GHz among Wi-Fi): 11 named, 2
+missed. The two misses were not the rule. In flight the measured width of
+the carrier moves by a megahertz or two from one evaluation to the next, the
+link id carries that width, and a link whose id changed was never seen twice
+in a row. A wide link now keeps the id it was first given while its family,
+centre and width stay close. With that, 13 of 13 are named.
+
+Read this with care: the names in the table are the data set's labels; the
+aircraft sit tens of metres from the receiver with 35 to 50 dB of signal;
+and among Wi-Fi the one downlink is often reported as several entries
+(pieces 4 to 18 MHz wide) because overlapping Wi-Fi frames cut it up. The
+recordings are about 0.5 GB each and are not in xng-corpus.
+
+### Control links with no recording
+
+ExpressLRS, Crossfire, FrSky, FlySky and Spektrum are still tested on
+synthetic signals only. A second search (2026-12-12) found no public IQ
+recording that can be fetched: the sets that include hobby transmitters are
+either short vectors (Noisy Drone RF, 16384 samples), spectrogram images
+(Mendeley LoRa controller set), oscilloscope captures behind a login (IEEE
+DataPort) or on request (CageDroneRF). A recording from a real transmitter
+is still the way to close this: 5 to 10 s at 20 MS/s or more, centred near
+2440 MHz (or 915/868 MHz for Crossfire and ExpressLRS 900), transmitter
+bound and on.
 
 Read this with care too:
 
@@ -222,8 +335,9 @@ Read this with care too:
   60 dB of signal. Nothing here says how the rules hold at range or among
   other traffic.
 - Each recording is 0.5 or 1 s, shorter than the two one-second
-  evaluations the live mode needs, so the benchmark evaluates such a file
-  three times over its length.
+  evaluations the live mode needs. The benchmark evaluates such a file
+  three times over its length; the mode itself now splits a short stream in
+  two when it ends (see "What it reports").
 - 120 and 200 MS/s run at 0.15 to 0.3 times real time on four cores. These
   files are for scoring, not a rate the mode can follow live.
 

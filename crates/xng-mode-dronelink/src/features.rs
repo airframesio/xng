@@ -42,7 +42,7 @@ pub const CP_SYMBOL_LENGTHS_S: [f64; 6] = [
 ];
 
 /// One burst. Times are stream time (seconds since the first sample).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct BurstFeatures {
     /// Start of the burst, s.
     pub t_start_s: f64,

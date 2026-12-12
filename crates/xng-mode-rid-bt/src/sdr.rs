@@ -85,19 +85,42 @@ impl RidBtChannelDecoder {
 
     /// Feed capture IQ; returns the drone messages decoded from it.
     pub fn process(&mut self, iq: &[Complex<f32>], source: &Provenance) -> Vec<Message> {
-        let frames = self.ble.process(iq);
-        self.collect(frames, source)
+        self.process_frames(iq, source).1
     }
 
     /// Decode what is pending at the end of a recording.
     pub fn flush(&mut self, source: &Provenance) -> Vec<Message> {
+        self.flush_frames(source).1
+    }
+
+    /// As [`process`](Self::process), also returning every advertising
+    /// packet that passed its CRC, for callers that look at more than
+    /// Remote ID (the drone-link hand-off names drones by device name).
+    pub fn process_frames(
+        &mut self,
+        iq: &[Complex<f32>],
+        source: &Provenance,
+    ) -> (Vec<xng_mode_bluetooth::BleFrame>, Vec<Message>) {
+        let frames = self.ble.process(iq);
+        let msgs = self.collect(&frames, source);
+        (frames, msgs)
+    }
+
+    /// As [`flush`](Self::flush), also returning the packets.
+    pub fn flush_frames(&mut self, source: &Provenance) -> (Vec<xng_mode_bluetooth::BleFrame>, Vec<Message>) {
         let frames = self.ble.flush();
-        self.collect(frames, source)
+        let msgs = self.collect(&frames, source);
+        (frames, msgs)
+    }
+
+    /// The link-layer receiver underneath.
+    pub fn ble_mut(&mut self) -> &mut BleChannelDecoder {
+        &mut self.ble
     }
 
     fn collect(
         &mut self,
-        frames: Vec<xng_mode_bluetooth::BleFrame>,
+        frames: &[xng_mode_bluetooth::BleFrame],
         source: &Provenance,
     ) -> Vec<Message> {
         let now = Utc::now();

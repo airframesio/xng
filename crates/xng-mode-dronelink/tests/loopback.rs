@@ -220,6 +220,20 @@ fn ocusync_type_ofdm_is_found_by_its_cyclic_prefix() {
 }
 
 #[test]
+fn ofdm_with_30_khz_spacing_is_the_newer_ocusync() {
+    // Newer DJI aircraft double the subcarrier spacing (DRFF-R2 recordings
+    // of the Mini 4 Pro, Mini 5 Pro and Mavic 3S).
+    let mut sc = Scene::new(20e6, NOISE, 62);
+    sc.add_ofdm(0.5e6, 10e6, 30e3, 0.07, 4e-3, 6e-3, false, 0.05, 2.2, 12.0);
+    let run = detect(&sc, 5_800_000_000, 2.3);
+    let r = only_link(&run);
+    assert_eq!(r.family, "dji-ocusync", "{}", r.reason);
+    assert_eq!(r.subcarrier_spacing_hz, Some(30_000.0));
+    assert!(r.variant.as_deref().unwrap_or("").contains("30 kHz"), "{:?}", r.variant);
+    assert!(r.confidence >= 0.55 && r.confidence <= 0.75, "{}", r.confidence);
+}
+
+#[test]
 fn ocusync_through_a_narrow_receiver_is_marked_wider_than_the_capture() {
     // An RTL-SDR sees 2.4 MHz of the 10 MHz signal.
     let mut sc = Scene::new(2.4e6, NOISE, 61);
@@ -312,4 +326,30 @@ fn fold_finds_a_packet_clock_and_bands_are_named() {
     assert_eq!(band_of(915e6).map(|b| b.name), Some("915"));
     assert_eq!(band_of(5.8e9).map(|b| b.name), Some("5g8"));
     assert!(band_of(1.85e9).is_none() && band_of(137e6).is_none());
+}
+
+#[test]
+fn a_recording_of_a_second_still_confirms_a_link() {
+    // Too short for two evaluations a second apart: the end of the stream
+    // is looked at in two halves instead.
+    let mut sc = Scene::new(5e6, NOISE, 90);
+    sc.add_hopper(hopper(Waveform::Lora { sf: 5 }, 812_500.0, 1507.4, 2000.0, 4), 0.0, 1.0, 8.0);
+    let run = detect(&sc, C24, 0.9);
+    let r = only_link(&run);
+    assert_eq!((r.family.as_str(), r.variant.as_deref()), ("elrs", Some("500 Hz LoRa")));
+    // A link that is only there in the second half is not confirmed.
+    let mut sc = Scene::new(5e6, NOISE, 91);
+    sc.add_hopper(hopper(Waveform::Lora { sf: 5 }, 812_500.0, 1507.4, 2000.0, 4), 0.5, 1.0, 8.0);
+    let run = detect(&sc, C24, 0.9);
+    assert!(run.links.is_empty(), "links: {:?}", run.links.keys().collect::<Vec<_>>());
+    // Nor is one that stopped before the second half.
+    let mut sc = Scene::new(5e6, NOISE, 94);
+    sc.add_hopper(hopper(Waveform::Lora { sf: 5 }, 812_500.0, 1507.4, 2000.0, 4), 0.0, 0.3, 8.0);
+    let run = detect(&sc, C24, 0.9);
+    assert!(run.links.is_empty(), "links: {:?}", run.links.keys().collect::<Vec<_>>());
+    // Short Wi-Fi and plain noise stay quiet.
+    let mut sc = Scene::new(20e6, NOISE, 92);
+    sc.add_ofdm(0.0, 16.6e6, 312.5e3, 0.25, 1.5e-3, 4e-3, true, 0.0, 1.0, 15.0);
+    assert!(detect(&sc, 2_437_000_000, 0.9).links.is_empty());
+    assert!(detect(&Scene::new(5e6, NOISE, 93), C24, 0.9).links.is_empty());
 }

@@ -164,8 +164,8 @@ table (`xng_types::drone_maker`, shared with the Wi-Fi decoder), the `ble`
 mode sends a drone message beside the usual Bluetooth one: `protocol`
 `ble_drone`, `kind` `sighting`, `id` the advertiser address, with
 `manufacturer`, `model`, `matched_by: name` and a `confidence`. One per
-address and channel every 5 seconds, from IQ only (`xng ble-sniff` tags the
-packet `drone_vendor` but does not add the sighting yet).
+address and channel every 5 seconds. `xng ble-sniff` (a sniffer dongle, no
+SDR) sends the same sighting, one per address every 5 seconds.
 
 Checked off air on the Tampere University recording
 `Parrot_mambo_control_2G` (doi:10.5281/zenodo.4264467, CC BY 4.0), cut to
@@ -174,6 +174,10 @@ Checked off air on the Tampere University recording
 three. The real packet is the fixture in `tests/drone_name.rs`. A device
 name can be set by anyone and LE addresses are usually random, so this is a
 sighting with a confidence, not proof.
+
+`drone-link` starts this receiver by itself on an advertising channel where
+it sees Bluetooth-shaped bursts and passes on the drone sightings only
+(DRONELINK.md, hand-off).
 
 ## Reference decoders
 
