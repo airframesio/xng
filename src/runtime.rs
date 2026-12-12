@@ -432,6 +432,8 @@ pub(crate) enum ModeChannel {
     Adsl(AdslChannelDecoder, Option<Box<LoraChannelDecoder>>),
     RidBt(Box<xng_mode_rid_bt::RidBtChannelDecoder>),
     Atcs(AtcsChannelDecoder),
+    /// ITC 220 MHz rail PTC, both data rates; boxed, it holds two demodulators.
+    Itc(Box<xng_mode_itc::ItcChannelDecoder>),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
@@ -599,6 +601,7 @@ impl ModeChannel {
             }
             Mode::RidBt => Ok(Self::RidBt(Box::new(xng_mode_rid_bt::RidBtChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
+            Mode::Itc => Ok(Self::Itc(Box::new(xng_mode_itc::ItcChannelDecoder::new(sample_rate, offset)?))),
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG: all three rates (512/1200/2400) at once; networks often
             // mix two rates on one frequency.
@@ -725,6 +728,7 @@ impl ModeChannel {
             Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
             Mode::RidBt => xng_mode_rid_bt::sdr::CHANNEL_PASSBAND_HZ,
             Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
+            Mode::Itc => xng_mode_itc::CHANNEL_PASSBAND_HZ,
             Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
             Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
             Mode::Eot => xng_mode_eot::CHANNEL_PASSBAND_HZ,
@@ -763,6 +767,7 @@ impl ModeChannel {
             Self::Adsl(..) => xng_mode_adsl::CHANNEL_RATE,
             Self::RidBt(d) => d.channel_rate(),
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
+            Self::Itc(_) => xng_mode_itc::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
             Self::Eot(_) => xng_mode_eot::CHANNEL_RATE,
@@ -816,6 +821,7 @@ impl ModeChannel {
             Self::Adsl(d, _) => d.level_dbfs(),
             Self::RidBt(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
+            Self::Itc(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
             Self::Eot(d) => d.level_dbfs(),
@@ -1118,6 +1124,19 @@ impl ModeChannel {
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, crc_ok)
+            }
+            Self::Itc(dec) => {
+                // Bursts with a valid header count as seen; only CRC-good
+                // ones become messages.
+                let decoded = dec.process(iq);
+                let seen = decoded.len() as u64;
+                let msgs: Vec<Message> = decoded
+                    .iter()
+                    .filter(|d| d.crc_ok())
+                    .map(|d| xng_mode_itc::to_message(d, freq, prov.clone()))
+                    .collect();
+                let ok = msgs.len() as u64;
+                (msgs, seen, ok)
             }
             Self::Aprs(dec) => {
                 let frames = dec.process(iq);

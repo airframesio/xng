@@ -4794,6 +4794,7 @@ dependencies = [
  "xng-mode-fpv",
  "xng-mode-hfdl",
  "xng-mode-iridium",
+ "xng-mode-itc",
  "xng-mode-lora",
  "xng-mode-navaid",
  "xng-mode-navtex",
@@ -5095,6 +5096,17 @@ dependencies = [
  "serde",
  "serde_json",
  "xng-acars",
+ "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-itc"
+version = "0.36.0"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "serde_json",
  "xng-dsp",
  "xng-types",
 ]

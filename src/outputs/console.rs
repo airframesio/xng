@@ -708,6 +708,62 @@ pub fn summary(msg: &Message) -> String {
             }
             s
         }
+        MessageBody::Itc { kind, details } => {
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str());
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
+            let mut s = format!("ITC {kind} {}", text("rate").unwrap_or(""));
+            match kind.as_str() {
+                "beacon" => {
+                    if let (Some(id), Some(lat), Some(lon)) = (text("radio_id"), num("latitude"), num("longitude")) {
+                        s.push_str(&format!(" base={id} {lat:.5},{lon:.5}"));
+                    }
+                    if let Some(ch) = num("channel") {
+                        s.push_str(&format!(" ch={ch}"));
+                    }
+                    if let Some(list) = details.get("channel_list") {
+                        s.push_str(&format!(" list={list}"));
+                    }
+                }
+                "wayside" | "wayside_response" => {
+                    if let Some(w) = text("wayside") {
+                        s.push_str(&format!(" wiu={w}"));
+                    }
+                    if let Some(rr) = text("railroad_mark") {
+                        s.push_str(&format!(" rr={rr}"));
+                    }
+                    if let Some(st) = text("status") {
+                        s.push_str(&format!(" status={st}"));
+                    }
+                    match details.get("changed").and_then(|v| v.as_bool()) {
+                        Some(true) => s.push_str(" changed"),
+                        Some(false) => s.push_str(" unchanged"),
+                        None => {}
+                    }
+                }
+                "time" => {
+                    if let (Some(id), Some(t)) = (text("radio_id"), text("time_utc")) {
+                        s.push_str(&format!(" base={id} {t}"));
+                    }
+                }
+                "control" => {
+                    if let Some(id) = text("radio_id") {
+                        s.push_str(&format!(" base={id} seq={} slots={}", num("sequence").unwrap_or(0.0), text("slot_data").unwrap_or("")));
+                    }
+                }
+                "unicast" => {
+                    if let (Some(t), Some(r)) = (text("transmitter"), text("receiver")) {
+                        s.push_str(&format!(" {t}>{r}"));
+                    }
+                    if let Some(t) = text("text") {
+                        s.push_str(&format!(" · {t}"));
+                    }
+                }
+                _ => {
+                    s.push_str(&format!(" type={} data={}", text("packet_type").unwrap_or("?"), text("payload").unwrap_or("")));
+                }
+            }
+            s
+        }
         MessageBody::Atcs { kind, details } => {
             let mut s = format!("ATCS {kind}");
             for (key, label) in [("source", "src"), ("destination", "dst"), ("channel_group", "grp"), ("send_seq", "ps"), ("recv_seq", "pr")] {

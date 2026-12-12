@@ -193,6 +193,15 @@ if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v 
   rm -rf "$tmp"
 fi
 
+# ITC 220 MHz real recording (Signal Identification Wiki I-ETMS sample,
+# converted to 96 kS/s baseband; private corpus only). Counts bursts whose
+# CRC passes: 13 wayside status messages. The center frequency is a
+# placeholder, the recording does not say its channel.
+ITC_REC="${XNG_CORPUS:-}/iq/itc/ietms_sigidwiki_usb_96k.cs16"
+if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ITC_REC" ]; then
+  check itc_real_sigidwiki "$(count_crc "$ITC_REC" cs16 itc 96000 220137500 220137500)"
+fi
+
 # Airband voice: 45 s of real London ATC (SDRangel's public airband.zip IQ
 # sample, 2021-12-16), cut from 3 MS/s at 119.5 MHz to 1 MS/s cu8 at
 # 118.75 MHz (release asset). Four active channels hold 15 calls by a
