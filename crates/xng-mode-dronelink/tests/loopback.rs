@@ -342,6 +342,11 @@ fn a_recording_of_a_second_still_confirms_a_link() {
     sc.add_hopper(hopper(Waveform::Lora { sf: 5 }, 812_500.0, 1507.4, 2000.0, 4), 0.5, 1.0, 8.0);
     let run = detect(&sc, C24, 0.9);
     assert!(run.links.is_empty(), "links: {:?}", run.links.keys().collect::<Vec<_>>());
+    // Nor is one that stopped before the second half.
+    let mut sc = Scene::new(5e6, NOISE, 94);
+    sc.add_hopper(hopper(Waveform::Lora { sf: 5 }, 812_500.0, 1507.4, 2000.0, 4), 0.0, 0.3, 8.0);
+    let run = detect(&sc, C24, 0.9);
+    assert!(run.links.is_empty(), "links: {:?}", run.links.keys().collect::<Vec<_>>());
     // Short Wi-Fi and plain noise stay quiet.
     let mut sc = Scene::new(20e6, NOISE, 92);
     sc.add_ofdm(0.0, 16.6e6, 312.5e3, 0.25, 1.5e-3, 4e-3, true, 0.0, 1.0, 15.0);

@@ -347,6 +347,11 @@ impl LinkTracker {
         for k in 1..=parts {
             out = self.evaluate(now_s * k as f64 / parts as f64);
         }
+        // The evaluations overlap (each sees everything up to its time),
+        // so a link confirmed here was found in the first part by itself.
+        // It must also still be on air in the last part.
+        let last_part_s = now_s * (parts - 1) as f64 / parts as f64;
+        out.retain(|r| parts == 1 || r.last_seen_s >= last_part_s);
         out
     }
 
@@ -368,6 +373,15 @@ impl LinkTracker {
             verdicts.push(classify_narrow(&g, self.center_hz, self.rate, self.hop_s, span_s));
         }
         let mut out = Vec::new();
+        // Ids that a group of this evaluation carries exactly: a drifting
+        // neighbour must not take one of these over.
+        let exact: Vec<String> = verdicts
+            .iter()
+            .filter_map(|v| match v {
+                Verdict::Link(r) if self.links.contains_key(&r.id) => Some(r.id.clone()),
+                _ => None,
+            })
+            .collect();
         for v in verdicts {
             match v {
                 Verdict::Wifi => self.rejected[0] += 1,
@@ -386,8 +400,9 @@ impl LinkTracker {
                     // flight) is still the same link: keep the id it had.
                     if is_wide_hz(r.bandwidth_hz) && !self.links.contains_key(&r.id) {
                         let (c, w) = (r.center_hz as f64, r.bandwidth_hz);
-                        let same = self.links.iter().find(|(_, l)| {
+                        let same = self.links.iter().find(|(id, l)| {
                             l.last_eval != evals
+                                && !exact.contains(id)
                                 && l.last_eval + 2 >= evals
                                 && l.family == r.family
                                 && l.wide

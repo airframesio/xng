@@ -39,7 +39,7 @@ detail card, not on the map. A link is reported after it has been seen in two
 evaluations one second apart (about 2 s after it comes up), then every second
 while it lasts. A recording that ends before the second evaluation (a 1 s
 file, say) is looked at again when it ends: it is cut into equal parts and a
-link has to show in two of them, so `xng decode -m drone-link` reports a
+link has to show in the first part by itself and still be on air in the last, so `xng decode -m drone-link` reports a
 link from a file of about a second too.
 
 | family | what | how it is recognised |

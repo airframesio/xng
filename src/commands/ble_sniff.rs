@@ -54,8 +54,18 @@ pub fn messages(
     session
         .push(rec)
         .into_iter()
-        .flat_map(|d| one(d, when, rec.ts, bt5_only, &source))
+        .flat_map(|d| one(d, when, capture_clock(rec.ts), bt5_only, &source))
         .collect()
+}
+
+/// Capture time for rate limiting. A record without a timestamp (pcapng
+/// Simple Packet Block, `ts` 0) gets the time since the first such record.
+fn capture_clock(ts: f64) -> f64 {
+    if ts != 0.0 {
+        return ts;
+    }
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64()
 }
 
 /// Whether a drone sighting for `addr` is due: one per address every
@@ -66,7 +76,7 @@ fn sighting_due(addr: [u8; 6], ts: f64) -> bool {
     let mut guard = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let last = guard.get_or_insert_with(Default::default);
     if last.len() > 1024 {
-        last.clear();
+        last.retain(|_, t| ts >= *t && ts - *t < xng_mode_bluetooth::DRONE_REPORT_S);
     }
     match last.get(&addr) {
         Some(&t) if ts >= t && ts - t < xng_mode_bluetooth::DRONE_REPORT_S => false,
