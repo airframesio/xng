@@ -3482,14 +3482,16 @@ function render() {
     const nm = String(r.name || '');
     const state = role === 'base'
       ? [r.channel != null ? 'ch ' + r.channel : '', r.frames ? `${r.busy_frames || 0}/${r.frames} frames with grants` : '', r.utc ? String(r.utc).slice(11, 19) + 'Z' : ''].filter(Boolean).join(' · ')
-      : String(r.state || r.status || '') + (r.layout === 'guessed' && r.state ? ' (guessed)' : '');
+      : String(r.state || r.status || '');
+    // Added after the text is cut to length, so a long guessed reading keeps it.
+    const guessMark = role !== 'base' && r.layout === 'guessed' && r.state ? ' (guessed)' : '';
     ents.push({
       k: 'r' + role + ':' + id, id, type: 'rail', lat: r.lat ?? null, lon: r.lon ?? null, srcs: [], expandable: false,
       color: '#e0af68', name: `${ic(emoji)}${escapeHtml(nm || id)}`, seen: r.seen,
       sv: { id, flight: '', icao: '', reg: String(r.railroad || ''), type: role, alt: undefined, kt: undefined, msgs: r.msgs, seen: r.seen || 0 },
       cols: ['', '', escapeHtml(String(r.railroad || '')), 'ITC ' + escapeHtml(role), '', '', safe(r.msgs)],
       f: { role: escapeHtml(role), unit: escapeHtml(id), name: escapeHtml(nm), rr: escapeHtml(String(r.railroad || '')),
-        state: escapeHtml(state.slice(0, 90)), changed: r.changed ? fmtAge(s.now - r.changed) + ' ago' : '',
+        state: escapeHtml(state.slice(0, 90) + guessMark), changed: r.changed ? fmtAge(s.now - r.changed) + ' ago' : '',
         base: escapeHtml(String(r.base || '')), msgs: safe(r.msgs) },
       // Sort the last-change column by its time, not by the text shown.
       sn: { changed: r.changed || '' },
