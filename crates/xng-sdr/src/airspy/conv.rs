@@ -58,8 +58,9 @@ const DC_ALPHA: f64 = 0.05;
 /// 12-bit samples to ±1.0 full scale, as libairspy's `FLOAT32_IQ` gives.
 const SCALE: f32 = 1.0 / 2048.0;
 
-/// Outputs per FIR block: 32 floats are four AVX or eight SSE/NEON registers.
-const BLOCK: usize = 32;
+/// Outputs per FIR block: 64 floats are eight AVX or sixteen NEON registers
+/// (4% faster than 32 on AVX2 at 10 MS/s; the SSE2 fallback was not measured).
+const BLOCK: usize = 64;
 
 /// Which build of the inner loops to run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

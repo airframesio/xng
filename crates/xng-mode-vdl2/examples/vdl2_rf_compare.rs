@@ -212,7 +212,8 @@ fn clip_rails(fmt: IqFormat) -> Option<(f32, f32)> {
         IqFormat::Cu8 => Some((-1.0, 1.0)),
         IqFormat::Cs8 => Some((-1.0, 127.0 / 128.0)),
         IqFormat::Cs16 => Some((-1.0, 32_767.0 / 32_768.0)),
-        IqFormat::Cf32 => None,
+        // cf32, and raw Airspy u16 when xng-sdr has its `airspy` feature.
+        _ => None,
     }
 }
 
@@ -272,7 +273,7 @@ impl Health {
                     self.clip_lo, self.clip_hi
                 )
             }
-            None => "clip=n/a (cf32)".to_string(),
+            None => "clip=n/a".to_string(),
         };
         format!(
             "rms={rms_dbfs:>6.1} dBFS  dc=({dc_re:+.4},{dc_im:+.4}) |dc|={dc_mag_db:>6.1} dBFS  {clip}"

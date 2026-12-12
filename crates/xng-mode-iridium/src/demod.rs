@@ -62,6 +62,11 @@ pub struct DemodBurst {
     /// (`XNG_IRIDIUM_MAX_EFFORT`); `None` on the default hard path. Derived
     /// from each QPSK symbol's distance from its decision boundary (IRID-5).
     pub soft: Option<Vec<f32>>,
+    /// Where the frame's unique word starts, in channel samples (pairs up the
+    /// same frame from two filters). From `process`: counted from the start
+    /// of the stream, across buffer drains. From `acquire_multi` and
+    /// `acquire_at`: counted from the start of the `chan` slice passed in.
+    pub uw_pos: f64,
 }
 
 pub struct IridiumDemod {
@@ -143,6 +148,9 @@ pub struct IridiumDemod {
     /// (the hard path is unchanged); set XNG_IRIDIUM_MAX_EFFORT to enable.
     max_effort: bool,
 }
+
+/// Search half-width, symbols, around each slot `acquire_at` retries.
+const RETRY_SYMS: f64 = 2.0;
 
 impl IridiumDemod {
     pub fn new(channel_rate: f64) -> Self {
@@ -540,7 +548,7 @@ impl IridiumDemod {
                 let cfo_hz = theta as f64 * SYMBOL_RATE / std::f64::consts::TAU;
                 // Legacy single-pass path: hard bits only. The soft-decode
                 // max-effort path runs through `acquire_multi`/`demod_from`.
-                out.push(DemodBurst { bits, cfo_hz, soft: None });
+                out.push(DemodBurst { bits, cfo_hz, soft: None, uw_pos });
             }
             self.cursor = uw_pos + symbols.len() as f64 * self.sps;
         }
@@ -682,7 +690,7 @@ impl IridiumDemod {
         if bits.len() >= 24 && valid {
             let cfo_hz = theta as f64 * SYMBOL_RATE / std::f64::consts::TAU;
             let soft = if self.max_effort { Some(soft) } else { None };
-            (Some(DemodBurst { bits, cfo_hz, soft }), n_sym)
+            (Some(DemodBurst { bits, cfo_hz, soft, uw_pos }), n_sym)
         } else {
             (None, n_sym)
         }
@@ -859,6 +867,19 @@ impl IridiumDemod {
     /// access-code + CRC decide), demodulate the frame, and advance past it.
     /// `burst_start` is the detector's pre-roll length in channel samples.
     pub fn acquire_multi(&mut self, chan: &[Complex<f32>], burst_start: f64) -> Vec<DemodBurst> {
+        self.acquire(chan, burst_start, None)
+    }
+
+    /// Demodulate only the frames whose unique words sit near `uw_targets`
+    /// (channel samples), searching ±RETRY_SYMS symbols around each instead
+    /// of the full multi-frame scan. For re-demodulating, through another
+    /// filter, slots a first pass already located.
+    pub fn acquire_at(&mut self, chan: &[Complex<f32>], burst_start: f64, uw_targets: &[f64]) -> Vec<DemodBurst> {
+        self.acquire(chan, burst_start, Some(uw_targets))
+    }
+
+    fn acquire(&mut self, chan: &[Complex<f32>], burst_start: f64, targets: Option<&[f64]>) -> Vec<DemodBurst> {
+        let target_syms = RETRY_SYMS;
         self.buf.clear();
         self.buf.extend_from_slice(chan);
         self.start_abs = 0.0;
@@ -914,11 +935,34 @@ impl IridiumDemod {
             .collect();
         // gr's multi-frame loop is unbounded; cap generously (a 90 ms burst holds
         // ~11 duplex slots; long IRA/simplex frames fewer).
-        for _ in 0..32 {
-            if search_lo + min_frame > end {
-                break;
-            }
-            let hi = (search_lo + span).min(end);
+        let mut next_target = 0;
+        // Targeted: one pass per target, however many.
+        let attempts = targets.map_or(32, <[f64]>::len);
+        for _ in 0..attempts {
+            let hi = match targets {
+                Some(ts) => {
+                    let Some(&t) = ts.get(next_target) else { break };
+                    next_target += 1;
+                    // Sync (preamble) start of this slot, ± the window; the
+                    // frame's CFO is estimated at its own preamble.
+                    // Both bounds come from the target before clipping, so
+                    // a slot near the start keeps its centre.
+                    let w = target_syms * self.sps;
+                    let lo = (t - 16.0 * self.sps - w).floor();
+                    search_lo = lo.max(0.0);
+                    cfo_pos = search_lo + w;
+                    if search_lo + min_frame > end {
+                        continue;
+                    }
+                    (lo + 2.0 * w + 1.0).min(end)
+                }
+                None => {
+                    if search_lo + min_frame > end {
+                        break;
+                    }
+                    (search_lo + span).min(end)
+                }
+            };
             // Re-estimate this frame's CFO from scratch (gr-faithful per-frame
             // acquisition); fall back to the onset estimate if the FFT fails.
             let theta = if self.sq_cfo {
@@ -932,7 +976,12 @@ impl IridiumDemod {
             // cfo_refine>0, the residual-CFO slope `db` is searched jointly with
             // timing and carried to the demod (best = corr, o, db, access, sync).
             let best = self.sync_search(search_lo, hi, theta, &db_grid, off0, n_corr, &SYNCS);
-            let Some((_, o, db, access, sync)) = best else { break };
+            let Some((_, o, db, access, sync)) = best else {
+                if targets.is_some() {
+                    continue;
+                }
+                break;
+            };
             let theta_eff = theta + db;
             let uw_pos = o + 16.0 * self.sps;
             let mut acc_uw = Complex::new(0.0f32, 0.0);
@@ -944,6 +993,9 @@ impl IridiumDemod {
             let (frame, n_sym) = self.demod_from(uw_pos, theta_eff, acc_uw.arg(), access, sync);
             if let Some(f) = frame {
                 out.push(f);
+            }
+            if targets.is_some() {
+                continue;
             }
             // Advance past this frame to look for the next one; a short read
             // means the burst's sustained power is gone (end of burst).

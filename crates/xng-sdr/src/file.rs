@@ -17,6 +17,11 @@ pub enum IqFormat {
     Cs8,
     /// 8-bit unsigned offset-127.5 I/Q (`.cu8`, RTL-SDR).
     Cu8,
+    /// Raw Airspy samples: unsigned 16-bit real at twice the IQ rate
+    /// (`airspy_rx -t 4`, `.u16`), turned into IQ by the same converter the
+    /// live Airspy backend uses, so a file replays exactly the live path.
+    #[cfg(feature = "airspy")]
+    U16r,
 }
 
 impl IqFormat {
@@ -25,6 +30,9 @@ impl IqFormat {
             IqFormat::Cf32 => 8,
             IqFormat::Cs16 => 4,
             IqFormat::Cs8 | IqFormat::Cu8 => 2,
+            // Two raw u16 samples per IQ sample.
+            #[cfg(feature = "airspy")]
+            IqFormat::U16r => 4,
         }
     }
 
@@ -35,6 +43,8 @@ impl IqFormat {
             "cs16" | "sc16" => Some(IqFormat::Cs16),
             "cs8" | "sc8" => Some(IqFormat::Cs8),
             "cu8" => Some(IqFormat::Cu8),
+            #[cfg(feature = "airspy")]
+            "u16" | "u16r" => Some(IqFormat::U16r),
             _ => None,
         }
     }
@@ -49,6 +59,8 @@ impl std::str::FromStr for IqFormat {
             "cs16" | "sc16" => Ok(IqFormat::Cs16),
             "cs8" | "sc8" => Ok(IqFormat::Cs8),
             "cu8" => Ok(IqFormat::Cu8),
+            #[cfg(feature = "airspy")]
+            "u16r" | "u16" => Ok(IqFormat::U16r),
             other => Err(format!("unknown IQ format: {other}")),
         }
     }
@@ -61,6 +73,8 @@ pub struct FileIqSource {
     sample_rate: f64,
     center_freq_hz: u64,
     byte_buf: Vec<u8>,
+    #[cfg(feature = "airspy")]
+    airspy: Option<(crate::airspy::conv::AirspyConverter, Vec<u16>, Vec<Complex<f32>>)>,
 }
 
 impl FileIqSource {
@@ -98,6 +112,8 @@ impl FileIqSource {
             sample_rate,
             center_freq_hz,
             byte_buf: Vec::new(),
+            #[cfg(feature = "airspy")]
+            airspy: None,
         }
     }
 }
@@ -157,6 +173,18 @@ impl IqSource for FileIqSource {
                         (chunk[1] as f32 - 127.5) / 127.5,
                     );
                 }
+            }
+            #[cfg(feature = "airspy")]
+            IqFormat::U16r => {
+                let (conv, raw, iq) = self
+                    .airspy
+                    .get_or_insert_with(|| (crate::airspy::conv::AirspyConverter::new(), Vec::new(), Vec::new()));
+                raw.clear();
+                raw.extend(bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])));
+                iq.clear();
+                conv.process(raw, iq);
+                buf[..iq.len()].copy_from_slice(iq);
+                return Ok(iq.len());
             }
         }
         Ok(samples)

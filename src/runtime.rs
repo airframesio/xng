@@ -537,6 +537,7 @@ impl ModeChannel {
                 // SBD/ACARS traffic, which hops across duplex channels.
                 if offset.abs() < 1e-6 {
                     let mut d = IridiumWidebandDecoder::new(sample_rate)?;
+                    d.set_capture_center(freq as f64);
                     // Live: lighten the work rather than fall behind the radio.
                     d.set_shed_load(effort == DemodEffort::Live);
                     Ok(Self::IridiumWide(d))
@@ -958,15 +959,7 @@ impl ModeChannel {
                     }
                 }
                 let seen = frames.len() as u64;
-                let level = dec.level_dbfs();
-                let msgs = frames
-                    .iter()
-                    .map(|(off, f)| {
-                        let f_hz = (freq as i64 + off.round() as i64).max(0) as u64;
-                        xng_mode_iridium::to_message(f, f_hz, level, prov.clone())
-                    })
-                    .collect();
-                (msgs, seen, seen)
+                (iridium_wide_messages(&frames, freq, prov), seen, seen)
             }
             Self::Hfdl(dec) => {
                 let events = dec.process(iq);
@@ -1379,11 +1372,37 @@ impl ModeChannel {
     }
 }
 
+/// Wideband Iridium frames as messages: each burst's offset from the capture
+/// centre and the signal level when its burst finished.
+fn iridium_wide_messages(
+    frames: &[(f64, f32, xng_mode_iridium::ira::IridiumFrame)],
+    freq: u64,
+    prov: &Provenance,
+) -> Vec<Message> {
+    frames
+        .iter()
+        .map(|(off, level, f)| {
+            let f_hz = (freq as i64 + off.round() as i64).max(0) as u64;
+            xng_mode_iridium::to_message(f, f_hz, *level, prov.clone())
+        })
+        .collect()
+}
+
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
     /// and an ident still being keyed, a sonde frame cut short, a navaid's
     /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        if let Self::IridiumWide(dec) = self {
+            // Bursts still demodulating on the worker pool at end of stream.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_iridium::CHANNEL_RATE);
+            let frames = dec.finish();
+            let seen = frames.len() as u64;
+            let msgs = iridium_wide_messages(&frames, freq, &prov);
+            out.push(ChannelOut { freq, level: dec.level_dbfs(), msgs, seen, ok: seen });
+            return;
+        }
         if let Self::AirbandSet(set) = self {
             let results = set.finish(|k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
             for (_k, freq, level, msgs, seen, ok) in results {

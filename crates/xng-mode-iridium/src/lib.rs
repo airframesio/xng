@@ -15,6 +15,7 @@ pub mod sbd;
 pub mod u3;
 pub mod voice;
 pub mod wideband;
+pub mod burstdemod;
 pub mod modulate;
 
 use chrono::Utc;
@@ -324,7 +325,15 @@ pub struct IridiumWidebandDecoder {
     samples_seen: u64,
     input_rate: f64,
     level: f32,
+    /// Block weights for the signal-level average (see `track_level`).
+    level_w: Vec<f32>,
+    level_decay: f32,
 }
+
+/// Signal-level average: level += LEVEL_ALPHA·(|x|² − level) per sample.
+const LEVEL_ALPHA: f64 = 1e-5;
+/// Samples per closed-form step of that average.
+const LEVEL_BLOCK: usize = 4096;
 
 impl IridiumWidebandDecoder {
     /// `input_rate` is the wideband capture rate; per sub-channel DDCs resample
@@ -337,17 +346,35 @@ impl IridiumWidebandDecoder {
             samples_seen: 0,
             input_rate,
             level: 0.0,
+            // Over a block of B samples the per-sample average unrolls to
+            // level_B = (1-a)^B·level_0 + Σ_i a(1-a)^(B-1-i)·|x_i|².
+            level_w: (0..LEVEL_BLOCK)
+                .map(|i| (LEVEL_ALPHA * (1.0 - LEVEL_ALPHA).powi((LEVEL_BLOCK - 1 - i) as i32)) as f32)
+                .collect(),
+            level_decay: (1.0 - LEVEL_ALPHA).powi(LEVEL_BLOCK as i32) as f32,
         })
     }
 
-    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(f64, ira::IridiumFrame)> {
-        for x in input {
-            self.level += 1e-5 * (x.norm_sqr() - self.level);
-        }
+    /// Feed wideband IQ. Bursts demodulate on the worker pool, so the frames
+    /// returned may come from earlier calls; each carries the signal level
+    /// (dBFS) of the call that finished its burst. `finish` returns the rest.
+    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(f64, f32, ira::IridiumFrame)> {
+        self.track_level(input);
         self.samples_seen += input.len() as u64;
         let time = self.samples_seen as f64 / self.input_rate;
+        let bursts = self.wb.process_stamped(input, (time, self.level_dbfs()));
+        self.decode(bursts)
+    }
+
+    /// End of stream: wait for the bursts still demodulating and decode them.
+    pub fn finish(&mut self) -> Vec<(f64, f32, ira::IridiumFrame)> {
+        let bursts = self.wb.finish();
+        self.decode(bursts)
+    }
+
+    fn decode(&mut self, bursts: Vec<(wideband::Stamp, wideband::WidebandBurst)>) -> Vec<(f64, f32, ira::IridiumFrame)> {
         let mut out = Vec::new();
-        for burst in self.wb.process(input) {
+        for ((time, level), burst) in bursts {
             // Prefer the matched-filter alternate whenever it yields a valid
             // frame — that's where the weak-burst IDA yield comes from. Fall
             // back to the unfiltered primary when the alternate is invalid
@@ -370,7 +397,17 @@ impl IridiumWidebandDecoder {
                 &mut self.pager,
                 &mut frames,
             );
-            out.extend(frames.into_iter().map(|f| (burst.offset_hz, f)));
+            // Diagnostics: XNG_IRIDIUM_EMIT_TIME puts the burst's sample time
+            // (seconds from stream start, to the read chunk) in its details.
+            let emit_time = std::env::var("XNG_IRIDIUM_EMIT_TIME").is_ok();
+            out.extend(frames.into_iter().map(|mut f| {
+                if emit_time {
+                    if let Some(d) = f.details.as_object_mut() {
+                        d.insert("t_s".into(), serde_json::json!(time));
+                    }
+                }
+                (burst.offset_hz, level, f)
+            }));
         }
         out
     }
@@ -392,6 +429,31 @@ impl IridiumWidebandDecoder {
     /// True while the decoder lightens its work to keep up.
     pub fn lightened(&self) -> bool {
         self.wb.lightened()
+    }
+
+    /// See [`wideband::IridiumWideband::set_capture_center`].
+    pub fn set_capture_center(&mut self, hz: f64) {
+        self.wb.set_capture_center(hz);
+    }
+
+    /// The per-sample level average, a whole block at a time where it can be:
+    /// a weighted sum the compiler vectorizes instead of one dependent update
+    /// per input sample. Same average, different rounding.
+    fn track_level(&mut self, input: &[Complex<f32>]) {
+        const W: usize = 8;
+        let mut blocks = input.chunks_exact(LEVEL_BLOCK);
+        for blk in &mut blocks {
+            let mut acc = [0.0f32; W];
+            for (xs, ws) in blk.chunks_exact(W).zip(self.level_w.chunks_exact(W)) {
+                for l in 0..W {
+                    acc[l] += ws[l] * xs[l].norm_sqr();
+                }
+            }
+            self.level = self.level_decay * self.level + acc.iter().sum::<f32>();
+        }
+        for x in blocks.remainder() {
+            self.level += LEVEL_ALPHA as f32 * (x.norm_sqr() - self.level);
+        }
     }
 }
 
