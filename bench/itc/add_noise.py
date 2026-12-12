@@ -32,12 +32,17 @@ burst = np.percentile(power, 97)
 
 
 def resample(c, rate):
+    """Changes the rate in the frequency domain: pads the spectrum to go
+    up, keeps its middle to go down."""
     n = len(c)
     m = int(round(n * rate / fs))
     spectrum = np.fft.fftshift(np.fft.fft(c))
-    wide = np.zeros(m, complex)
-    wide[(m - n) // 2:(m - n) // 2 + n] = spectrum
-    return np.fft.ifft(np.fft.ifftshift(wide)) * (m / n)
+    if m >= n:
+        out = np.zeros(m, complex)
+        out[(m - n) // 2:(m - n) // 2 + n] = spectrum
+    else:
+        out = spectrum[(n - m) // 2:(n - m) // 2 + m]
+    return np.fft.ifft(np.fft.ifftshift(out)) * (m / n)
 
 
 rng = np.random.default_rng(1)

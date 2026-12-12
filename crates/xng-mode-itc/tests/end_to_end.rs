@@ -48,7 +48,9 @@ fn add_noise(iq: &mut [Complex<f32>], sigma: f32, seed: u64) {
 }
 
 fn run(iq: &[Complex<f32>], rate: f64, offset: f64) -> Vec<ItcDecoded> {
-    let mut dec = ItcChannelDecoder::new(rate, offset).unwrap();
+    // An empty book: field lists a user has configured through the
+    // environment must not change what these tests see.
+    let mut dec = ItcChannelDecoder::with_book(rate, offset, Default::default()).unwrap();
     let mut found = Vec::new();
     for chunk in iq.chunks(4096) {
         found.extend(dec.process(chunk));
@@ -170,4 +172,80 @@ fn repeated_wayside_status_reports_change() {
     assert_eq!(v["layout"], "guessed");
     assert_eq!(v["summary"], "sw1=reverse sig1=stop sig2=stop sig3=stop");
     assert_eq!(v["packet_type"], "33");
+}
+
+/// A message too long for one packet, sent as three unicast bursts at
+/// full rate with other traffic between them, comes out joined on the
+/// burst that completes it.
+#[test]
+fn unicast_fragment_joined_across_bursts() {
+    use xng_mode_itc::network::{crc32, fragment_packets, Content};
+    let payload: Vec<u8> = (0..260u32).map(|i| (i * 11 + 5) as u8).collect();
+    let mut message = vec![4, 0x08, 0x20, 1, 0x09];
+    message.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+    message.extend_from_slice(&42u32.to_be_bytes());
+    message.extend_from_slice(&1_765_500_000u32.to_be_bytes());
+    let (source, destination) = ("up.l.up.1234:itc", "up.b:itc.bos1");
+    message.push((4 + source.len() + destination.len() + 2) as u8);
+    message.extend_from_slice(&[0, 120, 0, 0x38]);
+    message.extend_from_slice(source.as_bytes());
+    message.push(0);
+    message.extend_from_slice(destination.as_bytes());
+    message.push(0);
+    message.extend_from_slice(&payload);
+    let crc = crc32(&message);
+    message.extend_from_slice(&crc.to_be_bytes());
+    let mut body = vec![0; 7];
+    body.extend_from_slice(b"l.up.up+1234\0b.up.bos\0");
+    body.extend_from_slice(&message);
+    let packets = fragment_packets(0x1857A7, 0x185872, 0x21, 2, 0xE, &body, 12);
+    assert_eq!(packets.len(), 3);
+
+    let mut iq = silence(2000);
+    for (i, p) in packets.iter().enumerate() {
+        let bits = burst_bits(0x70, p, [0; 4]);
+        iq.extend(modulate_iq(&bits, 16000.0, CHANNEL_RATE, 150.0, 0.5));
+        iq.extend(silence(1500));
+        if i == 0 {
+            // A wayside status from another radio in between.
+            let bits = burst_bits(0x33, &REAL_WAYSIDE, REAL_TRAILER);
+            iq.extend(modulate_iq(&bits, 8000.0, CHANNEL_RATE, 0.0, 0.5));
+            iq.extend(silence(1500));
+        }
+    }
+    add_noise(&mut iq, 0.01, 5);
+    let got = run(&iq, CHANNEL_RATE, 0.0);
+    let unicast: Vec<_> = got
+        .iter()
+        .filter(|d| d.crc_ok() && d.burst.burst.header.ptype == 0x70)
+        .collect();
+    assert_eq!(unicast.len(), 3);
+    let first = xng_mode_itc::details(unicast[0]);
+    assert_eq!(first["fragment_complete"], false);
+    assert_eq!(first["sequence"], 0);
+    assert_eq!(first["segments"], 12);
+    assert_eq!(first["locomotive"], "UP 1234");
+    assert_eq!(first["message_number"], 2080);
+    assert_eq!(
+        xng_mode_itc::details(unicast[1])["fragment_complete"],
+        false
+    );
+    let last = xng_mode_itc::details(unicast[2]);
+    assert_eq!(last["fragment_complete"], true);
+    assert_eq!(last["fragment_packets"], 3);
+    assert_eq!(last["source_radio"], "1857a7");
+    assert_eq!(last["message_source"], source);
+    assert_eq!(last["message_destination"], destination);
+    assert_eq!(last["message_length_ok"], true);
+    assert_eq!(last["message_crc_ok"], true);
+    assert_eq!(last["message_complete"], true);
+    let whole = unicast[2].fragment.as_ref().expect("fragment");
+    assert_eq!(whole.body, body);
+    let Some(Content::Message {
+        message: Some(m), ..
+    }) = whole.content()
+    else {
+        panic!("content");
+    };
+    assert_eq!(m.body, payload);
 }

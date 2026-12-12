@@ -28,3 +28,14 @@ Full rate: `openitc_harness file.cf32 8 6` (third argument is samples per
 symbol, 6 at 96 kS/s). `s2p -m FR` wants 12 samples per symbol, so feed it
 the recording resampled to 192 kS/s (the corpus `SOURCES.md` says how the
 96 kS/s file was made from the IQ WAV; do the same at 192000).
+
+Unicast fragments: neither recording has a readable unicast packet, so
+the joining was compared on generated ones. `cargo run --release -p
+xng-mode-itc --example itc_gen -- out.cf32 HR 0.2 < packets.txt` writes
+a baseband file from lines of `TT HEX` (packet type and data). Add a
+little noise, then feed the file to `s2p` with `feed_s2p.py ... gate
+0.003 out.cf32` (burst gates from the noise-free file) and to
+`--example itc_file`. `s2p` gives out a joined fragment as one type 70
+packet (run it with `-D` to see each burst it decodes); xng reports it
+in `fragment_body` on the packet that completes it. On six messages of
+107 to 2,597 bytes in 1 to 15 packets both gave the same bytes.
