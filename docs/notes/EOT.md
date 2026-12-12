@@ -162,13 +162,13 @@ original slice LSB-first — reproduced here by `field_rev`.
 
 | Bits | Field | Notes |
 |---|---|---|
-| `[11:13]` | chaining | 2 bits, surfaced **raw** as `chaining` (`(p[11]<<1)\|p[12]`); meaning undocumented publicly |
-| `[13:15]` | battery condition | 2 bits, reversed; 11 OK, 10 Low, 01 Very Low, 00 Not Monitored |
+| `[11:13]` | chaining | 2 bits, reversed; MSB = first block, LSB = last block; 11 = a message of one block |
+| `[13:15]` | battery condition | 2 bits, reversed; 11 OK, 10 Low, 01 Dead, 00 Not Monitored (later revisions; the initial standard says "very weak", PyEOT "Very Low") |
 | `[15:18]` | message type | 3 bits; `0b111` ⇒ status/arm message |
 | `[18:35]` | unit address | 17 bits, reversed → integer (the device's programmed ID) |
 | `[35:42]` | brake-pipe pressure | 7 bits, reversed → psig integer |
-| `[42:49]` | battery charge | 7 bits, reversed → `raw/127·100` percent (rounded) |
-| `[49]` | spare | 1 bit |
+| `[42]` | spare | 1 bit (two-way units) |
+| `[43:50]` | battery charge used | 7 bits, reversed → percent of charge used: 0-100, 101-127 invalid data (two-way units) |
 | `[50]` | valve circuit / disconnect | 1 bit |
 | `[51]` | conf / arm indicator | 1 bit; with message type `0b111`: 0 Arming, 1 Armed |
 | `[52]` | turbine (charger running) | 1 bit |
@@ -182,8 +182,13 @@ original slice LSB-first — reproduced here by `field_rev`.
 every other message type.
 
 The 2 **chaining** bits (`[11:13]`) fall inside the BCH-protected data
-block, but **neither cited decoder names their meaning**, so they are
-surfaced raw and the gap is noted (see Known limitations).
+block. The standard defines them: the MSB flags the first
+block of a message and the LSB the last, so 11 is a message of one block
+(every frame seen off air) and a chain of three is 10, 00, 01. The
+initial standard and later revisions send them LSB first, like every
+other field, so `packet[11]` is the last-block flag. xng read them the
+other way round before December 2026, which only mattered for chained
+messages.
 
 ## BCH(63,45) ciphered check (`bch.rs`)
 
@@ -250,6 +255,17 @@ external reference; the off-air recording is.
 - **One public recording.** PyEOT's three bursts are clean; more off-air
   EOT and any HOT recording would widen the check (SIGIDWIKI has an MP3
   that the cloud build host cannot fetch).
+- **Two-way spare and battery charge.** The initial standard leaves data
+  bits 31-38 to the manufacturer. Later revisions define bit 31 as spare
+  and bits 32-38 as the percent of battery charge used (101-127 mean
+  invalid data; the field may no longer carry
+  a transmission count, which older units evidently did). PyEOT and EOTDecode
+  read the charge from bits 31-37 and a spare at 38, and so did xng
+  before December 2026. Off air, bit 31 was never set in 561 BCH-exact
+  frames from 22 units (all charge values even under the old reading);
+  bit 38 was set in 10. PyEOT's `demo3eot.wav` reads 90, 105 and 116, so
+  two of its three units report invalid data, or are older or one-way
+  units that use the bits their own way.
 - **Discretionary bits.** Data bits 31-41 are left to the manufacturer by
   S-5701, except bit 39 (valve circuit) and 40 (confirmation) on two-way
   units. The battery charge, spare and turbine names follow PyEOT.

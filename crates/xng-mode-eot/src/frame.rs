@@ -3,9 +3,9 @@
 //! The standard is AAR S-5701 (MSRP Section K Part I, not public; checked
 //! against a licensed copy in December 2026, see docs/notes/EOT.md). It
 //! agrees with the field map below, first taken from the two public
-//! decoders. S-5701 leaves data bits 31-41 to the manufacturer except the
-//! valve circuit (39) and confirmation (40) bits; the battery charge, spare
-//! and turbine names are PyEOT's. The public decoders:
+//! decoders, except for two-way data bits 31-38 (see below). It leaves
+//! data bits 31-41 to the manufacturer except the valve circuit (39) and
+//! confirmation (40) bits; the turbine name is PyEOT's. The public decoders:
 //!
 //!   - ereuter/PyEOT      `eot_decoder.py`  (https://github.com/ereuter/PyEOT)
 //!   - russinnes/EOTDecode `eot_decoder.py` (https://github.com/russinnes/EOTDecode)
@@ -29,14 +29,15 @@
 //! we reproduce):
 //!
 //! ```text
-//!   [11:13]  chaining bits          (2 bits; exact meaning undocumented*)
+//!   [11:13]  chaining bits          (2 bits; 11 = single block*)
 //!   [13:15]  battery condition      (2 bits, reversed): 11 OK, 10 Low,
-//!                                    01 Very Low, 00 Not Monitored
+//!                                    01 Dead, 00 Not Monitored
 //!   [15:18]  message type           (3 bits): 111 => status/arm message
 //!   [18:35]  unit address           (17 bits, reversed) -> integer
 //!   [35:42]  brake pipe pressure    (7 bits, reversed) -> psig integer
-//!   [42:49]  battery charge         (7 bits, reversed) -> /127*100 %
-//!   [49]     spare                  (1 bit)
+//!   [42]     spare                  (1 bit)
+//!   [43:50]  battery charge used    (7 bits, reversed) -> percent used,
+//!                                    0-100; 101-127 mean invalid data
 //!   [50]     valve circuit / disc   (1 bit)
 //!   [51]     conf/arm indicator     (1 bit; with msg_type 111: 0 Arming,
 //!                                    1 Armed)
@@ -48,8 +49,19 @@
 //!                                    0 = sent by a repeater
 //! ```
 //!
-//! (*) bits 11..13 fall inside the BCH-protected data block but neither cited
-//! decoder names them; we surface them raw as `chaining` and note the gap.
+//! (*) The standard defines them: the MSB flags the first block of a
+//! message and the LSB the last, so 11 is a message of one block (every
+//! frame seen off air), and a chain of three is 10, 00, 01. Like every
+//! other field they are sent LSB first: `packet[11]` is the last-block flag.
+//!
+//! Spare and battery charge follow the two-way message table of later
+//! revisions of the standard: the spare bit comes first, then a 7-bit
+//! percent of battery charge used. The initial standard left these eight
+//! bits to the manufacturer; the revisions define them, and say the field
+//! may no longer carry a transmission count. PyEOT and EOTDecode read the charge one bit early
+//! (`[42:49]`) and the spare after it. Off air, `packet[42]` was never set
+//! in 561 BCH-exact frames from 22 units; read as the charge LSB, that would
+//! make every charge value even.
 //!
 //! The DECODE layer here is anchored to that documented field map: the
 //! integration test hand-builds a packet's exact bits per these slices, then
@@ -81,7 +93,7 @@ fn battery_condition_text(code: u8) -> &'static str {
     match code {
         0b11 => "OK",
         0b10 => "Low",
-        0b01 => "Very Low",
+        0b01 => "Dead",
         0b00 => "Not Monitored",
         _ => "Unknown",
     }
@@ -92,7 +104,8 @@ fn battery_condition_text(code: u8) -> &'static str {
 pub struct EotFrame {
     /// Whether the BCH(63,45) ciphered check verified over the data block.
     pub bch_ok: bool,
-    /// 2 chaining bits (`packet[11:13]`); raw, meaning undocumented publicly.
+    /// 2 chaining bits (`packet[11:13]`, LSB first): MSB = first block, LSB
+    /// = last block; 11 for a message of one block.
     pub chaining: u8,
     /// Battery condition code (2 bits) and its decoded text.
     pub battery_condition: u8,
@@ -103,9 +116,12 @@ pub struct EotFrame {
     pub unit_addr: u32,
     /// Brake-pipe pressure in psig (7-bit field).
     pub pressure_psi: u8,
-    /// Marker-light / radio battery charge, percent (7-bit field / 127 * 100).
-    pub battery_charge_pct: u8,
-    /// Spare bit (`packet[49]`).
+    /// Percent of battery charge used (`packet[43:50]`): 0 is a full
+    /// battery, 100 an empty one; 101-127 mean the unit's data is invalid.
+    /// Only meaningful on two-way units (one-way units leave the bits to the
+    /// manufacturer).
+    pub battery_charge_used: u8,
+    /// Spare bit (`packet[42]`).
     pub spare: u8,
     /// Valve-circuit / disconnect status bit (`packet[50]`).
     pub valve_circuit: u8,
@@ -158,17 +174,15 @@ pub fn parse_packet(packet: &[u8]) -> Option<EotFrame> {
     let received_check = &packet[DATA_END..PACKET_BITS]; // 18 bits
     let bch_ok = bch::verify(data_block, received_check);
 
-    // Chaining bits are stored as-is (no documented LSB/MSB convention).
-    let chaining = (packet[11] << 1) | packet[12];
+    // Chaining is sent LSB first like every field.
+    let chaining = field_rev(packet, 11, 13) as u8;
 
     let battery_condition = field_rev(packet, 13, 15) as u8;
     let message_type = field_rev(packet, 15, 18) as u8;
     let unit_addr = field_rev(packet, 18, 35);
     let pressure_psi = field_rev(packet, 35, 42) as u8;
-    let battery_charge_raw = field_rev(packet, 42, 49);
-    let battery_charge_pct = ((battery_charge_raw as f32 / 127.0) * 100.0).round() as u8;
-
-    let spare = packet[49];
+    let spare = packet[42];
+    let battery_charge_used = field_rev(packet, 43, 50) as u8;
     let valve_circuit = packet[50];
     let conf_indicator = packet[51];
     let turbine = packet[52];
@@ -199,7 +213,7 @@ pub fn parse_packet(packet: &[u8]) -> Option<EotFrame> {
         message_type,
         unit_addr,
         pressure_psi,
-        battery_charge_pct,
+        battery_charge_used,
         spare,
         valve_circuit,
         conf_indicator,
