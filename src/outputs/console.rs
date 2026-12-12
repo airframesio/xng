@@ -782,8 +782,26 @@ pub fn summary(msg: &Message) -> String {
                         if let Some(name) = text("message_name") {
                             s.push_str(&format!(" ({name})"));
                         }
-                        if details.get("message_complete").and_then(|v| v.as_bool()) == Some(false) {
-                            s.push_str(" first part");
+                    }
+                    // Where this packet sits in its fragment: segments
+                    // received of the total, and whether it is whole now.
+                    match (num("fragment_segments_received"), num("fragment_segments")) {
+                        (Some(got), Some(of)) => {
+                            let whole = details.get("fragment_complete").and_then(|v| v.as_bool()) == Some(true);
+                            let parts = num("fragment_packets").unwrap_or(1.0);
+                            if whole && parts > 1.0 {
+                                s.push_str(&format!(" joined from {parts} packets"));
+                            } else if !whole {
+                                s.push_str(&format!(" part {got}/{of} segments"));
+                            }
+                            if details.get("message_crc_ok").and_then(|v| v.as_bool()) == Some(true) {
+                                s.push_str(" crc ok");
+                            }
+                        }
+                        _ => {
+                            if let (Some(q), Some(n)) = (num("sequence"), num("segments")) {
+                                s.push_str(&format!(" segments {q}..{}", q + n));
+                            }
                         }
                     }
                     if let Some(t) = text("text") {

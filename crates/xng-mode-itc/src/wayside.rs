@@ -1,10 +1,12 @@
 //! Reading the indication bits of a wayside status message.
 //!
-//! The bits after the message's three leading bytes are fields packed
-//! from the most significant bit: a switch position takes 2 bits, a
-//! signal aspect 5 bits (sent least significant bit first), a hazard
-//! detector or other input 1 bit. Which fields a unit has, and in what
-//! order, is set per unit by its railroad and is not sent.
+//! The bits after the message's 24-bit header are device codes packed
+//! one after another, each sent least significant bit first: a switch
+//! position takes 2 bits (2 normal, 1 reverse, 0 not known, 3 fault), a
+//! signal aspect 5 bits (its meaning is set by each railroad), a hazard
+//! detector 1 bit (1 while nothing is detected). Which devices a unit
+//! has, and in what order, is set per unit by its railroad and is not
+//! sent.
 //!
 //! Two ways to get that order:
 //!
@@ -62,15 +64,20 @@ pub struct Indication {
 }
 
 impl Indication {
-    /// Short state text. Switch 1 is normal and 2 reverse; the other two
-    /// switch values are shown as numbers (their meaning is not
-    /// confirmed). Signals give the aspect number.
+    /// Short state text. Switch codes: 2 normal, 1 reverse, 0 position
+    /// not known, 3 fault. A hazard detector sends 1 while it detects
+    /// nothing. Signals give the aspect number (its meaning is set by
+    /// each railroad).
     pub fn state(&self) -> String {
         match (self.kind, self.value) {
-            (FieldKind::Switch, 1) => "normal".into(),
-            (FieldKind::Switch, 2) => "reverse".into(),
-            (FieldKind::Hazard | FieldKind::Bit, 0) => "off".into(),
-            (FieldKind::Hazard | FieldKind::Bit, _) => "on".into(),
+            (FieldKind::Switch, 2) => "normal".into(),
+            (FieldKind::Switch, 1) => "reverse".into(),
+            (FieldKind::Switch, 0) => "indeterminate".into(),
+            (FieldKind::Switch, _) => "error".into(),
+            (FieldKind::Hazard, 0) => "detected".into(),
+            (FieldKind::Hazard, _) => "clear".into(),
+            (FieldKind::Bit, 0) => "off".into(),
+            (FieldKind::Bit, _) => "on".into(),
             (_, v) => v.to_string(),
         }
     }
@@ -92,13 +99,8 @@ pub fn read(fields: &[Field], status: &[u8]) -> Vec<Indication> {
         }
         let mut value = 0u8;
         for k in 0..n {
-            let b = bit(status, at + k);
-            if f.kind == FieldKind::Signal {
-                // Sent least significant bit first.
-                value |= b << k;
-            } else {
-                value = (value << 1) | b;
-            }
+            // Every code is sent least significant bit first.
+            value |= bit(status, at + k) << k;
         }
         at += n;
         out.push(Indication {
@@ -134,7 +136,9 @@ pub struct WaysideBook {
 
 impl WaysideBook {
     /// Loads one file, or every `.json` file under a directory (two
-    /// levels deep). Files that do not parse are skipped.
+    /// levels deep). Files that do not parse are skipped. Files are read
+    /// in path order; when two define the same unit or table, the later
+    /// one is used.
     pub fn load(path: &Path) -> Self {
         let mut book = Self::default();
         book.load_path(path, 0);
@@ -149,8 +153,10 @@ impl WaysideBook {
             let Ok(entries) = std::fs::read_dir(path) else {
                 return;
             };
-            for e in entries.flatten() {
-                self.load_path(&e.path(), depth + 1);
+            let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort();
+            for p in paths {
+                self.load_path(&p, depth + 1);
             }
         } else if path.extension().is_some_and(|e| e == "json") || depth == 0 {
             if let Ok(text) = std::fs::read_to_string(path) {
@@ -256,10 +262,12 @@ impl Shape {
 /// Score of `shape` for one message, or `None` when it cannot be the
 /// layout. Higher is a better fit.
 ///
-/// What counts as a fit: every switch is normal or reverse; signals show
-/// aspect 15 (stop on the railroads whose tables are public, and by far
-/// the most common value in real messages) or another plausible number;
-/// what is left after the fields is less than a byte.
+/// A shape can be the layout when its fields fit and less than a byte
+/// is left after them. It scores higher when switches are normal or
+/// reverse (a switch that is moving or faulty counts against it but
+/// does not rule it out) and when signals show aspect 15 (stop on the
+/// railroads whose tables are public, and by far the most common value
+/// in real messages) or another plausible number.
 pub fn fit(shape: Shape, status: &[u8]) -> Option<i32> {
     let bits = status.len() * 8;
     let used = shape.used_bits();
@@ -338,7 +346,9 @@ impl Guesser {
             .as_ref()?
             .iter()
             .filter(|(_, &s)| s > 0)
-            .max_by_key(|(shape, &s)| (s, shape.switches_first, shape.signals))
+            // The key takes in every part of the shape, so equal scores
+            // always give the same answer.
+            .max_by_key(|(shape, &s)| (s, shape.switches_first, shape.signals, shape.switches))
             .map(|(shape, _)| *shape)
     }
 }
