@@ -555,7 +555,10 @@ Airframes (a private ingest) keeps its per-port feed. `transport = "ports"` (`--
 back to the per-port ingests only; modes with no per-port ingest (STD-C,
 SARSAT, NAVTEX, ...) are then not sent. `quic-only` and `tls` pin one transport;
 `quic-endpoint`, `quic-ca` and `quic-insecure` (lab only) point it at a
-self-hosted gateway. A saved `xng atc login` sign-in links the connection
+self-hosted gateway. Drone detections (`rid-wifi`, `rid-bt`, `dji-droneid`,
+`drone-link`, `drone-rf`, `fpv`) are not fed unless you ask: set
+`drones = true` under `[outputs.airframes]` or pass `--airframes-drones`,
+and they go through the gateway once it lists those modes. A saved `xng atc login` sign-in links the connection
 to your account; without one it connects anonymously. The gateway lists the
 modes it takes when xng connects, and xng sends every listed mode, in xng's
 own message format for modes with no native Airframes format (STD-C, SARSAT,

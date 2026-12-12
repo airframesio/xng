@@ -78,6 +78,9 @@ pub fn run(cmd: AirframesCommand) -> anyhow::Result<()> {
                         }
                         Mode::Airband => "ATC feed (xng atc)",
                         Mode::Sonde => "per-port sonde intake",
+                        m if airframes_quic::is_drone_mode(m) => {
+                            "not sent (drone detections are opt-in: --airframes-drones)"
+                        }
                         _ => "not sent",
                     }
                     .to_string()

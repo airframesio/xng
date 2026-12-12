@@ -157,6 +157,10 @@ pub struct AirframesToml {
     /// Lab only: no certificate check for the feed gateway.
     #[serde(default)]
     pub quic_insecure: bool,
+    /// Also feed drone detections (Remote ID, DJI DroneID, drone links, RF
+    /// fingerprints, FPV video). Off by default.
+    #[serde(default)]
+    pub drones: bool,
 }
 
 /// Per-mode override block under `[outputs.airframes.<mode>]`.
@@ -709,6 +713,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
     if !af.enabled {
         return AirframesRouter::default();
     }
+    crate::outputs::airframes_quic::set_feed_drones(af.drones);
 
     let quic = match crate::outputs::airframes_quic::QuicSettings::for_transport(
         af.transport.as_deref(),

@@ -160,3 +160,15 @@ numbers); RFC 9575 (DRIP authentication formats); the MAVLink
 - DRIP / signature verification of authentication data (the pages are
   reassembled and exposed, not verified).
 - An encoder, MAVLink `OPEN_DRONE_ID_*` input, the French pre-EU format.
+
+## Feeding Airframes
+
+Drone detections are not fed to Airframes by default: a report says where
+someone nearby is flying, and Remote ID also says where the pilot stands.
+`drones = true` under `[outputs.airframes]` (or `--airframes-drones` with
+`--feed-airframes`) turns it on for `rid-wifi`, `rid-bt`, `dji-droneid`,
+`drone-link`, `drone-rf` and `fpv`. They then go through the feed gateway
+in xng's own message format once the gateway lists those modes
+(`xng airframes ingests` shows what it takes and what this xng would send).
+Drone sightings that come out of the general Bluetooth modes (`ble`,
+`ble5`) follow those modes, not this switch.
