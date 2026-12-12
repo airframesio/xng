@@ -61,18 +61,41 @@ pub struct Wayside {
     /// 40-bit number on the air as 12 decimal digits (railroad, line,
     /// unit).
     pub address: String,
-    /// First byte after the identifier (0x82 in every real message seen;
-    /// the open monitors read its top bit as a flag).
-    pub flags: u8,
-    /// Low four bits of the second byte: a small number (5 to 8 in the
-    /// real messages) the open monitors treat as a time field.
-    pub timer: u8,
-    /// Message counter of the unit.
-    pub sequence: u8,
+    /// The message header that follows the identifier in types 0x33
+    /// and 0x34. Type 0x31 has none.
+    pub header: Option<WaysideHeader>,
     /// The indication bits: switch positions, signal aspects and hazard
     /// detectors as packed fields. Which field is which is set per unit
     /// by the railroad; see [`crate::wayside`].
     pub status: Vec<u8>,
+}
+
+/// The 24 bits between a wayside unit's identifier and its device
+/// codes (field sizes and meanings as in AAR S-9362).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WaysideHeader {
+    /// True when the unit will keep sending its periodic status; false
+    /// when it is about to stop (it sends only while asked to).
+    pub staying_on: bool,
+    /// 1 for a periodic status, 2 for an answer to a status request.
+    pub message_type: u8,
+    pub version: u8,
+    /// Low four bits of the time the message was made (seconds).
+    pub time_mod16: u8,
+    /// Message counter of the unit.
+    pub sequence: u8,
+}
+
+impl WaysideHeader {
+    pub fn parse(b: [u8; 3]) -> Self {
+        Self {
+            staying_on: b[0] & 0x80 != 0,
+            message_type: (b[0] >> 1) & 0x3F,
+            version: ((b[0] & 1) << 4) | (b[1] >> 4),
+            time_mod16: b[1] & 0x0F,
+            sequence: b[2],
+        }
+    }
 }
 
 /// One entry of a base control packet: a remote radio and the amount
@@ -83,119 +106,36 @@ pub struct Grant {
     pub amount: u8,
 }
 
-/// The data of a unicast packet, as far as its layout is known.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct UnicastContent {
-    /// Length the packet declares for its data. Larger than what this
-    /// burst holds when the message continues in later bursts.
-    pub declared_len: u16,
-    /// Radio id inside the data (subtype 1).
-    pub origin_radio: Option<u32>,
-    /// Routing names, such as `l.up.up+1234`.
-    pub names: Vec<String>,
-    pub message: Option<InnerMessage>,
-}
-
-/// Header of the message carried in a unicast packet (subtype 0xE).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InnerMessage {
-    pub header_version: u8,
-    pub number: u16,
-    pub version: u8,
-    pub flags: u8,
-    /// Length of the message body.
-    pub length: u32,
-    pub sequence: u32,
-    pub time: Option<DateTime<Utc>>,
-    pub qos: u16,
-    /// Body bytes present in this burst.
-    pub body: Vec<u8>,
-}
-
-/// Unicast packet between two radios.
+/// Unicast packet between two radios: the link header and the segments
+/// it carries (see [`crate::network`] for what they add up to).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unicast {
     pub transmitter: u32,
     pub receiver: u32,
-    pub flags: u8,
+    /// Serial number of the fragment the segments belong to.
     pub serial: u8,
+    /// Position within the fragment of this packet's first segment.
+    pub sequence: u8,
     pub priority: u8,
-    pub subtype: u8,
+    /// Number of 12-byte segments the header announces.
+    pub segments: u8,
     pub data: Vec<u8>,
 }
 
 impl Unicast {
-    /// Reads the data by the layouts the open monitor itcmon publishes
-    /// for subtypes 1 and 0xE. `None` for other subtypes or when the
-    /// bytes do not fit. Not checked on a real packet yet.
-    pub fn content(&self) -> Option<UnicastContent> {
-        let d = &self.data;
-        if d.len() < 3 {
-            return None;
-        }
-        let mut c = UnicastContent {
-            declared_len: u16::from_be_bytes([d[1], d[2]]),
-            ..Default::default()
-        };
-        match self.subtype {
-            0x1 => {
-                // 5 unknown bytes, radio id, 1 unknown, length-prefixed name.
-                if d.len() < 13 {
-                    return None;
-                }
-                c.origin_radio = Some(u24(&d[8..11]));
-                let n = usize::from(d[12]);
-                let name = d.get(13..13 + n)?;
-                if !name.iter().all(|b| (0x20..0x7F).contains(b)) {
-                    return None;
-                }
-                c.names.push(String::from_utf8_lossy(name).into_owned());
-            }
-            0xE => {
-                // 7 unknown bytes, two zero-terminated names, then the
-                // message header.
-                let mut at = 10;
-                for _ in 0..2 {
-                    let rest = d.get(at..)?;
-                    let end = rest.iter().position(|&b| b == 0)?;
-                    if !rest[..end].iter().all(|b| (0x20..0x7F).contains(b)) {
-                        return None;
-                    }
-                    c.names
-                        .push(String::from_utf8_lossy(&rest[..end]).into_owned());
-                    at += end + 1;
-                }
-                if let Some(h) = d.get(at..at + 18) {
-                    let secs = u32::from_be_bytes([h[12], h[13], h[14], h[15]]);
-                    c.message = Some(InnerMessage {
-                        header_version: h[0],
-                        number: u16::from_be_bytes([h[1], h[2]]),
-                        version: h[3],
-                        flags: h[4],
-                        length: u24(&h[5..8]),
-                        sequence: u32::from_be_bytes([h[8], h[9], h[10], h[11]]),
-                        time: DateTime::from_timestamp(i64::from(secs), 0),
-                        qos: u16::from_be_bytes([h[16], h[17]]),
-                        body: d[at + 18..].to_vec(),
-                    });
-                }
-            }
-            _ => return None,
-        }
-        Some(c)
+    /// Reads the data of a type 0x70 packet (after the burst header,
+    /// without the CRC).
+    pub fn parse(p: &[u8]) -> Option<Self> {
+        (p.len() >= 9).then(|| Unicast {
+            transmitter: u24(p),
+            receiver: u24(&p[3..6]),
+            serial: p[6],
+            sequence: p[7],
+            priority: p[8] >> 4,
+            segments: p[8] & 0xF,
+            data: p[9..].to_vec(),
+        })
     }
-}
-
-/// Locomotive named by a routing name such as `l.up.up+1234`: the third
-/// dotted part, upper case, `+` as a space ("UP 1234").
-pub fn locomotive_name(routing: &str) -> Option<String> {
-    let mut parts = routing.split('.');
-    if parts.next()? != "l" {
-        return None;
-    }
-    parts.next()?;
-    let unit = parts.next()?;
-    (!unit.is_empty()).then(|| unit.replace('+', " ").to_ascii_uppercase())
 }
 
 /// Names of the inner message numbers that are public (FRA reports and
@@ -313,35 +253,24 @@ impl Packet {
             },
             0x31 | 0x33 | 0x34 if p.len() >= 5 => {
                 let id = p[..5].iter().fold(0u64, |a, &b| (a << 8) | u64::from(b));
-                // Type 0x31 has the indication bits right after the
-                // identifier; 0x33 and 0x34 have three bytes before them.
-                let lead = if ptype == 0x31 { 0 } else { 3 };
-                let head = |i: usize| {
-                    if lead == 3 {
-                        p.get(5 + i).copied()
-                    } else {
-                        None
-                    }
+                // Type 0x31 has no header after the identifier. A 0x33
+                // or 0x34 too short to hold one is not read as a status.
+                let (header, status) = if ptype == 0x31 {
+                    (None, &p[5..])
+                } else if let Some(h) = p.get(5..8) {
+                    (Some(WaysideHeader::parse([h[0], h[1], h[2]])), &p[8..])
+                } else {
+                    return other;
                 };
                 Packet::Wayside(Wayside {
                     response: ptype == 0x34,
                     id,
                     address: format!("7{id:012}"),
-                    flags: head(0).unwrap_or(0),
-                    timer: head(1).unwrap_or(0) & 0x0F,
-                    sequence: head(2).unwrap_or(0),
-                    status: p.get(5 + lead..).unwrap_or(&[]).to_vec(),
+                    header,
+                    status: status.to_vec(),
                 })
             }
-            0x70 if p.len() >= 9 => Packet::Unicast(Unicast {
-                transmitter: u24(p),
-                receiver: u24(&p[3..6]),
-                flags: p[6],
-                serial: p[7],
-                priority: p[8] >> 4,
-                subtype: p[8] & 0xF,
-                data: p[9..].to_vec(),
-            }),
+            0x70 => Unicast::parse(p).map_or(other, Packet::Unicast),
             _ => other,
         }
     }
@@ -422,7 +351,12 @@ impl Packet {
                 if let Some(mark) = railroad_mark(w.railroad()) {
                     obj.insert("railroad_mark".into(), mark.into());
                 }
-                obj.insert("sequence".into(), json!(w.sequence));
+                if let Some(h) = w.header {
+                    obj.insert("sequence".into(), json!(h.sequence));
+                    obj.insert("staying_on".into(), json!(h.staying_on));
+                    obj.insert("message_type".into(), json!(h.message_type));
+                    obj.insert("time_mod16".into(), json!(h.time_mod16));
+                }
                 obj.insert("status".into(), hex(&w.status).into());
                 obj.insert("bits_set".into(), json!(w.bits_set()));
             }
@@ -433,42 +367,13 @@ impl Packet {
                 );
                 obj.insert("receiver".into(), format!("{:06x}", u.receiver).into());
                 obj.insert("serial".into(), json!(u.serial));
+                obj.insert("sequence".into(), json!(u.sequence));
                 obj.insert("priority".into(), json!(u.priority));
-                obj.insert("subtype".into(), json!(u.subtype));
-                obj.insert("flags".into(), json!(u.flags));
+                obj.insert("segments".into(), json!(u.segments));
                 obj.insert("data".into(), hex(&u.data).into());
                 let text = printable_runs(&u.data);
                 if !text.is_empty() {
                     obj.insert("text".into(), text.into());
-                }
-                if let Some(c) = u.content() {
-                    obj.insert("declared_length".into(), json!(c.declared_len));
-                    if let Some(r) = c.origin_radio {
-                        obj.insert("origin_radio".into(), format!("{r:06x}").into());
-                    }
-                    if let Some(loco) = c.names.iter().find_map(|n| locomotive_name(n)) {
-                        obj.insert("locomotive".into(), loco.into());
-                    }
-                    obj.insert("names".into(), json!(c.names));
-                    if let Some(m) = c.message {
-                        obj.insert("message_number".into(), json!(m.number));
-                        if let Some(n) = message_name(m.number) {
-                            obj.insert("message_name".into(), n.into());
-                        }
-                        obj.insert("message_version".into(), json!(m.version));
-                        obj.insert("message_sequence".into(), json!(m.sequence));
-                        obj.insert("message_length".into(), json!(m.length));
-                        if let Some(t) = m.time {
-                            obj.insert("message_time_utc".into(), t.to_rfc3339().into());
-                        }
-                        // A body shorter than declared continues in
-                        // later bursts, which are not joined here.
-                        obj.insert(
-                            "message_complete".into(),
-                            json!(m.body.len() as u32 >= m.length),
-                        );
-                        obj.insert("message_body".into(), hex(&m.body).into());
-                    }
                 }
             }
             Packet::Other { .. } => {}
@@ -673,19 +578,24 @@ mod tests {
             panic!()
         };
         assert_eq!((radio_id, sequence, data), (0x38282D, 7, vec![0xAA, 0xBB]));
-        let mut p = vec![1, 2, 3, 4, 5, 6, 0x80, 9, 0x3E];
-        p.extend_from_slice(b"\x00\x01itc.b.loco\x00\x02");
+        let mut p = vec![1, 2, 3, 4, 5, 6, 0x80, 9, 0x31];
+        p.extend_from_slice(b"\x01itc.b.loco\x02");
         let Packet::Unicast(u) = Packet::parse(&burst(0x70, p)) else {
             panic!()
         };
         assert_eq!((u.transmitter, u.receiver), (0x010203, 0x040506));
         assert_eq!(
-            (u.flags, u.serial, u.priority, u.subtype),
-            (0x80, 9, 3, 0xE)
+            (u.serial, u.sequence, u.priority, u.segments),
+            (0x80, 9, 3, 1)
         );
         assert_eq!(printable_runs(&u.data), "itc.b.loco");
         // An identifier too large for 12 digits keeps a consistent railroad.
-        let Packet::Wayside(w) = Packet::parse(&burst(0x33, vec![0xFF; 6])) else {
+        // A status type too short for its header is not read as one.
+        assert!(matches!(
+            Packet::parse(&burst(0x33, vec![0xFF; 6])),
+            Packet::Other { ptype: 0x33 }
+        ));
+        let Packet::Wayside(w) = Packet::parse(&burst(0x33, vec![0xFF; 8])) else {
             panic!()
         };
         assert_eq!(w.railroad(), 1099);
@@ -768,7 +678,7 @@ mod tests {
             panic!()
         };
         assert_eq!((transmitter, receiver), (0xA38073, 0x1857A7));
-        // A real wayside status: flag byte, timer, counter, then the bits.
+        // A real wayside status: the 24-bit header, then the device codes.
         let Packet::Wayside(w) = Packet::parse(&burst(
             0x33,
             vec![
@@ -778,43 +688,22 @@ mod tests {
             panic!()
         };
         assert_eq!(
-            (w.flags, w.timer, w.sequence, w.status.as_slice()),
-            (0x82, 7, 7, &[0x7D, 0xEF, 0x00][..])
+            w.header,
+            Some(WaysideHeader {
+                staying_on: true,
+                message_type: 1,
+                version: 0,
+                time_mod16: 7,
+                sequence: 7,
+            })
         );
+        assert_eq!(w.status, [0x7D, 0xEF, 0x00]);
         let (changed, reading) = WaysideTracker::default().observe(&w);
         assert_eq!(changed, None);
         assert_eq!(
             reading.unwrap().summary(),
             "sw1=normal sig1=stop sig2=stop sig3=stop"
         );
-    }
-
-    #[test]
-    fn unicast_content() {
-        // Built from the layout the open monitors publish; no real
-        // unicast packet with a good CRC is in the corpus.
-        let mut d = vec![0x00, 0x00, 0x40, 1, 2, 3, 4, 5, 6, 7];
-        d.extend_from_slice(b"l.up.up+1234\0b.up.office\0");
-        d.extend_from_slice(&[4, 0x02, 0x09, 1, 0, 0, 0, 3, 0, 0, 0, 9]);
-        d.extend_from_slice(&1_450_039_000u32.to_be_bytes());
-        d.extend_from_slice(&[0, 1, 0xAA, 0xBB]);
-        let u = Unicast {
-            transmitter: 1,
-            receiver: 2,
-            flags: 0,
-            serial: 0,
-            priority: 3,
-            subtype: 0xE,
-            data: d,
-        };
-        let c = u.content().unwrap();
-        assert_eq!(c.names, ["l.up.up+1234", "b.up.office"]);
-        assert_eq!(locomotive_name(&c.names[0]).as_deref(), Some("UP 1234"));
-        let m = c.message.unwrap();
-        assert_eq!((m.number, m.length, m.sequence), (521, 3, 9));
-        assert_eq!(message_name(m.number), Some("locomotive run status"));
-        assert_eq!(m.time.unwrap().to_rfc3339(), "2015-12-13T20:36:40+00:00");
-        assert_eq!(m.body, [0xAA, 0xBB]);
     }
 
     #[test]
@@ -831,9 +720,7 @@ mod tests {
             response: false,
             id: 802_077_509_103,
             address: "7802077509103".into(),
-            flags: 0x82,
-            timer: 7,
-            sequence: 1,
+            header: Some(WaysideHeader::parse([0x82, 0x07, 1])),
             status: vec![0xBD, 0xEF, 0],
         };
         assert_eq!((w.railroad(), w.line()), (802, 77));

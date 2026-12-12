@@ -3491,6 +3491,8 @@ function render() {
       f: { role: escapeHtml(role), unit: escapeHtml(id), name: escapeHtml(nm), rr: escapeHtml(String(r.railroad || '')),
         state: escapeHtml(state.slice(0, 90)), changed: r.changed ? fmtAge(s.now - r.changed) + ' ago' : '',
         base: escapeHtml(String(r.base || '')), msgs: safe(r.msgs) },
+      // Sort the last-change column by its time, not by the text shown.
+      sn: { changed: r.changed || '' },
     });
   }
   for (const p of (s.pagers || [])) {
@@ -3635,12 +3637,13 @@ function render() {
   // Sort. `name`/`seen` always valid; otherwise the active tab's column key.
   const colKeys = tab.cols.map(c => c[0]);
   if (sortCol !== 'seen' && sortCol !== 'name' && !colKeys.includes(sortCol)) sortCol = 'seen';
-  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0', 'sync', 'height', 'speed', 'rssi']);
+  const NUM = new Set(['alt', 'kt', 'msgs', 'seen', 'pressure', 'baud', 'capcode', 'function', 'motion', 'marker', 'mmsi', 'batt', 'snr', 'hops', 'freq', 'cn0', 'sync', 'height', 'speed', 'rssi', 'changed']);
   const numCol = NUM.has(sortCol);
   const dirMul = sortDir === 'asc' ? 1 : -1;
   const sval = e => sortCol === 'seen' ? (e.seen || 0)
     : sortCol === 'name' ? (e.id || '')
     // Altitude cells are formatted text; sort on the number behind them.
+    : (e.sn && sortCol in e.sn) ? e.sn[sortCol]
     : ((isAll || sortCol === 'alt') ? e.sv[sortCol] : e.f[sortCol]);
   view.sort((x, y) => {
     let xv = sval(x), yv = sval(y);

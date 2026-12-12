@@ -17,6 +17,7 @@ pub mod demod;
 pub mod fec;
 pub mod link;
 pub mod modulate;
+pub mod network;
 pub mod packet;
 pub mod wayside;
 
@@ -49,6 +50,9 @@ pub struct ItcDecoded {
     pub changed: Option<bool>,
     /// For wayside status: the indication bits read into named fields.
     pub reading: Option<wayside::Reading>,
+    /// For unicast: the fragment this packet belongs to, as far as it has
+    /// arrived. Complete on the packet that brought its last segment.
+    pub fragment: Option<network::Fragment>,
 }
 
 impl ItcDecoded {
@@ -63,6 +67,7 @@ pub struct ItcChannelDecoder {
     half: BurstDemod,
     full: BurstDemod,
     tracker: WaysideTracker,
+    fragments: network::Reassembler,
     channel_buf: Vec<Complex<f32>>,
     level: f32,
 }
@@ -72,6 +77,16 @@ impl ItcChannelDecoder {
     /// `freq_offset_hz` is the channel center relative to the capture
     /// center.
     pub fn new(input_rate: f64, freq_offset_hz: f64) -> Result<Self, String> {
+        Self::with_book(input_rate, freq_offset_hz, wayside_book())
+    }
+
+    /// As [`Self::new`], with the wayside field lists given instead of
+    /// read from the files the environment names.
+    pub fn with_book(
+        input_rate: f64,
+        freq_offset_hz: f64,
+        book: wayside::WaysideBook,
+    ) -> Result<Self, String> {
         let ddc = if (input_rate - CHANNEL_RATE).abs() < 1e-6 && freq_offset_hz.abs() < 1e-6 {
             None
         } else {
@@ -86,7 +101,8 @@ impl ItcChannelDecoder {
             ddc,
             half: BurstDemod::new(12, HALF_RATE_SYMBOLS),
             full: BurstDemod::new(6, FULL_RATE_SYMBOLS),
-            tracker: WaysideTracker::with_book(wayside_book()),
+            tracker: WaysideTracker::with_book(book),
+            fragments: network::Reassembler::default(),
             channel_buf: Vec::new(),
             level: 0.0,
         })
@@ -115,12 +131,17 @@ impl ItcChannelDecoder {
                     Some(Packet::Wayside(w)) => self.tracker.observe(w),
                     _ => (None, None),
                 };
+                let fragment = match &packet {
+                    Some(Packet::Unicast(u)) => self.fragments.add(u),
+                    _ => None,
+                };
                 out.push(ItcDecoded {
                     burst,
                     rate,
                     packet,
                     changed,
                     reading,
+                    fragment,
                 });
             }
         }
@@ -182,6 +203,9 @@ pub fn details(d: &ItcDecoded) -> serde_json::Value {
     }
     if let Some(r) = &d.reading {
         r.fill_details(obj);
+    }
+    if let Some(f) = &d.fragment {
+        f.fill_details(obj);
     }
     if let Some(changed) = d.changed {
         obj.insert("changed".into(), changed.into());

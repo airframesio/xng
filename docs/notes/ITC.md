@@ -70,18 +70,22 @@ Checked on the real recordings:
 
 Not checked on a real signal (generated signals only):
 
-- **Base beacon and unicast packet layouts.** They follow the notes of
-  the open monitors; neither recording has one with a good CRC. The
-  parser has unit tests for both (the beacon one uses field values those
-  notes publish for a real base); only the beacon also goes through the
-  generated-signal test.
+- **Base beacon and unicast packet layouts.** Neither recording has one
+  with a good CRC. The beacon follows the notes of the open monitors
+  (its unit test uses field values those notes publish for a real
+  base). Unicast packets and the joining of their fragments follow a
+  public patent and were checked against itcmon's receiver with
+  generated packets (see "Unicast packets and fragments"); both go
+  through the generated-signal tests.
 - Full rate from anything but one base, and any full rate burst longer
   than 30 bytes.
 - The receive filter. The transmit pulse shape is in no public source;
   the filter is root raised cosine with roll-off 0.5, chosen from the
   width of the real signal.
-- The content of unicast packets (names, inner message header): built
-  from the layout itcmon publishes, no real packet with a good CRC.
+- The content of fragments (names, message envelope): the field order
+  itcmon publishes and the envelope of AAR S-9354; no real packet with
+  a good CRC. Whether radio traffic carries the whole envelope or a
+  shortened one is not known, so both are read (`message_layout`).
 - Which wayside bits are which switch or signal, when the layout is a
   guess (see "Wayside indications").
 - Adding repeats together: tested by playing the real base recording
@@ -143,10 +147,14 @@ traffic in either recording. Tools and steps: `bench/itc/`.
 On features: itcmon names each unit's bits from user-maintained files,
 guesses the layout of new units and feeds ATCS Monitor displays; xng
 reads the same files, guesses too (from every message a unit has sent,
-not just one), and has no ATCS Monitor feed. itcmon joins unicast
-fragments (its receiver is closed, and how fragments are marked is not
-published); xng reads names and the inner message header from the first
-burst and says when the message is longer than the burst. Neither
+not just one), and has no ATCS Monitor feed. Both join unicast
+fragments: on six generated messages of 107 to 2,597 bytes, sent as 1
+to 15 packets each, itcmon's receiver and xng gave the same bytes. xng
+also joins packets that arrive out of order, keeps fragments with
+different serial numbers between the same two radios apart (itcmon's
+receiver dropped one of two interleaved fragments in our test), shows
+what the first packet already tells, and reads the message envelope
+with its CRC. Neither
 reference's published material reads the base control packet's list of
 remotes; xng does, and shows bases, wayside units and remotes in the
 web dashboard.
@@ -158,11 +166,13 @@ web dashboard.
   code; without the railroad's key it cannot be verified, so a forged
   message cannot be told from a real one.
 - Base beacons, time and slot control: in the clear.
-- Unicast (0x70): link header in the clear. The content is the railroad
-  messaging system's traffic (train to back office). xng shows the radio
-  addresses, the raw bytes and any text in them, and does not decode the
-  messages inside. Long messages are split over several bursts; xng does
-  not join them.
+- Unicast (0x70): in the clear as far as the layouts here go. The
+  content is the railroad messaging system's traffic (train to back
+  office). Long messages are split over several bursts; xng joins them,
+  shows the radio addresses, the names of both ends, the message number
+  and its envelope, and gives the message body as bytes. It does not
+  decode the bodies. A message body can be encrypted or signed by the
+  application; the envelope's flags say so.
 
 ## What a decoded message carries
 
@@ -175,8 +185,8 @@ Common: `packet_type`, `packet_type_name`, `rate` (HR or FR), `length`,
 | `beacon` | 02 | `radio_id`, `latitude`, `longitude`, `channel` and its frequency, `channel_list` (six nearby channels), `utilization`, `base_rate`, `flags` |
 | `time` | 06 | `radio_id`, `time_utc` |
 | `control` | 05 | `radio_id`, `sequence`, `slot_data` (raw), `grants` (list of `radio_id`, `amount`), `granted_total` |
-| `wayside`, `wayside_response` | 33 (31), 34 | `wayside` (13 digits), `railroad`, `line`, `railroad_mark` when known, `sequence`, `status` (hex, the indication bits only), `bits_set`, `changed`, and when the bits can be read: `indications`, `summary`, `layout` (`file` or `guessed`), `unit_name` |
-| `unicast` | 70 | `transmitter`, `receiver`, `serial`, `priority`, `subtype`, `flags`, `data`, `text`, and for subtypes 1 and 0xE: `names`, `locomotive`, `declared_length`, `message_number`, `message_name`, `message_time_utc`, `message_length`, `message_complete`, `message_body` |
+| `wayside`, `wayside_response` | 33 (31), 34 | `wayside` (13 digits), `railroad`, `line`, `railroad_mark` when known, `sequence`, `staying_on`, `message_type`, `time_mod16`, `status` (hex, the device codes only), `bits_set`, `changed`, and when the bits can be read: `indications`, `summary`, `layout` (`file` or `guessed`), `unit_name` |
+| `unicast` | 70 | `transmitter`, `receiver`, `serial`, `sequence`, `priority`, `segments`, `data`, `text`; once the start of the fragment is known: `source_radio`, `destination_radio`, `fragment_kind`, `fragment_serial`, `fragment_length`, `fragment_segments`, `fragment_segments_received`, `fragment_packets`, `fragment_complete`, and `fragment_body` when complete; for kinds 1 and 0xE: `names`, `locomotive`, `origin_radio`, `message_number`, `message_name`, `message_version`, `message_flags`, `message_sequence`, `message_time_utc`, `message_length`, `message_layout`, `message_time_to_live`, `message_qos`, `message_source`, `message_destination`, `message_complete`, `message_length_ok`, `message_crc_ok`, `message_body` |
 | `slot_request`, `ack`, `acquisition` | 01, 03, 04 | `transmitter`, `receiver`, `data` |
 | `other` | others | raw payload only |
 
@@ -195,10 +205,21 @@ Wayside details:
   340, UP 802). The old ATCS railroad list is not used: newer numbers
   differ from it. The two numbers in the recording (731, 707) are not
   identified.
-- After the identifier come three bytes: 0x82 in all 13 real messages
-  (the open monitors read its top bit as a flag), a small number (5 to
-  8, which they treat as a time field) and a message counter
-  (`sequence`). `status` is what follows: the indication bits.
+- After the identifier come 24 bits (AAR S-9362 gives their sizes and
+  meanings): 1 bit that says whether the unit will keep sending
+  (`staying_on`; a unit sends only for a while after a train asks), 6
+  bits message type (1 periodic, 2 answer to a request), 5 bits version
+  (0), the low 4 bits of the time in seconds (`time_mod16`) and an
+  8-bit counter (`sequence`). All 13 real messages read: staying on,
+  type 1, version 0, times 5 to 8 across the 3 s clip. `status` is what
+  follows: the device codes. The 4-byte trailer is a shortened
+  authentication code (HMAC); it needs the unit's key to check.
+- How units behave (AAR S-9202): a unit set to send all the time keeps
+  `staying_on` at 1. Otherwise it starts when a locomotive asks, sends
+  with the bit at 1 for a set time (1 to 30 minutes), then with the bit
+  at 0 for another such time, then stops; while silent it still sends a
+  status at a long interval (900 s unless changed) so the office can
+  see it is alive. The repeat rate is set per unit between 1 and 60 s.
 - `changed` compares the indication bits with the last ones from the
   same unit (the counter is left out, so a repeat is not a change). It
   is absent the first time a unit is heard.
@@ -207,10 +228,12 @@ Wayside details:
 
 ## Wayside indications
 
-The indication bits are fields packed from the first bit: 2 bits per
-switch (1 = normal, 2 = reverse), 5 bits per signal aspect (least
-significant bit first), 1 bit per hazard detector or other input. The
-order is set per unit by the railroad and is not sent.
+The device codes are packed from the first bit, each sent least
+significant bit first (AAR S-9362): 2 bits per switch (2 = normal, 1 =
+reverse, 0 = position not known, 3 = fault), 5 bits per signal aspect
+(meaning set by each railroad), 1 bit per hazard detector (1 = nothing
+detected, shown as `clear`; 0 = `detected`). Which devices a unit has
+and in what order is set per unit by the railroad and is not sent.
 
 - With a file: set `XNG_ITC_WAYSIDES` to a JSON file or a directory of
   them. The format is the one itcmon uses for its per-unit files, so
@@ -220,15 +243,94 @@ order is set per unit by the railroad and is not sent.
   "Stop", ...}}` to name aspects. Then `layout` is `file`.
 - Without one, xng guesses: of the shapes "n switches then m signals"
   and "m signals then n switches", it keeps those that fit every message
-  the unit has sent (switches normal or reverse, plausible aspects, less
-  than a byte left over) and shows the best. `layout` is `guessed`, and
+  the unit has sent (less than a byte left over) and shows the one that
+  scores best (switches normal or reverse and plausible aspects score
+  up; a switch that is moving or faulty scores down but does not rule a
+  shape out). `layout` is `guessed`, and
   the console says so. Of the 13 real units, 7 give a reading that looks
   right (for example one switch and three signals at stop); the others
   are open (`1080` can be two signals at aspect 8 or something else).
-  A guess cannot find hazard bits and can be wrong.
+  A guess cannot find hazard bits and can be wrong. (A hazard detector
+  sends 1 while all is well, so set bits after the guessed fields may be
+  detectors; they are not named.)
 - Aspect numbers are per railroad. Only 15 is named without a table
   (stop on every railroad whose table is public except KCS, which does
   not use 15); xng ships no aspect tables.
+
+## Unicast packets and fragments
+
+A unicast packet (type 0x70) carries part of a fragment:
+
+| Bytes | Content |
+|---|---|
+| 3 | transmitter radio id |
+| 3 | receiver radio id |
+| 1 | serial number of the fragment |
+| 1 | sequence: position in the fragment of this packet's first segment |
+| 1 | priority (high 4 bits), number of segments in the packet (low 4) |
+| 12 each | up to 15 segments |
+
+The first segment of a fragment is a network header:
+
+| Bytes | Content |
+|---|---|
+| 3 | source radio id |
+| 3 | destination radio id |
+| 1 | flags (not known) |
+| 1 | serial number |
+| 1 | priority (high 4 bits), kind (low 4: 1 and 0xE are known) |
+| 1 | flags (not known) |
+| 2 | length of what follows the header, in bytes |
+
+A fragment is complete when every segment up to that length has
+arrived; the last segment is padded with zeros. xng joins the packets
+of one transmitter and receiver that share a serial number, in any
+order, ignores repeats (radios resend what was not acknowledged), and
+drops a fragment that stays incomplete for 120 s. Each packet's output
+says how far its fragment has come; the packet that completes it
+carries the whole fragment and what is in it. A monitor that misses a
+packet never completes that fragment: the first packet's content (names,
+message number) is shown anyway.
+
+What a fragment holds, by kind (field order as itcmon publishes it):
+
+- kind 1: a radio id and a name such as `l.up.up+1234` (shown as
+  locomotive `UP 1234`);
+- kind 0xE: 7 bytes of unknown meaning, the routing names of both ends,
+  then a message in the Edge Message Protocol envelope (AAR S-9354):
+  version, message number, message version, flags, body length, sequence
+  number, time, then a variable part (time to live, quality of service,
+  source and destination addresses such as `up.l.up.1234:itc`), the
+  body, and a 4-byte integrity value. When the flags say that value is
+  a CRC-32, xng checks it (`message_crc_ok`); it can also be an
+  authentication code, which cannot be checked without the key. itcmon
+  reads radio traffic with only two bytes between the time and the body
+  (radios can carry messages with parts of the envelope removed), so
+  xng accepts that form too and says which it used (`message_layout`:
+  `standard` or `short`), going by which one accounts for every byte.
+
+Where this comes from, and how sure it is:
+
+- The link header (serial number, sequence number of the first
+  segment, priority, segment count), the 12-byte segment and the limit
+  of 15 per packet are in Meteorcomm's patent US 8,340,056 (its tables
+  15 and 20). The fielded system moved the packet type into the burst
+  header; the rest matches what itcmon's receiver accepts.
+- The network header's field order is itcmon's (its notes list it as
+  the start of a unicast packet; it is the start of the joined
+  fragment).
+- The joining rule was found by sending generated packets through
+  itcmon's receiver and watching what it gives out: it starts a
+  fragment at sequence 0, takes the length from the last two bytes of
+  the first segment, wants each later packet's sequence to be the
+  segment index, and gives out the fragment when the length is covered.
+  That receiver was built against real traffic, so this is the best
+  check short of a real recording. Its program was run, not taken
+  apart.
+- The Edge Message Protocol itself leaves fragmentation to the network
+  under it, which is why none of this is in that specification.
+- No real unicast packet has been decoded with a good CRC here. The one
+  in the first recording is too weak.
 
 ## Base control packets: who is being served
 
@@ -313,13 +415,17 @@ beacon; no real beacon has been through it.
 ## Sources
 
 See `crates/xng-mode-itc/PROVENANCE.md`. In short: the notes of itcmon
-and OpenITC, the FRA report DOT/FRA/ORD-23/39 (public), and the two real
-recordings. No AAR or Meteorcomm specification was used, and no code from
-either monitor.
+and OpenITC, the FRA report DOT/FRA/ORD-23/39 (public), Meteorcomm's
+patent US 8,340,056 (public), the two real recordings, and facts from
+three AAR standards read under a licence (S-9354 Edge Message Protocol,
+S-9362 wayside to locomotive interface, S-9202 wayside unit
+requirements): field sizes and meanings only, no text from them. No
+code from either monitor.
 
 ## Not done
 
-- Joining unicast fragments, and the bodies of the inner messages.
+- The bodies of the messages inside fragments (they are defined in
+  other standards), and the unknown bytes of the network header.
 - Hazard bits and aspect names without a file; a way to save guessed
   layouts for editing.
 - The unknown bytes of the control packet and of types 01, 03, 04, 07.

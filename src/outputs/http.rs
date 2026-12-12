@@ -559,8 +559,8 @@ fn mesh_update(d: &mut Dash, proto: &str, kind: &str, details: &Value) {
     o.insert("msgs".into(), json!(n + 1));
 }
 
-/// Most ITC radios kept; past this, new ones are not added until old ones
-/// expire (a receiver hears a few hundred).
+/// Most ITC radios kept; past this, a new one is added only if expired
+/// ones can be dropped to make room (a receiver hears a few hundred).
 const RAIL_MAX: usize = 5000;
 
 /// One ITC radio's entry, created on first sight. `None` when the table
@@ -572,7 +572,14 @@ fn rail_entry<'a>(
 ) -> Option<&'a mut serde_json::Map<String, Value>> {
     let key = format!("{role}:{id}");
     if d.rail.len() >= RAIL_MAX && !d.rail.contains_key(&key) {
-        return None;
+        // Full: drop the entries that have expired (nothing else does
+        // while no client asks for the state), then see if there is room.
+        let cutoff = now_s().saturating_sub(EXPIRE_S);
+        d.rail
+            .retain(|_, e| e.get("seen").and_then(Value::as_u64).unwrap_or(0) >= cutoff);
+        if d.rail.len() >= RAIL_MAX {
+            return None;
+        }
     }
     let o = d.rail.entry(key).or_insert_with(|| json!({})).as_object_mut().unwrap();
     o.insert("role".into(), json!(role));
@@ -615,7 +622,9 @@ fn itc_update(d: &mut Dash, kind: &str, details: &Value) {
                 if let Some(t) = text("time_utc") {
                     o.insert("utc".into(), json!(t));
                 }
-                if kind == "control" {
+                // A control packet whose list could not be read has no
+                // `grants`; it counts neither as busy nor as idle.
+                if kind == "control" && details.get("grants").is_some() {
                     let frames = o.get("frames").and_then(Value::as_u64).unwrap_or(0) + 1;
                     let busy = o.get("busy_frames").and_then(Value::as_u64).unwrap_or(0)
                         + u64::from(!grants.is_empty());
@@ -633,17 +642,18 @@ fn itc_update(d: &mut Dash, kind: &str, details: &Value) {
         "wayside" | "wayside_response" => {
             let Some(id) = text("wayside") else { return };
             let Some(o) = rail_entry(d, "wayside", id) else { return };
-            for (k, dk) in [
-                ("railroad_mark", "railroad"),
-                ("unit_name", "name"),
-                ("status", "status"),
-                ("summary", "state"),
-                ("layout", "layout"),
-                ("indications", "indications"),
-            ] {
+            for (k, dk) in [("railroad_mark", "railroad"), ("unit_name", "name"), ("status", "status")] {
                 if let Some(v) = details.get(k) {
                     o.insert(dk.into(), v.clone());
                 }
+            }
+            // The reading belongs to this status: when a message has none
+            // (the layout guess started over), the old one must not stay.
+            for (k, dk) in [("summary", "state"), ("layout", "layout"), ("indications", "indications")] {
+                match details.get(k) {
+                    Some(v) => o.insert(dk.into(), v.clone()),
+                    None => o.remove(dk),
+                };
             }
             if !o.contains_key("railroad") {
                 if let Some(n) = details.get("railroad") {
@@ -671,6 +681,14 @@ fn itc_update(d: &mut Dash, kind: &str, details: &Value) {
                     (k, _) => k.replace('_', " "),
                 };
                 o.insert("state".into(), json!(what));
+            }
+            // A radio that announces the unit it serves.
+            if let (Some(radio), Some(l)) = (text("origin_radio"), text("locomotive")) {
+                if radio != remote {
+                    if let Some(o) = rail_entry(d, "remote", radio) {
+                        o.insert("name".into(), json!(l));
+                    }
+                }
             }
         }
         _ => {}
