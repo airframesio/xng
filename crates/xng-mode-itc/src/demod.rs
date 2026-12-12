@@ -29,6 +29,10 @@ const MAX_UW_ERRORS: u32 = 10;
 /// Gain of the decision-directed carrier tracking.
 const TRACK_GAIN: f32 = 0.03;
 
+/// Loop gains of the coherent detector (phase and frequency, per symbol).
+const COHERENT_PHASE_GAIN: f32 = 0.08;
+const COHERENT_FREQ_GAIN: f32 = 0.002;
+
 /// One demodulated burst.
 #[derive(Debug, Clone)]
 pub struct DemodBurst {
@@ -39,6 +43,34 @@ pub struct DemodBurst {
     pub uw_errors: u32,
     /// Burst power in dBFS.
     pub level_dbfs: f32,
+    /// How many earlier failed bursts with the same content were added
+    /// to this one before it decoded (0 = decoded on its own).
+    pub combined: usize,
+}
+
+/// A burst that failed its CRC, kept to be added to a later repeat.
+struct Failed {
+    header: Header,
+    soft: Vec<f32>,
+    at: u64,
+}
+
+/// Failed bursts kept, and for how long (seconds).
+const POOL_SIZE: usize = 256;
+const POOL_SECONDS: u64 = 90;
+/// Soft-bit correlation above which two failed bursts are taken to be
+/// the same message. Unrelated bursts of the shortest length give about
+/// 0 +/- 0.1.
+const SAME_MESSAGE: f32 = 0.5;
+
+fn correlation(a: &[f32], b: &[f32]) -> f32 {
+    let (mut ab, mut aa, mut bb) = (0f32, 0f32, 0f32);
+    for (x, y) in a.iter().zip(b) {
+        ab += x * y;
+        aa += x * x;
+        bb += y * y;
+    }
+    ab / (aa * bb).sqrt().max(1e-20)
 }
 
 enum State {
@@ -71,6 +103,7 @@ pub struct BurstDemod {
     state: State,
     /// Bursts whose header decoded.
     pub headers_seen: u64,
+    pool: Vec<Failed>,
 }
 
 impl BurstDemod {
@@ -97,6 +130,7 @@ impl BurstDemod {
             template,
             state: State::Search { best: None },
             headers_seen: 0,
+            pool: Vec::new(),
         }
     }
 
@@ -241,7 +275,23 @@ impl BurstDemod {
                         bits.push(s0);
                         bits.push(s1);
                     }
-                    let decoded = link::decode_burst(h, &bits);
+                    // Coherent detection first; the differential bits are
+                    // the fallback (they survive a carrier the loop loses).
+                    let coherent = self.coherent_bits(n0, rot, h, symbols);
+                    let mut decoded = match link::decode_burst(h, &coherent) {
+                        Some(b) if b.crc_ok => Some(b),
+                        first => match link::decode_burst(h, &bits) {
+                            Some(b) if b.crc_ok => Some(b),
+                            second => first.or(second),
+                        },
+                    };
+                    let mut combined = 0;
+                    if decoded.as_ref().is_some_and(|b| !b.crc_ok) {
+                        if let Some((b, n)) = self.combine(h, coherent, n0) {
+                            decoded = Some(b);
+                            combined = n;
+                        }
+                    }
                     // After a good burst, skip it. After a bad one the
                     // header may have been wrong (or the burst cut short),
                     // so look for the next unique word right after this one.
@@ -256,6 +306,7 @@ impl BurstDemod {
                             freq_offset_hz: rot.arg() * self.symbol_rate / std::f32::consts::TAU,
                             uw_errors,
                             level_dbfs: 10.0 * (power / symbols as f32).max(1e-20).log10(),
+                            combined,
                         });
                     }
                     self.state = State::Search { best: None };
@@ -277,6 +328,114 @@ impl BurstDemod {
             *rot = r / r.norm().max(1e-20);
         }
         (-z.im / scale, -z.re / scale)
+    }
+
+    /// Soft bits of the data symbols by coherent detection.
+    ///
+    /// The unique word and the decoded header are 56 known phase steps.
+    /// They give the carrier phase, a finer carrier offset and the
+    /// amplitude. From there a decision-directed loop follows the phase,
+    /// and each symbol is compared with the *decided* point before it
+    /// instead of the noisy sample before it, which is where the gain over
+    /// differential detection comes from.
+    fn coherent_bits(&self, n0: u64, rot: C, header: Header, symbols: usize) -> Vec<f32> {
+        let sps = self.sps as u64;
+        let coded = fec::header_encode(header.to_value());
+        let mut steps = Vec::with_capacity(UW_SYMBOLS + HEADER_SYMBOLS);
+        steps.extend_from_slice(&self.template);
+        for j in 0..HEADER_SYMBOLS {
+            steps.push(C::from_polar(
+                1.0,
+                phase_step(coded[2 * j], coded[2 * j + 1]),
+            ));
+        }
+        let known = steps.len();
+        let start = n0 - UW_SYMBOLS as u64 * sps;
+        let coarse = rot.arg();
+        // Known symbols with modulation and coarse offset taken off.
+        let mut ideal = C::new(1.0, 0.0);
+        let mut flat = Vec::with_capacity(known + 1);
+        for k in 0..=known {
+            if k > 0 {
+                ideal *= steps[k - 1];
+            }
+            flat.push(
+                self.at(start + k as u64 * sps)
+                    * ideal.conj()
+                    * C::from_polar(1.0, -coarse * k as f32),
+            );
+        }
+        let half = flat.len() / 2;
+        let a: C = flat[..half].iter().sum();
+        let b: C = flat[flat.len() - half..].iter().sum();
+        let fine = (b * a.conj()).arg() / (flat.len() - half) as f32;
+        let mut freq = coarse + fine;
+        let mut sum = C::new(0.0, 0.0);
+        for (k, x) in flat.iter().enumerate() {
+            sum += x * C::from_polar(1.0, -fine * (k as f32 - known as f32));
+        }
+        let amp = (sum.norm() / flat.len() as f32).max(1e-20);
+        let mut theta = sum.arg() + coarse * known as f32;
+        let mut prev = ideal;
+        let mut bits = Vec::with_capacity(symbols * 2);
+        for j in 0..symbols {
+            theta += freq;
+            let k = (known + 1 + j) as u64;
+            let s = self.at(start + k * sps) * C::from_polar(1.0, -theta);
+            let w = s * prev.conj();
+            bits.push(-w.im / amp);
+            bits.push(-w.re / amp);
+            let q = C::new(w.re.signum(), w.im.signum()) * std::f32::consts::FRAC_1_SQRT_2;
+            let decided = prev * q;
+            let err = (s * decided.conj()).arg();
+            theta += COHERENT_PHASE_GAIN * err;
+            freq += COHERENT_FREQ_GAIN * err;
+            prev = decided / decided.norm();
+        }
+        bits
+    }
+
+    /// A burst that failed on its own: adds the earlier failed bursts
+    /// that carry the same message (units repeat their status every few
+    /// seconds) and decodes the sum. Keeps the burst for later repeats
+    /// when that fails too.
+    fn combine(&mut self, header: Header, mut soft: Vec<f32>, at: u64) -> Option<(Burst, usize)> {
+        // Limit single wild values before adding.
+        for v in &mut soft {
+            *v = v.clamp(-2.0, 2.0);
+        }
+        let keep = POOL_SECONDS * (self.symbol_rate as u64) * self.sps as u64;
+        self.pool.retain(|f| at.saturating_sub(f.at) < keep);
+        // Best matches first.
+        let mut matches: Vec<(f32, usize)> = self
+            .pool
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.header == header)
+            .map(|(i, f)| (correlation(&f.soft, &soft), i))
+            .filter(|m| m.0 > SAME_MESSAGE)
+            .collect();
+        matches.sort_by(|a, b| b.0.total_cmp(&a.0));
+        matches.truncate(3);
+        let mut sum = soft.clone();
+        for (n, &(_, i)) in matches.iter().enumerate() {
+            for (s, v) in sum.iter_mut().zip(&self.pool[i].soft) {
+                *s += v;
+            }
+            if let Some(b) = link::decode_burst(header, &sum).filter(|b| b.crc_ok) {
+                let mut used: Vec<usize> = matches[..=n].iter().map(|m| m.1).collect();
+                used.sort_unstable();
+                for i in used.iter().rev() {
+                    self.pool.remove(*i);
+                }
+                return Some((b, n + 1));
+            }
+        }
+        if self.pool.len() >= POOL_SIZE {
+            self.pool.remove(0);
+        }
+        self.pool.push(Failed { header, soft, at });
+        None
     }
 
     fn mean_diff(&self, at: u64) -> f32 {

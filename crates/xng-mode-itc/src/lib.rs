@@ -157,6 +157,10 @@ pub fn details(d: &ItcDecoded) -> serde_json::Value {
     if let Some(p) = &d.packet {
         p.fill_details(obj);
     }
+    if d.burst.combined > 0 {
+        // Decoded only after adding this many earlier failed repeats.
+        obj.insert("combined_repeats".into(), d.burst.combined.into());
+    }
     if let Some(changed) = d.changed {
         obj.insert("changed".into(), changed.into());
     }
