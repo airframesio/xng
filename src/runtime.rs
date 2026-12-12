@@ -534,7 +534,10 @@ impl ModeChannel {
                 // burst hunter consumes the whole capture — needed for
                 // SBD/ACARS traffic, which hops across duplex channels.
                 if offset.abs() < 1e-6 {
-                    Ok(Self::IridiumWide(IridiumWidebandDecoder::new(sample_rate)?))
+                    let mut d = IridiumWidebandDecoder::new(sample_rate)?;
+                    // Live: lighten the work rather than fall behind the radio.
+                    d.set_shed_load(effort == DemodEffort::Live);
+                    Ok(Self::IridiumWide(d))
                 } else {
                     Ok(Self::Iridium(IridiumChannelDecoder::new(sample_rate, offset)?))
                 }
@@ -936,7 +939,19 @@ impl ModeChannel {
                 (msgs, seen, seen)
             }
             Self::IridiumWide(dec) => {
+                let was = dec.lightened();
                 let frames = dec.process(iq);
+                if dec.lightened() != was {
+                    if was {
+                        tracing::info!("iridium {:.3} MHz: keeping up again, full search back on", freq as f64 / 1e6);
+                    } else {
+                        tracing::warn!(
+                            "iridium {:.3} MHz: decoding can't keep up with {:.1} MS/s, skipping the fine CFO search (lower the sample rate or give xng more CPU)",
+                            freq as f64 / 1e6,
+                            dec.input_rate() / 1e6
+                        );
+                    }
+                }
                 let seen = frames.len() as u64;
                 let level = dec.level_dbfs();
                 let msgs = frames

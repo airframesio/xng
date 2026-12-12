@@ -378,6 +378,21 @@ impl IridiumWidebandDecoder {
     pub fn level_dbfs(&self) -> f32 {
         10.0 * self.level.max(1e-12).log10()
     }
+
+    /// See [`wideband::IridiumWideband::set_shed_load`].
+    pub fn set_shed_load(&mut self, on: bool) {
+        self.wb.set_shed_load(on);
+    }
+
+    /// The capture rate this decoder was built for.
+    pub fn input_rate(&self) -> f64 {
+        self.input_rate
+    }
+
+    /// True while the decoder lightens its work to keep up.
+    pub fn lightened(&self) -> bool {
+        self.wb.lightened()
+    }
 }
 
 /// Does this burst's bits yield a valid frame — a recognized simplex frame, an

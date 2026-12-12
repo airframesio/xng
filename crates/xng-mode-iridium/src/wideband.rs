@@ -62,21 +62,40 @@ const WIDEBAND_PASSBAND_HZ: f64 = 28_000.0;
 
 /// Centered ("same") matched-filter convolution: output aligned to input (no
 /// net group delay, symmetric taps), zero-padded at the edges.
+///
+/// Each output adds `x[i + k - half] * taps[k]` for the in-range `k` in
+/// increasing order. Away from the edges every tap is in range, so that run
+/// is computed without the per-tap bounds test (same terms, same order, so
+/// the same result); only the first and last `half` outputs take the
+/// checked path.
 fn matched_filter(x: &[Complex<f32>], taps: &[f32]) -> Vec<Complex<f32>> {
     let n = taps.len();
-    let half = (n / 2) as isize;
-    (0..x.len() as isize)
-        .map(|i| {
-            let mut acc = Complex::new(0.0f32, 0.0);
-            for (k, &tap) in taps.iter().enumerate() {
-                let idx = i + k as isize - half;
-                if idx >= 0 && (idx as usize) < x.len() {
-                    acc += x[idx as usize] * tap;
-                }
+    let half = n / 2;
+    let checked = |i: usize| {
+        let mut acc = Complex::new(0.0f32, 0.0);
+        for (k, &tap) in taps.iter().enumerate() {
+            let idx = i as isize + k as isize - half as isize;
+            if idx >= 0 && (idx as usize) < x.len() {
+                acc += x[idx as usize] * tap;
             }
-            acc
-        })
-        .collect()
+        }
+        acc
+    };
+    let mut out = Vec::with_capacity(x.len());
+    // Outputs whose whole window [i - half, i - half + n) lies inside x.
+    let lo = half.min(x.len());
+    let hi = (x.len() + half).saturating_sub(n).max(lo).min(x.len());
+    out.extend((0..lo).map(checked));
+    for i in lo..hi {
+        let win = &x[i - half..i - half + n];
+        let mut acc = Complex::new(0.0f32, 0.0);
+        for (s, &tap) in win.iter().zip(taps) {
+            acc += *s * tap;
+        }
+        out.push(acc);
+    }
+    out.extend((hi..x.len()).map(checked));
+    out
 }
 
 struct ActiveBurst {
@@ -128,7 +147,19 @@ pub struct IridiumWideband {
     recent_bits: std::collections::VecDeque<u64>,
     /// Raised-cosine matched-filter taps applied per burst (empty = disabled).
     mf_taps: Vec<f32>,
+    /// Live decoding: lighten the per-burst work while decoding takes most
+    /// of the input's own duration (`set_shed_load`).
+    shed_load: bool,
+    /// Smoothed decode time / input duration.
+    load: f64,
+    /// Currently lightened (with hysteresis on `load`).
+    lightened: bool,
 }
+
+/// Lighten the per-burst work above this share of real time, and go back to
+/// full work below `LOAD_LIGHT_OFF`.
+const LOAD_LIGHT_ON: f64 = 0.85;
+const LOAD_LIGHT_OFF: f64 = 0.6;
 
 /// A demodulated burst: bit stream plus its frequency offset from the capture
 /// center. `bits` is the unfiltered demod; `alt_bits` is the matched-filter
@@ -214,12 +245,53 @@ impl IridiumWideband {
                     Vec::new()
                 }
             },
+            shed_load: false,
+            load: 0.0,
+            lightened: false,
         })
+    }
+
+    /// Live decoding: when decoding takes more than 85% of the input's real
+    /// time, drop the residual-CFO search grid (about a third of the work)
+    /// until it is back under 60%. A decoder that can't keep up makes the
+    /// radio drop whole USB transfers, which loses every burst in them; this
+    /// loses only the few frames the grid would have rescued. The runtime turns
+    /// it on for demod effort Live (live sessions, and the TUI, which plays
+    /// files in real time); `xng decode` uses Max and never sheds, so its
+    /// results don't depend on the machine's speed.
+    pub fn set_shed_load(&mut self, on: bool) {
+        self.shed_load = on;
+        if !on {
+            self.lightened = false;
+        }
+    }
+
+    /// True while the per-burst work is lightened to keep up.
+    pub fn lightened(&self) -> bool {
+        self.lightened
     }
 
     /// Feed wideband IQ; returns demodulated bursts (bit streams with
     /// their frequency offsets).
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<WidebandBurst> {
+        let started = self.shed_load.then(std::time::Instant::now);
+        let out = self.process_inner(input);
+        if let Some(t) = started {
+            if !input.is_empty() {
+                let ratio = t.elapsed().as_secs_f64() / (input.len() as f64 / self.input_rate);
+                // Time constant under a second at typical 13-26 ms reads.
+                self.load += 0.02 * (ratio - self.load);
+                if self.load > LOAD_LIGHT_ON {
+                    self.lightened = true;
+                } else if self.load < LOAD_LIGHT_OFF {
+                    self.lightened = false;
+                }
+            }
+        }
+        out
+    }
+
+    fn process_inner(&mut self, input: &[Complex<f32>]) -> Vec<WidebandBurst> {
         self.buf.extend_from_slice(input);
         // Bursts that finish this call; demodulated in parallel below. The
         // detection loop stays sequential (the noise-floor EMA is stateful),
@@ -538,6 +610,9 @@ impl IridiumWideband {
         chan.extend(std::iter::repeat(Complex::new(0.0f32, 0.0)).take((CHANNEL_RATE * 0.15) as usize));
         let mut demod = IridiumDemod::new(CHANNEL_RATE);
         demod.seed_noise(noise_floor);
+        if self.lightened {
+            demod.set_coarse_cfo();
+        }
         // gr-iridium-style: decode every frame in the already-detected burst
         // window (handle_multiple_frames_per_burst), no gate. `burst_start` is
         // the pre-roll length in channel samples. XNG_IRIDIUM_STREAMING=1 falls
@@ -556,5 +631,39 @@ impl IridiumWideband {
                 soft: b.soft,
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The direct form `matched_filter` replaced: every tap bounds-checked.
+    fn naive(x: &[Complex<f32>], taps: &[f32]) -> Vec<Complex<f32>> {
+        let half = (taps.len() / 2) as isize;
+        (0..x.len() as isize)
+            .map(|i| {
+                let mut acc = Complex::new(0.0f32, 0.0);
+                for (k, &tap) in taps.iter().enumerate() {
+                    let idx = i + k as isize - half;
+                    if idx >= 0 && (idx as usize) < x.len() {
+                        acc += x[idx as usize] * tap;
+                    }
+                }
+                acc
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matched_filter_matches_naive() {
+        let taps = crate::modulate::rrc_taps(10.0, 51, 0.4);
+        for len in [0usize, 1, 7, 25, 50, 51, 52, 77, 300] {
+            let x: Vec<Complex<f32>> =
+                (0..len).map(|i| Complex::new((i as f32 * 0.37).sin(), (i as f32 * 0.11).cos())).collect();
+            let a: Vec<(u32, u32)> = matched_filter(&x, &taps).iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect();
+            let b: Vec<(u32, u32)> = naive(&x, &taps).iter().map(|c| (c.re.to_bits(), c.im.to_bits())).collect();
+            assert_eq!(a, b, "len {len}");
+        }
     }
 }
