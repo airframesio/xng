@@ -471,10 +471,14 @@ impl Feed {
         if st.0 == ident && st.1.as_deref() == uuid {
             return;
         }
-        *st = (ident.to_string(), uuid.map(str::to_string));
+        // A full queue keeps the old station, so the next declaration
+        // (every 30 s) tries again instead of taking it as told.
         if let Some((tx, fr)) = self.framed(UPDATE, &json!({ "station_ident": ident, "station_uuid": uuid })) {
-            let _ = tx.try_send(fr);
+            if tx.try_send(fr).is_err() {
+                return;
+            }
         }
+        *st = (ident.to_string(), uuid.map(str::to_string));
     }
 
     /// The feed's STATS entry: its counts and how its receiver is doing.
@@ -1900,6 +1904,24 @@ mod tests {
         assert_eq!(g.state.load(Ordering::Relaxed), REFUSED);
         assert_eq!(g.dropped.load(Ordering::Relaxed), 1);
         assert!(g.held.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_station_update_that_finds_the_queue_full_is_tried_again() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let f = Feed::new(test_spec());
+        *f.writer.lock().unwrap() = Some((tx, None));
+        assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        assert_ne!(f.station.lock().unwrap().1.as_deref(), Some("new-uuid"), "not told yet");
+        rx.try_recv().unwrap();
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        assert_eq!(f.station.lock().unwrap().1.as_deref(), Some("new-uuid"));
+        let fr = rx.try_recv().unwrap();
+        assert_eq!(fr[0], UPDATE);
+        // Told once: the same station again sends nothing.
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
