@@ -191,9 +191,19 @@ pub fn choose_format(mode: Mode, ingests: Option<&[(String, String)]>) -> Option
     }
 }
 
-/// The payload of an `xng` format DATA frame.
+/// The payload of an `xng` format DATA frame: the whole message, plus the
+/// carrier link wrapper that the message JSON leaves out (`AcarsCore.link`:
+/// VDL2 AVLC addresses and control, HFDL MPDU/LPDU addressing, Aero AES/GES
+/// ids and channel, Iridium SBD header), so no link metadata is lost compared
+/// with the native formats.
 pub fn xng_payload(msg: &xng_types::Message, station_id: &str) -> Option<Vec<u8>> {
-    serde_json::to_vec(&json!({ "v": 1, "station_id": station_id, "message": msg })).ok()
+    let mut v = json!({ "v": 1, "station_id": station_id, "message": msg });
+    if let xng_types::MessageBody::Acars(core) = &msg.body {
+        if let Some(link) = &core.link {
+            v["link"] = link.clone();
+        }
+    }
+    serde_json::to_vec(&v).ok()
 }
 
 /// The native wire format name for a mode, or `None` when that mode has no
