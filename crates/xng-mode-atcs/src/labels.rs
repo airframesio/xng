@@ -4,9 +4,15 @@
 //! 1993, Appendix C), reworded into plain lower case; the network labels of
 //! groups 106 and 107 and the code line labels follow S-5800 and the Siemens
 //! manuals. Only names and numbers are taken, no specification text.
+//! Three group 2 labels are Siemens' own (WccMaint manual COM-00-05-03 and
+//! Aserver manual COM-00-02-10, which also gives 107.4.2 for time).
 
 /// Sorted by (group, subgroup, number) for binary search.
 pub(crate) static LABELS: &[(u8, u8, u8, &str)] = &[
+    // Siemens wayside equipment (group 2), from its public manuals.
+    (2, 3, 32, "Siemens cluster controller local status reply"),
+    (2, 3, 46, "Siemens name query"),
+    (2, 3, 54, "Siemens database message"),
     (3, 1, 1, "request database"),
     (3, 1, 2, "request train specific databases"),
     (3, 2, 1, "request foreman sign on"),
