@@ -607,10 +607,11 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
             "" => instance_tag(&router),
             t => format!("{t}-{}", instance_tag(&router)),
         };
-        let up = crate::outputs::airframes_quic::Uplink::spawn(q);
-        up.declare(declared_feeds(&router));
-        up
+        crate::outputs::airframes_quic::Uplink::spawn(q)
     });
+    // The feeds are named once their sessions are reading (a few seconds
+    // in), then again every 30 s: that also retries one that did not open.
+    let mut declare = tokio::time::interval_at(tokio::time::Instant::now() + DECLARE_AFTER, DECLARE_EVERY);
     let mut via_quic: u64 = 0;
     let mut gateway_dropped: u64 = 0;
     // Register the stations with the signed-in account; renames on the
@@ -624,6 +625,12 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
     loop {
         let next = tokio::select! {
             m = rx.recv() => m,
+            _ = declare.tick(), if uplink.is_some() => {
+                if let Some(up) = &uplink {
+                    up.declare(declared_feeds(&router));
+                }
+                continue;
+            }
             Some(r) = renames.recv() => {
                 router.apply(&r);
                 if let Some(up) = &uplink {
@@ -776,6 +783,11 @@ fn via_gateway(target: &AirframesTarget) -> bool {
     target.proto == Proto::Gateway || target.host == AIRFRAMES_HOST
 }
 
+/// How long after start the feeds are first named to the uplink, and how
+/// often after that.
+const DECLARE_AFTER: Duration = Duration::from_secs(3);
+const DECLARE_EVERY: Duration = Duration::from_secs(30);
+
 /// A feed's key on the gateway connection: stable across reconnects and
 /// restarts, one per receiver, mode, station and (for `xng extern`) decoder.
 fn feed_key(sdr_id: Option<&str>, mode: Mode, station_id: &str, decoder_tag: &str) -> String {
@@ -799,7 +811,12 @@ fn declared_feeds(router: &AirframesRouter) -> Vec<crate::outputs::airframes_qui
         if !via_gateway(&r.target) || !crate::outputs::airframes_quic::gateway_eligible(r.mode) {
             continue;
         }
-        let Some(sdr_id) = r.sdr_id.clone().or_else(|| only_radio.clone()).filter(|id| id != "file") else { continue };
+        let Some(sdr_id) = r.sdr_id.clone().or_else(|| only_radio.clone()) else { continue };
+        // Only a session that is reading its radio: not a file, and not one
+        // left out at start because no channel fits the capture.
+        if !crate::radio_stats::reading(&sdr_id, r.mode.as_str()) {
+            continue;
+        }
         let key = feed_key(Some(&sdr_id), r.mode, &r.target.station_id, "");
         if out.iter().any(|d| d.key == key) {
             continue;

@@ -568,10 +568,12 @@ update. `xng airframes ingests` shows the list and how each mode would go. The p
 aggregation-server `gateway/docs/PROTOCOL.md`.
 
 **Connected is not the same as hearing something.** xng opens each feed on
-the gateway as soon as it connects, before the receiver has decoded anything,
+the gateway once its session is reading its radio (a few seconds after start,
+and at once on reconnect), before the receiver has decoded anything,
 so Airframes can tell a feed that is connected and quiet from one that is not
 running. Every 30 s each feed reports how its receiver is doing: `ok`,
-`overflow` or `error` (with the read error), samples lost, and the radio's
+`overflow`, `error` (with the read error) or `stopped` (no samples for 15 s:
+the reader gave up or the device hangs), samples lost, and the radio's
 noise floor, strongest signal and burst rate, which is what separates a deaf
 receiver (no antenna, wrong gain) from a quiet frequency. A clean exit closes
 each feed with the reason `shutdown`. xng's own view is at `/api/airframes`

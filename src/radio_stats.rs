@@ -32,6 +32,8 @@ const WINDOW_BLOCKS: usize = 10;
 const RECENT: Duration = Duration::from_secs(60);
 /// Sample shortfall within one second that is put down to read timing, not loss.
 const SHORTFALL_TOLERANCE: f64 = 0.01;
+/// A radio that has delivered no samples for this long has stopped.
+const STALLED: Duration = Duration::from_secs(15);
 
 /// One physical radio.
 pub struct RadioStats {
@@ -40,6 +42,9 @@ pub struct RadioStats {
     pub sample_rate: f64,
     pub center_hz: u64,
     pub opened_at: chrono::DateTime<chrono::Utc>,
+    opened: Instant,
+    /// When samples last arrived, in milliseconds after `opened`.
+    last_read_ms: AtomicU64,
     samples: AtomicU64,
     dropped: AtomicU64,
     overflows: AtomicU64,
@@ -116,6 +121,8 @@ pub fn tap(
         sample_rate: source.sample_rate(),
         center_hz: source.center_freq_hz(),
         opened_at: chrono::Utc::now(),
+        opened: Instant::now(),
+        last_read_ms: AtomicU64::new(0),
         samples: AtomicU64::new(0),
         dropped: AtomicU64::new(0),
         overflows: AtomicU64::new(0),
@@ -195,6 +202,9 @@ impl IqSource for Tap {
         match &res {
             Ok(n) => {
                 let n = *n;
+                if n > 0 {
+                    self.stats.last_read_ms.store(self.stats.opened.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
                 self.stats.samples.fetch_add(n as u64, Ordering::Relaxed);
                 self.account(n);
                 if let Some(sig) = self.analyzer.push(&buf[..n]) {
@@ -373,9 +383,12 @@ impl IqSource for Meter {
 #[derive(Clone, Debug)]
 pub struct Health {
     /// `ok`, `overflow` (the host is not keeping up) or `error` (reads
-    /// failing or timing out), over the last [`RECENT`].
+    /// failing or timing out), over the last [`RECENT`]; `stopped` when no
+    /// samples have arrived for [`STALLED`] (the reader gave up, or the
+    /// device hangs), however long ago its last error was.
     pub state: &'static str,
-    /// The latest read error, while `state` is `error`.
+    /// The latest read error while `state` is `error`; for `stopped`, that
+    /// error or how long the radio has been silent.
     pub reason: Option<String>,
     pub driver: String,
     pub serial: Option<String>,
@@ -393,7 +406,10 @@ impl RadioStats {
         trim(&mut inner.recent_overflows, now, |t| *t);
         trim(&mut inner.recent_errors, now, |t| *t);
         trim(&mut inner.recent_dropped, now, |e| e.0);
-        let state = if !inner.recent_errors.is_empty() {
+        let silent = self.opened.elapsed().saturating_sub(Duration::from_millis(self.last_read_ms.load(Ordering::Relaxed)));
+        let state = if silent >= STALLED {
+            "stopped"
+        } else if !inner.recent_errors.is_empty() {
             "error"
         } else if !inner.recent_overflows.is_empty() {
             "overflow"
@@ -402,7 +418,14 @@ impl RadioStats {
         };
         Health {
             state,
-            reason: inner.last_error.as_ref().filter(|_| state == "error").map(|e| e.0.clone()),
+            reason: match state {
+                "error" => inner.last_error.as_ref().map(|e| e.0.clone()),
+                "stopped" => Some(match &inner.last_error {
+                    Some(e) => format!("no samples for {} s; last error: {}", silent.as_secs(), e.0),
+                    None => format!("no samples for {} s", silent.as_secs()),
+                }),
+                _ => None,
+            },
             driver: self.driver.clone(),
             serial: serial_of(&self.sdr),
             overflows: self.overflows.load(Ordering::Relaxed),
@@ -412,6 +435,18 @@ impl RadioStats {
             signal: inner.signal.clone(),
         }
     }
+}
+
+/// Whether a session in `mode` has read samples from the radio registered
+/// under `sdr`: it is running, not one left out at start (no channel fits
+/// the capture).
+pub fn reading(sdr: &str, mode: &str) -> bool {
+    let sdr = sdr.trim();
+    let radios = registry().lock().unwrap().clone();
+    radios.iter().filter(|r| r.sdr == sdr).any(|r| {
+        let inner = r.inner.lock().unwrap();
+        inner.modes.iter().any(|m| m.mode == mode && m.samples.load(Ordering::Relaxed) > 0)
+    })
 }
 
 /// The health of the radio registered under `sdr`, if there is one (file
@@ -838,6 +873,35 @@ mod tests {
         assert!((s.bursts_per_s - 10.0).abs() <= 1.0, "{s:?}");
     }
 
+    /// A receiver whose reader gave up stays reported as stopped: its
+    /// errors ageing out must not turn it healthy again.
+    #[test]
+    fn a_radio_without_samples_is_stopped_not_ok() {
+        let Some(long_ago) = Instant::now().checked_sub(Duration::from_secs(120)) else { return };
+        let r = RadioStats {
+            sdr: "driver=rtlsdr".into(),
+            driver: "soapy".into(),
+            sample_rate: 2_400_000.0,
+            center_hz: 130_000_000,
+            opened_at: chrono::Utc::now(),
+            opened: long_ago,
+            last_read_ms: AtomicU64::new(30_000),
+            samples: AtomicU64::new(1),
+            dropped: AtomicU64::new(0),
+            overflows: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            errors: AtomicU64::new(0),
+            inner: Mutex::new(Inner::default()),
+        };
+        r.inner.lock().unwrap().last_error = Some(("device error: stream read: StreamError".into(), chrono::Utc::now()));
+        let h = r.health();
+        assert_eq!(h.state, "stopped");
+        assert!(h.reason.as_deref().is_some_and(|m| m.contains("no samples for") && m.contains("StreamError")), "{:?}", h.reason);
+        // Samples arriving again clear it.
+        r.last_read_ms.store(r.opened.elapsed().as_millis() as u64, Ordering::Relaxed);
+        assert_eq!(r.health().state, "ok");
+    }
+
     #[test]
     fn classifies_read_errors() {
         let r = RadioStats {
@@ -846,6 +910,8 @@ mod tests {
             sample_rate: 2_400_000.0,
             center_hz: 130_000_000,
             opened_at: chrono::Utc::now(),
+            opened: Instant::now(),
+            last_read_ms: AtomicU64::new(0),
             samples: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
             overflows: AtomicU64::new(0),

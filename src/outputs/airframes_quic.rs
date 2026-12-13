@@ -39,6 +39,7 @@ const WELCOME: u8 = 0x02;
 const OPEN: u8 = 0x03;
 const OPENED: u8 = 0x04;
 const CLOSE: u8 = 0x05;
+const UPDATE: u8 = 0x06;
 const STATS: u8 = 0x09;
 const REAUTH: u8 = 0x0A;
 const NOTICE: u8 = 0x0B;
@@ -374,6 +375,9 @@ type FeedWriter = (mpsc::Sender<Vec<u8>>, Option<u16>);
 /// (which opens it and reads OPENED).
 struct Feed {
     spec: FeedSpec,
+    /// The station the feed is for (ident, UUID) as last given: station
+    /// registration can correct the UUID after the feed opened.
+    station: Mutex<(String, Option<String>)>,
     state: AtomicU8,
     /// What the gateway answered in OPENED.
     answer: Mutex<Answer>,
@@ -405,6 +409,7 @@ struct Answer {
 impl Feed {
     fn new(spec: FeedSpec) -> Self {
         Self {
+            station: Mutex::new((spec.station_ident.clone(), spec.station_uuid.clone())),
             spec,
             answer: Mutex::new(Answer::default()),
             state: AtomicU8::new(PENDING),
@@ -438,16 +443,36 @@ impl Feed {
         }
     }
 
-    /// Tells the gateway why the feed ends (it records a bare end of
-    /// stream as `finished`). Queued behind the feed's messages.
-    fn close(&self, reason: &str) {
+    /// One frame for this feed's stream, or `None` before its OPEN is sent.
+    fn framed(&self, t: u8, body: &Value) -> Option<(mpsc::Sender<Vec<u8>>, Vec<u8>)> {
         let w = self.writer.lock().unwrap();
-        if let Some((tx, tcp_id)) = w.as_ref() {
-            let body = json!({ "reason": reason }).to_string();
-            let fr = match tcp_id {
-                Some(id) => stream_frame(*id, CLOSE, body.as_bytes()),
-                None => frame(CLOSE, body.as_bytes()),
-            };
+        let (tx, tcp_id) = w.as_ref()?;
+        let body = body.to_string();
+        let fr = match tcp_id {
+            Some(id) => stream_frame(*id, t, body.as_bytes()),
+            None => frame(t, body.as_bytes()),
+        };
+        Some((tx.clone(), fr))
+    }
+
+    /// Tells the gateway why the feed ends (it records a bare end of
+    /// stream as `finished`). Queued behind the feed's messages; waits
+    /// (bounded) for room when the queue is full.
+    async fn close(&self, reason: &str) {
+        if let Some((tx, fr)) = self.framed(CLOSE, &json!({ "reason": reason })) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(fr)).await;
+        }
+    }
+
+    /// The feed is for this station now. An open feed tells the gateway
+    /// (UPDATE); one whose OPEN is not sent yet opens with it.
+    fn restation(&self, ident: &str, uuid: Option<&str>) {
+        let mut st = self.station.lock().unwrap();
+        if st.0 == ident && st.1.as_deref() == uuid {
+            return;
+        }
+        *st = (ident.to_string(), uuid.map(str::to_string));
+        if let Some((tx, fr)) = self.framed(UPDATE, &json!({ "station_ident": ident, "station_uuid": uuid })) {
             let _ = tx.try_send(fr);
         }
     }
@@ -646,7 +671,8 @@ impl Uplink {
             let Some(format) = self.wire_format(d.mode) else { continue };
             let spec = d.spec(format);
             let mut map = self.shared.feeds.lock().unwrap();
-            if map.contains_key(&spec.key) {
+            if let Some(f) = map.get(&spec.key) {
+                f.restation(&spec.station_ident, spec.station_uuid.as_deref());
                 continue;
             }
             if self.tx.try_send(Item { spec: spec.clone() }).is_ok() {
@@ -704,8 +730,9 @@ impl Shared {
                 v["state"] = json!(feed_state(f, link.connected));
                 v["mode"] = json!(f.spec.mode.as_str());
                 v["format"] = json!(f.spec.format);
-                v["station_ident"] = json!(f.spec.station_ident);
-                v["station_uuid"] = json!(f.spec.station_uuid);
+                let station = f.station.lock().unwrap().clone();
+                v["station_ident"] = json!(station.0);
+                v["station_uuid"] = json!(station.1);
                 v["feed_id"] = json!(a.feed_id);
                 v["opened_at"] = json!(a.opened_at);
                 v["ownership"] = json!(a.ownership);
@@ -1192,7 +1219,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
             // Let each feed send what it queued before the connection
             // closes (Uplink::finish bounds the wait).
             for f in &feeds {
-                f.close("shutdown");
+                f.close("shutdown").await;
                 f.writer.lock().unwrap().take();
             }
             drop(feeds);
@@ -1464,7 +1491,14 @@ async fn open_now(
         return Ok(());
     }
     match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, spec, feed, ended_tx, &shared.writers)).await {
-        Ok(Ok(tcp_id)) => {
+        Ok(Ok((tcp_id, told))) => {
+            // The station changed while OPEN was on its way: say so.
+            let now = feed.station.lock().unwrap().clone();
+            if now != told {
+                if let Some((tx, fr)) = feed.framed(UPDATE, &json!({ "station_ident": now.0, "station_uuid": now.1 })) {
+                    let _ = tx.try_send(fr);
+                }
+            }
             if let Some(id) = tcp_id {
                 by_tcp_id.insert(id, (key.clone(), feed.clone()));
             }
@@ -1555,13 +1589,14 @@ async fn open_feed(
     feed: &Arc<Feed>,
     ended: &mpsc::UnboundedSender<(String, Arc<Feed>)>,
     writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
-) -> anyhow::Result<Option<u16>> {
+) -> anyhow::Result<(Option<u16>, (String, Option<String>))> {
+    let told = feed.station.lock().unwrap().clone();
     let open = json!({
         "key": spec.key,
         "mode": spec.mode.as_str(),
         "format": spec.format,
-        "station_ident": spec.station_ident,
-        "station_uuid": spec.station_uuid,
+        "station_ident": told.0,
+        "station_uuid": told.1,
         "sdr": spec.sdr_id.as_ref().map(|id| {
             let h = crate::radio_stats::health(id);
             json!({ "id": id, "driver": h.as_ref().map(|h| h.driver.clone()), "serial": h.and_then(|h| h.serial) })
@@ -1583,7 +1618,7 @@ async fn open_feed(
                 }
                 let _ = ended.send((key, f));
             });
-            Ok(None)
+            Ok((None, told))
         }
         Link::Tcp { out, next_id, .. } => {
             *next_id = next_id.wrapping_add(1).max(1);
@@ -1591,7 +1626,7 @@ async fn open_feed(
             out.send(stream_frame(id, OPEN, open.to_string().as_bytes()))
                 .await?;
             *feed.writer.lock().unwrap() = Some((out.clone(), Some(id)));
-            Ok(Some(id))
+            Ok((Some(id), told))
         }
     }
 }
@@ -1755,6 +1790,16 @@ mod tests {
         assert_eq!(feed["ownership"], "owned");
         assert_eq!(feed["decoded"], 0);
         assert!(feed.get("sdr").is_none(), "no radio registered: nothing claimed about one");
+
+        // Station registration corrects the UUID: the open feed says so.
+        let mut corrected = test_declared();
+        corrected.station_uuid = Some("99999999-2222-3333-4444-555555555555".into());
+        up.declare(vec![corrected]);
+        let (t, p) = next_frame(&mut seen).await;
+        assert_eq!((t, p[2]), (STREAM, UPDATE));
+        let update: Value = serde_json::from_slice(&p[6..]).unwrap();
+        assert_eq!(update["station_uuid"], "99999999-2222-3333-4444-555555555555");
+        assert_eq!(up.shared.status()["feeds"][0]["station_uuid"], "99999999-2222-3333-4444-555555555555");
 
         // Its messages go on the same feed (no second OPEN).
         assert!(up.send(&test_spec(), 7, b"{}".to_vec(), false));
