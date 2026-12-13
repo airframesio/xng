@@ -507,6 +507,24 @@ mod tests {
     }
 
     #[test]
+    fn xng_format_keeps_the_link_addressing() {
+        let link = json!({
+            "who": { "dir": "downlink", "gs_id": 7, "gs_name": "Agana, Guam", "aircraft_id": 56, "icao": "A1B2C3", "lpdu_type": 0x1D },
+            "bps": 1800,
+            "slot": "D",
+        });
+        let core = AcarsCore { label: "H1".into(), text: "#M1BPOS".into(), link: Some(link.clone()), ..Default::default() };
+        let b = crate::outputs::airframes_quic::xng_payload(&msg(MessageBody::Acars(core)), "st-1").unwrap();
+        let v: Value = serde_json::from_slice(&b).unwrap();
+        assert_eq!(v["link"], link, "direction, ground station and aircraft id travel with the message");
+        assert_eq!(v["message"]["body"]["label"], "H1");
+        // Without a link, no key.
+        let core = AcarsCore { label: "H1".into(), ..Default::default() };
+        let b = crate::outputs::airframes_quic::xng_payload(&msg(MessageBody::Acars(core)), "st-1").unwrap();
+        assert!(serde_json::from_slice::<Value>(&b).unwrap().get("link").is_none());
+    }
+
+    #[test]
     fn acars_downlink_matches_dumphfdl_shape() {
         let core = AcarsCore {
             mode: '2',
