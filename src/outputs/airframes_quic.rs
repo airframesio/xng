@@ -1393,6 +1393,12 @@ async fn session(
                 }
             }
             Some((key, feed)) = ended.recv() => {
+                if stays_refused(&feed) {
+                    // The gateway refused it and closed the stream: it stays
+                    // refused for this connection (per port meanwhile), not
+                    // opened again by the next message or declaration.
+                    continue;
+                }
                 // Its stream ended with the connection still up: the next
                 // message opens it again (or goes per port meanwhile).
                 if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, &feed)) {
@@ -1548,6 +1554,13 @@ fn receiver_stats(h: &crate::radio_stats::Health) -> Value {
         });
     }
     v
+}
+
+/// Whether a feed whose stream ended is kept as refused: the gateway ends
+/// the stream of a feed it refuses, and forgetting it would have every
+/// later message or declaration ask again.
+fn stays_refused(feed: &Feed) -> bool {
+    feed.state.load(Ordering::Relaxed) == REFUSED
 }
 
 /// OPENED for a feed: accepted (send what it held, then take messages) or
@@ -1878,9 +1891,12 @@ mod tests {
         assert_eq!(f.sent.load(Ordering::Relaxed), 2);
         assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
 
+        assert!(!stays_refused(&f), "an accepted feed whose stream ends is opened again");
+
         let g = Feed::new(test_spec());
         g.held.lock().unwrap().push(data_payload(1, b"a"));
         opened(&g, br#"{"ok":false,"code":"format"}"#, "k");
+        assert!(stays_refused(&g), "a refused feed is not asked for again when its stream ends");
         assert_eq!(g.state.load(Ordering::Relaxed), REFUSED);
         assert_eq!(g.dropped.load(Ordering::Relaxed), 1);
         assert!(g.held.lock().unwrap().is_empty());
