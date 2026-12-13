@@ -456,11 +456,16 @@ impl Feed {
     }
 
     /// Tells the gateway why the feed ends (it records a bare end of
-    /// stream as `finished`). Queued behind the feed's messages; waits
-    /// (bounded) for room when the queue is full.
-    async fn close(&self, reason: &str) {
+    /// stream as `finished`). Queued behind the feed's messages. A full
+    /// queue is waited for in a task of its own, which holds the writer
+    /// open until CLOSE is queued; `Uplink::finish` bounds the whole wait.
+    fn close(&self, reason: &str) {
         if let Some((tx, fr)) = self.framed(CLOSE, &json!({ "reason": reason })) {
-            let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(fr)).await;
+            if let Err(mpsc::error::TrySendError::Full(fr)) = tx.try_send(fr) {
+                tokio::spawn(async move {
+                    let _ = tx.send(fr).await;
+                });
+            }
         }
     }
 
@@ -1223,7 +1228,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
             // Let each feed send what it queued before the connection
             // closes (Uplink::finish bounds the wait).
             for f in &feeds {
-                f.close("shutdown").await;
+                f.close("shutdown");
                 f.writer.lock().unwrap().take();
             }
             drop(feeds);
@@ -1922,6 +1927,20 @@ mod tests {
         // Told once: the same station again sends nothing.
         f.restation("XX-TEST-HFDL", Some("new-uuid"));
         assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_room_in_a_full_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let f = Feed::new(test_spec());
+        *f.writer.lock().unwrap() = Some((tx, None));
+        assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
+        f.close("shutdown");
+        f.writer.lock().unwrap().take(); // as shutdown does
+        assert_eq!(rx.recv().await.unwrap()[0], DATA);
+        let fr = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().expect("CLOSE behind the data");
+        assert_eq!(fr[0], CLOSE);
+        assert!(rx.recv().await.is_none(), "the writer ends once CLOSE is queued");
     }
 
     #[test]
