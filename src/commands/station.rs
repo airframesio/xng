@@ -928,12 +928,14 @@ mode = "vdl2"
         let mut f: StationFile = toml::from_str(toml).unwrap();
         f.resolve_paths(Path::new("/stations/home"));
         assert_eq!(f.outputs.jsonl.as_deref(), Some(Path::new("/stations/home/log/out.jsonl")));
+        // The joined path uses the platform's separator.
+        let joined = Path::new("/stations/home").join("log/hfdl.log");
         assert_eq!(
             f.outputs.hfdl_output,
             [
-                "decoded:json:file:path=/stations/home/log/hfdl.log,rotate=daily",
-                "decoded:json:file:path=-",
-                "udp://127.0.0.1:5542",
+                format!("decoded:json:file:path={},rotate=daily", joined.display()),
+                "decoded:json:file:path=-".to_string(),
+                "udp://127.0.0.1:5542".to_string(),
             ]
         );
         assert_eq!(f.outputs.aircraft_db.as_deref(), Some(Path::new("/abs/db.csv")));
