@@ -236,6 +236,7 @@ impl SessionRequest {
             console: ConsoleFormat::Off,
             jsonl: nonempty(&o.jsonl).map(PathBuf::from),
             udp: nonempty_list(&o.udp),
+            hfdl: vec![],
             asf2_grpc: nonempty(&o.asf2_grpc),
             asf2_quic: nonempty(&o.asf2_quic),
             asf2_quic_trust: quic_trust,

@@ -22,6 +22,7 @@ pub mod dbinfo;
 pub mod dumphfdl_json;
 pub mod dumpvdl2_json;
 pub mod gsmtap;
+pub mod hfdl_output;
 pub mod http;
 pub mod iridium_toolkit_json;
 pub mod jaero_json;

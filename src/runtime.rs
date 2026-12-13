@@ -48,8 +48,10 @@ pub struct OutputConfig {
     /// Console format (always on).
     pub console: ConsoleFormat,
     pub jsonl: Option<PathBuf>,
-    /// acarsdec-JSON UDP targets (host:port).
+    /// UDP targets (host:port): acarsdec JSON for ACARS, dumphfdl JSON for HFDL.
     pub udp: Vec<String>,
+    /// dumphfdl-compatible HFDL feeder outputs (`--hfdl-output`).
+    pub hfdl: Vec<crate::outputs::hfdl_output::HfdlSink>,
     /// asf-2.0 gRPC ingest URL.
     pub asf2_grpc: Option<String>,
     /// asf-2.0 QUIC ingest host:port.
@@ -1629,6 +1631,10 @@ pub(crate) fn spawn_outputs(
         let rx = bus.subscribe();
         output_tasks.push(tokio::spawn(acarsdec_json::run(rx, target)));
     }
+    for sink in outputs.hfdl.clone() {
+        let rx = bus.subscribe();
+        output_tasks.push(tokio::spawn(crate::outputs::hfdl_output::run(rx, sink)));
+    }
     if let Some(router) = outputs.airframes.clone() {
         if !router.is_empty() {
             let rx = bus.subscribe();
@@ -1834,6 +1840,8 @@ pub(crate) fn spawn_interrupt_handler(stop: Arc<AtomicBool>, what: &'static str)
         shutdown_signal().await;
         tracing::info!("interrupt received, stopping {what} (signal again to force quit)");
         stop.store(true, Ordering::Relaxed);
+        // A session reading IQ from a quiet pipe is blocked in that read.
+        xng_sdr::file::stop_stdin();
         shutdown_signal().await;
         eprintln!("forced quit");
         std::process::exit(130);

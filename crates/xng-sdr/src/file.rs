@@ -97,7 +97,7 @@ impl FileIqSource {
         sample_rate: f64,
         center_freq_hz: u64,
     ) -> Self {
-        Self::from_reader(Box::new(std::io::stdin()), format, sample_rate, center_freq_hz)
+        Self::from_reader(Box::new(StoppableStdin::new()), format, sample_rate, center_freq_hz)
     }
 
     fn from_reader(
@@ -321,5 +321,126 @@ mod tests {
         assert_eq!(IqFormat::from_extension(Path::new("x.cf32")), Some(IqFormat::Cf32));
         assert_eq!(IqFormat::from_extension(Path::new("x.cu8")), Some(IqFormat::Cu8));
         assert_eq!(IqFormat::from_extension(Path::new("x.wav")), None);
+    }
+}
+
+static STDIN_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Make a source reading standard input report end of input at its next
+/// read, even while the pipe is open and idle. Called when the process is
+/// asked to stop: a read blocked on a quiet pipe would otherwise hold the
+/// session until whatever feeds the pipe closes it.
+pub fn stop_stdin() {
+    STDIN_STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Standard input read on a helper thread, so a read can give up when
+/// [`stop_stdin`] was called.
+struct StoppableStdin {
+    rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    pending: Vec<u8>,
+    at: usize,
+    done: bool,
+}
+
+impl StoppableStdin {
+    fn new() -> Self {
+        Self::from_reader(std::io::stdin())
+    }
+
+    fn from_reader<R: Read + Send + 'static>(mut rd: R) -> Self {
+        // A small bound keeps the pipe's own back-pressure.
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let _ = std::thread::Builder::new().name("stdin-iq".into()).spawn(move || loop {
+            let mut buf = vec![0u8; 64 * 1024];
+            let item = match rd.read(&mut buf) {
+                Ok(n) => {
+                    buf.truncate(n);
+                    Ok(buf)
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => Err(e),
+            };
+            let last = !matches!(&item, Ok(b) if !b.is_empty());
+            if tx.send(item).is_err() || last {
+                break;
+            }
+        });
+        Self { rx, pending: Vec::new(), at: 0, done: false }
+    }
+}
+
+impl Read for StoppableStdin {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::RecvTimeoutError;
+        while self.at == self.pending.len() {
+            if self.done || STDIN_STOP.load(Ordering::Relaxed) {
+                return Ok(0);
+            }
+            match self.rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                Ok(Ok(b)) if b.is_empty() => self.done = true,
+                Ok(Ok(b)) => {
+                    self.pending = b;
+                    self.at = 0;
+                }
+                Ok(Err(e)) => {
+                    self.done = true;
+                    return Err(e);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.done = true,
+            }
+        }
+        let n = out.len().min(self.pending.len() - self.at);
+        out[..n].copy_from_slice(&self.pending[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod stdin_tests {
+    use super::*;
+
+    /// A pipe that stays open and quiet after its first bytes.
+    struct Quiet(Option<Vec<u8>>);
+    impl Read for Quiet {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.take() {
+                Some(b) => {
+                    out[..b.len()].copy_from_slice(&b);
+                    Ok(b.len())
+                }
+                None => loop {
+                    std::thread::park();
+                },
+            }
+        }
+    }
+
+    #[test]
+    fn piped_input_is_passed_on_and_ends_at_end_of_input() {
+        let mut s = StoppableStdin::from_reader(std::io::Cursor::new((0..=255u8).cycle().take(200_000).collect::<Vec<_>>()));
+        let mut all = Vec::new();
+        s.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), 200_000);
+        assert!(all.iter().enumerate().all(|(i, &b)| b == (i % 256) as u8));
+    }
+
+    #[test]
+    fn a_stop_request_ends_a_read_on_a_quiet_pipe() {
+        let mut s = StoppableStdin::from_reader(Quiet(Some(vec![1, 2, 3])));
+        let mut buf = [0u8; 8];
+        assert_eq!(s.read(&mut buf).unwrap(), 3);
+        let t = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            stop_stdin();
+        });
+        let started = std::time::Instant::now();
+        assert_eq!(s.read(&mut buf).unwrap(), 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        t.join().unwrap();
+        STDIN_STOP.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -336,6 +336,8 @@ impl PduParser {
 
     fn parse_mpdu(&mut self, p: &[u8], bps: u32, out: &mut Vec<HfdlEvent>) {
         let downlink = p[0] & 2 != 0;
+        // The aircraft each uplink LPDU is addressed to, in LPDU order.
+        let mut lpdu_dst: Vec<u8> = Vec::new();
         // Collect (header_len, lpdu_sizes, src/dst ids).
         let (hdr_len, sizes, who): (usize, Vec<usize>, serde_json::Value) = if downlink {
             let n = ((p[0] >> 2) & 0x0F) as usize;
@@ -350,6 +352,7 @@ impl PduParser {
             let mut sizes = Vec::new();
             let mut idx = 2;
             let mut acs = Vec::new();
+            lpdu_dst.clear();
             for _ in 0..n_ac {
                 if idx + 2 > p.len() {
                     return;
@@ -362,6 +365,7 @@ impl PduParser {
                 }
                 for k in 0..count {
                     sizes.push(p[idx + k] as usize + 1);
+                    lpdu_dst.push(ac_id);
                 }
                 idx += count;
                 acs.push(json!({ "aircraft_id": ac_id, "lpdus": count }));
@@ -372,11 +376,20 @@ impl PduParser {
             return;
         }
         let mut off = hdr_len + 2;
-        for size in sizes {
+        for (i, size) in sizes.into_iter().enumerate() {
             if off + size > p.len() {
                 break;
             }
-            self.parse_lpdu(&p[off..off + size], &who, bps, out);
+            // An uplink MPDU can address several aircraft: name the one this
+            // LPDU is for (`aircraft` keeps the whole list).
+            match lpdu_dst.get(i) {
+                Some(&ac_id) => {
+                    let mut w = who.clone();
+                    w["aircraft_id"] = json!(ac_id);
+                    self.parse_lpdu(&p[off..off + size], &w, bps, out);
+                }
+                None => self.parse_lpdu(&p[off..off + size], &who, bps, out),
+            }
             off += size;
         }
     }
@@ -397,16 +410,15 @@ impl PduParser {
         // downlinks. Logon LPDUs in this same burst are processed first
         // and have already updated the cache by the time data follows.
         let resolved = |this: &Self, who: &serde_json::Value| -> serde_json::Value {
-            if who.get("dir").and_then(|d| d.as_str()) == Some("downlink") {
-                if let Some(ac_id) = who.get("aircraft_id").and_then(|v| v.as_u64()) {
-                    if let Some(found) = this.ac_cache.lookup(ac_id as u8) {
-                        let mut w = who.clone();
-                        w["icao"] = serde_json::Value::String(found.to_string());
-                        return w;
-                    }
+            let mut w = who.clone();
+            // Which data LPDU this was (plain or acknowledged).
+            w["lpdu_type"] = json!(body[0]);
+            if let Some(ac_id) = who.get("aircraft_id").and_then(|v| v.as_u64()) {
+                if let Some(found) = this.ac_cache.lookup(ac_id as u8) {
+                    w["icao"] = serde_json::Value::String(found.to_string());
                 }
             }
-            who.clone()
+            w
         };
         // Logon, logon-confirm, logoff and logon-denied LPDUs have a fixed
         // part (type + ICAO [+ ID or reason]) that may be followed by an
@@ -453,14 +465,17 @@ impl PduParser {
                 self.ac_cache.insert(body[4], &icao_str);
                 out.push(HfdlEvent {
                     kind: "logon-confirm".into(),
-                    details: json!({ "icao": icao_str, "assigned_id": body[4], "who": who }),
+                    details: json!({ "icao": icao_str, "lpdu_type": body[0], "assigned_id": body[4], "who": who }),
                     acars: None,
                     fec_corrected: None,
                     freq_skew_hz: None,
                     snr_db: None,
                     raw: l.to_vec(),
                 });
-                trailing = Some((5, icao_str));
+                // The logon confirm is 8 octets (dumphfdl
+                // LOGON_CONFIRM_LPDU_LEN): the three after the assigned ID
+                // are part of it, not an HFNPDU.
+                trailing = Some((body.len().min(8), icao_str));
             }
             0x3F if body.len() >= 5 => {
                 // Logoff: the aircraft has left this channel — drop its
@@ -599,6 +614,9 @@ impl PduParser {
                         "gs_id": h[17] & 0x7F,
                         "gs_name": gs_name(h[17] & 0x7F),
                         "freq_id": h[18],
+                        // The frequency that ID names at this station (kHz),
+                        // when the system table knows it.
+                        "freq": self.system_table().frequency_hz(h[17] & 0x7F, h[18] as usize).map(|hz| hz as f64 / 1000.0),
                         "freq_search_cnt": {
                             "prev_leg": u16::from_le_bytes([h[19], h[20]]),
                             "cur_leg": u16::from_le_bytes([h[21], h[22]]),
@@ -703,7 +721,7 @@ impl PduParser {
                 let version = (h[3] as u16 >> 4) | ((h[4] as u16) << 4);
                 out.push(HfdlEvent {
                     kind: "systable-partial".into(),
-                    details: json!({ "seq": seq, "total": total, "version": version }),
+                    details: json!({ "seq": seq, "total": total, "version": version, "who": who, "bps": bps }),
                     acars: None,
                     fec_corrected: None,
                     freq_skew_hz: None,

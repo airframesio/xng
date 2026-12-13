@@ -199,6 +199,9 @@ pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &
     for target in outputs.udp.clone() {
         tasks.push(tokio::spawn(acarsdec_json::run(bus.subscribe(), target)));
     }
+    for sink in outputs.hfdl.clone() {
+        tasks.push(tokio::spawn(crate::outputs::hfdl_output::run(bus.subscribe(), sink)));
+    }
     if let Some(router) = outputs.airframes.clone().filter(|r| !r.is_empty()) {
         tasks.push(tokio::spawn(crate::outputs::airframes::run(bus.subscribe(), router)));
     }
@@ -555,6 +558,7 @@ mod tests {
             console: console::ConsoleFormat::Off,
             jsonl: None,
             udp: vec![],
+            hfdl: vec![],
             asf2_grpc: None,
             asf2_quic: None,
             asf2_quic_trust: crate::outputs::asf2_quic::TrustMode::SystemRoots,

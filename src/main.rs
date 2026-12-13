@@ -231,9 +231,19 @@ struct OutputOpts {
     /// Append normalized messages to a JSONL file
     #[arg(long)]
     jsonl: Option<PathBuf>,
-    /// Send acarsdec-compatible JSON datagrams to host:port (repeatable)
+    /// Send JSON datagrams to host:port (repeatable): acarsdec-compatible
+    /// for ACARS, dumphfdl-compatible for HFDL
     #[arg(long)]
     udp: Vec<String>,
+    /// Send HFDL as dumphfdl sends it (its decoded:json, one message per
+    /// datagram or line), for HFDL Observer, acars_router and acarshub
+    /// (repeatable). Takes dumphfdl's own --output value
+    /// (decoded:json:udp:address=HOST,port=PORT, also tcp and
+    /// file:path=FILE[,rotate=hourly|daily])
+    /// or HOST:PORT, udp://HOST:PORT, tcp://HOST:PORT, or - for stdout
+    /// (which replaces the normal console output)
+    #[arg(long, value_name = "TARGET")]
+    hfdl_output: Vec<String>,
     /// Feed Airframes (acarsdec JSON to feed.airframes.io:5550); requires --station-id
     #[arg(long)]
     feed_airframes: bool,
@@ -412,6 +422,9 @@ impl OutputOpts {
             outputs::asf2_quic::TrustMode::SystemRoots
         };
         let udp = self.udp.clone();
+        let hfdl = outputs::hfdl_output::parse_sinks(&self.hfdl_output).map_err(|e| anyhow::anyhow!("--hfdl-output: {e}"))?;
+        // dumphfdl JSON on stdout must be the only thing there.
+        let hfdl_stdout = hfdl.contains(&outputs::hfdl_output::HfdlSink::Stdout);
         if self.feed_airframes {
             anyhow::ensure!(
                 self.station_id.is_some(),
@@ -440,9 +453,16 @@ impl OutputOpts {
         let ident = self.station_id.clone().unwrap_or_else(|| "XNG-DEV".to_owned());
         Ok((
             runtime::OutputConfig {
-                console: if self.json { ConsoleFormat::Json } else { ConsoleFormat::Pretty },
+                console: if hfdl_stdout {
+                    ConsoleFormat::Off
+                } else if self.json {
+                    ConsoleFormat::Json
+                } else {
+                    ConsoleFormat::Pretty
+                },
                 jsonl: self.jsonl.clone(),
                 udp,
+                hfdl,
                 asf2_grpc: self.asf2_grpc.clone(),
                 asf2_quic: self.asf2_quic.clone(),
                 asf2_quic_trust: quic_trust,
@@ -499,7 +519,10 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf; add backend=soapy to override)
+        /// --features airspy/airspyhf; add backend=soapy to override).
+        /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
+        /// correction), offset=FREQ (upconverter shift, e.g. offset=125M),
+        /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting)
         #[arg(long, default_value = "")]
         sdr: String,
         /// Tuner gain in dB (hardware AGC when omitted)
@@ -739,7 +762,10 @@ fn init_logging(verbose: u8) {
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    // Colour only for a terminal: a program that launches xng and reads its
+    // stderr (HFDL Observer) gets plain lines to log and match on.
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::env::var_os("NO_COLOR").is_none();
+    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).init();
 }
 
 /// Parse the command line, set up logging and the decode pool, and run the
@@ -973,6 +999,7 @@ fn main() -> anyhow::Result<()> {
                         console: ConsoleFormat::Pretty,
                         jsonl: None,
                         udp: vec![],
+                        hfdl: vec![],
                         asf2_grpc: None,
                         asf2_quic: None,
                         asf2_quic_trust: outputs::asf2_quic::TrustMode::SystemRoots,

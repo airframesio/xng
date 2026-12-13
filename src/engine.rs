@@ -333,6 +333,7 @@ mod tests {
             console: ConsoleFormat::Off,
             jsonl: None,
             udp: vec![],
+            hfdl: vec![],
             asf2_grpc: None,
             asf2_quic: None,
             asf2_quic_trust: crate::outputs::asf2_quic::TrustMode::SystemRoots,

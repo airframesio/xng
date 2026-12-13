@@ -89,14 +89,29 @@ pub fn format_acarsdec_with_station(
 
 /// Consume the bus, sending each ACARS message as an acarsdec-JSON UDP
 /// datagram to `target` (e.g. `feed.airframes.io:5550`).
+/// What `--udp` sends for a message: HFDL in dumphfdl's shape (the acarsdec
+/// shape has no room for the HFDL link layer, and nothing that takes HFDL
+/// reads it), acarsdec JSON for the rest.
+pub fn udp_payload(msg: &Message) -> Option<Vec<u8>> {
+    if msg.mode == xng_types::Mode::Hfdl {
+        if let Some(d) = crate::outputs::hfdl_output::datagram(msg) {
+            return Some(d);
+        }
+        // HFDL ACARS without its link layer (from `xng extern`, which keeps
+        // only the ACARS part of an external decoder's output) still goes
+        // out as acarsdec JSON, as before.
+    }
+    format_acarsdec(msg).map(|v| v.to_string().into_bytes())
+}
+
 pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, target: String) -> std::io::Result<()> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     let mut sent: u64 = 0;
     loop {
         match rx.recv().await {
             Ok(msg) => {
-                if let Some(v) = format_acarsdec(&msg) {
-                    match socket.send_to(v.to_string().as_bytes(), &target).await {
+                if let Some(payload) = udp_payload(&msg) {
+                    match socket.send_to(&payload, &target).await {
                         Ok(_) => sent += 1,
                         Err(e) => tracing::warn!("udp send to {target} failed: {e}"),
                     }

@@ -86,7 +86,7 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | ADS-B / Mode S | 173 live / 176 max | dump1090-fa 162 | modes1 @2 MS/s | floor |
 | VDL2 | 44 | dumpvdl2 41 | sigidwiki | floor 42 |
 | VDL2 (2nd path) | 13 | dumpvdl2 2.6.0 12 | Opflasher 2.5 MS/s (105k slice) | floor 10 |
-| HFDL | 38 | dumphfdl 1.7.0 37 | 21931 kHz sigidwiki, 127 s, 48 kS/s | floor 52 session frames |
+| HFDL | 38 | dumphfdl 1.7.0 37 | 21931 kHz sigidwiki, 127 s, 48 kS/s | floor 45 session frames |
 | HFDL, six channels | 52 | dumphfdl 1.7.0 51 | same capture, 21925-21940 kHz | — |
 | HFDL (2nd path) | 19 LPDUs | dumphfdl 1.7.0 18 | 6661 kHz, KuupaOrk, 24 kS/s, 15 min | floor 24 session frames |
 | AIS | 87 (53 unique) | AIS-catcher v0.71 80 default (m12), 87 model 2 | 5 min, Sacramento, 96 kS/s | floor 85 |
@@ -226,8 +226,15 @@ single-channel path and both bench fixtures above are unchanged.
 
 ## HFDL
 
-Capture: the 21931 kHz sigidwiki capture. CI floor 52 session frames
-(the run gives 54).
+2026-12-13: the 21931 kHz floor went from 52 to 45 session frames with no
+decode lost. A logon confirm is 8 octets; the parser took 5, so the three
+unused octets after the assigned ID were counted as a second frame
+(`unnumbered-data`) for each of the capture's 9 logon confirms. The capture
+now gives 45 session frames (54 before), the same 38 dumphfdl-comparable
+messages, and all 37 of dumphfdl 1.7.0's.
+
+Capture: the 21931 kHz sigidwiki capture. CI floor 45 session frames (52 before 2026-12-13)
+(the run gives 45, 54 before that date).
 
 Head to head (2026-12-08, PR 341, dumphfdl 1.7.0, 4 vCPU x86). Frames
 are squitters plus LPDUs, CRC-good, one count per LPDU. Noise rows add

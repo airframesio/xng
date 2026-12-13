@@ -48,6 +48,31 @@ pub fn sample_rate_ranges(args: &str) -> Vec<(f64, f64, f64)> {
         .unwrap_or_default()
 }
 
+/// Device setup beyond rate, frequency and overall gain.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SoapyTuning {
+    /// RX antenna port name (e.g. `Antenna B` on an SDRplay).
+    pub antenna: Option<String>,
+    /// Frequency correction in ppm.
+    pub ppm: Option<f64>,
+    /// Added to every tuned frequency, in Hz (an upconverter's shift). The
+    /// source still reports the frequency that was asked for.
+    pub offset_hz: i64,
+    /// Named gain stages in dB (e.g. `IFGR`, `LNA`).
+    pub gain_elements: Vec<(String, f64)>,
+    /// Driver settings (`key`, `value`), written after the device opens.
+    pub settings: Vec<(String, String)>,
+}
+
+/// The frequency to tune the hardware to for a wanted center frequency.
+fn tuned_hz(center_hz: u64, offset_hz: i64) -> Result<f64, SdrError> {
+    let f = center_hz as i64 + offset_hz;
+    if f <= 0 {
+        return Err(SdrError::Device(format!("frequency offset {offset_hz} Hz puts the tuned frequency at {f} Hz")));
+    }
+    Ok(f as f64)
+}
+
 /// A single-channel RX capture from a SoapySDR device.
 pub struct SoapyIqSource {
     /// Kept for retuning.
@@ -55,6 +80,8 @@ pub struct SoapyIqSource {
     stream: soapysdr::RxStream<Complex<f32>>,
     sample_rate: f64,
     center_freq_hz: u64,
+    /// Upconverter shift applied on every tune.
+    offset_hz: i64,
     /// The stream starts on the first read, not at open: a station opens
     /// every radio before any decode loop runs, and an RTL-SDR streaming
     /// unread meanwhile fills its ~0.8 s of driver buffers and reports an
@@ -66,28 +93,60 @@ impl SoapyIqSource {
     /// Open a device by Soapy args (e.g. `driver=airspyhf`), tune it, and
     /// activate an RX stream on channel 0.
     pub fn open(args: &str, sample_rate: f64, center_freq_hz: u64, gain_db: Option<f64>) -> Result<Self, SdrError> {
+        Self::open_with(args, sample_rate, center_freq_hz, gain_db, &SoapyTuning::default())
+    }
+
+    /// [`Self::open`] with an antenna port, frequency correction, an
+    /// upconverter offset, per-stage gains and driver settings.
+    pub fn open_with(
+        args: &str,
+        sample_rate: f64,
+        center_freq_hz: u64,
+        gain_db: Option<f64>,
+        tuning: &SoapyTuning,
+    ) -> Result<Self, SdrError> {
         crate::soapy_runtime::ensure().map_err(SdrError::Device)?;
         let dev = soapysdr::Device::new(args).map_err(|e| SdrError::Device(e.to_string()))?;
         let dir = soapysdr::Direction::Rx;
+        // Settings first: some select the tuner or port the rest applies to.
+        for (k, v) in &tuning.settings {
+            dev.write_setting(k.as_str(), v.as_str())
+                .map_err(|e| SdrError::Device(format!("setting {k}={v}: {e}")))?;
+        }
+        if let Some(a) = &tuning.antenna {
+            dev.set_antenna(dir, 0, a.as_str())
+                .map_err(|e| SdrError::Device(format!("set_antenna {a}: {e}")))?;
+        }
         dev.set_sample_rate(dir, 0, sample_rate)
             .map_err(|e| SdrError::Device(format!("set_sample_rate: {e}")))?;
-        dev.set_frequency(dir, 0, center_freq_hz as f64, ())
+        if let Some(ppm) = tuning.ppm {
+            // SoapySDR's frequency correction is the "CORR" tuning component.
+            dev.set_component_frequency(dir, 0, "CORR", ppm, ())
+                .map_err(|e| SdrError::Device(format!("frequency correction {ppm} ppm: {e}")))?;
+        }
+        dev.set_frequency(dir, 0, tuned_hz(center_freq_hz, tuning.offset_hz)?, ())
             .map_err(|e| SdrError::Device(format!("set_frequency: {e}")))?;
         match gain_db {
             Some(g) => dev
                 .set_gain(dir, 0, g)
                 .map_err(|e| SdrError::Device(format!("set_gain: {e}")))?,
             None => {
-                // Prefer hardware AGC where available.
+                // Prefer hardware AGC where available, unless gain stages
+                // are set by hand below.
                 if dev.has_gain_mode(dir, 0).unwrap_or(false) {
-                    let _ = dev.set_gain_mode(dir, 0, true);
+                    let _ = dev.set_gain_mode(dir, 0, tuning.gain_elements.is_empty());
                 }
             }
+        }
+        // After the overall gain, so a named stage is not overwritten by it.
+        for (name, db) in &tuning.gain_elements {
+            dev.set_gain_element(dir, 0, name.as_str(), *db)
+                .map_err(|e| SdrError::Device(format!("gain {name}={db}: {e}")))?;
         }
         let stream = dev
             .rx_stream::<Complex<f32>>(&[0])
             .map_err(|e| SdrError::Device(format!("rx_stream: {e}")))?;
-        Ok(Self { dev, stream, sample_rate, center_freq_hz, active: false })
+        Ok(Self { dev, stream, sample_rate, center_freq_hz, offset_hz: tuning.offset_hz, active: false })
     }
 }
 
@@ -125,7 +184,7 @@ impl IqSource for SoapyIqSource {
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
         self.dev
-            .set_frequency(soapysdr::Direction::Rx, 0, center_hz as f64, ())
+            .set_frequency(soapysdr::Direction::Rx, 0, tuned_hz(center_hz, self.offset_hz)?, ())
             .map_err(|e| SdrError::Device(format!("set_frequency: {e}")))?;
         self.center_freq_hz = center_hz;
         Ok(())

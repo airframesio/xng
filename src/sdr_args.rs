@@ -12,6 +12,19 @@ pub struct SdrArgs {
     pub bias: bool,
     /// `backend=soapy` — skip native routing.
     pub force_soapy: bool,
+    /// `antenna=NAME`: RX antenna port (SoapySDR).
+    pub antenna: Option<String>,
+    /// `ppm=N`: frequency correction in ppm (SoapySDR).
+    pub ppm: Option<f64>,
+    /// `offset=FREQ`: added to every tuned frequency, for an upconverter
+    /// (e.g. `offset=125M`; `offset=-125M` for a downconverter). SoapySDR.
+    pub offset_hz: i64,
+    /// `gain.NAME=dB`: a named gain stage (e.g. `gain.IFGR=40`). SoapySDR.
+    pub gain_elements: Vec<(String, f64)>,
+    /// `set.KEY=VALUE`: a driver setting (e.g. `set.rfnotch_ctrl=true`). SoapySDR.
+    pub settings: Vec<(String, String)>,
+    /// Keys above whose value could not be read.
+    pub errors: Vec<String>,
     /// The argument string with xng-only keys stripped, for SoapySDR.
     pub soapy: String,
 }
@@ -23,6 +36,12 @@ impl SdrArgs {
             serial: None,
             bias: false,
             force_soapy: false,
+            antenna: None,
+            ppm: None,
+            offset_hz: 0,
+            gain_elements: Vec::new(),
+            settings: Vec::new(),
+            errors: Vec::new(),
             soapy: String::new(),
         };
         let mut soapy_parts: Vec<&str> = Vec::new();
@@ -38,12 +57,56 @@ impl SdrArgs {
                     out.force_soapy = v == "soapy";
                     continue; // xng-only key; never forward
                 }
+                "antenna" => {
+                    out.antenna = Some(v.to_owned());
+                    continue;
+                }
+                "ppm" => {
+                    match v.parse::<f64>() {
+                        Ok(p) if p.is_finite() => out.ppm = Some(p),
+                        _ => out.errors.push(format!("ppm={v}: not a number")),
+                    }
+                    continue;
+                }
+                "offset" => {
+                    let (neg, mag) = match v.strip_prefix('-') {
+                        Some(m) => (true, m),
+                        None => (false, v.strip_prefix('+').unwrap_or(v)),
+                    };
+                    match crate::freq::parse_hz(mag) {
+                        Ok(hz) => out.offset_hz = if neg { -(hz as i64) } else { hz as i64 },
+                        Err(_) => out.errors.push(format!("offset={v}: not a frequency (e.g. 125M)")),
+                    }
+                    continue;
+                }
+                _ if k.starts_with("gain.") && k.len() > 5 => {
+                    match v.parse::<f64>() {
+                        Ok(db) if db.is_finite() => out.gain_elements.push((k[5..].to_owned(), db)),
+                        _ => out.errors.push(format!("{k}={v}: not a gain in dB")),
+                    }
+                    continue;
+                }
+                _ if k.starts_with("set.") && k.len() > 4 => {
+                    out.settings.push((k[4..].to_owned(), v.to_owned()));
+                    continue;
+                }
                 _ => {}
             }
             soapy_parts.push(part);
         }
         out.soapy = soapy_parts.join(",");
         out
+    }
+}
+
+impl SdrArgs {
+    /// True when any SoapySDR-only setup key was given.
+    pub fn has_soapy_setup(&self) -> bool {
+        self.antenna.is_some()
+            || self.ppm.is_some()
+            || self.offset_hz != 0
+            || !self.gain_elements.is_empty()
+            || !self.settings.is_empty()
     }
 }
 
@@ -84,6 +147,30 @@ mod tests {
         let b = SdrArgs::parse("driver=rtlsdr,rtl=0");
         assert_eq!(b.driver.as_deref(), Some("rtlsdr"));
         assert_eq!(b.soapy, "driver=rtlsdr,rtl=0");
+    }
+
+    #[test]
+    fn device_setup_keys_are_read_and_not_forwarded() {
+        let a = SdrArgs::parse(
+            "driver=sdrplay,antenna=Antenna B,ppm=0.5,offset=125M,gain.IFGR=40,gain.RFGR=2,set.rfnotch_ctrl=true,serial=12",
+        );
+        assert_eq!(a.antenna.as_deref(), Some("Antenna B"));
+        assert_eq!(a.ppm, Some(0.5));
+        assert_eq!(a.offset_hz, 125_000_000);
+        assert_eq!(a.gain_elements, [("IFGR".to_string(), 40.0), ("RFGR".to_string(), 2.0)]);
+        assert_eq!(a.settings, [("rfnotch_ctrl".to_string(), "true".to_string())]);
+        assert!(a.errors.is_empty());
+        assert!(a.has_soapy_setup());
+        assert_eq!(a.soapy, "driver=sdrplay,serial=12");
+        assert_eq!(SdrArgs::parse("offset=-125000k").offset_hz, -125_000_000);
+        assert!(!SdrArgs::parse("driver=rtlsdr").has_soapy_setup());
+    }
+
+    #[test]
+    fn unreadable_setup_values_are_reported() {
+        let a = SdrArgs::parse("driver=rtlsdr,ppm=lots,offset=far,gain.LNA=high");
+        assert_eq!(a.errors.len(), 3, "{:?}", a.errors);
+        assert_eq!(a.soapy, "driver=rtlsdr");
     }
 
     #[test]

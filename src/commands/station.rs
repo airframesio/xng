@@ -74,6 +74,9 @@ pub struct OutputsToml {
     pub metrics: Option<String>,
     #[serde(default)]
     pub udp: Vec<String>,
+    /// dumphfdl-compatible HFDL feeder outputs (as `--hfdl-output`).
+    #[serde(default)]
+    pub hfdl_output: Vec<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
     pub nmea_tcp: Option<String>,
@@ -361,6 +364,21 @@ impl StationFile {
             }
         };
         fix(&mut self.outputs.jsonl);
+        // A relative `file:path=` of an HFDL output, like `jsonl`.
+        for spec in &mut self.outputs.hfdl_output {
+            if let Some((head, opts)) = spec.split_once(":file:") {
+                let opts: Vec<String> = opts
+                    .split(',')
+                    .map(|kv| match kv.strip_prefix("path=") {
+                        Some(p) if p != "-" && Path::new(p).is_relative() => {
+                            format!("path={}", dir.join(p).display())
+                        }
+                        _ => kv.to_string(),
+                    })
+                    .collect();
+                *spec = format!("{head}:file:{}", opts.join(","));
+            }
+        }
         fix(&mut self.outputs.aircraft_db);
         fix(&mut self.outputs.airband.record_dir);
         if let Some(a) = &mut self.outputs.airband.atc {
@@ -393,10 +411,19 @@ pub fn build(
     // Airframes feeding is routed per-mode/per-session by the router below,
     // not appended to the generic `udp` sinks.
     let udp = st.outputs.udp.clone();
+    let hfdl = crate::outputs::hfdl_output::parse_sinks(&st.outputs.hfdl_output)
+        .map_err(|e| anyhow::anyhow!("[outputs] hfdl-output: {e}"))?;
+    // dumphfdl JSON on stdout must be the only thing there.
+    let console = if hfdl.contains(&crate::outputs::hfdl_output::HfdlSink::Stdout) {
+        crate::outputs::console::ConsoleFormat::Off
+    } else {
+        console
+    };
     let outputs = crate::runtime::OutputConfig {
         console,
         jsonl: st.outputs.jsonl.clone(),
         udp,
+        hfdl,
         asf2_grpc: st.outputs.asf2_grpc.clone(),
         asf2_quic: st.outputs.asf2_quic.clone(),
         asf2_quic_trust: crate::outputs::asf2_quic::TrustMode::SystemRoots,
@@ -889,6 +916,7 @@ mod tests {
 station-id = "X"
 [outputs]
 jsonl = "log/out.jsonl"
+hfdl-output = ["decoded:json:file:path=log/hfdl.log,rotate=daily", "decoded:json:file:path=-", "udp://127.0.0.1:5542"]
 aircraft-db = "/abs/db.csv"
 [[session]]
 file = "rec/a.cf32"
@@ -900,6 +928,16 @@ mode = "vdl2"
         let mut f: StationFile = toml::from_str(toml).unwrap();
         f.resolve_paths(Path::new("/stations/home"));
         assert_eq!(f.outputs.jsonl.as_deref(), Some(Path::new("/stations/home/log/out.jsonl")));
+        // The joined path uses the platform's separator.
+        let joined = Path::new("/stations/home").join("log/hfdl.log");
+        assert_eq!(
+            f.outputs.hfdl_output,
+            [
+                format!("decoded:json:file:path={},rotate=daily", joined.display()),
+                "decoded:json:file:path=-".to_string(),
+                "udp://127.0.0.1:5542".to_string(),
+            ]
+        );
         assert_eq!(f.outputs.aircraft_db.as_deref(), Some(Path::new("/abs/db.csv")));
         assert_eq!(f.sessions[0].file.as_deref(), Some(Path::new("/stations/home/rec/a.cf32")));
         assert!(f.sessions[1].file.is_none());
