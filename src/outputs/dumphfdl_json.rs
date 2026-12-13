@@ -13,8 +13,8 @@
 //!   frequencies the aircraft listens on and hears each station on, inside
 //!   the logon LPDU that carried it;
 //! - logons, logon confirms, logoffs and logon denials (the LPDU alone);
-//! - system table parts and requests, delayed echoes, and HFNPDUs and LPDUs
-//!   of types dumphfdl only names;
+//! - system table parts and requests, delayed echoes, HFNPDUs and LPDUs of
+//!   types dumphfdl only names, and data LPDUs whose HFNPDU did not parse;
 //! - squitters (`spdu`), with each station's frequencies in use.
 //!
 //! The same object is what `--hfdl-output` and `--udp` send
@@ -94,6 +94,9 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
                     "err": false,
                     "type": { "id": details.get("type")?, "name": "unknown" },
                 }))?,
+                // A data LPDU whose HFNPDU did not parse: the LPDU, with the
+                // HFNPDU marked in error as dumphfdl marks it.
+                "unnumbered-data" => with_hfnpdu(json!({ "err": true }))?,
                 // An LPDU type dumphfdl has no parser for either.
                 "lpdu" => {
                     let who = details.get("who")?;
@@ -697,6 +700,22 @@ mod tests {
             l["hfnpdu"]["type"],
             json!({ "id": 222, "name": "Delayed echo" })
         );
+    }
+
+    /// A data LPDU with a valid checksum whose contents are not an HFNPDU is
+    /// still a record: the LPDU, its HFNPDU in error.
+    #[test]
+    fn unparsed_data_lpdu_keeps_its_envelope() {
+        use xng_mode_hfdl::pdu::build_mpdu_downlink;
+        let mut lpdu = vec![0x0D, 0x12, 0x34];
+        let fcs = xng_dsp::checksum::HDLC_FCS.checksum(&lpdu);
+        lpdu.extend(fcs.to_le_bytes());
+        let out = render(&build_mpdu_downlink(4, 77, &[lpdu]));
+        assert_eq!(out.len(), 1, "{out:#?}");
+        let l = &out[0]["hfdl"]["lpdu"];
+        assert_eq!(l["src"], json!({ "type": "Aircraft", "id": 77 }));
+        assert_eq!(l["type"]["id"], 13);
+        assert_eq!(l["hfnpdu"], json!({ "err": true }));
     }
 
     #[test]

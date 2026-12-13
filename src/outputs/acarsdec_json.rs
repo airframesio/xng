@@ -94,7 +94,12 @@ pub fn format_acarsdec_with_station(
 /// reads it), acarsdec JSON for the rest.
 pub fn udp_payload(msg: &Message) -> Option<Vec<u8>> {
     if msg.mode == xng_types::Mode::Hfdl {
-        return crate::outputs::hfdl_output::datagram(msg);
+        if let Some(d) = crate::outputs::hfdl_output::datagram(msg) {
+            return Some(d);
+        }
+        // HFDL ACARS without its link layer (from `xng extern`, which keeps
+        // only the ACARS part of an external decoder's output) still goes
+        // out as acarsdec JSON, as before.
     }
     format_acarsdec(msg).map(|v| v.to_string().into_bytes())
 }

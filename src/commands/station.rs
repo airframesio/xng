@@ -364,6 +364,21 @@ impl StationFile {
             }
         };
         fix(&mut self.outputs.jsonl);
+        // A relative `file:path=` of an HFDL output, like `jsonl`.
+        for spec in &mut self.outputs.hfdl_output {
+            if let Some((head, opts)) = spec.split_once(":file:") {
+                let opts: Vec<String> = opts
+                    .split(',')
+                    .map(|kv| match kv.strip_prefix("path=") {
+                        Some(p) if p != "-" && Path::new(p).is_relative() => {
+                            format!("path={}", dir.join(p).display())
+                        }
+                        _ => kv.to_string(),
+                    })
+                    .collect();
+                *spec = format!("{head}:file:{}", opts.join(","));
+            }
+        }
         fix(&mut self.outputs.aircraft_db);
         fix(&mut self.outputs.airband.record_dir);
         if let Some(a) = &mut self.outputs.airband.atc {
@@ -901,6 +916,7 @@ mod tests {
 station-id = "X"
 [outputs]
 jsonl = "log/out.jsonl"
+hfdl-output = ["decoded:json:file:path=log/hfdl.log,rotate=daily", "decoded:json:file:path=-", "udp://127.0.0.1:5542"]
 aircraft-db = "/abs/db.csv"
 [[session]]
 file = "rec/a.cf32"
@@ -912,6 +928,14 @@ mode = "vdl2"
         let mut f: StationFile = toml::from_str(toml).unwrap();
         f.resolve_paths(Path::new("/stations/home"));
         assert_eq!(f.outputs.jsonl.as_deref(), Some(Path::new("/stations/home/log/out.jsonl")));
+        assert_eq!(
+            f.outputs.hfdl_output,
+            [
+                "decoded:json:file:path=/stations/home/log/hfdl.log,rotate=daily",
+                "decoded:json:file:path=-",
+                "udp://127.0.0.1:5542",
+            ]
+        );
         assert_eq!(f.outputs.aircraft_db.as_deref(), Some(Path::new("/abs/db.csv")));
         assert_eq!(f.sessions[0].file.as_deref(), Some(Path::new("/stations/home/rec/a.cf32")));
         assert!(f.sessions[1].file.is_none());

@@ -553,7 +553,7 @@ fn media_advisory(body: Map<String, Value>) -> Value {
             .zip(names)
             .map(|(code, descr)| json!({ "code": code, "descr": descr }))
             .collect();
-        Some(json!({
+        let mut out = json!({
             "err": false,
             "version": body.get("version").cloned().unwrap_or(json!(0)),
             "current_link": {
@@ -563,7 +563,12 @@ fn media_advisory(body: Map<String, Value>) -> Value {
                 "time": { "hour": hour, "min": min, "sec": sec },
             },
             "links_avail": links,
-        }))
+        });
+        // Free text after the links (libacars `text`).
+        if let Some(text) = body.get("text").filter(|t| !t.is_null()) {
+            out["text"] = text.clone();
+        }
+        Some(out)
     };
     reshaped().unwrap_or(Value::Object(body))
 }
@@ -815,6 +820,7 @@ mod tests {
             "app": "media_advisory", "current_link": "V", "current_link_name": "VHF ACARS",
             "established": false, "time": "21:18:42",
             "available": ["S", "H"], "available_names": ["Default SATCOM", "HF"],
+            "text": "EXTRA",
         });
         let (key, v) = acars_application(&app).unwrap();
         assert_eq!(key, "media-adv");
@@ -831,6 +837,7 @@ mod tests {
                     { "code": "S", "descr": "Default SATCOM" },
                     { "code": "H", "descr": "HF" },
                 ],
+                "text": "EXTRA",
             })
         );
         // Without a time it stays as decoded.

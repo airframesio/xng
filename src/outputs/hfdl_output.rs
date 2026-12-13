@@ -160,7 +160,7 @@ pub fn datagram(msg: &Message) -> Option<Vec<u8>> {
 const TCP_RETRY: Duration = Duration::from_secs(5);
 
 enum Writer {
-    Udp(UdpSocket, String),
+    Udp(UdpSocket, std::net::SocketAddr),
     Tcp {
         target: String,
         stream: Option<TcpStream>,
@@ -173,7 +173,21 @@ enum Writer {
 impl Writer {
     async fn open(sink: &HfdlSink) -> std::io::Result<Self> {
         Ok(match sink {
-            HfdlSink::Udp(t) => Writer::Udp(UdpSocket::bind("0.0.0.0:0").await?, t.clone()),
+            HfdlSink::Udp(t) => {
+                // The socket has to be of the target's address family.
+                let addr = tokio::net::lookup_host(t.as_str())
+                    .await?
+                    .next()
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no address found")
+                    })?;
+                let any = if addr.is_ipv6() {
+                    "[::]:0"
+                } else {
+                    "0.0.0.0:0"
+                };
+                Writer::Udp(UdpSocket::bind(any).await?, addr)
+            }
             HfdlSink::Tcp(t) => Writer::Tcp {
                 target: t.clone(),
                 stream: None,
@@ -193,7 +207,7 @@ impl Writer {
     async fn send(&mut self, line: &[u8]) -> std::io::Result<bool> {
         match self {
             // Fire and forget, as dumphfdl: a failed send is reported, never fatal.
-            Writer::Udp(socket, target) => match socket.send_to(line, target.as_str()).await {
+            Writer::Udp(socket, target) => match socket.send_to(line, *target).await {
                 Ok(_) => Ok(true),
                 Err(e) => {
                     tracing::warn!("hfdl output udp://{target}: send failed: {e}");
@@ -251,9 +265,17 @@ impl Writer {
 
 /// Send every HFDL message on the bus to `sink` until the bus closes.
 pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, sink: HfdlSink) -> std::io::Result<()> {
-    let mut writer = Writer::open(&sink)
-        .await
-        .map_err(|e| std::io::Error::new(e.kind(), format!("hfdl output {sink}: {e}")))?;
+    // Say so now: the caller only looks at this task's result at shutdown.
+    let mut writer = match Writer::open(&sink).await {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("hfdl output {sink}: {e}; this output is off");
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!("hfdl output {sink}: {e}"),
+            ));
+        }
+    };
     if sink != HfdlSink::Stdout {
         tracing::info!("hfdl output (dumphfdl JSON) to {sink}");
     }
@@ -267,7 +289,10 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, sink: HfdlSink) -> s
                         Ok(false) => {}
                         // The reader went away (a closed pipe): stop quietly.
                         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            tracing::error!("hfdl output {sink}: {e}; this output is off");
+                            return Err(e);
+                        }
                     }
                 }
             }
@@ -390,6 +415,21 @@ mod tests {
         let m = squitter(Mode::Hfdl);
         assert_eq!(crate::outputs::acarsdec_json::udp_payload(&m), datagram(&m));
         assert!(datagram(&m).is_some());
+
+        // HFDL ACARS that arrived without its link layer (`xng extern`)
+        // cannot be a dumphfdl record; `--udp` keeps sending it as acarsdec.
+        let mut m = squitter(Mode::Hfdl);
+        m.body = MessageBody::Acars(AcarsCore {
+            mode: '2',
+            label: "H1".into(),
+            text: "TEST".into(),
+            ..Default::default()
+        });
+        assert!(datagram(&m).is_none());
+        let v: Value =
+            serde_json::from_slice(&crate::outputs::acarsdec_json::udp_payload(&m).unwrap())
+                .unwrap();
+        assert_eq!(v["label"], "H1");
     }
 
     #[tokio::test]
@@ -414,6 +454,35 @@ mod tests {
         }
         drop(tx);
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_reaches_an_ipv6_target() {
+        // Skip where the host has no IPv6 loopback.
+        let Ok(listener) = UdpSocket::bind("[::1]:0").await else {
+            return;
+        };
+        let port = listener.local_addr().unwrap().port();
+        let sink = parse_sink(&format!("decoded:json:udp:address=::1,port={port}")).unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let task = tokio::spawn(run(rx, sink));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(Arc::new(squitter(Mode::Hfdl))).unwrap();
+        let mut buf = vec![0u8; 65536];
+        let n = tokio::time::timeout(Duration::from_secs(2), listener.recv(&mut buf))
+            .await
+            .expect("datagram within 2s")
+            .unwrap();
+        assert_eq!(buf[n - 1], b'\n');
+        drop(tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_file_that_cannot_be_opened_is_an_error() {
+        let (_tx, rx) = broadcast::channel::<Arc<Message>>(8);
+        let sink = HfdlSink::File("/nonexistent-dir-for-xng-test/hfdl.log".into());
+        assert!(run(rx, sink).await.is_err());
     }
 
     #[tokio::test]
