@@ -1240,7 +1240,14 @@ mod tests {
                     } else if v["hfdl"]["lpdu"]["hfnpdu"]["type"]["id"] == 213 {
                         assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "896406", "{v}");
                     } else {
-                        assert_eq!(v["hfdl"]["lpdu"]["ac_info"]["icao"], "A1B2C3", "{v}");
+                        // A logon names the aircraft in the LPDU; for data
+                        // the ICAO address a logon confirm gave is inside the
+                        // aircraft entity, as in dumphfdl.
+                        let l = &v["hfdl"]["lpdu"];
+                        let icao = [&l["ac_info"], &l["src"]["ac_info"], &l["dst"]["ac_info"]]
+                            .into_iter()
+                            .find_map(|a| a["icao"].as_str());
+                        assert_eq!(icao, Some("A1B2C3"), "{v}");
                     }
                 }
                 "jaero" => {

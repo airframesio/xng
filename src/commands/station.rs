@@ -74,6 +74,9 @@ pub struct OutputsToml {
     pub metrics: Option<String>,
     #[serde(default)]
     pub udp: Vec<String>,
+    /// dumphfdl-compatible HFDL feeder outputs (as `--hfdl-output`).
+    #[serde(default)]
+    pub hfdl_output: Vec<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
     pub nmea_tcp: Option<String>,
@@ -393,10 +396,19 @@ pub fn build(
     // Airframes feeding is routed per-mode/per-session by the router below,
     // not appended to the generic `udp` sinks.
     let udp = st.outputs.udp.clone();
+    let hfdl = crate::outputs::hfdl_output::parse_sinks(&st.outputs.hfdl_output)
+        .map_err(|e| anyhow::anyhow!("[outputs] hfdl-output: {e}"))?;
+    // dumphfdl JSON on stdout must be the only thing there.
+    let console = if hfdl.contains(&crate::outputs::hfdl_output::HfdlSink::Stdout) {
+        crate::outputs::console::ConsoleFormat::Off
+    } else {
+        console
+    };
     let outputs = crate::runtime::OutputConfig {
         console,
         jsonl: st.outputs.jsonl.clone(),
         udp,
+        hfdl,
         asf2_grpc: st.outputs.asf2_grpc.clone(),
         asf2_quic: st.outputs.asf2_quic.clone(),
         asf2_quic_trust: crate::outputs::asf2_quic::TrustMode::SystemRoots,

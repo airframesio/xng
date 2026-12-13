@@ -55,6 +55,8 @@ const PREAMBLE_SYMS: usize = 127 + 127 + 127 + 15 + 135;
 
 pub struct Burst {
     pub bps: u32,
+    /// The burst filled a double slot (the M1 sequence says which).
+    pub double_slot: bool,
     pub payload: Vec<u8>,
     /// Coded symbols corrected by the Viterbi decoder (HFDL-5): Hamming
     /// distance from the received hard decisions to the chosen codeword.
@@ -812,7 +814,7 @@ impl HfdlDemod {
             None
         };
 
-        Some(Burst { bps: s.bps, payload, fec_corrected, freq_skew_hz, snr_db })
+        Some(Burst { bps: s.bps, double_slot: s.double_slot, payload, fec_corrected, freq_skew_hz, snr_db })
     }
 
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Burst> {

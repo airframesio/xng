@@ -48,8 +48,10 @@ pub struct OutputConfig {
     /// Console format (always on).
     pub console: ConsoleFormat,
     pub jsonl: Option<PathBuf>,
-    /// acarsdec-JSON UDP targets (host:port).
+    /// UDP targets (host:port): acarsdec JSON for ACARS, dumphfdl JSON for HFDL.
     pub udp: Vec<String>,
+    /// dumphfdl-compatible HFDL feeder outputs (`--hfdl-output`).
+    pub hfdl: Vec<crate::outputs::hfdl_output::HfdlSink>,
     /// asf-2.0 gRPC ingest URL.
     pub asf2_grpc: Option<String>,
     /// asf-2.0 QUIC ingest host:port.
@@ -1628,6 +1630,10 @@ pub(crate) fn spawn_outputs(
     for target in outputs.udp.clone() {
         let rx = bus.subscribe();
         output_tasks.push(tokio::spawn(acarsdec_json::run(rx, target)));
+    }
+    for sink in outputs.hfdl.clone() {
+        let rx = bus.subscribe();
+        output_tasks.push(tokio::spawn(crate::outputs::hfdl_output::run(rx, sink)));
     }
     if let Some(router) = outputs.airframes.clone() {
         if !router.is_empty() {

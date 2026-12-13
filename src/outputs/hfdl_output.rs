@@ -1,0 +1,456 @@
+//! dumphfdl-compatible HFDL feeder output (`--hfdl-output`): every HFDL
+//! message as dumphfdl's `decoded:json` object followed by a newline, sent
+//! the way dumphfdl's own `--output` sends it, so software built around
+//! dumphfdl (HFDL Observer, acars_router, acarshub) can take xng instead.
+//!
+//! - UDP: one datagram per message, ending in `\n`. HFDL Observer's listener
+//!   splits what it receives on newlines, so the newline is part of the
+//!   format, not decoration.
+//! - TCP: the same lines on one connection, reconnecting when it drops.
+//! - file / stdout: the same lines appended to a file or printed.
+//!
+//! Targets are written as dumphfdl writes them
+//! (`decoded:json:udp:address=HOST,port=PORT`) or in short form
+//! (`udp://HOST:PORT`, `HOST:PORT`, `tcp://HOST:PORT`, `-` for stdout).
+
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncWriteExt;
+use tokio::net::{TcpStream, UdpSocket};
+use tokio::sync::broadcast;
+use xng_types::{Message, Mode};
+
+use crate::outputs::dumphfdl_json::format_dumphfdl;
+
+/// Where one `--hfdl-output` sends.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HfdlSink {
+    /// `host:port`, one datagram per message.
+    Udp(String),
+    /// `host:port`, newline-delimited on one connection.
+    Tcp(String),
+    /// Append to this file.
+    File(PathBuf),
+    Stdout,
+}
+
+impl std::fmt::Display for HfdlSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HfdlSink::Udp(t) => write!(f, "udp://{t}"),
+            HfdlSink::Tcp(t) => write!(f, "tcp://{t}"),
+            HfdlSink::File(p) => write!(f, "file {}", p.display()),
+            HfdlSink::Stdout => write!(f, "stdout"),
+        }
+    }
+}
+
+/// `host:port` with a port that parses; IPv6 hosts in brackets.
+fn host_port(s: &str) -> Result<String, String> {
+    let (host, port) = s
+        .rsplit_once(':')
+        .ok_or_else(|| format!("`{s}`: expected host:port"))?;
+    if host.is_empty() {
+        return Err(format!("`{s}`: missing host"));
+    }
+    port.parse::<u16>()
+        .map_err(|_| format!("`{s}`: `{port}` is not a port number"))?;
+    Ok(s.to_string())
+}
+
+/// `address=HOST,port=PORT` (dumphfdl's udp/tcp options) as `host:port`.
+fn address_port(kv: &str) -> Result<String, String> {
+    let (mut address, mut port) = (None, None);
+    for pair in kv.split(',').filter(|p| !p.is_empty()) {
+        match pair.split_once('=') {
+            Some(("address", v)) => address = Some(v),
+            Some(("port", v)) => port = Some(v),
+            _ => return Err(format!("`{pair}`: expected address=HOST,port=PORT")),
+        }
+    }
+    let address = address.ok_or("address not specified")?;
+    let port = port.ok_or("port not specified")?;
+    // A bare IPv6 address needs brackets to be told from the port.
+    if address.contains(':') && !address.starts_with('[') {
+        host_port(&format!("[{address}]:{port}"))
+    } else {
+        host_port(&format!("{address}:{port}"))
+    }
+}
+
+/// Parse one `--hfdl-output` value.
+pub fn parse_sink(spec: &str) -> Result<HfdlSink, String> {
+    let spec = spec.trim();
+    if spec == "-" {
+        return Ok(HfdlSink::Stdout);
+    }
+    if let Some(t) = spec.strip_prefix("udp://") {
+        return host_port(t).map(HfdlSink::Udp);
+    }
+    if let Some(t) = spec.strip_prefix("tcp://") {
+        return host_port(t).map(HfdlSink::Tcp);
+    }
+    // dumphfdl: <what>:<format>:<transport>:<options>
+    let parts: Vec<&str> = spec.splitn(4, ':').collect();
+    if parts.len() >= 3 && matches!(parts[0], "decoded" | "raw") {
+        if parts[0] != "decoded" || parts[1] != "json" {
+            return Err(format!(
+                "`{spec}`: only decoded:json is supported (not {}:{})",
+                parts[0], parts[1]
+            ));
+        }
+        let opts = parts.get(3).copied().unwrap_or("");
+        return match parts[2] {
+            "udp" => address_port(opts).map(HfdlSink::Udp),
+            "tcp" => address_port(opts).map(HfdlSink::Tcp),
+            "file" => {
+                let mut path = None;
+                for pair in opts.split(',').filter(|p| !p.is_empty()) {
+                    match pair.split_once('=') {
+                        Some(("path", v)) => path = Some(v),
+                        // dumphfdl can start a new file each hour or day;
+                        // xng appends to the one file.
+                        Some(("rotate", v)) => {
+                            tracing::warn!("hfdl output `{spec}`: rotate={v} is not supported, writing one file")
+                        }
+                        _ => return Err(format!("`{pair}`: expected path=FILE")),
+                    }
+                }
+                match path.ok_or("path not specified")? {
+                    "-" => Ok(HfdlSink::Stdout),
+                    p => Ok(HfdlSink::File(PathBuf::from(p))),
+                }
+            }
+            other => Err(format!(
+                "`{spec}`: transport `{other}` is not supported (udp, tcp or file)"
+            )),
+        }
+        .map_err(|e| format!("`{spec}`: {e}"));
+    }
+    host_port(spec).map(HfdlSink::Udp).map_err(|e| {
+        format!("{e} (or decoded:json:udp:address=HOST,port=PORT, tcp://HOST:PORT, - for stdout)")
+    })
+}
+
+/// Parse every `--hfdl-output` value.
+pub fn parse_sinks(specs: &[String]) -> Result<Vec<HfdlSink>, String> {
+    specs
+        .iter()
+        .map(|s| parse_sink(s).map_err(|e| format!("hfdl output {e}")))
+        .collect()
+}
+
+/// One message as dumphfdl sends it: the JSON object and a newline. The
+/// station is the message's own ident (dumphfdl `--station-id`). `None` for
+/// anything that is not an HFDL frame dumphfdl would print.
+pub fn datagram(msg: &Message) -> Option<Vec<u8>> {
+    if msg.mode != Mode::Hfdl || !msg.decode.crc_ok {
+        return None;
+    }
+    let v = format_dumphfdl(msg, Some(msg.source.station.ident.as_str()))?;
+    let mut line = v.to_string().into_bytes();
+    line.push(b'\n');
+    Some(line)
+}
+
+/// Time between connection attempts of a TCP target that is down.
+const TCP_RETRY: Duration = Duration::from_secs(5);
+
+enum Writer {
+    Udp(UdpSocket, String),
+    Tcp {
+        target: String,
+        stream: Option<TcpStream>,
+        retry_at: Option<Instant>,
+    },
+    File(std::fs::File),
+    Stdout,
+}
+
+impl Writer {
+    async fn open(sink: &HfdlSink) -> std::io::Result<Self> {
+        Ok(match sink {
+            HfdlSink::Udp(t) => Writer::Udp(UdpSocket::bind("0.0.0.0:0").await?, t.clone()),
+            HfdlSink::Tcp(t) => Writer::Tcp {
+                target: t.clone(),
+                stream: None,
+                retry_at: None,
+            },
+            HfdlSink::File(p) => Writer::File(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(p)?,
+            ),
+            HfdlSink::Stdout => Writer::Stdout,
+        })
+    }
+
+    /// Send one line. `Ok(false)` when it was dropped (target down).
+    async fn send(&mut self, line: &[u8]) -> std::io::Result<bool> {
+        match self {
+            // Fire and forget, as dumphfdl: a failed send is reported, never fatal.
+            Writer::Udp(socket, target) => match socket.send_to(line, target.as_str()).await {
+                Ok(_) => Ok(true),
+                Err(e) => {
+                    tracing::warn!("hfdl output udp://{target}: send failed: {e}");
+                    Ok(false)
+                }
+            },
+            Writer::Tcp {
+                target,
+                stream,
+                retry_at,
+            } => {
+                if stream.is_none() {
+                    if retry_at.is_some_and(|t| Instant::now() < t) {
+                        return Ok(false);
+                    }
+                    match tokio::time::timeout(TCP_RETRY, TcpStream::connect(target.as_str())).await
+                    {
+                        Ok(Ok(s)) => {
+                            tracing::info!("hfdl output tcp://{target}: connected");
+                            *stream = Some(s);
+                            *retry_at = None;
+                        }
+                        Ok(Err(e)) => {
+                            tracing::warn!("hfdl output tcp://{target}: {e}");
+                            *retry_at = Some(Instant::now() + TCP_RETRY);
+                            return Ok(false);
+                        }
+                        Err(_) => {
+                            tracing::warn!("hfdl output tcp://{target}: connect timed out");
+                            *retry_at = Some(Instant::now() + TCP_RETRY);
+                            return Ok(false);
+                        }
+                    }
+                }
+                let s = stream.as_mut().expect("connected above");
+                match s.write_all(line).await {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        tracing::warn!("hfdl output tcp://{target}: {e}, reconnecting");
+                        *stream = None;
+                        Ok(false)
+                    }
+                }
+            }
+            Writer::File(f) => f.write_all(line).map(|()| true),
+            Writer::Stdout => {
+                let mut out = std::io::stdout().lock();
+                out.write_all(line)?;
+                out.flush()?;
+                Ok(true)
+            }
+        }
+    }
+}
+
+/// Send every HFDL message on the bus to `sink` until the bus closes.
+pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, sink: HfdlSink) -> std::io::Result<()> {
+    let mut writer = Writer::open(&sink)
+        .await
+        .map_err(|e| std::io::Error::new(e.kind(), format!("hfdl output {sink}: {e}")))?;
+    if sink != HfdlSink::Stdout {
+        tracing::info!("hfdl output (dumphfdl JSON) to {sink}");
+    }
+    let mut sent: u64 = 0;
+    loop {
+        match rx.recv().await {
+            Ok(msg) => {
+                if let Some(line) = datagram(&msg) {
+                    match writer.send(&line).await {
+                        Ok(true) => sent += 1,
+                        Ok(false) => {}
+                        // The reader went away (a closed pipe): stop quietly.
+                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!("hfdl output {sink} lagged, dropped {n} messages");
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    tracing::info!("hfdl output to {sink}: {sent} messages sent");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use xng_types::*;
+
+    fn squitter(mode: Mode) -> Message {
+        Message {
+            mode,
+            timestamp: chrono::DateTime::from_timestamp(1_797_126_267, 14_226_000).unwrap(),
+            frequency_hz: 21_931_000,
+            signal: SignalQuality {
+                rssi_db: Some(-26.9),
+                snr_db: Some(15.3),
+                ..Default::default()
+            },
+            decode: DecodeQuality {
+                crc_ok: true,
+                fec_corrected: None,
+                errors: None,
+            },
+            body: MessageBody::Hfdl {
+                kind: "squitter".into(),
+                details: json!({
+                    "bps": 300, "slot": "S", "gs_id": 4, "frame_index": 2397,
+                    "frame_offset": 1, "systable_version": 52,
+                    "gs_status": [{ "gs_id": 4, "utc_sync": true,
+                        "freqs": [{ "id": 0, "freq": 21931.0 }] }],
+                }),
+            },
+            raw: None,
+            source: Provenance {
+                station: StationIdentity::new("CO-CYTZ-TEST"),
+                app: AppInfo::xng(),
+                sdr: None,
+                channel: None,
+            },
+        }
+    }
+
+    #[test]
+    fn parses_dumphfdl_and_short_targets() {
+        let udp = HfdlSink::Udp("127.0.0.1:5542".into());
+        assert_eq!(
+            parse_sink("decoded:json:udp:address=127.0.0.1,port=5542"),
+            Ok(udp.clone())
+        );
+        assert_eq!(parse_sink("udp://127.0.0.1:5542"), Ok(udp.clone()));
+        assert_eq!(parse_sink("127.0.0.1:5542"), Ok(udp));
+        assert_eq!(
+            parse_sink("decoded:json:tcp:address=feed.airframes.io,port=5556"),
+            Ok(HfdlSink::Tcp("feed.airframes.io:5556".into()))
+        );
+        assert_eq!(
+            parse_sink("decoded:json:udp:address=::1,port=5542"),
+            Ok(HfdlSink::Udp("[::1]:5542".into()))
+        );
+        assert_eq!(
+            parse_sink("decoded:json:file:path=/tmp/hfdl.log,rotate=daily"),
+            Ok(HfdlSink::File("/tmp/hfdl.log".into()))
+        );
+        assert_eq!(parse_sink("decoded:json:file:path=-"), Ok(HfdlSink::Stdout));
+        assert_eq!(parse_sink("-"), Ok(HfdlSink::Stdout));
+    }
+
+    #[test]
+    fn rejects_what_it_cannot_send() {
+        for bad in [
+            "decoded:text:udp:address=h,port=1",
+            "decoded:basestation:tcp:address=h,port=1",
+            "raw:json:udp:address=h,port=1",
+            "decoded:json:zmq:mode=server,endpoint=tcp://*:5555",
+            "decoded:json:udp:address=h",
+            "decoded:json:udp:port=1",
+            "decoded:json:udp:address=h,port=x",
+            "host-without-port",
+            "udp://:5542",
+        ] {
+            assert!(parse_sink(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn datagram_is_one_json_line_with_the_station() {
+        let d = datagram(&squitter(Mode::Hfdl)).unwrap();
+        assert_eq!(d.iter().filter(|&&b| b == b'\n').count(), 1);
+        assert_eq!(d.last(), Some(&b'\n'));
+        let v: Value = serde_json::from_slice(&d).unwrap();
+        let h = &v["hfdl"];
+        assert_eq!(h["station"], "CO-CYTZ-TEST");
+        assert_eq!(h["t"], json!({ "sec": 1_797_126_267, "usec": 14_226 }));
+        assert_eq!(h["freq"], 21_931_000);
+        assert_eq!(h["slot"], "S");
+        assert_eq!(h["spdu"]["src"]["id"], 4);
+
+        assert!(datagram(&squitter(Mode::Vdl2)).is_none(), "HFDL only");
+        let mut bad = squitter(Mode::Hfdl);
+        bad.decode.crc_ok = false;
+        assert!(datagram(&bad).is_none(), "verified frames only");
+    }
+
+    /// `--udp` sends HFDL in this shape too: before, it sent only the frames
+    /// that carried ACARS, in acarsdec's shape, which nothing that takes HFDL
+    /// reads.
+    #[test]
+    fn plain_udp_output_sends_hfdl_as_dumphfdl() {
+        let m = squitter(Mode::Hfdl);
+        assert_eq!(crate::outputs::acarsdec_json::udp_payload(&m), datagram(&m));
+        assert!(datagram(&m).is_some());
+    }
+
+    #[tokio::test]
+    async fn udp_sends_one_datagram_per_message() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = broadcast::channel(8);
+        let task = tokio::spawn(run(rx, HfdlSink::Udp(target)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(Arc::new(squitter(Mode::Vdl2))).unwrap();
+        tx.send(Arc::new(squitter(Mode::Hfdl))).unwrap();
+        tx.send(Arc::new(squitter(Mode::Hfdl))).unwrap();
+        let mut buf = vec![0u8; 65536];
+        for _ in 0..2 {
+            let n = tokio::time::timeout(Duration::from_secs(2), listener.recv(&mut buf))
+                .await
+                .expect("datagram within 2s")
+                .unwrap();
+            assert_eq!(buf[n - 1], b'\n');
+            let v: Value = serde_json::from_slice(&buf[..n]).unwrap();
+            assert!(v["hfdl"]["spdu"].is_object());
+        }
+        drop(tx);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn tcp_sends_lines_and_survives_a_dead_target() {
+        use tokio::io::AsyncBufReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = broadcast::channel(8);
+        let task = tokio::spawn(run(rx, HfdlSink::Tcp(target)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(Arc::new(squitter(Mode::Hfdl))).unwrap();
+        let (stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("connection within 2s")
+            .unwrap();
+        let mut lines = tokio::io::BufReader::new(stream).lines();
+        let line = tokio::time::timeout(Duration::from_secs(2), lines.next_line())
+            .await
+            .expect("line within 2s")
+            .unwrap()
+            .unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["hfdl"]["station"], "CO-CYTZ-TEST");
+        drop(tx);
+        task.await.unwrap().unwrap();
+
+        // Nothing listening: messages are dropped, the output keeps running.
+        let dead = {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+        let (tx, rx) = broadcast::channel(8);
+        let task = tokio::spawn(run(rx, HfdlSink::Tcp(dead)));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        tx.send(Arc::new(squitter(Mode::Hfdl))).unwrap();
+        tx.send(Arc::new(squitter(Mode::Hfdl))).unwrap();
+        drop(tx);
+        task.await.unwrap().unwrap();
+    }
+}

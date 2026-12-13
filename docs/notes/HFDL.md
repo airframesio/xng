@@ -368,6 +368,38 @@ an unkeyed fix never plants a phantom entity. The **SBS-1/Beast feed and
 a `--freq-as-squawk` option are still open** — those outputs currently
 carry ADS-B Mode S only.
 
+### dumphfdl-compatible output
+
+`--hfdl-output` (`outputs/hfdl_output.rs`; `hfdl-output` under `[outputs]` in a
+station config) sends each HFDL message as dumphfdl's `decoded:json` object
+plus a newline: one datagram per message over UDP, lines over TCP, to a file
+or to stdout. The newline matters: HFDL Observer's listener splits what it
+receives on newlines, and dumphfdl ends every datagram with one. Targets are
+dumphfdl's own `--output` value (`decoded:json:udp:address=H,port=P`, also
+`tcp` and `file:path=F`) or `udp://H:P`, `H:P`, `tcp://H:P`, `-`. `--udp`
+sends HFDL in the same shape (other modes stay acarsdec JSON). The object is
+the one the Airframes HFDL feed sends (`outputs/dumphfdl_json.rs`).
+
+Compared with dumphfdl 1.7.0 over UDP on the two off-air recordings
+(2026-12-13), every dumphfdl message has an xng message with the same fields
+and values (37 of 37 on 21931 kHz, where xng has one more; 14 of 15 on
+6661 kHz, where xng misses one weak frame and has five more), and HFDL
+Observer's packet code (`hfdl/packet.py`) reads the same station, direction,
+session, type, flight, registration, statistics and frequency updates from
+both. What differs:
+
+- `app.name` is `xng`, `app.ver` xng's version.
+- `sig_level`, `noise_level` and `freq_skew` are xng's own measurements,
+  rounded to 0.1.
+- `pos` differs by up to about 0.0003 degrees: xng scales the 20-bit
+  coordinate by 180/2^19, dumphfdl by 180/(2^19 - 1).
+- Keys are in alphabetical order, not dumphfdl's order.
+- `src.ac_info` / `dst.ac_info` hold only `icao`; dumphfdl adds registration
+  and type when it is given an aircraft database (`--bs-db`).
+- Not sent: corrupted PDUs (`--output-corrupted-pdus`), whole MPDUs
+  (`--output-mpdus`), raw frames, and the `text` and `basestation` formats.
+  File output does not rotate.
+
 ## Validation / oracles
 
 - **Oracle: dumphfdl 1.7.0.** No public unit vectors. The sigidwiki

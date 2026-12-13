@@ -527,7 +527,7 @@ fn acars_application(app: &Value) -> Option<(&'static str, Value)> {
             env.insert(kind.into(), Value::Object(body));
             Some(("arinc622", Value::Object(env)))
         }
-        "media_advisory" => Some(("media-adv", Value::Object(body))),
+        "media_advisory" => Some(("media-adv", media_advisory(body))),
         "miam" => {
             // xng's decode of the message inside stays out, like other decodes.
             body.remove("inner");
@@ -536,6 +536,36 @@ fn acars_application(app: &Value) -> Option<(&'static str, Value)> {
         "ohma" => Some(("ohma", body.remove("message").unwrap_or(Value::Null))),
         _ => None,
     }
+}
+
+/// A media advisory in libacars' layout (`current_link` with its code, name,
+/// state and time; `links_avail` as code and name pairs), which is what
+/// dumpvdl2 and dumphfdl nest under `media-adv`. xng's own layout is kept
+/// when a field libacars needs is missing.
+fn media_advisory(body: Map<String, Value>) -> Value {
+    let reshaped = || -> Option<Value> {
+        let mut t = body.get("time")?.as_str()?.split(':').map(str::parse::<u8>);
+        let (hour, min, sec) = (t.next()?.ok()?, t.next()?.ok()?, t.next()?.ok()?);
+        let codes = body.get("available")?.as_array()?;
+        let names = body.get("available_names")?.as_array()?;
+        let links: Vec<Value> = codes
+            .iter()
+            .zip(names)
+            .map(|(code, descr)| json!({ "code": code, "descr": descr }))
+            .collect();
+        Some(json!({
+            "err": false,
+            "version": body.get("version").cloned().unwrap_or(json!(0)),
+            "current_link": {
+                "code": body.get("current_link")?,
+                "descr": body.get("current_link_name")?,
+                "established": body.get("established")?,
+                "time": { "hour": hour, "min": min, "sec": sec },
+            },
+            "links_avail": links,
+        }))
+    };
+    reshaped().unwrap_or(Value::Object(body))
 }
 
 /// An ATN I-frame in dumpvdl2's layering (`x25.clnp.cotp`), with xng's
@@ -778,6 +808,36 @@ fn tpdu_list(cotp: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_advisory_is_laid_out_like_libacars() {
+        let app = json!({
+            "app": "media_advisory", "current_link": "V", "current_link_name": "VHF ACARS",
+            "established": false, "time": "21:18:42",
+            "available": ["S", "H"], "available_names": ["Default SATCOM", "HF"],
+        });
+        let (key, v) = acars_application(&app).unwrap();
+        assert_eq!(key, "media-adv");
+        assert_eq!(
+            v,
+            json!({
+                "err": false,
+                "version": 0,
+                "current_link": {
+                    "code": "V", "descr": "VHF ACARS", "established": false,
+                    "time": { "hour": 21, "min": 18, "sec": 42 },
+                },
+                "links_avail": [
+                    { "code": "S", "descr": "Default SATCOM" },
+                    { "code": "H", "descr": "HF" },
+                ],
+            })
+        );
+        // Without a time it stays as decoded.
+        let (_, v) =
+            acars_application(&json!({ "app": "media_advisory", "current_link": "V" })).unwrap();
+        assert_eq!(v, json!({ "current_link": "V" }));
+    }
     use num_complex::Complex;
 
     /// XID information field: FI, then a public and a VDL-private group.

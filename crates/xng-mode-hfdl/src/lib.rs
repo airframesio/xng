@@ -98,6 +98,11 @@ impl HfdlChannelDecoder {
                 e.fec_corrected = Some(burst.fec_corrected);
                 e.freq_skew_hz = Some(burst.freq_skew_hz);
                 e.snr_db = burst.snr_db;
+                // Single or double slot, as dumphfdl's `slot` ("S"/"D").
+                if let Some(d) = e.details.as_object_mut() {
+                    let slot = if burst.double_slot { "D" } else { "S" };
+                    d.insert("slot".into(), slot.into());
+                }
                 out.push(e);
             }
         }

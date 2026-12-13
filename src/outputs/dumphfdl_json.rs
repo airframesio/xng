@@ -13,7 +13,14 @@
 //!   frequencies the aircraft listens on and hears each station on, inside
 //!   the logon LPDU that carried it;
 //! - logons, logon confirms, logoffs and logon denials (the LPDU alone);
+//! - system table parts and requests, delayed echoes, and HFNPDUs and LPDUs
+//!   of types dumphfdl only names;
 //! - squitters (`spdu`), with each station's frequencies in use.
+//!
+//! The same object is what `--hfdl-output` and `--udp` send
+//! (`outputs::hfdl_output`), for software built around dumphfdl such as HFDL
+//! Observer. It was compared field by field with dumphfdl 1.7.0 on the same
+//! recordings; what differs is listed in docs/notes/HFDL.md.
 //!
 //! Frequencies are named from the system table (the built-in one, or a newer
 //! one heard on the air); IDs it does not know are left out, as dumphfdl
@@ -21,7 +28,7 @@
 //!
 //! Field names follow dumphfdl 1.x. `sig_level`, `noise_level`, `freq_skew`, `slot`
 //! and `bit_rate` are always present because the ingest's model requires
-//! them.
+//! them (HFDL Observer also computes `sig_level - noise_level` unguarded).
 
 use serde_json::{json, Map, Value};
 use xng_types::{Message, MessageBody, Mode};
@@ -35,6 +42,7 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
     if msg.mode != Mode::Hfdl {
         return None;
     }
+    let slot;
     let (frame_key, frame, bps) = match &msg.body {
         MessageBody::Acars(core) => {
             let link = core.link.as_ref()?;
@@ -48,11 +56,56 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
                 .get("bps")
                 .and_then(Value::as_u64)
                 .or_else(|| who_bps(who));
+            slot = slot_of(link);
             ("lpdu", lpdu(who, Some(hfnpdu))?, bps)
         }
         MessageBody::Hfdl { kind, details } => {
             let bps = details.get("bps").and_then(Value::as_u64);
+            slot = slot_of(details);
+            let with_hfnpdu = |hfnpdu: Value| -> Option<(&'static str, Value, Option<u64>)> {
+                let who = details.get("who")?;
+                Some((
+                    "lpdu",
+                    lpdu(who, Some(hfnpdu))?,
+                    bps.or_else(|| who_bps(who)),
+                ))
+            };
             match kind.as_str() {
+                "systable-partial" => with_hfnpdu(json!({
+                    "err": false,
+                    "type": { "id": 208, "name": "System table (partial)" },
+                    "version": details.get("version")?,
+                    "systable_partial": {
+                        "part_num": details.get("seq")?.as_u64()? + 1,
+                        "parts_cnt": details.get("total")?,
+                    },
+                }))?,
+                "systable-request" => with_hfnpdu(json!({
+                    "err": false,
+                    "type": { "id": 210, "name": "System table request" },
+                    "request_data": details.get("request_data")?,
+                }))?,
+                "delayed-echo" => with_hfnpdu(json!({
+                    "err": false,
+                    "type": { "id": 222, "name": "Delayed echo" },
+                }))?,
+                // An HFNPDU type dumphfdl has no parser for either.
+                "hfnpdu" => with_hfnpdu(json!({
+                    "err": false,
+                    "type": { "id": details.get("type")?, "name": "unknown" },
+                }))?,
+                // An LPDU type dumphfdl has no parser for either.
+                "lpdu" => {
+                    let who = details.get("who")?;
+                    let (src, dst) = addresses(who, false)?;
+                    let l = json!({
+                        "err": false,
+                        "src": src,
+                        "dst": dst,
+                        "type": lpdu_type(details.get("type")?.as_u64()?),
+                    });
+                    ("lpdu", l, bps.or_else(|| who_bps(who)))
+                }
                 "performance-data" => {
                     let who = details.get("who")?;
                     (
@@ -100,9 +153,10 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
         "sig_level": sig_level,
         "noise_level": noise_level,
         "freq_skew": freq_skew,
-        // dumphfdl's "S"/"D" (single/double slot). The ingest requires the
-        // field; xng does not carry the slot setting yet, so "-" = unknown.
-        "slot": "-",
+        // dumphfdl's "S"/"D" (single/double slot), from the burst's M1
+        // sequence. The ingest requires the field: "-" when the message did
+        // not come from a burst (an external decoder, a test).
+        "slot": slot.unwrap_or("-"),
     });
     hfdl[frame_key] = frame;
     if let Some(st) = station {
@@ -111,61 +165,85 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
     Some(json!({ "hfdl": hfdl }))
 }
 
-/// dumphfdl `src`/`dst` entities and `ac_info` from the parser's `who`
-/// (`{dir, gs_id, gs_name, aircraft_id | aircraft[], icao?}`).
-fn addresses(who: &Value) -> Option<(Value, Value, Option<Value>)> {
+/// The burst's slot type ("S"/"D") when the demodulator stamped it.
+fn slot_of(d: &Value) -> Option<&'static str> {
+    match d.get("slot").and_then(Value::as_str)? {
+        "S" => Some("S"),
+        "D" => Some("D"),
+        _ => None,
+    }
+}
+
+/// An LPDU that names its aircraft by ICAO address itself (the logon family).
+fn is_logon_type(id: u64) -> bool {
+    !matches!(id, 0x0D | 0x1D)
+}
+
+/// dumphfdl `src`/`dst` entities from the parser's `who`
+/// (`{dir, gs_id, gs_name, aircraft_id, aircraft[]?, icao?}`). When
+/// `cached_icao` is set and the aircraft's ICAO address is known from an
+/// earlier logon, it goes inside the aircraft entity as `ac_info`, where
+/// dumphfdl puts what its aircraft cache knows.
+fn addresses(who: &Value, cached_icao: bool) -> Option<(Value, Value)> {
     let gs_id = who.get("gs_id")?.as_u64()?;
     let mut gs = json!({ "type": "Ground station", "id": gs_id });
     if let Some(name) = who.get("gs_name").and_then(Value::as_str) {
         gs["name"] = json!(name);
     }
-    let ac_info = who
-        .get("icao")
-        .and_then(Value::as_str)
-        .map(|icao| json!({ "icao": icao }));
-    match who.get("dir").and_then(Value::as_str)? {
-        "downlink" => {
-            let ac = json!({ "type": "Aircraft", "id": who.get("aircraft_id")?.as_u64()? });
-            Some((ac, gs, ac_info))
-        }
-        "uplink" => {
-            // An uplink MPDU can address several aircraft; dumphfdl names the
-            // LPDU's own destination. With one aircraft that is unambiguous.
-            let id = match who.get("aircraft").and_then(Value::as_array) {
-                Some(list) if list.len() == 1 => list[0].get("aircraft_id").and_then(Value::as_u64),
-                _ => None,
-            };
-            let mut ac = json!({ "type": "Aircraft" });
-            if let Some(id) = id {
-                ac["id"] = json!(id);
+    let mut ac = json!({ "type": "Aircraft" });
+    let uplink = match who.get("dir").and_then(Value::as_str)? {
+        "downlink" => false,
+        "uplink" => true,
+        _ => return None,
+    };
+    // The LPDU's own aircraft; an uplink from before the parser named it is
+    // unambiguous only when the MPDU addressed one aircraft.
+    let id = who.get("aircraft_id").and_then(Value::as_u64).or_else(|| {
+        match who.get("aircraft").and_then(Value::as_array) {
+            Some(list) if uplink && list.len() == 1 => {
+                list[0].get("aircraft_id").and_then(Value::as_u64)
             }
-            Some((gs, ac, ac_info))
+            _ => None,
         }
-        _ => None,
+    });
+    match id {
+        Some(id) => ac["id"] = json!(id),
+        None if !uplink => return None,
+        None => {}
     }
+    if cached_icao {
+        if let Some(icao) = who.get("icao").and_then(Value::as_str) {
+            ac["ac_info"] = json!({ "icao": icao });
+        }
+    }
+    Some(if uplink { (gs, ac) } else { (ac, gs) })
 }
 
 fn who_bps(who: &Value) -> Option<u64> {
     who.get("bps").and_then(Value::as_u64)
 }
 
-/// The LPDU for an HFNPDU: its addressing from `who`, `ac_info` when the
-/// aircraft's ICAO address is known, and the LPDU type (unnumbered data
-/// unless the HFNPDU came inside a logon).
+/// The LPDU for an HFNPDU: its addressing from `who` and the LPDU type
+/// (unnumbered data unless the HFNPDU came inside a logon). A logon names its
+/// aircraft in the LPDU's own `ac_info`; for data LPDUs the ICAO address,
+/// when a logon confirm was heard, is in the aircraft entity.
 fn lpdu(who: &Value, hfnpdu: Option<Value>) -> Option<Value> {
-    let (src, dst, ac_info) = addresses(who)?;
     let type_id = who.get("lpdu_type").and_then(Value::as_u64).unwrap_or(0x0D);
+    let logon = is_logon_type(type_id);
+    let (src, dst) = addresses(who, !logon)?;
     let mut l = json!({
         "err": false,
         "src": src,
         "dst": dst,
         "type": lpdu_type(type_id),
     });
+    if logon {
+        if let Some(icao) = who.get("icao").and_then(Value::as_str) {
+            l["ac_info"] = json!({ "icao": icao });
+        }
+    }
     if let Some(h) = hfnpdu {
         l["hfnpdu"] = h;
-    }
-    if let Some(ac) = ac_info {
-        l["ac_info"] = ac;
     }
     Some(l)
 }
@@ -174,7 +252,7 @@ fn lpdu_type(id: u64) -> Value {
     let name = u8::try_from(id)
         .ok()
         .and_then(xng_mode_hfdl::pdu::lpdu_type_name)
-        .unwrap_or("Unknown");
+        .unwrap_or("unknown");
     json!({ "id": id, "name": name })
 }
 
@@ -182,11 +260,11 @@ fn lpdu_type(id: u64) -> Value {
 /// them: the aircraft in `ac_info`, plus the assigned aircraft ID or the
 /// reason.
 fn logon_lpdu(kind: &str, d: &Value, who: &Value) -> Option<Value> {
-    let (src, dst, _) = addresses(who)?;
+    let (src, dst) = addresses(who, false)?;
     let type_id = match kind {
         "logon-request" => d.get("lpdu_type").and_then(Value::as_u64).unwrap_or(0x8F),
         "logon-resume" => 0x4F,
-        "logon-confirm" => 0x9F,
+        "logon-confirm" => d.get("lpdu_type").and_then(Value::as_u64).unwrap_or(0x9F),
         "logoff-request" => 0x3F,
         _ => 0x2F,
     };
@@ -210,6 +288,13 @@ fn logon_lpdu(kind: &str, d: &Value, who: &Value) -> Option<Value> {
         l["reason"] = reason;
     }
     Some(l)
+}
+
+/// `pos` with six decimals, as dumphfdl prints it (well under the 20-bit
+/// field's resolution; the parser's f32 would otherwise print as noise).
+fn position(lat: &Value, lon: &Value) -> Value {
+    let r = |v: &Value| v.as_f64().map(|x| (x * 1e6).round() / 1e6);
+    json!({ "lat": r(lat), "lon": r(lon) })
 }
 
 fn ground_station(id: &Value) -> Value {
@@ -239,7 +324,7 @@ fn frequency_data(d: &Value) -> Option<Value> {
     }
     if d.get("position").is_some() {
         if let (Some(lat), Some(lon)) = (d.get("lat"), d.get("lon")) {
-            h["pos"] = json!({ "lat": lat, "lon": lon });
+            h["pos"] = position(lat, lon);
         }
     }
     if let Some(utc) = d.get("utc") {
@@ -282,13 +367,20 @@ fn squitter(d: &Value) -> Option<Value> {
                 .collect()
         })
         .unwrap_or_default();
+    // dumphfdl writes the change note as text.
+    let change_note = match d.get("change_note").and_then(Value::as_u64).unwrap_or(0) {
+        0 => "None",
+        1 => "Channel down",
+        2 => "Upcoming frequency change",
+        _ => "Ground station down",
+    };
     Some(json!({
         "err": false,
         "src": ground_station(gs_id),
         "spdu_version": d.get("spdu_version").cloned().unwrap_or(json!(0)),
-        "rls_in_use": d.get("rls_in_use").cloned().unwrap_or(json!(false)),
-        "iso8208_supported": d.get("iso8208_supported").cloned().unwrap_or(json!(false)),
-        "change_note": d.get("change_note").cloned().unwrap_or(json!(0)),
+        "rls": d.get("rls_in_use").cloned().unwrap_or(json!(false)),
+        "iso": d.get("iso8208_supported").cloned().unwrap_or(json!(false)),
+        "change_note": change_note,
         "frame_index": d.get("frame_index")?.clone(),
         "frame_offset": d.get("frame_offset")?.clone(),
         "min_priority": d.get("min_priority").cloned().unwrap_or(json!(0)),
@@ -318,17 +410,59 @@ fn performance_data(d: &Value) -> Option<Value> {
     // Only a real fix (the parser adds `position` when lat/lon are valid).
     if d.get("position").is_some() {
         if let (Some(lat), Some(lon)) = (d.get("lat"), d.get("lon")) {
-            h.insert("pos".into(), json!({ "lat": lat, "lon": lon }));
+            h.insert("pos".into(), position(lat, lon));
         }
     }
     if let Some(utc) = d.get("utc") {
         h.insert("time".into(), utc.clone());
     }
     if let Some(gs) = d.get("gs_id") {
-        h.insert("gs".into(), json!({ "type": "Ground station", "id": gs }));
+        h.insert("gs".into(), ground_station(gs));
+    }
+    // The frequency the aircraft is on. dumphfdl writes `id` as a one-bit
+    // mask of the frequency ID (1 << id); readers of its JSON get the same.
+    if let Some(id) = d.get("freq_id").and_then(Value::as_u64).filter(|&i| i < 32) {
+        let mut f = json!({ "id": 1u64 << id });
+        if let Some(khz) = d.get("freq").and_then(Value::as_f64) {
+            f["freq"] = json!(khz);
+        }
+        h.insert("frequency".into(), f);
     }
     if let Some(c) = d.get("freq_search_cnt") {
         h.insert("freq_search_cnt".into(), c.clone());
+    }
+    if let Some(c) = d.get("hfdl_disabled_duration") {
+        h.insert(
+            "hfdl_disabled_duration".into(),
+            json!({ "this_leg": c.get("cur_leg"), "prev_leg": c.get("prev_leg") }),
+        );
+    }
+    if let (Some(rx), Some(rx_err), Some(tx), Some(delivered)) = (
+        d.get("mpdus_rx"),
+        d.get("mpdus_rx_errs"),
+        d.get("mpdus_tx"),
+        d.get("mpdus_delivered"),
+    ) {
+        h.insert(
+            "pdu_stats".into(),
+            json!({
+                "mpdus_rx_ok_cnt": rx,
+                "mpdus_rx_err_cnt": rx_err,
+                "mpdus_tx_cnt": tx,
+                "mpdus_delivered_cnt": delivered,
+                "spdus_rx_ok_cnt": d.get("spdus_rx"),
+                "spdus_missed_cnt": d.get("spdus_rx_errs"),
+            }),
+        );
+    }
+    if let Some(code) = d.get("freq_change_code") {
+        h.insert(
+            "last_freq_change_cause".into(),
+            json!({
+                "code": code,
+                "descr": d.get("freq_change_cause").and_then(Value::as_str).unwrap_or("unknown"),
+            }),
+        );
     }
     Some(Value::Object(h))
 }
@@ -381,8 +515,9 @@ mod tests {
             msg_num: Some("D01A".into()),
             text: "#M1BPOS".into(),
             link: Some(json!({
-                "who": { "dir": "downlink", "gs_id": 7, "gs_name": "Agana, Guam", "aircraft_id": 56, "icao": "A1B2C3" },
+                "who": { "dir": "downlink", "gs_id": 7, "gs_name": "Agana, Guam", "aircraft_id": 56, "icao": "A1B2C3", "lpdu_type": 0x1D },
                 "bps": 1800,
+                "slot": "D",
             })),
             ..Default::default()
         };
@@ -391,17 +526,26 @@ mod tests {
         assert_eq!(h["station"], "XX-TEST-HFDL");
         assert_eq!(h["freq"], 8_927_000);
         assert_eq!(h["bit_rate"], 1800);
-        assert_eq!(h["slot"], "-");
+        assert_eq!(h["slot"], "D");
         assert_eq!(h["sig_level"], -23.1);
         assert_eq!(h["noise_level"], -35.1, "rssi - snr");
         assert_eq!(h["freq_skew"], 0.0);
         assert_eq!(h["t"]["sec"], 1_795_348_800);
         let l = &h["lpdu"];
         assert_eq!(l["err"], false);
-        assert_eq!(l["src"], json!({ "type": "Aircraft", "id": 56 }));
+        // The ICAO address known from a logon goes in the aircraft entity,
+        // where dumphfdl puts what its aircraft cache knows.
+        assert_eq!(
+            l["src"],
+            json!({ "type": "Aircraft", "id": 56, "ac_info": { "icao": "A1B2C3" } })
+        );
         assert_eq!(l["dst"]["type"], "Ground station");
         assert_eq!(l["dst"]["id"], 7);
-        assert_eq!(l["ac_info"]["icao"], "A1B2C3");
+        assert!(l.get("ac_info").is_none());
+        assert_eq!(
+            l["type"],
+            json!({ "id": 29, "name": "Unnumbered ack'ed data" })
+        );
         let n = &l["hfnpdu"];
         assert_eq!(n["type"]["id"], 255);
         let a = &n["acars"];
@@ -430,6 +574,7 @@ mod tests {
         assert_eq!(l["src"]["type"], "Ground station");
         assert_eq!(l["dst"], json!({ "type": "Aircraft", "id": 12 }));
         assert!(v["hfdl"].get("station").is_none());
+        assert_eq!(v["hfdl"]["slot"], "-", "not from a burst");
     }
 
     #[test]
@@ -454,6 +599,104 @@ mod tests {
         assert_eq!(n["pos"], json!({ "lat": -33.9, "lon": 151.2 }));
         assert_eq!(n["time"]["min"], 59);
         assert_eq!(n["freq_search_cnt"]["cur_leg"], 3);
+    }
+
+    /// A full performance record through the parser, against the fields
+    /// dumphfdl 1.7.0 writes for it.
+    #[test]
+    fn performance_data_statistics_match_dumphfdl() {
+        use xng_mode_hfdl::pdu::{build_lpdu_hfnpdu, build_mpdu_downlink};
+        let mut h = vec![0u8; 47];
+        h[0] = 0xFF;
+        h[1] = 0xD1;
+        h[2..8].copy_from_slice(b"TAM383");
+        h[15] = 2; // version
+        h[16] = 203; // flight leg
+        h[17] = 4; // Riverhead
+        h[18] = 1; // frequency ID 1 = 17919 kHz
+        h[19..21].copy_from_slice(&0u16.to_le_bytes()); // searches, previous leg
+        h[21..23].copy_from_slice(&10u16.to_le_bytes()); // searches, this leg
+        h[23..25].copy_from_slice(&3410u16.to_le_bytes()); // disabled, previous leg
+        h[25..27].copy_from_slice(&0u16.to_le_bytes()); // disabled, this leg
+        h[27..31].copy_from_slice(&[0, 0, 8, 76]); // received: 1800, 1200, 600, 300
+        h[31..35].copy_from_slice(&[0, 0, 2, 5]); // received in error
+        h[35..37].copy_from_slice(&99u16.to_le_bytes()); // squitters received
+        h[37] = 3; // squitters missed
+        h[38..42].copy_from_slice(&[0, 0, 0, 7]); // sent
+        h[42..46].copy_from_slice(&[0, 0, 0, 7]); // delivered
+        h[46] = 7; // no change
+        let out = render(&build_mpdu_downlink(4, 181, &[build_lpdu_hfnpdu(&h)]));
+        assert_eq!(out.len(), 1);
+        let l = &out[0]["hfdl"]["lpdu"];
+        assert_eq!(l["type"], json!({ "id": 13, "name": "Unnumbered data" }));
+        assert_eq!(l["src"], json!({ "type": "Aircraft", "id": 181 }));
+        let n = &l["hfnpdu"];
+        assert_eq!(n["flight_id"], "TAM383");
+        assert_eq!(n["flight_leg_num"], 203);
+        assert_eq!(
+            n["gs"],
+            json!({ "type": "Ground station", "id": 4, "name": "Riverhead, New York" })
+        );
+        // dumphfdl writes the ID as a one-bit mask.
+        assert_eq!(n["frequency"], json!({ "id": 2, "freq": 17919.0 }));
+        assert_eq!(
+            n["freq_search_cnt"],
+            json!({ "cur_leg": 10, "prev_leg": 0 })
+        );
+        assert_eq!(
+            n["hfdl_disabled_duration"],
+            json!({ "this_leg": 0, "prev_leg": 3410 })
+        );
+        assert_eq!(
+            n["pdu_stats"],
+            json!({
+                "mpdus_rx_ok_cnt": { "300bps": 76, "600bps": 8, "1200bps": 0, "1800bps": 0 },
+                "mpdus_rx_err_cnt": { "300bps": 5, "600bps": 2, "1200bps": 0, "1800bps": 0 },
+                "mpdus_tx_cnt": { "300bps": 7, "600bps": 0, "1200bps": 0, "1800bps": 0 },
+                "mpdus_delivered_cnt": { "300bps": 7, "600bps": 0, "1200bps": 0, "1800bps": 0 },
+                "spdus_rx_ok_cnt": 99,
+                "spdus_missed_cnt": 3,
+            })
+        );
+        assert_eq!(
+            n["last_freq_change_cause"],
+            json!({ "code": 7, "descr": "No change" })
+        );
+    }
+
+    /// An uplink to several aircraft: every LPDU names its own destination,
+    /// and a logon confirm (8 octets, the last three unused) is one record.
+    #[test]
+    fn uplink_lpdus_name_their_own_aircraft() {
+        let rev = |x: u8| x.reverse_bits();
+        let mut confirm = vec![0x9F, rev(0xA9), rev(0xB2), rev(0x7C), 224, 0, 0, 0];
+        let fcs = xng_dsp::checksum::HDLC_FCS.checksum(&confirm);
+        confirm.extend(fcs.to_le_bytes());
+        let mut data = vec![0x0D, 0xFF, 0xDE];
+        let fcs = xng_dsp::checksum::HDLC_FCS.checksum(&data);
+        data.extend(fcs.to_le_bytes());
+        // Uplink MPDU header: two aircraft, one LPDU each.
+        let mut p = vec![0x01 | 1 << 4, 4];
+        p.extend([255, 1 << 4, (confirm.len() - 1) as u8]);
+        p.extend([92, 1 << 4, (data.len() - 1) as u8]);
+        let fcs = xng_dsp::checksum::HDLC_FCS.checksum(&p);
+        p.extend(fcs.to_le_bytes());
+        p.extend(&confirm);
+        p.extend(&data);
+        let out = render(&p);
+        assert_eq!(out.len(), 2, "{out:#?}");
+        let l = &out[0]["hfdl"]["lpdu"];
+        assert_eq!(l["type"]["name"], "Logon confirm");
+        assert_eq!(l["dst"], json!({ "type": "Aircraft", "id": 255 }));
+        assert_eq!(l["ac_info"]["icao"], "A9B27C");
+        assert_eq!(l["assigned_ac_id"], 224);
+        assert!(l.get("hfnpdu").is_none());
+        let l = &out[1]["hfdl"]["lpdu"];
+        assert_eq!(l["dst"], json!({ "type": "Aircraft", "id": 92 }));
+        assert_eq!(
+            l["hfnpdu"]["type"],
+            json!({ "id": 222, "name": "Delayed echo" })
+        );
     }
 
     #[test]
@@ -502,6 +745,10 @@ mod tests {
         );
         assert_eq!(s["systable_version"], 52);
         assert_eq!(s["frame_index"], 1069);
+        // dumphfdl's names for these three.
+        assert_eq!(s["rls"], false);
+        assert_eq!(s["iso"], false);
+        assert_eq!(s["change_note"], "None");
         assert_eq!(
             s["gs_status"][0]["freqs"],
             json!([{ "id": 2, "freq": 8942.0 }])

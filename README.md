@@ -749,7 +749,8 @@ Every mode and every command shares the same output options:
 
 ```bash
 --feed-airframes --station-id XX-KSEA-ACARS1   # Airframes (feed.airframes.io)
---udp host:5550                                # acarsdec-compatible JSON
+--udp host:5550                                # JSON datagrams: acarsdec-compatible for ACARS, dumphfdl-compatible for HFDL
+--hfdl-output udp://host:5542                  # HFDL as dumphfdl sends it (HFDL Observer, acars_router, acarshub; see below)
 --json                                         # raw JSON to stdout
 --jsonl messages.jsonl                         # JSONL file
 --metrics 0.0.0.0:9090                         # Prometheus (frames, CRC, levels, per-label ACARS, FEC-corrected)
@@ -764,6 +765,32 @@ Every mode and every command shares the same output options:
 --asf2-grpc http://ingest:6001                 # asf-2.0 over gRPC
 --asf2-quic ingest:6011                        # asf-2.0 over QUIC (TLS verified)
 ```
+
+**In place of dumphfdl.** `--hfdl-output` sends every HFDL message as dumphfdl's
+`decoded:json` object, one per datagram or line, so software built around
+dumphfdl can take xng instead. It accepts dumphfdl's own `--output` value or a
+short form, and can be given more than once:
+
+```bash
+--hfdl-output decoded:json:udp:address=127.0.0.1,port=5542   # as dumphfdl writes it
+--hfdl-output udp://127.0.0.1:5542                           # the same target, short form
+--hfdl-output decoded:json:tcp:address=acarshub.local,port=5556
+--hfdl-output decoded:json:file:path=hfdl.log                # append to a file
+--hfdl-output -                                              # stdout (replaces the console output)
+```
+
+For example, fed IQ on stdin the way [HFDL Observer](https://codeberg.org/hfdl-observer/hfdlobserver)
+feeds dumphfdl:
+
+```bash
+xng decode - --format cs16 --sample-rate 24000 --center-freq 11.3855 --mode hfdl \
+  --channels 11.384,11.387 --station-id XX-ABCD-HFDL \
+  --hfdl-output decoded:json:udp:address=127.0.0.1,port=5542
+```
+
+`app.name` is `xng`; the rest follows dumphfdl 1.7.0 (see
+[HFDL.md](docs/notes/HFDL.md#dumphfdl-compatible-output)). In a station config it is
+`hfdl-output = ["udp://127.0.0.1:5542"]` under `[outputs]`.
 
 ACARS traffic can be filtered by label before it reaches any output:
 `--filter-labels H1,Q0` passes only those labels; `--exclude-labels SQ`
