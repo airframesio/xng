@@ -609,6 +609,9 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
         };
         crate::outputs::airframes_quic::Uplink::spawn(q)
     });
+    // The feeds are named once their sessions are reading (a few seconds
+    // in), then again every 30 s: that also retries one that did not open.
+    let mut declare = tokio::time::interval_at(tokio::time::Instant::now() + DECLARE_AFTER, DECLARE_EVERY);
     let mut via_quic: u64 = 0;
     let mut gateway_dropped: u64 = 0;
     // Register the stations with the signed-in account; renames on the
@@ -622,8 +625,17 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
     loop {
         let next = tokio::select! {
             m = rx.recv() => m,
+            _ = declare.tick(), if uplink.is_some() => {
+                if let Some(up) = &uplink {
+                    up.declare(declared_feeds(&router));
+                }
+                continue;
+            }
             Some(r) = renames.recv() => {
                 router.apply(&r);
+                if let Some(up) = &uplink {
+                    up.declare(declared_feeds(&router));
+                }
                 continue;
             }
         };
@@ -771,6 +783,57 @@ fn via_gateway(target: &AirframesTarget) -> bool {
     target.proto == Proto::Gateway || target.host == AIRFRAMES_HOST
 }
 
+/// How long after start the feeds are first named to the uplink, and how
+/// often after that.
+const DECLARE_AFTER: Duration = Duration::from_secs(3);
+const DECLARE_EVERY: Duration = Duration::from_secs(30);
+
+/// A feed's key on the gateway connection: stable across reconnects and
+/// restarts, one per receiver, mode, station and (for `xng extern`) decoder.
+fn feed_key(sdr_id: Option<&str>, mode: Mode, station_id: &str, decoder_tag: &str) -> String {
+    format!("{}:{}:{}{}", sdr_id.unwrap_or("any"), mode.as_str(), station_id, decoder_tag)
+}
+
+/// The feeds this process's own decoders send through the gateway, named
+/// ahead of their first message so the uplink opens each as soon as it is
+/// connected (`Uplink::declare`). A station config names each session's
+/// receiver; a single-session command's is the one radio that is open.
+/// Without a known receiver (file input, `xng extern`) a feed still opens
+/// with its first message.
+fn declared_feeds(router: &AirframesRouter) -> Vec<crate::outputs::airframes_quic::Declared> {
+    let radios = crate::radio_stats::radios();
+    let only_radio = match radios.as_slice() {
+        [r] => Some(r.sdr.clone()),
+        _ => None,
+    };
+    let mut out: Vec<crate::outputs::airframes_quic::Declared> = Vec::new();
+    for r in &router.routes {
+        if !via_gateway(&r.target) || !crate::outputs::airframes_quic::gateway_eligible(r.mode) {
+            continue;
+        }
+        let Some(sdr_id) = r.sdr_id.clone().or_else(|| only_radio.clone()) else { continue };
+        // Only a session that is reading its radio: not a file, and not one
+        // left out at start because no channel fits the capture.
+        if !crate::radio_stats::reading(&sdr_id, r.mode.as_str()) {
+            continue;
+        }
+        let key = feed_key(Some(&sdr_id), r.mode, &r.target.station_id, "");
+        if out.iter().any(|d| d.key == key) {
+            continue;
+        }
+        let app = xng_types::AppInfo::xng();
+        out.push(crate::outputs::airframes_quic::Declared {
+            key,
+            mode: r.mode,
+            station_ident: r.target.station_id.clone(),
+            station_uuid: r.target.station_uuid.clone(),
+            sdr_id: Some(sdr_id),
+            decoder: (app.name, app.version),
+        });
+    }
+    out
+}
+
 /// Offer a message to the feed gateway uplink. False: send it per port.
 /// `hold`: a gateway-only mode, kept until the gateway decides on its feed.
 fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> bool {
@@ -792,7 +855,7 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
     let app = &msg.source.app;
     let decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
     let spec = FeedSpec {
-        key: format!("{}:{}:{}{}", sdr_id.unwrap_or("any"), msg.mode.as_str(), target.station_id, decoder_tag),
+        key: feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag),
         mode: msg.mode,
         format,
         station_ident: target.station_id.clone(),

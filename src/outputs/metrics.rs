@@ -77,6 +77,7 @@ fn render(live: &LiveState, mode: &str) -> String {
     ));
     render_airband(&mut out);
     crate::radio_stats::render_metrics(&mut out);
+    crate::outputs::airframes_quic::render_metrics(&mut out);
     out
 }
 

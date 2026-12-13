@@ -38,6 +38,8 @@ const HELLO: u8 = 0x01;
 const WELCOME: u8 = 0x02;
 const OPEN: u8 = 0x03;
 const OPENED: u8 = 0x04;
+const CLOSE: u8 = 0x05;
+const UPDATE: u8 = 0x06;
 const STATS: u8 = 0x09;
 const REAUTH: u8 = 0x0A;
 const NOTICE: u8 = 0x0B;
@@ -334,6 +336,32 @@ pub struct FeedSpec {
     pub decoder: (String, String),
 }
 
+/// A feed this process runs, before the gateway says which format it takes
+/// (see [`Uplink::declare`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Declared {
+    pub key: String,
+    pub mode: Mode,
+    pub station_ident: String,
+    pub station_uuid: Option<String>,
+    pub sdr_id: Option<String>,
+    pub decoder: (String, String),
+}
+
+impl Declared {
+    fn spec(&self, format: &'static str) -> FeedSpec {
+        FeedSpec {
+            key: self.key.clone(),
+            mode: self.mode,
+            format,
+            station_ident: self.station_ident.clone(),
+            station_uuid: self.station_uuid.clone(),
+            sdr_id: self.sdr_id.clone(),
+            decoder: self.decoder.clone(),
+        }
+    }
+}
+
 /// A request to open a feed (the session opens it; messages go straight to
 /// the feed's writer).
 struct Item {
@@ -346,7 +374,16 @@ type FeedWriter = (mpsc::Sender<Vec<u8>>, Option<u16>);
 /// One feed, shared by `send` (which writes its messages) and the session
 /// (which opens it and reads OPENED).
 struct Feed {
+    spec: FeedSpec,
+    /// The station the feed is for (ident, UUID) as last given: station
+    /// registration can correct the UUID after the feed opened.
+    station: Mutex<(String, Option<String>)>,
+    /// The station the gateway was last told (in OPEN or a queued UPDATE).
+    /// Where it differs from `station`, an UPDATE is still owed.
+    told: Mutex<(String, Option<String>)>,
     state: AtomicU8,
+    /// What the gateway answered in OPENED.
+    answer: Mutex<Answer>,
     /// The feed's frames: its own QUIC stream, or the TCP connection with
     /// the feed's stream id. Set once the OPEN is sent.
     writer: Mutex<Option<FeedWriter>>,
@@ -359,9 +396,26 @@ struct Feed {
     last_us: AtomicU64,
 }
 
+/// The gateway's OPENED for a feed.
+#[derive(Clone, Debug, Default)]
+struct Answer {
+    /// The gateway's id for the feed (the same across reconnects).
+    feed_id: Option<String>,
+    /// Refusal code and message.
+    refused: Option<(String, String)>,
+    /// Whose station the gateway says this is, from a gateway that checks
+    /// (`owned`, `claimed`, `unowned`, `other_account`, `anonymous`).
+    ownership: Option<String>,
+    opened_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
 impl Feed {
-    fn new() -> Self {
+    fn new(spec: FeedSpec) -> Self {
         Self {
+            station: Mutex::new((spec.station_ident.clone(), spec.station_uuid.clone())),
+            told: Mutex::new((spec.station_ident.clone(), spec.station_uuid.clone())),
+            spec,
+            answer: Mutex::new(Answer::default()),
             state: AtomicU8::new(PENDING),
             writer: Mutex::new(None),
             held: Mutex::new(Vec::new()),
@@ -393,6 +447,75 @@ impl Feed {
         }
     }
 
+    /// One frame for this feed's stream, or `None` before its OPEN is sent.
+    fn framed(&self, t: u8, body: &Value) -> Option<(mpsc::Sender<Vec<u8>>, Vec<u8>)> {
+        let w = self.writer.lock().unwrap();
+        let (tx, tcp_id) = w.as_ref()?;
+        let body = body.to_string();
+        let fr = match tcp_id {
+            Some(id) => stream_frame(*id, t, body.as_bytes()),
+            None => frame(t, body.as_bytes()),
+        };
+        Some((tx.clone(), fr))
+    }
+
+    /// Tells the gateway why the feed ends (it records a bare end of
+    /// stream as `finished`). Queued behind the feed's messages. A full
+    /// queue is waited for in a task of its own, which holds the writer
+    /// open until CLOSE is queued; `Uplink::finish` bounds the whole wait.
+    fn close(&self, reason: &str) {
+        if let Some((tx, fr)) = self.framed(CLOSE, &json!({ "reason": reason })) {
+            if let Err(mpsc::error::TrySendError::Full(fr)) = tx.try_send(fr) {
+                tokio::spawn(async move {
+                    let _ = tx.send(fr).await;
+                });
+            }
+        }
+    }
+
+    /// The feed is for this station now. An open feed tells the gateway
+    /// (UPDATE); one whose OPEN is not sent yet opens with it.
+    fn restation(&self, ident: &str, uuid: Option<&str>) {
+        {
+            let mut st = self.station.lock().unwrap();
+            if st.0 != ident || st.1.as_deref() != uuid {
+                *st = (ident.to_string(), uuid.map(str::to_string));
+            }
+        }
+        self.sync_station();
+    }
+
+    /// Queues the UPDATE the gateway is owed, if any. A full queue (or no
+    /// writer yet) leaves it owed, so the next declaration (every 30 s)
+    /// and the end of OPEN try again.
+    fn sync_station(&self) {
+        let want = self.station.lock().unwrap().clone();
+        let mut told = self.told.lock().unwrap();
+        if *told == want {
+            return;
+        }
+        let Some((tx, fr)) = self.framed(UPDATE, &json!({ "station_ident": want.0, "station_uuid": want.1 })) else {
+            return;
+        };
+        if tx.try_send(fr).is_ok() {
+            *told = want;
+        }
+    }
+
+    /// The feed's STATS entry: its counts and how its receiver is doing.
+    /// A feed with no radio behind it (a file, `xng extern`) says nothing
+    /// about one.
+    fn stats(&self, key: &str) -> Value {
+        let mut v = self.json(key);
+        let health = self.spec.sdr_id.as_deref().and_then(crate::radio_stats::health);
+        if let Some(h) = health {
+            for (k, val) in receiver_stats(&h).as_object().cloned().unwrap_or_default() {
+                v[k] = val;
+            }
+        }
+        v
+    }
+
     fn json(&self, key: &str) -> Value {
         json!({
             "key": key,
@@ -416,6 +539,12 @@ pub struct LinkStatus {
     pub down_ms: Option<f64>,
     pub trusted: bool,
     pub reconnects: u64,
+    /// The Airframes account the gateway linked this connection to (id,
+    /// username), or `None` for an anonymous one.
+    pub account: Option<(String, String)>,
+    pub connected_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Why the previous connection ended (or the last attempt failed).
+    pub last_disconnect: String,
 }
 
 /// Handle to the uplink task.
@@ -435,6 +564,10 @@ struct Shared {
     ingests: Mutex<Option<Vec<(String, String)>>>,
     /// Latest clock check (see [`spawn_clock_watch`]).
     clock: Mutex<Value>,
+    /// The feeds this process runs, opened as soon as the gateway is
+    /// connected (see [`Uplink::declare`]).
+    declared: Mutex<Vec<Declared>>,
+    endpoint: String,
     started: Instant,
     /// QUIC feed stream writers, awaited at shutdown so what they queued is
     /// sent (and acknowledged) before the connection closes.
@@ -466,9 +599,12 @@ impl Uplink {
             link: Mutex::new(LinkStatus::default()),
             ingests: Mutex::new(None),
             clock: Mutex::new(unknown_clock()),
+            declared: Mutex::new(Vec::new()),
+            endpoint: settings.endpoint.clone(),
             started: Instant::now(),
             writers: Mutex::new(Vec::new()),
         });
+        *current().lock().unwrap() = Arc::downgrade(&shared);
         spawn_clock_watch(shared.clone());
         let task = tokio::spawn(run(settings, rx, shared.clone()));
         Self { tx, shared, task }
@@ -503,7 +639,7 @@ impl Uplink {
             match feeds.get(&spec.key) {
                 Some(f) => f.clone(),
                 None => {
-                    let f = Arc::new(Feed::new());
+                    let f = Arc::new(Feed::new(spec.clone()));
                     if self.tx.try_send(Item { spec: spec.clone() }).is_err() {
                         return false;
                     }
@@ -546,6 +682,30 @@ impl Uplink {
         }
     }
 
+    /// Names the feeds this process runs, so each is opened as soon as the
+    /// gateway is connected instead of with its first message. Airframes
+    /// then sees a feed that is connected and quiet (or whose receiver has
+    /// a problem) apart from one that is not running at all. Replaces the
+    /// previous list; feeds no longer named stay open until they end.
+    pub fn declare(&self, feeds: Vec<Declared>) {
+        *self.shared.declared.lock().unwrap() = feeds.clone();
+        if !self.shared.connected.load(Ordering::Relaxed) {
+            return; // opened by the session once connected
+        }
+        for d in feeds {
+            let Some(format) = self.wire_format(d.mode) else { continue };
+            let spec = d.spec(format);
+            let mut map = self.shared.feeds.lock().unwrap();
+            if let Some(f) = map.get(&spec.key) {
+                f.restation(&spec.station_ident, spec.station_uuid.as_deref());
+                continue;
+            }
+            if self.tx.try_send(Item { spec: spec.clone() }).is_ok() {
+                map.insert(spec.key.clone(), Arc::new(Feed::new(spec)));
+            }
+        }
+    }
+
     /// The format to send a mode in, from what the gateway lists: its native
     /// format, else the xng format, else `None` (the gateway does not take
     /// it; use the other outputs). A gateway that lists nothing takes the
@@ -562,6 +722,110 @@ impl Uplink {
     /// The latest link status.
     pub fn status(&self) -> LinkStatus {
         self.shared.link.lock().unwrap().clone()
+    }
+}
+
+// ---- local status ----
+
+/// The running uplink, for the dashboard and metrics.
+fn current() -> &'static Mutex<std::sync::Weak<Shared>> {
+    static C: std::sync::OnceLock<Mutex<std::sync::Weak<Shared>>> = std::sync::OnceLock::new();
+    C.get_or_init(|| Mutex::new(std::sync::Weak::new()))
+}
+
+fn feed_state(f: &Feed, connected: bool) -> &'static str {
+    match f.state.load(Ordering::Relaxed) {
+        _ if !connected => "disconnected",
+        OPEN_OK => "open",
+        REFUSED => "refused",
+        _ => "opening",
+    }
+}
+
+impl Shared {
+    /// The connection and every feed, as `/api/airframes` serves it.
+    fn status(&self) -> Value {
+        let link = self.link.lock().unwrap().clone();
+        let feeds = self.feeds.lock().unwrap().clone();
+        let mut list: Vec<Value> = feeds
+            .iter()
+            .map(|(key, f)| {
+                let a = f.answer.lock().unwrap().clone();
+                let mut v = f.stats(key);
+                v["state"] = json!(feed_state(f, link.connected));
+                v["mode"] = json!(f.spec.mode.as_str());
+                v["format"] = json!(f.spec.format);
+                let station = f.station.lock().unwrap().clone();
+                v["station_ident"] = json!(station.0);
+                v["station_uuid"] = json!(station.1);
+                v["feed_id"] = json!(a.feed_id);
+                v["opened_at"] = json!(a.opened_at);
+                v["ownership"] = json!(a.ownership);
+                if let Some((code, message)) = a.refused {
+                    v["refused"] = json!({ "code": code, "message": message });
+                }
+                v
+            })
+            .collect();
+        // Feeds this process runs that are not on the connection (it is
+        // down, or the gateway does not take their mode).
+        for d in self.declared.lock().unwrap().iter() {
+            if !feeds.contains_key(&d.key) {
+                list.push(json!({
+                    "key": d.key,
+                    "state": if link.connected { "not_taken" } else { "disconnected" },
+                    "mode": d.mode.as_str(),
+                    "station_ident": d.station_ident,
+                    "station_uuid": d.station_uuid,
+                }));
+            }
+        }
+        list.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
+        json!({
+            "enabled": true,
+            "endpoint": self.endpoint,
+            "connected": link.connected,
+            "transport": if link.connected { Some(link.transport) } else { None },
+            "session_id": if link.connected { Some(link.session_id.clone()) } else { None },
+            "connected_at": link.connected_at.filter(|_| link.connected),
+            "account": link.account.as_ref().map(|(id, name)| json!({ "id": id, "username": name })),
+            "reconnects": link.reconnects,
+            "last_disconnect": link.last_disconnect,
+            "rtt_ms": link.rtt_ms,
+            "up_ms": link.up_ms,
+            "down_ms": link.down_ms,
+            "feeds": list,
+        })
+    }
+}
+
+/// The feed gateway connection and its feeds, for `/api/airframes`:
+/// whether it is connected, as which account, and each feed's state
+/// (`open`, `opening`, `refused`, `not_taken`, `disconnected`), counts and
+/// receiver health. `{"enabled":false}` when this process has no uplink.
+pub fn status_json() -> String {
+    let shared = current().lock().unwrap().upgrade();
+    match shared {
+        Some(s) => s.status().to_string(),
+        None => json!({ "enabled": false }).to_string(),
+    }
+}
+
+/// `xng_airframes_gateway_*` Prometheus families.
+pub fn render_metrics(out: &mut String) {
+    let Some(s) = current().lock().unwrap().upgrade() else { return };
+    let connected = s.connected.load(Ordering::Relaxed);
+    out.push_str("# HELP xng_airframes_gateway_connected Whether the Airframes feed gateway connection is up.\n# TYPE xng_airframes_gateway_connected gauge\n");
+    out.push_str(&format!("xng_airframes_gateway_connected {}\n", connected as u8));
+    out.push_str("# HELP xng_airframes_gateway_reconnects_total Reconnections to the feed gateway.\n# TYPE xng_airframes_gateway_reconnects_total counter\n");
+    out.push_str(&format!("xng_airframes_gateway_reconnects_total {}\n", s.link.lock().unwrap().reconnects));
+    let mut by_state: std::collections::BTreeMap<&'static str, u64> = Default::default();
+    for f in s.feeds.lock().unwrap().values() {
+        *by_state.entry(feed_state(f, connected)).or_insert(0) += 1;
+    }
+    out.push_str("# HELP xng_airframes_gateway_feeds Feeds on the feed gateway connection, by state.\n# TYPE xng_airframes_gateway_feeds gauge\n");
+    for (state, n) in by_state {
+        out.push_str(&format!("xng_airframes_gateway_feeds{{state=\"{state}\"}} {n}\n"));
     }
 }
 
@@ -856,6 +1120,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
     let mut reconnects = 0u64;
     let mut last_disconnect = String::new();
     loop {
+        shared.link.lock().unwrap().last_disconnect = last_disconnect.clone();
         let use_quic = match s.transport.as_str() {
             "tcp" => false,
             "quic" => true,
@@ -939,11 +1204,22 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
         *shared.ingests.lock().unwrap() = ingests;
         let stats_every =
             Duration::from_secs(welcome["stats_s"].as_u64().unwrap_or(30).clamp(5, 600));
-        tracing::info!(
-            "airframes quic: connected to {} over {} (session {session_id})",
-            s.endpoint,
-            link.transport()
-        );
+        let account = welcome["user"]["id"].as_str().filter(|id| !id.is_empty()).map(|id| {
+            (id.to_string(), welcome["user"]["username"].as_str().unwrap_or("").to_string())
+        });
+        match &account {
+            Some((id, name)) => tracing::info!(
+                "airframes quic: connected to {} over {} (session {session_id}), linked to account {}",
+                s.endpoint,
+                link.transport(),
+                if name.is_empty() { id } else { name }
+            ),
+            None => tracing::info!(
+                "airframes quic: connected to {} over {} (session {session_id}), not linked to an account (`xng atc login` links this feeder to yours)",
+                s.endpoint,
+                link.transport()
+            ),
+        }
         {
             let mut l = shared.link.lock().unwrap();
             *l = LinkStatus {
@@ -951,6 +1227,9 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
                 transport: link.transport(),
                 session_id: session_id.clone(),
                 reconnects,
+                account,
+                connected_at: Some(chrono::Utc::now()),
+                last_disconnect: last_disconnect.clone(),
                 ..Default::default()
             };
         }
@@ -965,6 +1244,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
             // Let each feed send what it queued before the connection
             // closes (Uplink::finish bounds the wait).
             for f in &feeds {
+                f.close("shutdown");
                 f.writer.lock().unwrap().take();
             }
             drop(feeds);
@@ -993,6 +1273,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
         tracing::warn!(
             "airframes quic: disconnected ({reason}); per-port feeding until reconnected"
         );
+        shared.link.lock().unwrap().last_disconnect = reason.clone();
         last_disconnect = reason;
         reconnects += 1;
         if !sleep_draining(&mut rx, Duration::from_secs(1)).await {
@@ -1085,6 +1366,26 @@ async fn session(
     let mut by_tcp_id: HashMap<u16, (String, Arc<Feed>)> = HashMap::new();
     // QUIC feed streams that ended, from their reader tasks.
     let (ended_tx, mut ended) = mpsc::unbounded_channel::<(String, Arc<Feed>)>();
+    // The feeds this process runs open now, so the gateway has each one
+    // (connected, nothing heard yet) before its first message.
+    let declared = shared.declared.lock().unwrap().clone();
+    let ingests = shared.ingests.lock().unwrap().clone();
+    for d in declared {
+        let Some(format) = choose_format(d.mode, ingests.as_deref()) else { continue };
+        let spec = d.spec(format);
+        let feed = {
+            let mut map = shared.feeds.lock().unwrap();
+            if map.contains_key(&spec.key) {
+                continue; // a message got there first; its request opens it
+            }
+            let f = Arc::new(Feed::new(spec.clone()));
+            map.insert(spec.key.clone(), f.clone());
+            f
+        };
+        if let Err(reason) = open_now(link, &spec, &feed, &mut feeds, &mut by_tcp_id, &ended_tx, shared).await {
+            return reason;
+        }
+    }
     let mut stats = tokio::time::interval(stats_every);
     stats.tick().await;
     let mut last_rx = Instant::now();
@@ -1111,34 +1412,18 @@ async fn session(
                     recheck.reset();
                     continue;
                 };
-                let key = item.spec.key.clone();
-                let Some(feed) = shared.feeds.lock().unwrap().get(&key).cloned() else { continue };
-                if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, &feed)) {
-                    continue;
-                }
-                match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, &item.spec, &feed, &ended_tx, &shared.writers)).await {
-                    Ok(Ok(tcp_id)) => {
-                        if let Some(id) = tcp_id {
-                            by_tcp_id.insert(id, (key.clone(), feed.clone()));
-                        }
-                        feeds.insert(key, feed);
-                    }
-                    Ok(Err(e)) => {
-                        if let Link::Quic { conn, .. } = link {
-                            if conn.close_reason().is_some() {
-                                return format!("open feed: {e:#}");
-                            }
-                        }
-                        tracing::warn!("airframes quic: feed {key} not opened ({e:#}); retried with its next message");
-                        shared.forget(&key, &feed);
-                    }
-                    Err(_) => {
-                        tracing::warn!("airframes quic: feed {key} not opened in {OPEN_TIMEOUT:?}; retried with its next message");
-                        shared.forget(&key, &feed);
-                    }
+                let Some(feed) = shared.feeds.lock().unwrap().get(&item.spec.key).cloned() else { continue };
+                if let Err(reason) = open_now(link, &item.spec, &feed, &mut feeds, &mut by_tcp_id, &ended_tx, shared).await {
+                    return reason;
                 }
             }
             Some((key, feed)) = ended.recv() => {
+                if stays_refused(&feed) {
+                    // The gateway refused it and closed the stream: it stays
+                    // refused for this connection (per port meanwhile), not
+                    // opened again by the next message or declaration.
+                    continue;
+                }
                 // Its stream ended with the connection still up: the next
                 // message opens it again (or goes per port meanwhile).
                 if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, &feed)) {
@@ -1200,11 +1485,7 @@ async fn session(
                 }
             }
             _ = stats.tick() => {
-                let list: Vec<Value> = feeds.iter().map(|(k, f)| {
-                    let mut v = f.json(k);
-                    v["sdr"] = json!({ "state": "ok" });
-                    v
-                }).collect();
+                let list: Vec<Value> = feeds.iter().map(|(k, f)| f.stats(k)).collect();
                 let st = json!({ "feeds": list, "uptime_s": shared.started.elapsed().as_secs(), "clock": shared.clock() });
                 let _ = link.ctrl().try_send(frame(STATS, st.to_string().as_bytes()));
             }
@@ -1224,11 +1505,100 @@ async fn session(
     }
 }
 
+/// Opens one feed on the connection. `Err` is the reason the session ends
+/// (the connection is gone); a feed that merely fails to open is forgotten
+/// and retried with its next message.
+async fn open_now(
+    link: &mut Link,
+    spec: &FeedSpec,
+    feed: &Arc<Feed>,
+    feeds: &mut HashMap<String, Arc<Feed>>,
+    by_tcp_id: &mut HashMap<u16, (String, Arc<Feed>)>,
+    ended_tx: &mpsc::UnboundedSender<(String, Arc<Feed>)>,
+    shared: &Arc<Shared>,
+) -> Result<(), String> {
+    let key = spec.key.clone();
+    if feeds.get(&key).is_some_and(|f| Arc::ptr_eq(f, feed)) {
+        return Ok(());
+    }
+    match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, spec, feed, ended_tx, &shared.writers)).await {
+        Ok(Ok(tcp_id)) => {
+            // The station changed while OPEN was on its way: say so. If
+            // the queue has no room, the next declaration tries again.
+            feed.sync_station();
+            if let Some(id) = tcp_id {
+                by_tcp_id.insert(id, (key.clone(), feed.clone()));
+            }
+            feeds.insert(key, feed.clone());
+        }
+        Ok(Err(e)) => {
+            if let Link::Quic { conn, .. } = link {
+                if conn.close_reason().is_some() {
+                    return Err(format!("open feed: {e:#}"));
+                }
+            }
+            tracing::warn!("airframes quic: feed {key} not opened ({e:#}); retried with its next message");
+            shared.forget(&key, feed);
+        }
+        Err(_) => {
+            tracing::warn!("airframes quic: feed {key} not opened in {OPEN_TIMEOUT:?}; retried with its next message");
+            shared.forget(&key, feed);
+        }
+    }
+    Ok(())
+}
+
+/// A feed's receiver in STATS terms: `sdr` (state, overflows, and why when
+/// reads fail), the radio's noise floor and strongest signal, and the
+/// figures that tell a deaf receiver (no antenna, wrong gain) from a quiet
+/// frequency.
+fn receiver_stats(h: &crate::radio_stats::Health) -> Value {
+    let mut v = json!({
+        "sdr": {
+            "state": h.state,
+            "overflows": h.overflows,
+            "reason": h.reason,
+            "dropped_samples_recent": h.dropped_samples_recent,
+            "sample_rate": h.sample_rate,
+            "achieved_rate": h.achieved_rate,
+        },
+    });
+    if let Some(sig) = &h.signal {
+        v["noise_db"] = json!(sig.noise_floor_dbfs);
+        v["signal_db"] = json!(sig.peak_dbfs);
+        v["signal"] = json!({
+            "margin_db": sig.signal_margin_db,
+            "bursts_per_s": sig.bursts_per_s,
+            "wide_signals": sig.wide_signals,
+            "clipped_percent": sig.clipped_percent,
+            "at": sig.updated_at,
+        });
+    }
+    v
+}
+
+/// Whether a feed whose stream ended is kept as refused: the gateway ends
+/// the stream of a feed it refuses, and forgetting it would have every
+/// later message or declaration ask again.
+fn stays_refused(feed: &Feed) -> bool {
+    feed.state.load(Ordering::Relaxed) == REFUSED
+}
+
 /// OPENED for a feed: accepted (send what it held, then take messages) or
 /// refused (drop what it held; per port from now on).
 fn opened(feed: &Feed, payload: &[u8], key: &str) {
     let v: Value = serde_json::from_slice(payload).unwrap_or_default();
     let mut held = feed.held.lock().unwrap();
+    {
+        let ok = v["ok"].as_bool() == Some(true);
+        let text = |k: &str| v[k].as_str().map(str::to_string);
+        *feed.answer.lock().unwrap() = Answer {
+            feed_id: text("feed_id"),
+            refused: (!ok).then(|| (text("code").unwrap_or_default(), text("message").unwrap_or_default())),
+            ownership: text("ownership"),
+            opened_at: ok.then(chrono::Utc::now),
+        };
+    }
     if v["ok"].as_bool() == Some(true) {
         for p in held.drain(..) {
             let _ = feed.write(&p);
@@ -1254,13 +1624,18 @@ async fn open_feed(
     ended: &mpsc::UnboundedSender<(String, Arc<Feed>)>,
     writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
 ) -> anyhow::Result<Option<u16>> {
+    let told = feed.station.lock().unwrap().clone();
+    *feed.told.lock().unwrap() = told.clone();
     let open = json!({
         "key": spec.key,
         "mode": spec.mode.as_str(),
         "format": spec.format,
-        "station_ident": spec.station_ident,
-        "station_uuid": spec.station_uuid,
-        "sdr": spec.sdr_id.as_ref().map(|id| json!({ "id": id })),
+        "station_ident": told.0,
+        "station_uuid": told.1,
+        "sdr": spec.sdr_id.as_ref().map(|id| {
+            let h = crate::radio_stats::health(id);
+            json!({ "id": id, "driver": h.as_ref().map(|h| h.driver.clone()), "serial": h.and_then(|h| h.serial) })
+        }),
         "decoder": { "name": spec.decoder.0, "version": spec.decoder.1 },
     });
     match link {
@@ -1345,6 +1720,167 @@ mod tests {
         }
     }
 
+    fn test_spec() -> FeedSpec {
+        test_declared().spec("dumphfdl")
+    }
+
+    fn test_declared() -> Declared {
+        Declared {
+            key: "sdr0:hfdl:XX-TEST-HFDL".into(),
+            mode: Mode::Hfdl,
+            station_ident: "XX-TEST-HFDL".into(),
+            station_uuid: Some("11111111-2222-3333-4444-555555555555".into()),
+            sdr_id: Some("sdr0".into()),
+            decoder: ("xng".into(), "0".into()),
+        }
+    }
+
+    /// A gateway over TLS that welcomes a signed-in feeder, records every
+    /// frame it gets and answers each OPEN.
+    async fn mock_gateway() -> (String, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
+        let mut cfg = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.cert.der().clone()], key)
+            .unwrap();
+        cfg.alpn_protocols = vec![ALPN.to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("localhost:{}", listener.local_addr().unwrap().port());
+        let (seen_tx, seen) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let tls = acceptor.accept(tcp).await.unwrap();
+            let (mut r, mut w) = tokio::io::split(tls);
+            while let Ok((t, p)) = read_frame(&mut r).await {
+                let _ = seen_tx.send((t, p.clone()));
+                if t == HELLO {
+                    let welcome = json!({
+                        "session_id": "fs_test", "stats_s": 30,
+                        "user": { "id": "42", "username": "kevin" },
+                        "ingests": [{ "format": "dumphfdl", "mode": "hfdl" }],
+                    });
+                    w.write_all(&frame(WELCOME, welcome.to_string().as_bytes())).await.unwrap();
+                } else if t == STREAM && p[2] == OPEN {
+                    let id = u16::from_be_bytes([p[0], p[1]]);
+                    let opened = json!({ "ok": true, "feed_id": "fd_abc", "ownership": "owned" });
+                    w.write_all(&stream_frame(id, OPENED, opened.to_string().as_bytes())).await.unwrap();
+                }
+            }
+        });
+        (addr, seen)
+    }
+
+    async fn next_frame(seen: &mut mpsc::UnboundedReceiver<(u8, Vec<u8>)>) -> (u8, Vec<u8>) {
+        tokio::time::timeout(Duration::from_secs(20), seen.recv()).await.expect("a frame in time").expect("gateway running")
+    }
+
+    /// The point of declaring feeds: the gateway has a station's feed, and
+    /// whose connection it is on, before the receiver has decoded anything;
+    /// and a clean exit says so instead of just ending the stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_declared_feed_opens_at_connect_and_closes_with_a_reason() {
+        let (endpoint, mut seen) = mock_gateway().await;
+        let dir = std::env::temp_dir().join(format!("xng-feed-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let up = Uplink::spawn(QuicSettings {
+            endpoint,
+            transport: "tcp".into(),
+            insecure: true,
+            credentials: Some(dir.join("credentials.json")),
+            ..Default::default()
+        });
+        up.declare(vec![test_declared()]);
+
+        let (t, hello) = next_frame(&mut seen).await;
+        assert_eq!(t, HELLO);
+        let hello: Value = serde_json::from_slice(&hello).unwrap();
+        assert!(hello["instance_id"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // OPEN arrives with no message sent.
+        let (t, p) = next_frame(&mut seen).await;
+        assert_eq!((t, p[2]), (STREAM, OPEN));
+        let open: Value = serde_json::from_slice(&p[6..]).unwrap();
+        assert_eq!(open["key"], "sdr0:hfdl:XX-TEST-HFDL");
+        assert_eq!(open["format"], "dumphfdl");
+        assert_eq!(open["station_uuid"], "11111111-2222-3333-4444-555555555555");
+
+        // The local status names the account and the open feed.
+        let mut st = Value::Null;
+        for _ in 0..200 {
+            st = up.shared.status();
+            if st["feeds"][0]["state"] == "open" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(st["connected"], true, "{st}");
+        assert_eq!(st["account"]["username"], "kevin");
+        assert_eq!(st["session_id"], "fs_test");
+        let feed = &st["feeds"][0];
+        assert_eq!(feed["state"], "open", "{st}");
+        assert_eq!(feed["feed_id"], "fd_abc");
+        assert_eq!(feed["ownership"], "owned");
+        assert_eq!(feed["decoded"], 0);
+        assert!(feed.get("sdr").is_none(), "no radio registered: nothing claimed about one");
+
+        // Station registration corrects the UUID: the open feed says so.
+        let mut corrected = test_declared();
+        corrected.station_uuid = Some("99999999-2222-3333-4444-555555555555".into());
+        up.declare(vec![corrected]);
+        let (t, p) = next_frame(&mut seen).await;
+        assert_eq!((t, p[2]), (STREAM, UPDATE));
+        let update: Value = serde_json::from_slice(&p[6..]).unwrap();
+        assert_eq!(update["station_uuid"], "99999999-2222-3333-4444-555555555555");
+        assert_eq!(up.shared.status()["feeds"][0]["station_uuid"], "99999999-2222-3333-4444-555555555555");
+
+        // Its messages go on the same feed (no second OPEN).
+        assert!(up.send(&test_spec(), 7, b"{}".to_vec(), false));
+        let (t, p) = next_frame(&mut seen).await;
+        assert_eq!((t, p[2]), (STREAM, DATA));
+
+        up.finish(tokio::time::Instant::now() + Duration::from_secs(10)).await;
+        let (t, p) = next_frame(&mut seen).await;
+        assert_eq!((t, p[2]), (STREAM, CLOSE));
+        let close: Value = serde_json::from_slice(&p[6..]).unwrap();
+        assert_eq!(close["reason"], "shutdown");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn receiver_problems_reach_stats() {
+        let signal = crate::radio_stats::Signal {
+            noise_floor_dbfs: -71.5,
+            peak_dbfs: -70.0,
+            signal_margin_db: 1.5,
+            wide_signals: 0,
+            bursts_per_s: 0.0,
+            clipped_percent: 0.0,
+            seconds: 10,
+            updated_at: chrono::Utc::now(),
+        };
+        let v = receiver_stats(&crate::radio_stats::Health {
+            state: "error",
+            reason: Some("readStream timeout".into()),
+            driver: "rtlsdr".into(),
+            serial: None,
+            overflows: 3,
+            dropped_samples_recent: 1200,
+            achieved_rate: Some(0.0),
+            sample_rate: 2_400_000.0,
+            signal: Some(signal),
+        });
+        assert_eq!(v["sdr"]["state"], "error");
+        assert_eq!(v["sdr"]["reason"], "readStream timeout");
+        assert_eq!(v["sdr"]["overflows"], 3);
+        // What tells "no antenna" from a quiet frequency: floor and margin.
+        assert_eq!(v["noise_db"], -71.5);
+        assert_eq!(v["signal"]["margin_db"], 1.5);
+        assert_eq!(v["signal"]["bursts_per_s"], 0.0);
+    }
+
     #[test]
     fn frames_round_trip() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1368,7 +1904,7 @@ mod tests {
     #[test]
     fn held_messages_go_out_on_opened_and_are_dropped_on_refusal() {
         let (tx, mut rx) = mpsc::channel(8);
-        let f = Feed::new();
+        let f = Feed::new(test_spec());
         *f.writer.lock().unwrap() = Some((tx, Some(4)));
         f.held.lock().unwrap().push(data_payload(1, b"a"));
         f.held.lock().unwrap().push(data_payload(2, b"b"));
@@ -1377,18 +1913,76 @@ mod tests {
         assert_eq!(f.sent.load(Ordering::Relaxed), 2);
         assert!(rx.try_recv().is_ok() && rx.try_recv().is_ok());
 
-        let g = Feed::new();
+        assert!(!stays_refused(&f), "an accepted feed whose stream ends is opened again");
+
+        let g = Feed::new(test_spec());
         g.held.lock().unwrap().push(data_payload(1, b"a"));
         opened(&g, br#"{"ok":false,"code":"format"}"#, "k");
+        assert!(stays_refused(&g), "a refused feed is not asked for again when its stream ends");
         assert_eq!(g.state.load(Ordering::Relaxed), REFUSED);
         assert_eq!(g.dropped.load(Ordering::Relaxed), 1);
         assert!(g.held.lock().unwrap().is_empty());
     }
 
     #[test]
+    fn a_station_update_that_finds_the_queue_full_is_tried_again() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let f = Feed::new(test_spec());
+        *f.writer.lock().unwrap() = Some((tx, None));
+        assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        assert_ne!(f.told.lock().unwrap().1.as_deref(), Some("new-uuid"), "not told yet");
+        rx.try_recv().unwrap();
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        assert_eq!(f.told.lock().unwrap().1.as_deref(), Some("new-uuid"));
+        let fr = rx.try_recv().unwrap();
+        assert_eq!(fr[0], UPDATE);
+        // Told once: the same station again sends nothing.
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// The station changes after OPEN took the old one and before the
+    /// writer exists; the catch-up UPDATE then finds the queue full.
+    #[test]
+    fn a_station_change_during_open_with_a_full_queue_is_tried_again() {
+        let f = Feed::new(test_spec());
+        let before = f.station.lock().unwrap().clone();
+        *f.told.lock().unwrap() = before.clone(); // what open_feed put in OPEN
+        f.restation("XX-TEST-HFDL", Some("new-uuid")); // no writer yet: nothing sent
+        assert_eq!(*f.told.lock().unwrap(), before);
+        let (tx, mut rx) = mpsc::channel(1);
+        *f.writer.lock().unwrap() = Some((tx, None));
+        assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
+        f.sync_station(); // open_now's catch-up
+        assert_eq!(*f.told.lock().unwrap(), before, "still owed");
+        rx.try_recv().unwrap();
+        // The next declaration gives the same station and the UPDATE goes.
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        let fr = rx.try_recv().unwrap();
+        assert_eq!(fr[0], UPDATE);
+        assert!(String::from_utf8_lossy(&fr).contains("new-uuid"));
+        assert_eq!(f.told.lock().unwrap().1.as_deref(), Some("new-uuid"));
+    }
+
+    #[tokio::test]
+    async fn close_waits_for_room_in_a_full_queue() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let f = Feed::new(test_spec());
+        *f.writer.lock().unwrap() = Some((tx, None));
+        assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
+        f.close("shutdown");
+        f.writer.lock().unwrap().take(); // as shutdown does
+        assert_eq!(rx.recv().await.unwrap()[0], DATA);
+        let fr = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().expect("CLOSE behind the data");
+        assert_eq!(fr[0], CLOSE);
+        assert!(rx.recv().await.is_none(), "the writer ends once CLOSE is queued");
+    }
+
+    #[test]
     fn a_full_writer_is_not_taken_and_a_closed_one_is_reported() {
         let (tx, rx) = mpsc::channel(1);
-        let f = Feed::new();
+        let f = Feed::new(test_spec());
         *f.writer.lock().unwrap() = Some((tx, None));
         assert_eq!(f.write(b"x"), Ok(true));
         assert_eq!(f.write(b"y"), Ok(false), "full: per port instead");
