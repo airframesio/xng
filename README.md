@@ -793,6 +793,7 @@ short form, and can be given more than once:
 --hfdl-output decoded:json:tcp:address=acarshub.local,port=5556
 --hfdl-output decoded:json:file:path=hfdl.log                # append to a file
 --hfdl-output decoded:json:file:path=hfdl.log,rotate=daily   # hfdl_20261213.log, a new file each day (or hourly)
+--hfdl-output decoded:text:file:path=hfdl.txt                # dumphfdl's text layout instead of JSON
 --hfdl-output -                                              # stdout (replaces the console output)
 ```
 
@@ -807,7 +808,10 @@ xng decode - --format cs16 --sample-rate 24000 --center-freq 11.3855 --mode hfdl
 
 `app.name` is `xng`; the rest follows dumphfdl 1.7.0 (see
 [HFDL.md](docs/notes/HFDL.md#dumphfdl-compatible-output)). In a station config it is
-`hfdl-output = ["udp://127.0.0.1:5542"]` under `[outputs]`.
+`hfdl-output = ["udp://127.0.0.1:5542"]` under `[outputs]`, where the options
+below are `hfdl-mpdus`, `hfdl-corrupted-pdus`, `hfdl-raw-frames`, `hfdl-utc`,
+`hfdl-milliseconds`, `hfdl-system-table`, `hfdl-system-table-save`, `statsd`
+and `statsd-prefix`.
 
 A program that launches dumphfdl can launch xng with xng's own options. xng
 keeps stdout for messages and writes its log to stderr (plain text when stderr
@@ -832,10 +836,15 @@ such as a device that will not open exits with 1.
 | `--station-id XX-ABCD-HFDL` | `--station-id XX-ABCD-HFDL` |
 | `--output decoded:json:…` | `--hfdl-output decoded:json:…` (same value) |
 | `--output decoded:json:tcp:address=feed.airframes.io,port=5556` | `--feed-airframes` (xng's own Airframes feed) |
-| `--statsd` | none; `--metrics 0.0.0.0:9090` serves Prometheus |
-| `--system-table`, `--system-table-save` | none; xng carries its own system table |
-| `--read-buffer-size`, `--utc`, `--milliseconds` | not needed |
-| `--raw-frames`, `--output-mpdus`, `--output-corrupted-pdus`, text and BaseStation outputs | none |
+| `--output decoded:text:…` | `--hfdl-output decoded:text:…` (same value; dumphfdl's text layout) |
+| `--statsd host:8125` | `--statsd host:8125` (same per-channel counters under `xng.hfdl.<station>`; `--statsd-prefix` to change) |
+| `--system-table FILE`, `--system-table-save FILE` | `--hfdl-system-table FILE`, `--hfdl-system-table-save FILE` (dumphfdl's file format) |
+| `--output-mpdus` | `--hfdl-mpdus` |
+| `--output-corrupted-pdus` | `--hfdl-corrupted-pdus` |
+| `--raw-frames` | `--hfdl-raw-frames` (hex dumps in text output) |
+| `--utc`, `--milliseconds` | `--hfdl-utc`, `--hfdl-milliseconds` (text output) |
+| `--read-buffer-size` | not needed |
+| `--output …basestation…` | none; `--sbs` serves BaseStation for every mode |
 
 The `--sdr` keys `antenna`, `ppm`, `offset`, `gain.NAME` and `set.KEY` are for
 SoapySDR devices and work in `listen`, `tui` and station configs alike.

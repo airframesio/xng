@@ -4,7 +4,9 @@ pub mod ac_cache;
 pub mod demod;
 pub mod fec;
 pub mod modulate;
+pub mod options;
 pub mod pdu;
+pub mod stats;
 pub mod systable;
 
 use chrono::Utc;
@@ -36,7 +38,14 @@ pub struct HfdlChannelDecoder {
     demod: demod::HfdlDemod,
     parser: pdu::PduParser,
     channel_buf: Vec<Complex<f32>>,
+    /// The channel's frequency, to name its counters; 0 when not told.
+    channel_hz: u32,
+    /// Channel-rate samples since the noise floor was last reported.
+    since_noise_report: u64,
 }
+
+/// How often the noise floor gauge is reported (dumphfdl's default).
+const NOISE_REPORT_S: f64 = 30.0;
 
 impl HfdlChannelDecoder {
     /// `freq_offset_hz` is the SSB carrier (channel) frequency relative
@@ -69,7 +78,16 @@ impl HfdlChannelDecoder {
             demod: demod::HfdlDemod::new(CHANNEL_RATE),
             parser: pdu::PduParser::new(),
             channel_buf: Vec::new(),
+            channel_hz: 0,
+            since_noise_report: 0,
         })
+    }
+
+    /// Tell the decoder its channel frequency, so its link counters
+    /// ([`stats`]) can be named for it.
+    pub fn set_channel_hz(&mut self, hz: u64) {
+        self.channel_hz = u32::try_from(hz).unwrap_or(0);
+        self.parser.channel_hz = self.channel_hz;
     }
 
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<pdu::HfdlEvent> {
@@ -90,7 +108,31 @@ impl HfdlChannelDecoder {
             None => channel,
         };
         let mut out = Vec::new();
-        for burst in self.demod.process(channel) {
+        let n_channel = channel.len() as u64;
+        let bursts = self.demod.process(channel);
+        if stats::enabled() && self.channel_hz != 0 {
+            let d = std::mem::take(&mut self.demod.counts);
+            for (n, name) in [
+                (d.a2_found, "demod.preamble.A2_found"),
+                (d.m1_found, "demod.preamble.M1_found"),
+                (d.m1_not_found, "demod.preamble.errors.M1_not_found"),
+            ] {
+                for _ in 0..n {
+                    stats::count(self.channel_hz, name);
+                }
+            }
+            self.since_noise_report += n_channel;
+            if self.since_noise_report as f64 >= NOISE_REPORT_S * CHANNEL_RATE {
+                self.since_noise_report = 0;
+                // In tenths of dB below full scale, positive: a StatsD gauge
+                // takes whole numbers and reads a minus sign as "subtract".
+                let nf = self.demod.level_dbfs();
+                if nf <= 0.0 {
+                    stats::gauge(self.channel_hz, "noise_floor", (nf * 10.0).round().abs() as u64);
+                }
+            }
+        }
+        for burst in bursts {
             for mut e in self.parser.parse(&burst.payload, burst.bps) {
                 // Stamp every event from this burst with the demod-measured
                 // quality figures (HFDL-5): Viterbi corrected-symbol count,
@@ -114,6 +156,13 @@ impl HfdlChannelDecoder {
     }
 }
 
+/// Record kinds that exist only when asked for (`options::ParseOptions`):
+/// whole MPDUs and PDUs that failed their checks. They describe the link,
+/// not a message, and are not for feeds that expect one record per message.
+pub fn is_diagnostic_kind(kind: &str) -> bool {
+    matches!(kind, "mpdu" | "pdu-error" | "lpdu-error")
+}
+
 /// Convert a decoded event into the normalized message model.
 pub fn to_message(e: &pdu::HfdlEvent, frequency_hz: u64, level_dbfs: f32, source: Provenance) -> Message {
     let (body, crc_ok, errors) = match &e.acars {
@@ -128,7 +177,8 @@ pub fn to_message(e: &pdu::HfdlEvent, frequency_hz: u64, level_dbfs: f32, source
         }
         None => (
             MessageBody::Hfdl { kind: e.kind.clone(), details: e.details.clone() },
-            true,
+            // A record for a PDU that failed its checks is not a verified frame.
+            !matches!(e.kind.as_str(), "pdu-error" | "lpdu-error"),
             None,
         ),
     };

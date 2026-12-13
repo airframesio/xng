@@ -133,7 +133,17 @@ impl Lms {
     }
 }
 
+/// Preamble detections since they were last taken, for the link counters:
+/// the repeated A sequence found, then the M1 sequence matched or not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DemodCounts {
+    pub a2_found: u32,
+    pub m1_found: u32,
+    pub m1_not_found: u32,
+}
+
 pub struct HfdlDemod {
+    pub counts: DemodCounts,
     sps: f64,
     buf: Vec<Complex<f32>>,
     start_abs: f64,
@@ -234,6 +244,7 @@ impl RepGate {
 impl HfdlDemod {
     pub fn new(channel_rate: f64) -> Self {
         Self {
+            counts: DemodCounts::default(),
             sps: channel_rate / SYMBOL_RATE,
             buf: Vec::new(),
             start_abs: 0.0,
@@ -818,6 +829,10 @@ impl HfdlDemod {
     }
 
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Burst> {
+        if self.counts.a2_found > 1 << 30 {
+            // Nobody is reading them.
+            self.counts = DemodCounts::default();
+        }
         self.buf.extend_from_slice(input);
         for x in input {
             self.level += 1e-4 * (x.norm_sqr() - self.level);
@@ -827,6 +842,7 @@ impl HfdlDemod {
             match std::mem::replace(&mut self.state, State::Hunt) {
                 State::Hunt => match self.hunt() {
                     Some((a1_pos, theta)) => {
+                        self.counts.a2_found += 1;
                         #[cfg(feature = "demod-debug")]
                         eprintln!("DBG hunt: a1 at {a1_pos:.1}, theta {theta:.5}");
                         self.state = State::Collect { a1_pos, theta, needed_syms: None };
@@ -882,8 +898,10 @@ impl HfdlDemod {
                             {
                                 let total = PREAMBLE_SYMS + s.data_segments() * 45;
                                 needed_syms = Some((s, total));
+                                self.counts.m1_found += 1;
                             }
                             _ => {
+                                self.counts.m1_not_found += 1;
                                 self.cursor = self.cursor.max(a1_pos + 64.0);
                                 self.state = State::Hunt;
                                 continue;
@@ -907,7 +925,7 @@ impl HfdlDemod {
                     // the PDU header CRC arbitrate — pure decode-side,
                     // ~20 extra finishes only on bursts that failed.
                     let clean = |b: &Burst| {
-                        !crate::pdu::PduParser::new().parse(&b.payload, b.bps).is_empty()
+                        !crate::pdu::PduParser::strict().parse(&b.payload, b.bps).is_empty()
                     };
                     let fin = match fin {
                         Some(b) if clean(&b) => Some(b),
