@@ -287,8 +287,14 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, sink: HfdlSink) -> s
                     match writer.send(&line).await {
                         Ok(true) => sent += 1,
                         Ok(false) => {}
-                        // The reader went away (a closed pipe): stop quietly.
-                        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => break,
+                        // Whatever read our stdout went away: stop quietly.
+                        // (A named pipe given as a file is reported below.)
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::BrokenPipe
+                                && sink == HfdlSink::Stdout =>
+                        {
+                            break
+                        }
                         Err(e) => {
                             tracing::error!("hfdl output {sink}: {e}; this output is off");
                             return Err(e);
