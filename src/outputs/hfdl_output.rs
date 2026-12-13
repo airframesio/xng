@@ -34,7 +34,47 @@ pub enum HfdlSink {
     Tcp(String),
     /// Append to this file.
     File(PathBuf),
+    /// Append to a file named for the local hour or day, as dumphfdl's
+    /// `rotate=`: `hfdl.log` becomes `hfdl_20261213.log`.
+    RotatingFile(PathBuf, Rotate),
     Stdout,
+}
+
+/// How often a file output starts a new file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rotate {
+    Hourly,
+    Daily,
+}
+
+impl Rotate {
+    fn stamp(self, now: chrono::DateTime<chrono::Local>) -> String {
+        match self {
+            Rotate::Hourly => now.format("_%Y%m%d_%H").to_string(),
+            Rotate::Daily => now.format("_%Y%m%d").to_string(),
+        }
+    }
+}
+
+/// The file a rotating output writes for `stamp`: the stamp goes before
+/// the extension of the file name, as in dumphfdl.
+fn rotated_path(base: &std::path::Path, stamp: &str) -> PathBuf {
+    let name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], &name[i..]),
+        _ => (name.as_str(), ""),
+    };
+    base.with_file_name(format!("{stem}{stamp}{ext}"))
+}
+
+fn append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
 }
 
 impl std::fmt::Display for HfdlSink {
@@ -43,6 +83,8 @@ impl std::fmt::Display for HfdlSink {
             HfdlSink::Udp(t) => write!(f, "udp://{t}"),
             HfdlSink::Tcp(t) => write!(f, "tcp://{t}"),
             HfdlSink::File(p) => write!(f, "file {}", p.display()),
+            HfdlSink::RotatingFile(p, Rotate::Hourly) => write!(f, "file {} (hourly)", p.display()),
+            HfdlSink::RotatingFile(p, Rotate::Daily) => write!(f, "file {} (daily)", p.display()),
             HfdlSink::Stdout => write!(f, "stdout"),
         }
     }
@@ -108,20 +150,26 @@ pub fn parse_sink(spec: &str) -> Result<HfdlSink, String> {
             "tcp" => address_port(opts).map(HfdlSink::Tcp),
             "file" => {
                 let mut path = None;
+                let mut rotate = None;
                 for pair in opts.split(',').filter(|p| !p.is_empty()) {
                     match pair.split_once('=') {
                         Some(("path", v)) => path = Some(v),
-                        // dumphfdl can start a new file each hour or day;
-                        // xng appends to the one file.
+                        Some(("rotate", "hourly")) => rotate = Some(Rotate::Hourly),
+                        Some(("rotate", "daily")) => rotate = Some(Rotate::Daily),
                         Some(("rotate", v)) => {
-                            tracing::warn!("hfdl output `{spec}`: rotate={v} is not supported, writing one file")
+                            return Err(format!("rotate={v}: expected hourly or daily"))
                         }
-                        _ => return Err(format!("`{pair}`: expected path=FILE")),
+                        _ => {
+                            return Err(format!(
+                                "`{pair}`: expected path=FILE or rotate=hourly|daily"
+                            ))
+                        }
                     }
                 }
-                match path.ok_or("path not specified")? {
-                    "-" => Ok(HfdlSink::Stdout),
-                    p => Ok(HfdlSink::File(PathBuf::from(p))),
+                match (path.ok_or("path not specified")?, rotate) {
+                    ("-", _) => Ok(HfdlSink::Stdout),
+                    (p, None) => Ok(HfdlSink::File(PathBuf::from(p))),
+                    (p, Some(r)) => Ok(HfdlSink::RotatingFile(PathBuf::from(p), r)),
                 }
             }
             other => Err(format!(
@@ -167,6 +215,12 @@ enum Writer {
         retry_at: Option<Instant>,
     },
     File(std::fs::File),
+    Rotating {
+        base: PathBuf,
+        rotate: Rotate,
+        stamp: String,
+        file: std::fs::File,
+    },
     Stdout,
 }
 
@@ -193,12 +247,16 @@ impl Writer {
                 stream: None,
                 retry_at: None,
             },
-            HfdlSink::File(p) => Writer::File(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(p)?,
-            ),
+            HfdlSink::File(p) => Writer::File(append(p)?),
+            HfdlSink::RotatingFile(p, rotate) => {
+                let stamp = rotate.stamp(chrono::Local::now());
+                Writer::Rotating {
+                    file: append(&rotated_path(p, &stamp))?,
+                    base: p.clone(),
+                    rotate: *rotate,
+                    stamp,
+                }
+            }
             HfdlSink::Stdout => Writer::Stdout,
         })
     }
@@ -253,6 +311,19 @@ impl Writer {
                 }
             }
             Writer::File(f) => f.write_all(line).map(|()| true),
+            Writer::Rotating {
+                base,
+                rotate,
+                stamp,
+                file,
+            } => {
+                let now = rotate.stamp(chrono::Local::now());
+                if now != *stamp {
+                    *file = append(&rotated_path(base, &now))?;
+                    *stamp = now;
+                }
+                file.write_all(line).map(|()| true)
+            }
             Writer::Stdout => {
                 let mut out = std::io::stdout().lock();
                 out.write_all(line)?;
@@ -315,6 +386,57 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, sink: HfdlSink) -> s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rotating_file_is_named_as_dumphfdl_names_it() {
+        use chrono::TimeZone;
+        let t = chrono::Local
+            .with_ymd_and_hms(2026, 12, 13, 4, 5, 6)
+            .unwrap();
+        assert_eq!(Rotate::Daily.stamp(t), "_20261213");
+        assert_eq!(Rotate::Hourly.stamp(t), "_20261213_04");
+        let p = |base: &str, stamp: &str| rotated_path(std::path::Path::new(base), stamp);
+        assert_eq!(
+            p("/var/log/rx.log", "_20261213"),
+            PathBuf::from("/var/log/rx_20261213.log")
+        );
+        assert_eq!(
+            p("/var/log.d/rx", "_20261213"),
+            PathBuf::from("/var/log.d/rx_20261213")
+        );
+        assert_eq!(
+            p("rx.a.json", "_20261213_04"),
+            PathBuf::from("rx.a_20261213_04.json")
+        );
+        assert_eq!(
+            p("/x/.hidden", "_20261213"),
+            PathBuf::from("/x/.hidden_20261213")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rotating_file_output_writes_the_dated_file() {
+        let dir = std::env::temp_dir().join(format!("xng-hfdl-rot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("rx.log");
+        let mut w = Writer::open(&HfdlSink::RotatingFile(base.clone(), Rotate::Daily))
+            .await
+            .unwrap();
+        assert!(w.send(b"{}\n").await.unwrap());
+        drop(w);
+        let want = rotated_path(&base, &Rotate::Daily.stamp(chrono::Local::now()));
+        let names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        // The day can turn between the write and the check.
+        assert!(
+            names.len() == 1 && (names[0] == want || names[0].to_string_lossy().contains("rx_")),
+            "{names:?}"
+        );
+        assert_eq!(std::fs::read(&names[0]).unwrap(), b"{}\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use serde_json::{json, Value};
     use xng_types::*;
 
@@ -371,6 +493,21 @@ mod tests {
         );
         assert_eq!(
             parse_sink("decoded:json:file:path=/tmp/hfdl.log,rotate=daily"),
+            Ok(HfdlSink::RotatingFile(
+                "/tmp/hfdl.log".into(),
+                Rotate::Daily
+            ))
+        );
+        assert_eq!(
+            parse_sink("decoded:json:file:path=/tmp/hfdl.log,rotate=hourly"),
+            Ok(HfdlSink::RotatingFile(
+                "/tmp/hfdl.log".into(),
+                Rotate::Hourly
+            ))
+        );
+        assert!(parse_sink("decoded:json:file:path=/tmp/hfdl.log,rotate=weekly").is_err());
+        assert_eq!(
+            parse_sink("decoded:json:file:path=/tmp/hfdl.log"),
             Ok(HfdlSink::File("/tmp/hfdl.log".into()))
         );
         assert_eq!(parse_sink("decoded:json:file:path=-"), Ok(HfdlSink::Stdout));

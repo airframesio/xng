@@ -1840,6 +1840,8 @@ pub(crate) fn spawn_interrupt_handler(stop: Arc<AtomicBool>, what: &'static str)
         shutdown_signal().await;
         tracing::info!("interrupt received, stopping {what} (signal again to force quit)");
         stop.store(true, Ordering::Relaxed);
+        // A session reading IQ from a quiet pipe is blocked in that read.
+        xng_sdr::file::stop_stdin();
         shutdown_signal().await;
         eprintln!("forced quit");
         std::process::exit(130);

@@ -400,7 +400,16 @@ both. What differs:
   and type when it is given an aircraft database (`--bs-db`).
 - Not sent: corrupted PDUs (`--output-corrupted-pdus`), whole MPDUs
   (`--output-mpdus`), raw frames, and the `text` and `basestation` formats.
-  File output does not rotate.
+  File output takes dumphfdl's `rotate=hourly|daily` and names files the
+  same way (`rx.log` becomes `rx_20261213.log`), by local time.
+
+Launching xng in place of dumphfdl (HFDL Observer's `decoder/dumphfdl.py`,
+checked 2026-12-13 with its piped-IQ command line): the README has the
+option mapping. Launched with stdin as a pipe, stdout discarded and stderr
+read, xng sent the same 38 datagrams as from a file, stopped within 0.2 s on
+SIGINT and on SIGTERM with exit code 0 while the pipe stayed open, and wrote
+plain log lines. The SoapySDR keys (`antenna`, `ppm`, `offset`, `gain.NAME`,
+`set.KEY`) are only checked for parsing, not on a radio.
 
 ## Validation / oracles
 

@@ -238,7 +238,8 @@ struct OutputOpts {
     /// Send HFDL as dumphfdl sends it (its decoded:json, one message per
     /// datagram or line), for HFDL Observer, acars_router and acarshub
     /// (repeatable). Takes dumphfdl's own --output value
-    /// (decoded:json:udp:address=HOST,port=PORT, also tcp and file:path=FILE)
+    /// (decoded:json:udp:address=HOST,port=PORT, also tcp and
+    /// file:path=FILE[,rotate=hourly|daily])
     /// or HOST:PORT, udp://HOST:PORT, tcp://HOST:PORT, or - for stdout
     /// (which replaces the normal console output)
     #[arg(long, value_name = "TARGET")]
@@ -518,7 +519,10 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf; add backend=soapy to override)
+        /// --features airspy/airspyhf; add backend=soapy to override).
+        /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
+        /// correction), offset=FREQ (upconverter shift, e.g. offset=125M),
+        /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting)
         #[arg(long, default_value = "")]
         sdr: String,
         /// Tuner gain in dB (hardware AGC when omitted)
@@ -758,7 +762,10 @@ fn init_logging(verbose: u8) {
     };
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(level));
-    tracing_subscriber::fmt().with_env_filter(filter).with_writer(std::io::stderr).init();
+    // Colour only for a terminal: a program that launches xng and reads its
+    // stderr (HFDL Observer) gets plain lines to log and match on.
+    let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::env::var_os("NO_COLOR").is_none();
+    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).init();
 }
 
 /// Parse the command line, set up logging and the decode pool, and run the

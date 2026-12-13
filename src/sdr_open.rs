@@ -13,6 +13,16 @@ pub fn open_sdr(
     gain: Option<f64>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
     let args = crate::sdr_args::SdrArgs::parse(sdr);
+    if let Some(e) = args.errors.first() {
+        anyhow::bail!("--sdr {e}");
+    }
+    #[cfg(any(feature = "airspy", feature = "airspyhf"))]
+    if !args.force_soapy && matches!(args.driver.as_deref(), Some("airspy" | "airspyhf")) && args.has_soapy_setup() {
+        tracing::warn!(
+            "--sdr antenna/ppm/offset/gain.*/set.* keys apply to SoapySDR devices only and are ignored by the native {} backend (add backend=soapy to use them)",
+            args.driver.as_deref().unwrap_or("")
+        );
+    }
     match args.driver.as_deref() {
         Some("airspy") if !args.force_soapy => {
             #[cfg(feature = "airspy")]
@@ -46,23 +56,30 @@ pub fn open_sdr(
         }
         _ => {}
     }
-    open_soapy(&args.soapy, sample_rate, center_hz, gain)
+    open_soapy(&args, sample_rate, center_hz, gain)
 }
 
 #[cfg(feature = "soapy")]
 fn open_soapy(
-    args: &str,
+    args: &crate::sdr_args::SdrArgs,
     sample_rate: f64,
     center_hz: u64,
     gain: Option<f64>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
-    let src = xng_sdr::soapy::SoapyIqSource::open(args, sample_rate, center_hz, gain)?;
+    let tuning = xng_sdr::soapy::SoapyTuning {
+        antenna: args.antenna.clone(),
+        ppm: args.ppm,
+        offset_hz: args.offset_hz,
+        gain_elements: args.gain_elements.clone(),
+        settings: args.settings.clone(),
+    };
+    let src = xng_sdr::soapy::SoapyIqSource::open_with(&args.soapy, sample_rate, center_hz, gain, &tuning)?;
     Ok((Box::new(src), "soapysdr"))
 }
 
 #[cfg(not(feature = "soapy"))]
 fn open_soapy(
-    _args: &str,
+    _args: &crate::sdr_args::SdrArgs,
     _sample_rate: f64,
     _center_hz: u64,
     _gain: Option<f64>,
