@@ -322,10 +322,28 @@ fn serialize(msg: &Message, mode: Mode, station_id: &str, station_uuid: Option<&
         Mode::Sonde => sonde_summary::format_payload_summary(msg, station_id),
         _ => None,
     }?;
+    if mode == Mode::Hfdl {
+        keep_lpdu_icao(&mut v);
+    }
     if let Some(u) = station_uuid {
         stamp_station_uuid(&mut v, mode, u);
     }
     Some(v.to_string().into_bytes())
+}
+
+/// The Airframes HFDL feed has carried a known aircraft's ICAO address in
+/// `lpdu.ac_info` since before the dumphfdl layout put it in the aircraft
+/// entity (`src.ac_info` / `dst.ac_info`). Keep it in both places so nothing
+/// the ingest read from this feed moves.
+fn keep_lpdu_icao(v: &mut serde_json::Value) {
+    let Some(l) = v.get_mut("hfdl").and_then(|h| h.get_mut("lpdu")) else { return };
+    if l.get("ac_info").is_some() {
+        return;
+    }
+    let ac = ["src", "dst"].into_iter().find_map(|k| l.get(k).and_then(|e| e.get("ac_info")).cloned());
+    if let (Some(ac), Some(o)) = (ac, l.as_object_mut()) {
+        o.insert("ac_info".into(), ac);
+    }
 }
 
 /// Add `station_uuid` next to the field the ingest reads the station ident
@@ -1244,10 +1262,14 @@ mod tests {
                         // the ICAO address a logon confirm gave is inside the
                         // aircraft entity, as in dumphfdl.
                         let l = &v["hfdl"]["lpdu"];
-                        let icao = [&l["ac_info"], &l["src"]["ac_info"], &l["dst"]["ac_info"]]
-                            .into_iter()
-                            .find_map(|a| a["icao"].as_str());
-                        assert_eq!(icao, Some("A1B2C3"), "{v}");
+                        if l["type"]["id"] == 13 {
+                            let icao = [&l["src"]["ac_info"], &l["dst"]["ac_info"]]
+                                .into_iter()
+                                .find_map(|a| a["icao"].as_str());
+                            assert_eq!(icao, Some("A1B2C3"), "{v}");
+                        }
+                        // The feed keeps it at the LPDU level as before too.
+                        assert_eq!(l["ac_info"]["icao"], "A1B2C3", "{v}");
                     }
                 }
                 "jaero" => {

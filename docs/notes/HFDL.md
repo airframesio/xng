@@ -378,7 +378,9 @@ receives on newlines, and dumphfdl ends every datagram with one. Targets are
 dumphfdl's own `--output` value (`decoded:json:udp:address=H,port=P`, also
 `tcp` and `file:path=F`) or `udp://H:P`, `H:P`, `tcp://H:P`, `-`. `--udp`
 sends HFDL in the same shape (other modes stay acarsdec JSON). The object is
-the one the Airframes HFDL feed sends (`outputs/dumphfdl_json.rs`).
+the one the Airframes HFDL feed sends (`outputs/dumphfdl_json.rs`). The Airframes
+feed also keeps a known ICAO address in `lpdu.ac_info`, where it carried it
+before, next to dumphfdl's `src.ac_info` / `dst.ac_info`.
 
 Compared with dumphfdl 1.7.0 over UDP on the two off-air recordings
 (2026-12-13), every dumphfdl message has an xng message with the same fields
