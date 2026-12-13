@@ -38,6 +38,85 @@ pub enum HfdlSink {
     /// `rotate=`: `hfdl.log` becomes `hfdl_20261213.log`.
     RotatingFile(PathBuf, Rotate),
     Stdout,
+    /// The target inside, written as dumphfdl's `decoded:text` instead of
+    /// JSON.
+    Text(Box<HfdlSink>),
+}
+
+impl HfdlSink {
+    /// Whether this output writes to stdout, in either format.
+    pub fn is_stdout(&self) -> bool {
+        match self {
+            HfdlSink::Stdout => true,
+            HfdlSink::Text(inner) => inner.is_stdout(),
+            _ => false,
+        }
+    }
+
+    fn is_text(&self) -> bool {
+        matches!(self, HfdlSink::Text(_))
+    }
+}
+
+static TEXT_UTC: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEXT_MILLIS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// HFDL decode and output settings shared by the command line and station
+/// configs (`--hfdl-*`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HfdlSettings {
+    /// A record for each MPDU ahead of its LPDUs (dumphfdl `--output-mpdus`).
+    pub mpdus: bool,
+    /// Records for PDUs that fail their checksum (`--output-corrupted-pdus`).
+    pub corrupted_pdus: bool,
+    /// A hex dump of each PDU in text output (`--raw-frames`).
+    pub raw_frames: bool,
+    /// Text output times in UTC (`--utc`).
+    pub utc: bool,
+    /// Text output times with milliseconds (`--milliseconds`).
+    pub milliseconds: bool,
+    /// A system table file to use in place of the built-in one.
+    pub system_table: Option<PathBuf>,
+    /// Where to write a newer system table heard on the air.
+    pub system_table_save: Option<PathBuf>,
+}
+
+impl HfdlSettings {
+    /// Put the settings in force for decoders and outputs started after
+    /// this. Fails when the system table file cannot be read.
+    pub fn apply(&self) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        xng_mode_hfdl::options::set_parse_options(xng_mode_hfdl::options::ParseOptions {
+            mpdus: self.mpdus,
+            corrupted: self.corrupted_pdus,
+            raw_frames: self.raw_frames,
+        });
+        TEXT_UTC.store(self.utc, Ordering::Relaxed);
+        TEXT_MILLIS.store(self.milliseconds, Ordering::Relaxed);
+        if let Some(p) = &self.system_table {
+            let table = xng_mode_hfdl::systable::SystemTable::load(p)
+                .map_err(|e| format!("HFDL system table {}: {e}", p.display()))?;
+            tracing::info!(
+                "HFDL system table version {} with {} ground stations from {}",
+                table.version,
+                table.stations.len(),
+                p.display()
+            );
+            xng_mode_hfdl::options::set_system_table(table);
+        }
+        if let Some(p) = &self.system_table_save {
+            xng_mode_hfdl::options::set_system_table_save(p.clone());
+        }
+        Ok(())
+    }
+}
+
+fn text_options() -> crate::outputs::dumphfdl_text::TextOptions {
+    use std::sync::atomic::Ordering;
+    crate::outputs::dumphfdl_text::TextOptions {
+        utc: TEXT_UTC.load(Ordering::Relaxed),
+        milliseconds: TEXT_MILLIS.load(Ordering::Relaxed),
+    }
 }
 
 /// How often a file output starts a new file.
@@ -86,6 +165,7 @@ impl std::fmt::Display for HfdlSink {
             HfdlSink::RotatingFile(p, Rotate::Hourly) => write!(f, "file {} (hourly)", p.display()),
             HfdlSink::RotatingFile(p, Rotate::Daily) => write!(f, "file {} (daily)", p.display()),
             HfdlSink::Stdout => write!(f, "stdout"),
+            HfdlSink::Text(inner) => write!(f, "{inner} as text"),
         }
     }
 }
@@ -135,12 +215,30 @@ pub fn parse_sink(spec: &str) -> Result<HfdlSink, String> {
     if let Some(t) = spec.strip_prefix("tcp://") {
         return host_port(t).map(HfdlSink::Tcp);
     }
+    // Text instead of JSON: dumphfdl's decoded:text:..., or text: before
+    // any of the short forms.
+    if let Some(rest) = spec.strip_prefix("decoded:text:") {
+        return parse_sink(&format!("decoded:json:{rest}"))
+            .map(|s| HfdlSink::Text(Box::new(s)))
+            .map_err(|e| e.replace("decoded:json:", "decoded:text:"));
+    }
+    if let Some(rest) = spec.strip_prefix("text:") {
+        // A bare file name is a file here: a host:port is still UDP.
+        let inner = match parse_sink(rest) {
+            Ok(s) => s,
+            Err(_) if !rest.is_empty() && !rest.contains("://") => {
+                HfdlSink::File(PathBuf::from(rest))
+            }
+            Err(e) => return Err(e),
+        };
+        return Ok(HfdlSink::Text(Box::new(inner)));
+    }
     // dumphfdl: <what>:<format>:<transport>:<options>
     let parts: Vec<&str> = spec.splitn(4, ':').collect();
     if parts.len() >= 3 && matches!(parts[0], "decoded" | "raw") {
         if parts[0] != "decoded" || parts[1] != "json" {
             return Err(format!(
-                "`{spec}`: only decoded:json is supported (not {}:{})",
+                "`{spec}`: only decoded:json and decoded:text are supported (not {}:{})",
                 parts[0], parts[1]
             ));
         }
@@ -195,13 +293,29 @@ pub fn parse_sinks(specs: &[String]) -> Result<Vec<HfdlSink>, String> {
 /// station is the message's own ident (dumphfdl `--station-id`). `None` for
 /// anything that is not an HFDL frame dumphfdl would print.
 pub fn datagram(msg: &Message) -> Option<Vec<u8>> {
-    if msg.mode != Mode::Hfdl || !msg.decode.crc_ok {
+    if !sendable(msg) {
         return None;
     }
     let v = format_dumphfdl(msg, Some(msg.source.station.ident.as_str()))?;
     let mut line = v.to_string().into_bytes();
     line.push(b'\n');
     Some(line)
+}
+
+/// Verified HFDL frames, and the records for failed PDUs that
+/// --hfdl-corrupted-pdus asks for.
+fn sendable(msg: &Message) -> bool {
+    let failed_pdu = matches!(&msg.body, xng_types::MessageBody::Hfdl { kind, .. } if matches!(kind.as_str(), "pdu-error" | "lpdu-error"));
+    msg.mode == Mode::Hfdl && (msg.decode.crc_ok || failed_pdu)
+}
+
+/// One message as dumphfdl's text output: the header line, the PDU, and an
+/// empty line.
+pub fn text_record(msg: &Message) -> Option<Vec<u8>> {
+    if !sendable(msg) {
+        return None;
+    }
+    crate::outputs::dumphfdl_text::format_text(msg, text_options()).map(String::into_bytes)
 }
 
 /// Time between connection attempts of a TCP target that is down.
@@ -226,6 +340,10 @@ enum Writer {
 
 impl Writer {
     async fn open(sink: &HfdlSink) -> std::io::Result<Self> {
+        let sink = match sink {
+            HfdlSink::Text(inner) => &**inner,
+            other => other,
+        };
         Ok(match sink {
             HfdlSink::Udp(t) => {
                 // The socket has to be of the target's address family.
@@ -258,6 +376,12 @@ impl Writer {
                 }
             }
             HfdlSink::Stdout => Writer::Stdout,
+            HfdlSink::Text(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "text inside text",
+                ))
+            }
         })
     }
 
@@ -347,22 +471,29 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, sink: HfdlSink) -> s
             ));
         }
     };
-    if sink != HfdlSink::Stdout {
-        tracing::info!("hfdl output (dumphfdl JSON) to {sink}");
+    if !sink.is_stdout() {
+        tracing::info!(
+            "hfdl output (dumphfdl {}) to {sink}",
+            if sink.is_text() { "text" } else { "JSON" }
+        );
     }
     let mut sent: u64 = 0;
     loop {
         match rx.recv().await {
             Ok(msg) => {
-                if let Some(line) = datagram(&msg) {
+                let record = if sink.is_text() {
+                    text_record(&msg)
+                } else {
+                    datagram(&msg)
+                };
+                if let Some(line) = record {
                     match writer.send(&line).await {
                         Ok(true) => sent += 1,
                         Ok(false) => {}
                         // Whatever read our stdout went away: stop quietly.
                         // (A named pipe given as a file is reported below.)
                         Err(e)
-                            if e.kind() == std::io::ErrorKind::BrokenPipe
-                                && sink == HfdlSink::Stdout =>
+                            if e.kind() == std::io::ErrorKind::BrokenPipe && sink.is_stdout() =>
                         {
                             break
                         }
@@ -515,9 +646,32 @@ mod tests {
     }
 
     #[test]
+    fn parses_text_targets() {
+        let text = |s: HfdlSink| Ok(HfdlSink::Text(Box::new(s)));
+        assert_eq!(
+            parse_sink("decoded:text:udp:address=h,port=1"),
+            text(HfdlSink::Udp("h:1".into()))
+        );
+        assert_eq!(
+            parse_sink("decoded:text:file:path=/tmp/hfdl.txt,rotate=daily"),
+            text(HfdlSink::RotatingFile(
+                "/tmp/hfdl.txt".into(),
+                Rotate::Daily
+            ))
+        );
+        assert_eq!(
+            parse_sink("text:/tmp/hfdl.txt"),
+            text(HfdlSink::File("/tmp/hfdl.txt".into()))
+        );
+        let stdout = parse_sink("decoded:text:file:path=-").unwrap();
+        assert!(stdout.is_stdout() && stdout.is_text());
+        assert!(!parse_sink("-").unwrap().is_text());
+    }
+
+    #[test]
     fn rejects_what_it_cannot_send() {
         for bad in [
-            "decoded:text:udp:address=h,port=1",
+            "decoded:text:zmq:mode=server,endpoint=tcp://*:5555",
             "decoded:basestation:tcp:address=h,port=1",
             "raw:json:udp:address=h,port=1",
             "decoded:json:zmq:mode=server,endpoint=tcp://*:5555",

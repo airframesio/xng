@@ -57,17 +57,275 @@ impl SystemTable {
     /// through the crate's existing serde_json channel with no new
     /// dependency.
     pub fn save(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        std::fs::write(path, json)
+        let path = path.as_ref();
+        let json = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("json"));
+        let text = if json {
+            serde_json::to_string_pretty(self)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?
+        } else {
+            // dumphfdl's own file format, so the file can go back to either
+            // program (HFDL Observer hands the decoder one file for both).
+            self.to_libconfig()
+        };
+        std::fs::write(path, text)
     }
 
-    /// Load a previously [`saved`](SystemTable::save) system table from
-    /// `path`. Counterpart to dumphfdl's `systable_read_from_file()`.
+    /// Load a system table from `path`: one [`saved`](SystemTable::save) as
+    /// JSON, or one in dumphfdl's format (its `etc/systable.conf`, and what
+    /// its `--system-table-save` writes).
     pub fn load(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
         let bytes = std::fs::read(path)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
+        let text = std::str::from_utf8(&bytes).map_err(|e| invalid(e.to_string()))?;
+        if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).map_err(|e| invalid(e.to_string()))
+        } else {
+            Self::from_libconfig(text).map_err(invalid)
+        }
+    }
+
+    /// The table in dumphfdl's libconfig layout.
+    pub fn to_libconfig(&self) -> String {
+        let mut out = format!("version = {};\nstations = ( \n", self.version);
+        for (i, st) in self.stations.iter().enumerate() {
+            let freqs: Vec<String> = st.frequencies.iter().map(|f| format!("{:.1}", f.freq_hz as f64 / 1000.0)).collect();
+            out.push_str("  {\n");
+            out.push_str(&format!("    id = {};\n", st.gs_id));
+            out.push_str(&format!("    lat = {};\n", libconfig_float(st.lat)));
+            out.push_str(&format!("    lon = {};\n", libconfig_float(st.lon)));
+            out.push_str(&format!("    frequencies = ( {} );\n", freqs.join(", ")));
+            if let Some(name) = &st.gs_name {
+                out.push_str(&format!("    name = \"{}\";\n", name.replace('\\', "\\\\").replace('"', "\\\"")));
+            }
+            out.push_str(if i + 1 < self.stations.len() { "  }, \n" } else { "  } );\n" });
+        }
+        if self.stations.is_empty() {
+            out.push_str(");\n");
+        }
+        out
+    }
+
+    /// Read dumphfdl's libconfig layout: `version`, and `stations` with
+    /// `id`, `lat`, `lon`, `frequencies` (kHz, by frequency ID) and `name`.
+    pub fn from_libconfig(text: &str) -> Result<Self, String> {
+        let root = libconfig::parse(text)?;
+        let version = root
+            .get("version")
+            .and_then(|v| v.as_u64())
+            .filter(|v| *v <= 4095)
+            .ok_or("version: missing or not in 0..=4095")? as u16;
+        let list = root.get("stations").and_then(|v| v.as_array()).ok_or("stations: missing or not a list")?;
+        let mut stations = Vec::new();
+        for st in list {
+            let id = st.get("id").and_then(|v| v.as_u64()).filter(|v| *v <= 127).ok_or("station id: missing or not in 0..=127")? as u8;
+            let num = |k: &str| st.get(k).and_then(|v| v.as_f64());
+            let freqs = st
+                .get("frequencies")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| format!("station {id}: frequencies missing or not a list"))?;
+            if freqs.len() > MAX_FREQS {
+                return Err(format!("station {id}: more than {MAX_FREQS} frequencies"));
+            }
+            let mut frequencies = Vec::new();
+            for f in freqs {
+                let khz = f.as_f64().filter(|k| *k > 0.0 && *k < 30_000.0).ok_or_else(|| format!("station {id}: bad frequency {f}"))?;
+                frequencies.push(GsFrequency { freq_hz: (khz * 1000.0).round() as u32, master_frame_slot: 0 });
+            }
+            stations.push(GroundStation {
+                gs_id: id,
+                gs_name: st
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .or_else(|| crate::pdu::gs_name(id).map(str::to_string)),
+                utc_sync: true,
+                lat: num("lat").unwrap_or(0.0),
+                lon: num("lon").unwrap_or(0.0),
+                spdu_version: 0,
+                frequencies,
+            });
+        }
+        Ok(SystemTable { version, stations })
+    }
+}
+
+/// A float as libconfig writes one: always with a decimal point.
+fn libconfig_float(v: f64) -> String {
+    let s = format!("{v}");
+    if s.contains('.') || s.contains('e') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+/// The part of the libconfig grammar a system table file uses: settings
+/// (`name = value;`), groups `{ }`, lists `( )` and arrays `[ ]`, numbers,
+/// strings, booleans and comments.
+mod libconfig {
+    use serde_json::{Map, Value};
+
+    struct P<'a> {
+        s: &'a [u8],
+        i: usize,
+    }
+
+    pub fn parse(text: &str) -> Result<Value, String> {
+        let mut p = P { s: text.as_bytes(), i: 0 };
+        let v = p.settings(None)?;
+        Ok(Value::Object(v))
+    }
+
+    impl P<'_> {
+        fn err<T>(&self, what: &str) -> Result<T, String> {
+            let line = self.s[..self.i.min(self.s.len())].iter().filter(|&&b| b == b'\n').count() + 1;
+            Err(format!("line {line}: {what}"))
+        }
+
+        fn skip(&mut self) {
+            loop {
+                while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
+                    self.i += 1;
+                }
+                let rest = &self.s[self.i..];
+                if rest.starts_with(b"#") || rest.starts_with(b"//") {
+                    while self.i < self.s.len() && self.s[self.i] != b'\n' {
+                        self.i += 1;
+                    }
+                } else if rest.starts_with(b"/*") {
+                    match rest.windows(2).position(|w| w == b"*/") {
+                        Some(n) => self.i += n + 2,
+                        None => self.i = self.s.len(),
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+
+        fn peek(&mut self) -> Option<u8> {
+            self.skip();
+            self.s.get(self.i).copied()
+        }
+
+        /// `name = value;` settings up to `end` (or the end of the text).
+        fn settings(&mut self, end: Option<u8>) -> Result<Map<String, Value>, String> {
+            let mut m = Map::new();
+            loop {
+                match self.peek() {
+                    None if end.is_none() => return Ok(m),
+                    None => return self.err("unexpected end of file"),
+                    Some(c) if Some(c) == end => {
+                        self.i += 1;
+                        return Ok(m);
+                    }
+                    Some(c) if c.is_ascii_alphabetic() || c == b'*' || c == b'_' => {
+                        let start = self.i;
+                        while self.i < self.s.len()
+                            && (self.s[self.i].is_ascii_alphanumeric() || matches!(self.s[self.i], b'_' | b'-' | b'*'))
+                        {
+                            self.i += 1;
+                        }
+                        let name = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+                        match self.peek() {
+                            Some(b'=') | Some(b':') => self.i += 1,
+                            _ => return self.err("expected = after a setting name"),
+                        }
+                        let v = self.value()?;
+                        m.insert(name, v);
+                        if matches!(self.peek(), Some(b';') | Some(b',')) {
+                            self.i += 1;
+                        }
+                    }
+                    Some(_) => return self.err("expected a setting name"),
+                }
+            }
+        }
+
+        fn value(&mut self) -> Result<Value, String> {
+            match self.peek() {
+                Some(b'{') => {
+                    self.i += 1;
+                    Ok(Value::Object(self.settings(Some(b'}'))?))
+                }
+                Some(open @ (b'(' | b'[')) => {
+                    self.i += 1;
+                    let close = if open == b'(' { b')' } else { b']' };
+                    let mut items = Vec::new();
+                    loop {
+                        match self.peek() {
+                            Some(c) if c == close => {
+                                self.i += 1;
+                                return Ok(Value::Array(items));
+                            }
+                            Some(b',') => self.i += 1,
+                            Some(_) => items.push(self.value()?),
+                            None => return self.err("list not closed"),
+                        }
+                    }
+                }
+                Some(b'"') => {
+                    // Adjacent strings join, as in C.
+                    let mut out = String::new();
+                    while self.peek() == Some(b'"') {
+                        self.i += 1;
+                        let mut bytes = Vec::new();
+                        loop {
+                            match self.s.get(self.i).copied() {
+                                None => return self.err("string not closed"),
+                                Some(b'"') => {
+                                    self.i += 1;
+                                    break;
+                                }
+                                Some(b'\\') => {
+                                    let c = self.s.get(self.i + 1).copied().unwrap_or(b'\\');
+                                    bytes.push(match c {
+                                        b'n' => b'\n',
+                                        b't' => b'\t',
+                                        b'r' => b'\r',
+                                        other => other,
+                                    });
+                                    self.i += 2;
+                                }
+                                Some(c) => {
+                                    bytes.push(c);
+                                    self.i += 1;
+                                }
+                            }
+                        }
+                        out.push_str(&String::from_utf8_lossy(&bytes));
+                    }
+                    Ok(Value::String(out))
+                }
+                Some(_) => {
+                    let start = self.i;
+                    while self.i < self.s.len()
+                        && (self.s[self.i].is_ascii_alphanumeric() || matches!(self.s[self.i], b'.' | b'+' | b'-'))
+                    {
+                        self.i += 1;
+                    }
+                    let t = String::from_utf8_lossy(&self.s[start..self.i]).into_owned();
+                    let lower = t.to_ascii_lowercase();
+                    if lower == "true" || lower == "false" {
+                        return Ok(Value::Bool(lower == "true"));
+                    }
+                    let digits = lower.trim_end_matches('l');
+                    if let Some(h) = digits.strip_prefix("0x") {
+                        if let Ok(n) = u64::from_str_radix(h, 16) {
+                            return Ok(Value::from(n));
+                        }
+                    }
+                    if let Ok(n) = digits.parse::<i64>() {
+                        return Ok(Value::from(n));
+                    }
+                    match digits.parse::<f64>() {
+                        Ok(f) if f.is_finite() => Ok(Value::from(f)),
+                        _ => self.err(&format!("not a value: {t:?}")),
+                    }
+                }
+                None => self.err("expected a value"),
+            }
+        }
     }
 }
 
@@ -508,5 +766,70 @@ mod tests {
         assert!(!version_is_newer(52, 52));
         assert!(!version_is_newer(52, 53));
         assert!(!version_is_newer(4095, 1));
+    }
+}
+
+#[cfg(test)]
+mod libconfig_tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"
+# a comment
+version = 52;
+stations = (
+  {
+    id = 1;
+    lat = 38.384587;
+    lon = -121.759647;
+    frequencies = ( 21934.0, 17919.0, 5508 );
+    name = "San Francisco, California";
+  },
+  {
+    id = 99; // not in the public list
+    lat = 1.5; lon = 2;
+    frequencies = ( 2998.5 );
+  } );
+"#;
+
+    #[test]
+    fn reads_the_dumphfdl_file_format() {
+        let t = SystemTable::from_libconfig(SAMPLE).unwrap();
+        assert_eq!(t.version, 52);
+        assert_eq!(t.stations.len(), 2);
+        assert_eq!(t.stations[0].gs_name.as_deref(), Some("San Francisco, California"));
+        assert_eq!(t.frequency_hz(1, 0), Some(21_934_000));
+        assert_eq!(t.frequency_hz(1, 2), Some(5_508_000));
+        assert_eq!(t.frequency_hz(99, 0), Some(2_998_500));
+        assert_eq!(t.stations[1].gs_name, None);
+        assert_eq!(t.stations[1].lon, 2.0);
+    }
+
+    #[test]
+    fn what_it_writes_reads_back_the_same() {
+        let t = SystemTable::from_libconfig(SAMPLE).unwrap();
+        let text = t.to_libconfig();
+        assert!(text.starts_with("version = 52;\nstations = ( \n  {\n    id = 1;\n    lat = 38.384587;\n"), "{text}");
+        assert!(text.contains("frequencies = ( 21934.0, 17919.0, 5508.0 );"), "{text}");
+        assert!(text.contains("lon = 2.0;"), "{text}");
+        assert_eq!(SystemTable::from_libconfig(&text).unwrap(), t);
+    }
+
+    #[test]
+    fn the_built_in_table_survives_a_round_trip_through_a_file() {
+        let dir = std::env::temp_dir().join(format!("xng-systable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["systable.conf", "systable.json"] {
+            let path = dir.join(name);
+            SystemTable::builtin().save(&path).unwrap();
+            assert_eq!(&SystemTable::load(&path).unwrap(), SystemTable::builtin(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_broken_file_names_the_line() {
+        let e = SystemTable::from_libconfig("version = 52;\nstations = ( { id = 1;\n lat 5; } );").unwrap_err();
+        assert!(e.starts_with("line 3:"), "{e}");
+        assert!(SystemTable::from_libconfig("stations = ();").unwrap_err().contains("version"));
     }
 }

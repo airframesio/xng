@@ -658,6 +658,9 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
             }
         };
         match next {
+            // Whole MPDUs and failed PDUs (asked for with --hfdl-mpdus and
+            // --hfdl-corrupted-pdus) are for local outputs, never the feed.
+            Ok(msg) if matches!(&msg.body, xng_types::MessageBody::Hfdl { kind, .. } if xng_mode_hfdl::is_diagnostic_kind(kind)) => {}
             Ok(msg) => {
                 let sdr_id = msg.source.sdr.as_ref().map(|s| s.id.as_str());
                 // Targets under one station id share one serialization.

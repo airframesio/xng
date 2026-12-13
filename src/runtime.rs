@@ -534,7 +534,11 @@ impl ModeChannel {
             Mode::AeroL => Ok(Self::Aero(AeroChannelDecoder::new(sample_rate, offset)?)),
             Mode::AeroC => Ok(Self::AeroBurst(AeroBurstDecoder::new(sample_rate, offset)?)),
             Mode::StdC => Ok(Self::StdC(StdcChannelDecoder::new(sample_rate, offset)?)),
-            Mode::Hfdl => Ok(Self::Hfdl(HfdlChannelDecoder::new(sample_rate, offset)?)),
+            Mode::Hfdl => {
+                let mut d = HfdlChannelDecoder::new(sample_rate, offset)?;
+                d.set_channel_hz(freq);
+                Ok(Self::Hfdl(d))
+            }
             Mode::Iridium => {
                 // At zero offset (channel == capture center) the wideband
                 // burst hunter consumes the whole capture — needed for

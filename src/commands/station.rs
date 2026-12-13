@@ -77,6 +77,24 @@ pub struct OutputsToml {
     /// dumphfdl-compatible HFDL feeder outputs (as `--hfdl-output`).
     #[serde(default)]
     pub hfdl_output: Vec<String>,
+    /// As `--hfdl-mpdus`, `--hfdl-corrupted-pdus`, `--hfdl-raw-frames`,
+    /// `--hfdl-utc`, `--hfdl-milliseconds`.
+    #[serde(default)]
+    pub hfdl_mpdus: bool,
+    #[serde(default)]
+    pub hfdl_corrupted_pdus: bool,
+    #[serde(default)]
+    pub hfdl_raw_frames: bool,
+    #[serde(default)]
+    pub hfdl_utc: bool,
+    #[serde(default)]
+    pub hfdl_milliseconds: bool,
+    /// As `--hfdl-system-table` and `--hfdl-system-table-save`.
+    pub hfdl_system_table: Option<PathBuf>,
+    pub hfdl_system_table_save: Option<PathBuf>,
+    /// As `--statsd` and `--statsd-prefix`.
+    pub statsd: Option<String>,
+    pub statsd_prefix: Option<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
     pub nmea_tcp: Option<String>,
@@ -364,6 +382,8 @@ impl StationFile {
             }
         };
         fix(&mut self.outputs.jsonl);
+        fix(&mut self.outputs.hfdl_system_table);
+        fix(&mut self.outputs.hfdl_system_table_save);
         // A relative `file:path=` of an HFDL output, like `jsonl`.
         for spec in &mut self.outputs.hfdl_output {
             if let Some((head, opts)) = spec.split_once(":file:") {
@@ -413,8 +433,25 @@ pub fn build(
     let udp = st.outputs.udp.clone();
     let hfdl = crate::outputs::hfdl_output::parse_sinks(&st.outputs.hfdl_output)
         .map_err(|e| anyhow::anyhow!("[outputs] hfdl-output: {e}"))?;
-    // dumphfdl JSON on stdout must be the only thing there.
-    let console = if hfdl.contains(&crate::outputs::hfdl_output::HfdlSink::Stdout) {
+    crate::outputs::hfdl_output::HfdlSettings {
+        mpdus: st.outputs.hfdl_mpdus,
+        corrupted_pdus: st.outputs.hfdl_corrupted_pdus,
+        raw_frames: st.outputs.hfdl_raw_frames,
+        utc: st.outputs.hfdl_utc,
+        milliseconds: st.outputs.hfdl_milliseconds,
+        system_table: st.outputs.hfdl_system_table.clone(),
+        system_table_save: st.outputs.hfdl_system_table_save.clone(),
+    }
+    .apply()
+    .map_err(|e| anyhow::anyhow!("[outputs] {e}"))?;
+    if let Some(target) = &st.outputs.statsd {
+        let prefix = st.outputs.statsd_prefix.clone().unwrap_or_else(|| {
+            crate::outputs::statsd::default_prefix(Some(AsRef::<str>::as_ref(&st.station_id)).filter(|s| !s.is_empty()))
+        });
+        crate::outputs::statsd::start(target, prefix).map_err(|e| anyhow::anyhow!("[outputs] {e}"))?;
+    }
+    // dumphfdl output on stdout must be the only thing there.
+    let console = if hfdl.iter().any(|s| s.is_stdout()) {
         crate::outputs::console::ConsoleFormat::Off
     } else {
         console

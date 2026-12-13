@@ -239,11 +239,45 @@ struct OutputOpts {
     /// datagram or line), for HFDL Observer, acars_router and acarshub
     /// (repeatable). Takes dumphfdl's own --output value
     /// (decoded:json:udp:address=HOST,port=PORT, also tcp and
-    /// file:path=FILE[,rotate=hourly|daily])
+    /// file:path=FILE[,rotate=hourly|daily]); decoded:text:... or text:
+    /// before a short form writes dumphfdl's text instead
     /// or HOST:PORT, udp://HOST:PORT, tcp://HOST:PORT, or - for stdout
     /// (which replaces the normal console output)
     #[arg(long, value_name = "TARGET")]
     hfdl_output: Vec<String>,
+    /// HFDL: also report each MPDU, ahead of its LPDUs (dumphfdl
+    /// --output-mpdus)
+    #[arg(long)]
+    hfdl_mpdus: bool,
+    /// HFDL: also report PDUs that fail their checksum (dumphfdl
+    /// --output-corrupted-pdus); a failed MPDU shows with --hfdl-mpdus
+    #[arg(long)]
+    hfdl_corrupted_pdus: bool,
+    /// HFDL text output: a hex dump of each PDU (dumphfdl --raw-frames)
+    #[arg(long)]
+    hfdl_raw_frames: bool,
+    /// HFDL text output: times in UTC instead of local time
+    #[arg(long)]
+    hfdl_utc: bool,
+    /// HFDL text output: times with milliseconds
+    #[arg(long)]
+    hfdl_milliseconds: bool,
+    /// HFDL system table file to use in place of the built-in one
+    /// (dumphfdl's systable.conf format, or JSON as xng saves it)
+    #[arg(long, value_name = "FILE")]
+    hfdl_system_table: Option<PathBuf>,
+    /// Write a newer HFDL system table heard on the air to this file
+    /// (dumphfdl's format; JSON when the name ends in .json)
+    #[arg(long, value_name = "FILE")]
+    hfdl_system_table_save: Option<PathBuf>,
+    /// Send HFDL link counters to a StatsD server at host:port, under
+    /// dumphfdl's metric names
+    #[arg(long, value_name = "HOST:PORT")]
+    statsd: Option<String>,
+    /// StatsD name prefix (default xng.hfdl.<station-id>; dumphfdl's is
+    /// dumphfdl.<station-id>)
+    #[arg(long, value_name = "PREFIX")]
+    statsd_prefix: Option<String>,
     /// Feed Airframes (acarsdec JSON to feed.airframes.io:5550); requires --station-id
     #[arg(long)]
     feed_airframes: bool,
@@ -423,8 +457,26 @@ impl OutputOpts {
         };
         let udp = self.udp.clone();
         let hfdl = outputs::hfdl_output::parse_sinks(&self.hfdl_output).map_err(|e| anyhow::anyhow!("--hfdl-output: {e}"))?;
-        // dumphfdl JSON on stdout must be the only thing there.
-        let hfdl_stdout = hfdl.contains(&outputs::hfdl_output::HfdlSink::Stdout);
+        // dumphfdl output on stdout must be the only thing there.
+        let hfdl_stdout = hfdl.iter().any(|s| s.is_stdout());
+        outputs::hfdl_output::HfdlSettings {
+            mpdus: self.hfdl_mpdus,
+            corrupted_pdus: self.hfdl_corrupted_pdus,
+            raw_frames: self.hfdl_raw_frames,
+            utc: self.hfdl_utc,
+            milliseconds: self.hfdl_milliseconds,
+            system_table: self.hfdl_system_table.clone(),
+            system_table_save: self.hfdl_system_table_save.clone(),
+        }
+        .apply()
+        .map_err(|e| anyhow::anyhow!(e))?;
+        if let Some(target) = &self.statsd {
+            let prefix = self
+                .statsd_prefix
+                .clone()
+                .unwrap_or_else(|| outputs::statsd::default_prefix(self.station_id.as_deref()));
+            outputs::statsd::start(target, prefix).map_err(|e| anyhow::anyhow!(e))?;
+        }
         if self.feed_airframes {
             anyhow::ensure!(
                 self.station_id.is_some(),

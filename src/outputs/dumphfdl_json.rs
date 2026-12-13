@@ -140,6 +140,18 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
                     )
                 }
                 "squitter" => ("spdu", squitter(details)?, bps),
+                // The records below exist only when asked for
+                // (--hfdl-mpdus, --hfdl-corrupted-pdus).
+                "mpdu" => ("mpdu", mpdu(details.get("who")?)?, bps),
+                // A PDU that failed its checksum or was cut short. Which of
+                // the two PDU kinds it is comes from its first bit, as in
+                // dumphfdl.
+                "pdu-error" => match details.get("pdu").and_then(Value::as_str)? {
+                    "spdu" => ("spdu", json!({ "err": true }), bps),
+                    "mpdu" => ("mpdu", json!({ "err": true }), bps),
+                    _ => return None,
+                },
+                "lpdu-error" => ("lpdu", json!({ "err": true }), bps),
                 _ => return None,
             }
         }
@@ -166,6 +178,46 @@ pub fn format_dumphfdl(msg: &Message, station: Option<&str>) -> Option<Value> {
         hfdl["station"] = json!(st);
     }
     Some(json!({ "hfdl": hfdl }))
+}
+
+/// dumphfdl's `mpdu` object (its `--output-mpdus`): a downlink names its
+/// aircraft and ground station, an uplink every aircraft it addresses with
+/// the number of LPDUs for each.
+fn mpdu(who: &Value) -> Option<Value> {
+    let gs_id = who.get("gs_id")?.as_u64()?;
+    let mut gs = json!({ "type": "Ground station", "id": gs_id });
+    if let Some(name) = who.get("gs_name").and_then(Value::as_str) {
+        gs["name"] = json!(name);
+    }
+    let aircraft = |id: &Value, icao: Option<&Value>| {
+        let mut ac = json!({ "type": "Aircraft", "id": id });
+        if let Some(icao) = icao.and_then(Value::as_str) {
+            ac["ac_info"] = json!({ "icao": icao });
+        }
+        ac
+    };
+    match who.get("dir").and_then(Value::as_str)? {
+        "downlink" => Some(json!({
+            "err": false,
+            "src": aircraft(who.get("aircraft_id")?, who.get("icao")),
+            "dst": gs,
+        })),
+        "uplink" => {
+            let dsts: Vec<Value> = who
+                .get("aircraft")?
+                .as_array()?
+                .iter()
+                .filter_map(|a| {
+                    Some(json!({
+                        "dst": aircraft(a.get("aircraft_id")?, a.get("icao")),
+                        "lpdu_cnt": a.get("lpdus")?,
+                    }))
+                })
+                .collect();
+            Some(json!({ "err": false, "src": gs, "dsts": dsts }))
+        }
+        _ => None,
+    }
 }
 
 /// The burst's slot type ("S"/"D") when the demodulator stamped it.

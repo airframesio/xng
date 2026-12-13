@@ -6,6 +6,10 @@ use serde_json::json;
 use xng_acars::block::AcarsBlock;
 use xng_dsp::checksum::HDLC_FCS;
 
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
 fn fcs_ok(span: &[u8], trailer: &[u8]) -> bool {
     trailer.len() >= 2 && HDLC_FCS.checksum(span) == u16::from_le_bytes([trailer[0], trailer[1]])
 }
@@ -200,8 +204,15 @@ pub struct PduParser {
     systable: crate::systable::SystableAssembler,
     ac_cache: crate::ac_cache::AcCache,
     /// The newest complete system table heard on the air, when it is newer
-    /// than the built-in one.
+    /// than the one the parser started with.
     learned: Option<crate::systable::SystemTable>,
+    /// The table given with `--hfdl-system-table`, in place of the built-in.
+    base: Option<std::sync::Arc<crate::systable::SystemTable>>,
+    /// Extra records to emit; see [`crate::options`].
+    pub options: crate::options::ParseOptions,
+    /// The channel's frequency, to name its counters ([`crate::stats`]);
+    /// 0 for a parser that is not decoding a channel.
+    pub channel_hz: u32,
 }
 
 impl PduParser {
@@ -210,6 +221,22 @@ impl PduParser {
             systable: crate::systable::SystableAssembler::new(),
             ac_cache: crate::ac_cache::AcCache::new(),
             learned: None,
+            base: crate::options::system_table(),
+            options: crate::options::parse_options(),
+            channel_hz: 0,
+        }
+    }
+
+    /// A parser that only reports verified PDUs, whatever the process-wide
+    /// options say: for judging whether a payload decodes.
+    pub fn strict() -> Self {
+        Self {
+            systable: crate::systable::SystableAssembler::new(),
+            ac_cache: crate::ac_cache::AcCache::new(),
+            learned: None,
+            base: None,
+            options: crate::options::ParseOptions::default(),
+            channel_hz: 0,
         }
     }
 
@@ -220,21 +247,64 @@ impl PduParser {
             systable: crate::systable::SystableAssembler::new(),
             ac_cache: crate::ac_cache::AcCache::with_ttl(ttl),
             learned: None,
+            base: crate::options::system_table(),
+            options: crate::options::parse_options(),
+            channel_hz: 0,
         }
     }
 
     /// The system table used to name frequencies: the newest one heard on
-    /// the air, else the built-in table.
+    /// the air, else the one given on the command line, else the built-in.
     pub fn system_table(&self) -> &crate::systable::SystemTable {
-        self.learned
-            .as_ref()
-            .unwrap_or_else(|| crate::systable::SystemTable::builtin())
+        match (&self.learned, &self.base) {
+            (Some(t), _) => t,
+            (None, Some(t)) => t,
+            (None, None) => crate::systable::SystemTable::builtin(),
+        }
+    }
+
+    /// Start from `table` instead of the built-in one.
+    pub fn set_system_table(&mut self, table: crate::systable::SystemTable) {
+        self.base = Some(std::sync::Arc::new(table));
     }
 
     fn learn(&mut self, table: &crate::systable::SystemTable) {
         if crate::systable::version_is_newer(table.version, self.system_table().version) {
-            self.learned = Some(table.clone());
+            // Keep the station names the table on the air does not carry.
+            let mut table = table.clone();
+            for st in &mut table.stations {
+                if st.gs_name.is_none() {
+                    st.gs_name = self
+                        .system_table()
+                        .stations
+                        .iter()
+                        .find(|o| o.gs_id == st.gs_id)
+                        .and_then(|o| o.gs_name.clone());
+                }
+            }
+            crate::options::save_learned(&table);
+            self.learned = Some(table);
         }
+    }
+
+    /// A record for a PDU that failed its checks, when those are asked for.
+    fn error_event(&self, kind: &str, details: serde_json::Value, raw: &[u8], out: &mut Vec<HfdlEvent>) {
+        if !self.options.corrupted {
+            return;
+        }
+        let mut details = details;
+        if self.options.raw_frames {
+            details["raw_hex"] = json!(hex(raw));
+        }
+        out.push(HfdlEvent {
+            kind: kind.into(),
+            details,
+            acars: None,
+            fec_corrected: None,
+            freq_skew_hz: None,
+            snr_db: None,
+            raw: raw.to_vec(),
+        });
     }
 
     /// Resolve a channel-local downlink aircraft ID to its cached ICAO,
@@ -249,6 +319,7 @@ impl PduParser {
         if payload.is_empty() {
             return out;
         }
+        crate::stats::count(self.channel_hz, "frames.processed");
         if payload[0] & 1 == 0 {
             self.parse_spdu(payload, bps, &mut out);
         } else {
@@ -259,8 +330,13 @@ impl PduParser {
 
     fn parse_spdu(&mut self, p: &[u8], bps: u32, out: &mut Vec<HfdlEvent>) {
         if p.len() < 66 || !fcs_ok(&p[..64], &p[64..66]) {
+            let why = if p.len() < 66 { "frame.errors.too_short" } else { "frame.errors.bad_fcs" };
+            crate::stats::count(self.channel_hz, why);
+            self.error_event("pdu-error", json!({ "pdu": "spdu", "bps": bps }), p, out);
             return;
         }
+        crate::stats::count(self.channel_hz, "frames.good");
+        crate::stats::count(self.channel_hz, "frame.dir.gnd2air");
         let freq_bitmap = |a: u8, b: u8, c: u8| -> u32 {
             // 20 bits starting at a's high nibble, LSB-first fields.
             (a >> 4) as u32 | (b as u32) << 4 | (c as u32) << 12
@@ -331,11 +407,22 @@ impl PduParser {
         // Squitters are always sent at 300 bps; record what the demod saw.
         if let Some(last) = out.last_mut() {
             last.details["bps"] = json!(bps);
+            if self.options.raw_frames {
+                last.details["raw_hex"] = json!(hex(p));
+            }
         }
     }
 
     fn parse_mpdu(&mut self, p: &[u8], bps: u32, out: &mut Vec<HfdlEvent>) {
         let downlink = p[0] & 2 != 0;
+        // What dumphfdl writes for an MPDU that fails its checks: a record
+        // only when whole MPDUs are asked for as well.
+        let bad = |this: &Self, out: &mut Vec<HfdlEvent>| {
+            crate::stats::count(this.channel_hz, "frame.errors.too_short");
+            if this.options.mpdus {
+                this.error_event("pdu-error", json!({ "pdu": "mpdu", "bps": bps }), p, out);
+            }
+        };
         // The aircraft each uplink LPDU is addressed to, in LPDU order.
         let mut lpdu_dst: Vec<u8> = Vec::new();
         // Collect (header_len, lpdu_sizes, src/dst ids).
@@ -343,6 +430,7 @@ impl PduParser {
             let n = ((p[0] >> 2) & 0x0F) as usize;
             let hdr = 6 + n;
             if p.len() < hdr + 2 {
+                bad(self, out);
                 return;
             }
             let sizes = (0..n).map(|i| p[6 + i] as usize + 1).collect();
@@ -355,12 +443,14 @@ impl PduParser {
             lpdu_dst.clear();
             for _ in 0..n_ac {
                 if idx + 2 > p.len() {
+                    bad(self, out);
                     return;
                 }
                 let ac_id = p[idx];
                 let count = (p[idx + 1] >> 4) as usize;
                 idx += 2;
                 if idx + count > p.len() {
+                    bad(self, out);
                     return;
                 }
                 for k in 0..count {
@@ -372,9 +462,20 @@ impl PduParser {
             }
             (idx, sizes, json!({ "dir": "uplink", "gs_id": p[1] & 0x7F, "gs_name": gs_name(p[1] & 0x7F), "aircraft": acs, "bps": bps }))
         };
-        if p.len() < hdr_len + 2 || !fcs_ok(&p[..hdr_len], &p[hdr_len..]) {
+        if p.len() < hdr_len + 2 {
+            bad(self, out);
             return;
         }
+        if !fcs_ok(&p[..hdr_len], &p[hdr_len..]) {
+            crate::stats::count(self.channel_hz, "frame.errors.bad_fcs");
+            if self.options.mpdus {
+                self.error_event("pdu-error", json!({ "pdu": "mpdu", "bps": bps }), p, out);
+            }
+            return;
+        }
+        crate::stats::count(self.channel_hz, "frames.good");
+        crate::stats::count(self.channel_hz, if downlink { "frame.dir.air2gnd" } else { "frame.dir.gnd2air" });
+        let mpdu_at = out.len();
         let mut off = hdr_len + 2;
         for (i, size) in sizes.into_iter().enumerate() {
             if off + size > p.len() {
@@ -392,12 +493,66 @@ impl PduParser {
             }
             off += size;
         }
+        if self.options.mpdus {
+            // The MPDU's own record goes first. Aircraft are named from the
+            // cache as it is once the LPDUs are read, as dumphfdl does.
+            let mut w = who.clone();
+            let icao_of = |id: u64| self.ac_cache.lookup(id as u8).map(str::to_string);
+            if let Some(icao) = w.get("aircraft_id").and_then(|v| v.as_u64()).and_then(icao_of) {
+                w["icao"] = json!(icao);
+            }
+            if let Some(list) = w.get_mut("aircraft").and_then(|v| v.as_array_mut()) {
+                for ac in list {
+                    if let Some(icao) = ac.get("aircraft_id").and_then(|v| v.as_u64()).and_then(icao_of) {
+                        ac["icao"] = json!(icao);
+                    }
+                }
+            }
+            let mut details = json!({ "who": w, "bps": bps });
+            if self.options.raw_frames {
+                details["raw_hex"] = json!(hex(p));
+            }
+            out.insert(
+                mpdu_at,
+                HfdlEvent {
+                    kind: "mpdu".into(),
+                    details,
+                    acars: None,
+                    fec_corrected: None,
+                    freq_skew_hz: None,
+                    snr_db: None,
+                    raw: p.to_vec(),
+                },
+            );
+        }
     }
 
     fn parse_lpdu(&mut self, l: &[u8], who: &serde_json::Value, bps: u32, out: &mut Vec<HfdlEvent>) {
-        if l.len() < 3 || !fcs_ok(&l[..l.len() - 2], &l[l.len() - 2..]) {
+        let first = out.len();
+        self.parse_lpdu_inner(l, who, bps, out);
+        if self.options.raw_frames {
+            for e in &mut out[first..] {
+                if e.details.get("raw_hex").is_none() {
+                    e.details["raw_hex"] = json!(hex(l));
+                }
+            }
+        }
+    }
+
+    fn parse_lpdu_inner(&mut self, l: &[u8], who: &serde_json::Value, bps: u32, out: &mut Vec<HfdlEvent>) {
+        crate::stats::count(self.channel_hz, "lpdus.processed");
+        if l.len() < 3 {
+            // Too short to hold a type and a checksum.
+            crate::stats::count(self.channel_hz, "lpdu.errors.too_short");
+            self.error_event("lpdu-error", json!({ "who": who, "crc_ok": true, "bps": bps }), l, out);
             return;
         }
+        if !fcs_ok(&l[..l.len() - 2], &l[l.len() - 2..]) {
+            crate::stats::count(self.channel_hz, "lpdu.errors.bad_fcs");
+            self.error_event("lpdu-error", json!({ "who": who, "crc_ok": false, "bps": bps }), l, out);
+            return;
+        }
+        crate::stats::count(self.channel_hz, "lpdus.good");
         let body = &l[..l.len() - 2];
         let icao = |b: &[u8]| -> String {
             // ICAO bytes are MSB-first in raw air order: re-reverse.
@@ -1048,6 +1203,67 @@ mod tests {
         let mut mpdu = build_mpdu_downlink(3, 0xC7, &[build_lpdu_acars(b"\x01dummy")]);
         mpdu[1] ^= 0x01;
         assert!(PduParser::new().parse(&mpdu, 300).is_empty());
+    }
+
+    fn parser_with(mpdus: bool, corrupted: bool, raw_frames: bool) -> PduParser {
+        let mut p = PduParser::strict();
+        p.options = crate::options::ParseOptions { mpdus, corrupted, raw_frames };
+        p
+    }
+
+    #[test]
+    fn mpdu_record_precedes_its_lpdus_when_asked() {
+        let mpdu = build_mpdu_downlink(3, 0xC7, &[build_lpdu_acars(b"\x01dummy")]);
+        let plain = parser_with(false, false, false).parse(&mpdu, 300);
+        assert!(plain.iter().all(|e| e.kind != "mpdu"));
+        assert!(plain.iter().all(|e| e.details.get("raw_hex").is_none()));
+
+        let ev = parser_with(true, false, true).parse(&mpdu, 300);
+        assert_eq!(ev.len(), plain.len() + 1);
+        assert_eq!(ev[0].kind, "mpdu");
+        let hex: String = mpdu.iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(ev[0].details["raw_hex"], hex);
+        // The LPDU's own octets, checksum included, are part of the MPDU's.
+        let lpdu_hex = ev[1].details["raw_hex"].as_str().unwrap();
+        assert!(!lpdu_hex.is_empty() && hex.contains(lpdu_hex));
+    }
+
+    #[test]
+    fn corrupted_pdus_are_reported_only_when_asked() {
+        let mut mpdu = build_mpdu_downlink(3, 0xC7, &[build_lpdu_acars(b"\x01dummy")]);
+        mpdu[1] ^= 0x01;
+        // A failed MPDU needs both options, as in dumphfdl.
+        assert!(parser_with(false, true, false).parse(&mpdu, 300).is_empty());
+        assert!(parser_with(true, false, false).parse(&mpdu, 300).is_empty());
+        let ev = parser_with(true, true, false).parse(&mpdu, 300);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "pdu-error");
+        assert_eq!(ev[0].details["pdu"], "mpdu");
+
+        let mut spdu = build_spdu(7, 1234, 52);
+        spdu[5] ^= 0x10;
+        assert!(parser_with(false, false, false).parse(&spdu, 300).is_empty());
+        let ev = parser_with(false, true, false).parse(&spdu, 300);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].kind, "pdu-error");
+        assert_eq!(ev[0].details["pdu"], "spdu");
+    }
+
+    #[test]
+    fn a_failed_lpdu_inside_a_good_mpdu_is_reported() {
+        let good = build_mpdu_downlink(3, 0xC7, &[build_lpdu_acars(b"\x01dummy")]);
+        let mut bad = good.clone();
+        // Flip a bit in the LPDU's payload, past the MPDU header and its FCS.
+        let n = bad.len();
+        bad[n - 4] ^= 0x01;
+        assert!(parser_with(false, false, false)
+            .parse(&bad, 300)
+            .iter()
+            .all(|e| e.kind != "lpdu-error"));
+        let ev = parser_with(false, true, false).parse(&bad, 300);
+        assert_eq!(ev.len(), 1, "{ev:?}");
+        assert_eq!(ev[0].kind, "lpdu-error");
+        assert!(crate::is_diagnostic_kind(&ev[0].kind));
     }
 
     /// Parse an HFNPDU body (starting with the 0xFF envelope byte) by

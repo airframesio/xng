@@ -295,8 +295,8 @@ the serde equivalent of dumphfdl's libconfig `systable_save_config()` /
 so it needs no new dependency. The persisted field set is the same: GS id
 (0..=127), optional name (`skip_serializing_if`/`serde(default)` so a
 nameless station omits the key and loads back as `None`), lat/lon,
-frequencies, table version. **The `--system-table` CLI flag to wire this
-into the binary is the documented follow-up — not wired here.**
+frequencies, table version. `--hfdl-system-table` and `--hfdl-system-table-save` (2026-12-13) read and
+write dumphfdl's libconfig format instead; JSON stays available by file name.
 
 ## GS-name roster (`pdu::gs_name`, HFDL-2.2)
 
@@ -398,10 +398,52 @@ both. What differs:
 - Keys are in alphabetical order, not dumphfdl's order.
 - `src.ac_info` / `dst.ac_info` hold only `icao`; dumphfdl adds registration
   and type when it is given an aircraft database (`--bs-db`).
-- Not sent: corrupted PDUs (`--output-corrupted-pdus`), whole MPDUs
-  (`--output-mpdus`), raw frames, and the `text` and `basestation` formats.
+- Not sent: the `basestation` format (`--sbs` serves it for every mode).
   File output takes dumphfdl's `rotate=hourly|daily` and names files the
   same way (`rx.log` becomes `rx_20261213.log`), by local time.
+
+Options added after the first version (2026-12-13), each off by default:
+
+- `--hfdl-mpdus` adds a record per MPDU before its LPDUs (`{"mpdu":{"err":
+  false,"src":…,"dst":…}}` downlink, `"dsts":[{"dst":…,"lpdu_cnt":n}]`
+  uplink), as dumphfdl's `--output-mpdus`. Parser kind `mpdu`.
+- `--hfdl-corrupted-pdus` adds a record for a PDU or LPDU that fails its
+  checksum (`{"spdu"|"mpdu"|"lpdu":{"err":true}}`), as
+  `--output-corrupted-pdus`. Like dumphfdl, a failed MPDU is reported only
+  together with `--hfdl-mpdus`. Parser kinds `pdu-error`, `lpdu-error`;
+  `crc_ok` is false on them. These three kinds go only to `--hfdl-output`;
+  the Airframes feed drops them (`is_diagnostic_kind`).
+- `--hfdl-output decoded:text:…` (or `text:FILE`) writes dumphfdl's text
+  layout (`outputs/dumphfdl_text.rs`), with `--hfdl-utc`,
+  `--hfdl-milliseconds` and `--hfdl-raw-frames` (hex dump of the PDU octets)
+  as dumphfdl's `--utc`, `--milliseconds`, `--raw-frames`.
+- `--hfdl-system-table FILE` / `--hfdl-system-table-save FILE` read and
+  write dumphfdl's libconfig system table (`systable.rs`, own small parser,
+  no new dependency; a path ending in `.json` or a file starting with `{`
+  stays JSON). A loaded table replaces the built-in one until a newer
+  version arrives over the air, which is then saved.
+- `--statsd HOST:PORT` sends dumphfdl's per-channel counters and the
+  `noise_floor` gauge (`outputs/statsd.rs`, fed by `xng_mode_hfdl::stats`)
+  as `xng.hfdl[.<station>].channels.<Hz>.<name>`; `--statsd-prefix`
+  replaces the prefix (`dumphfdl.<station>` keeps existing dashboards).
+
+Checked against dumphfdl 1.7.0 on the two recordings with all of these on
+(`--raw-frames --output-mpdus --output-corrupted-pdus --utc`):
+
+- Text, 21931 kHz, no extra options: 26 of dumphfdl's 37 records are
+  identical after the level fields of the header line; the other 11 differ
+  only in `Lat:`/`Lon:` digits (the coordinate scale above).
+- With all options, 21931 kHz: xng 4 SPDU, 22 MPDU, 34 LPDU records and 2
+  failed-MPDU records against dumphfdl's 4, 21, 33 and 0. The two failed
+  records are bursts xng locks on that dumphfdl does not report.
+- 6661 kHz (weak): xng 21 MPDU, 19 LPDU, 8 failed MPDU, 2 failed LPDU;
+  dumphfdl 21, 15, 9 failed MPDU, 6 failed LPDU, 1 failed SPDU. Which weak
+  bursts fail differs between the two demodulators.
+- In MPDU hex dumps the last one or two octets, after the PDU's checksum,
+  differ: they are decoder filler past the end of the data, not PDU content.
+- statsd was checked against a local UDP listener for names and values, not
+  against a dumphfdl built with statsd. Saving a newer over-the-air table was
+  checked by unit test only; neither recording carries a newer version.
 
 Launching xng in place of dumphfdl (HFDL Observer's `decoder/dumphfdl.py`,
 checked 2026-12-13 with its piped-IQ command line): the README has the
