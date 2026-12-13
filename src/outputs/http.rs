@@ -2373,6 +2373,8 @@ pub async fn run(
                     ("application/json", crate::sonde_scan::status_json())
                 } else if path.starts_with("/api/fpv/scan") {
                     ("application/json", crate::fpv_scan::status_json())
+                } else if path.starts_with("/api/airframes") {
+                    ("application/json", crate::outputs::airframes_quic::status_json())
                 } else if path.starts_with("/api/radios") {
                     ("application/json", crate::radio_stats::radios_json())
                 } else if path.starts_with("/api/messages") {

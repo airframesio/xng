@@ -368,6 +368,59 @@ impl IqSource for Meter {
 }
 
 /// `/api/radios`.
+/// A radio's health in the terms the Airframes feed gateway takes for a
+/// feed's receiver (`airframes-feed/1` STATS `sdr`).
+#[derive(Clone, Debug)]
+pub struct Health {
+    /// `ok`, `overflow` (the host is not keeping up) or `error` (reads
+    /// failing or timing out), over the last [`RECENT`].
+    pub state: &'static str,
+    /// The latest read error, while `state` is `error`.
+    pub reason: Option<String>,
+    pub driver: String,
+    pub serial: Option<String>,
+    pub overflows: u64,
+    pub dropped_samples_recent: u64,
+    pub achieved_rate: Option<f64>,
+    pub sample_rate: f64,
+    pub signal: Option<Signal>,
+}
+
+impl RadioStats {
+    pub fn health(&self) -> Health {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap();
+        trim(&mut inner.recent_overflows, now, |t| *t);
+        trim(&mut inner.recent_errors, now, |t| *t);
+        trim(&mut inner.recent_dropped, now, |e| e.0);
+        let state = if !inner.recent_errors.is_empty() {
+            "error"
+        } else if !inner.recent_overflows.is_empty() {
+            "overflow"
+        } else {
+            "ok"
+        };
+        Health {
+            state,
+            reason: inner.last_error.as_ref().filter(|_| state == "error").map(|e| e.0.clone()),
+            driver: self.driver.clone(),
+            serial: serial_of(&self.sdr),
+            overflows: self.overflows.load(Ordering::Relaxed),
+            dropped_samples_recent: inner.recent_dropped.iter().map(|e| e.1).sum(),
+            achieved_rate: inner.achieved_rate,
+            sample_rate: self.sample_rate,
+            signal: inner.signal.clone(),
+        }
+    }
+}
+
+/// The health of the radio registered under `sdr`, if there is one (file
+/// input and `xng extern` have none).
+pub fn health(sdr: &str) -> Option<Health> {
+    let sdr = sdr.trim();
+    registry().lock().unwrap().iter().find(|r| r.sdr == sdr).map(|r| r.health())
+}
+
 pub fn radios_json() -> String {
     let started = process_start();
     serde_json::json!({

@@ -567,6 +567,20 @@ NAVTEX, ...), so new modes start flowing as Airframes adds them, with no xng
 update. `xng airframes ingests` shows the list and how each mode would go. The protocol is in
 aggregation-server `gateway/docs/PROTOCOL.md`.
 
+**Connected is not the same as hearing something.** xng opens each feed on
+the gateway as soon as it connects, before the receiver has decoded anything,
+so Airframes can tell a feed that is connected and quiet from one that is not
+running. Every 30 s each feed reports how its receiver is doing: `ok`,
+`overflow` or `error` (with the read error), samples lost, and the radio's
+noise floor, strongest signal and burst rate, which is what separates a deaf
+receiver (no antenna, wrong gain) from a quiet frequency. A clean exit closes
+each feed with the reason `shutdown`. xng's own view is at `/api/airframes`
+on the dashboard port (connected or not and why, transport, session, the
+account the gateway linked the connection to, and each feed's state, gateway
+feed id, counts and receiver health) and in the
+`xng_airframes_gateway_*` metrics. Feeds from a file or `xng extern` have no
+receiver to report and still open with their first message.
+
 **Radiosonde station.** Sessions in `sonde` mode keep every flight they
 hear: the track, launch, burst and landing (or where the signal was lost),
 a landing prediction that needs no internet (winds measured by the sonde's
