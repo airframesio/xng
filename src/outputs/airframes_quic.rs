@@ -378,6 +378,9 @@ struct Feed {
     /// The station the feed is for (ident, UUID) as last given: station
     /// registration can correct the UUID after the feed opened.
     station: Mutex<(String, Option<String>)>,
+    /// The station the gateway was last told (in OPEN or a queued UPDATE).
+    /// Where it differs from `station`, an UPDATE is still owed.
+    told: Mutex<(String, Option<String>)>,
     state: AtomicU8,
     /// What the gateway answered in OPENED.
     answer: Mutex<Answer>,
@@ -410,6 +413,7 @@ impl Feed {
     fn new(spec: FeedSpec) -> Self {
         Self {
             station: Mutex::new((spec.station_ident.clone(), spec.station_uuid.clone())),
+            told: Mutex::new((spec.station_ident.clone(), spec.station_uuid.clone())),
             spec,
             answer: Mutex::new(Answer::default()),
             state: AtomicU8::new(PENDING),
@@ -472,18 +476,30 @@ impl Feed {
     /// The feed is for this station now. An open feed tells the gateway
     /// (UPDATE); one whose OPEN is not sent yet opens with it.
     fn restation(&self, ident: &str, uuid: Option<&str>) {
-        let mut st = self.station.lock().unwrap();
-        if st.0 == ident && st.1.as_deref() == uuid {
-            return;
-        }
-        // A full queue keeps the old station, so the next declaration
-        // (every 30 s) tries again instead of taking it as told.
-        if let Some((tx, fr)) = self.framed(UPDATE, &json!({ "station_ident": ident, "station_uuid": uuid })) {
-            if tx.try_send(fr).is_err() {
-                return;
+        {
+            let mut st = self.station.lock().unwrap();
+            if st.0 != ident || st.1.as_deref() != uuid {
+                *st = (ident.to_string(), uuid.map(str::to_string));
             }
         }
-        *st = (ident.to_string(), uuid.map(str::to_string));
+        self.sync_station();
+    }
+
+    /// Queues the UPDATE the gateway is owed, if any. A full queue (or no
+    /// writer yet) leaves it owed, so the next declaration (every 30 s)
+    /// and the end of OPEN try again.
+    fn sync_station(&self) {
+        let want = self.station.lock().unwrap().clone();
+        let mut told = self.told.lock().unwrap();
+        if *told == want {
+            return;
+        }
+        let Some((tx, fr)) = self.framed(UPDATE, &json!({ "station_ident": want.0, "station_uuid": want.1 })) else {
+            return;
+        };
+        if tx.try_send(fr).is_ok() {
+            *told = want;
+        }
     }
 
     /// The feed's STATS entry: its counts and how its receiver is doing.
@@ -1506,14 +1522,10 @@ async fn open_now(
         return Ok(());
     }
     match tokio::time::timeout(OPEN_TIMEOUT, open_feed(link, spec, feed, ended_tx, &shared.writers)).await {
-        Ok(Ok((tcp_id, told))) => {
-            // The station changed while OPEN was on its way: say so.
-            let now = feed.station.lock().unwrap().clone();
-            if now != told {
-                if let Some((tx, fr)) = feed.framed(UPDATE, &json!({ "station_ident": now.0, "station_uuid": now.1 })) {
-                    let _ = tx.try_send(fr);
-                }
-            }
+        Ok(Ok(tcp_id)) => {
+            // The station changed while OPEN was on its way: say so. If
+            // the queue has no room, the next declaration tries again.
+            feed.sync_station();
             if let Some(id) = tcp_id {
                 by_tcp_id.insert(id, (key.clone(), feed.clone()));
             }
@@ -1611,8 +1623,9 @@ async fn open_feed(
     feed: &Arc<Feed>,
     ended: &mpsc::UnboundedSender<(String, Arc<Feed>)>,
     writers: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
-) -> anyhow::Result<(Option<u16>, (String, Option<String>))> {
+) -> anyhow::Result<Option<u16>> {
     let told = feed.station.lock().unwrap().clone();
+    *feed.told.lock().unwrap() = told.clone();
     let open = json!({
         "key": spec.key,
         "mode": spec.mode.as_str(),
@@ -1640,7 +1653,7 @@ async fn open_feed(
                 }
                 let _ = ended.send((key, f));
             });
-            Ok((None, told))
+            Ok(None)
         }
         Link::Tcp { out, next_id, .. } => {
             *next_id = next_id.wrapping_add(1).max(1);
@@ -1648,7 +1661,7 @@ async fn open_feed(
             out.send(stream_frame(id, OPEN, open.to_string().as_bytes()))
                 .await?;
             *feed.writer.lock().unwrap() = Some((out.clone(), Some(id)));
-            Ok((Some(id), told))
+            Ok(Some(id))
         }
     }
 }
@@ -1918,15 +1931,38 @@ mod tests {
         *f.writer.lock().unwrap() = Some((tx, None));
         assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
         f.restation("XX-TEST-HFDL", Some("new-uuid"));
-        assert_ne!(f.station.lock().unwrap().1.as_deref(), Some("new-uuid"), "not told yet");
+        assert_ne!(f.told.lock().unwrap().1.as_deref(), Some("new-uuid"), "not told yet");
         rx.try_recv().unwrap();
         f.restation("XX-TEST-HFDL", Some("new-uuid"));
-        assert_eq!(f.station.lock().unwrap().1.as_deref(), Some("new-uuid"));
+        assert_eq!(f.told.lock().unwrap().1.as_deref(), Some("new-uuid"));
         let fr = rx.try_recv().unwrap();
         assert_eq!(fr[0], UPDATE);
         // Told once: the same station again sends nothing.
         f.restation("XX-TEST-HFDL", Some("new-uuid"));
         assert!(rx.try_recv().is_err());
+    }
+
+    /// The station changes after OPEN took the old one and before the
+    /// writer exists; the catch-up UPDATE then finds the queue full.
+    #[test]
+    fn a_station_change_during_open_with_a_full_queue_is_tried_again() {
+        let f = Feed::new(test_spec());
+        let before = f.station.lock().unwrap().clone();
+        *f.told.lock().unwrap() = before.clone(); // what open_feed put in OPEN
+        f.restation("XX-TEST-HFDL", Some("new-uuid")); // no writer yet: nothing sent
+        assert_eq!(*f.told.lock().unwrap(), before);
+        let (tx, mut rx) = mpsc::channel(1);
+        *f.writer.lock().unwrap() = Some((tx, None));
+        assert_eq!(f.write(b"x"), Ok(true)); // fills the queue
+        f.sync_station(); // open_now's catch-up
+        assert_eq!(*f.told.lock().unwrap(), before, "still owed");
+        rx.try_recv().unwrap();
+        // The next declaration gives the same station and the UPDATE goes.
+        f.restation("XX-TEST-HFDL", Some("new-uuid"));
+        let fr = rx.try_recv().unwrap();
+        assert_eq!(fr[0], UPDATE);
+        assert!(String::from_utf8_lossy(&fr).contains("new-uuid"));
+        assert_eq!(f.told.lock().unwrap().1.as_deref(), Some("new-uuid"));
     }
 
     #[tokio::test]
