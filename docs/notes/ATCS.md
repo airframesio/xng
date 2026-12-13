@@ -216,6 +216,15 @@ its territory files.
 - Siemens COM-00-21-02 "A53682 Airlink Base Communications" manual: hex
   dumps of a real indication, control and acknowledgement, used as tests
   (`tests/siemens_manual.rs`).
+- Siemens COM-00-19-01 (Office Communications Gateway, 2023): one logged
+  indication from a nine-byte control point, also a test. Siemens
+  COM-00-05-03 and COM-00-02-10: three Siemens labels in group 2 and the
+  time message 107.4.2.
+- Rail Watch Monitor page (rail.watch): nine base-to-wayside frames as
+  printed by its decoder. Their frame header and header CRC read the same
+  in xng; the datagram CRCs as printed do not check (two lines carry one
+  CRC over different octets), so they are a header test only. All fifteen
+  packets are in xng-corpus `iq/atcs/packets.jsonl`.
 - Real recordings: Signal Identification Wiki ATCS page (xng-corpus
   `iq/atcs/SOURCES.md`).
 - No GPL code (ATCS Monitor is closed source anyway; nothing was copied).
@@ -267,3 +276,6 @@ uncalibrated RTL-SDR.
 - 2026-12-12: full label list (362 names) and field layouts for about 60
   labels from Specification 250 revision 3.0; code line layouts 3 and 4;
   the Airlink manual's three real packets decode and are kept as tests.
+- 2026-12-13: search for more public recordings found none beyond the
+  Signal Identification Wiki ones; added real packets from two more
+  Siemens manuals and the Rail Watch page as tests instead.
