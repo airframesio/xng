@@ -67,32 +67,35 @@ fn main() {
     let mut dec = EotAudioDecoder::new(rate);
     let mut n = 0;
     let mut pos = 0;
+    let print = |t: f64, f: &xng_mode_eot::EotDecodedFrame| {
+        if json {
+            let bits: String = f.packet_bits.iter().map(|&b| char::from(b'0' + b)).collect();
+            let line = serde_json::json!({"t": t, "corrected": f.corrected, "bits": bits, "frame": f.frame});
+            println!("{line}");
+        } else {
+            let fr = &f.frame;
+            println!(
+                "unit {} pressure {} psig motion {} marker {} turbine {} battery {} charge used {} type {} bch {} fixed {}",
+                fr.unit_addr,
+                fr.pressure_psi,
+                fr.motion,
+                fr.marker_light,
+                fr.turbine,
+                fr.battery_condition_text,
+                fr.battery_charge_used,
+                fr.message_type,
+                fr.bch_ok,
+                f.corrected
+            );
+        }
+    };
     // Short chunks, so that `t` is close to the packet's end.
     for chunk in audio.chunks(256) {
         pos += chunk.len();
         let t = pos as f64 / rate;
         for f in dec.process(chunk) {
             n += 1;
-            if json {
-                let bits: String = f.packet_bits.iter().map(|&b| char::from(b'0' + b)).collect();
-                let line = serde_json::json!({"t": t, "corrected": f.corrected, "bits": bits, "frame": f.frame});
-                println!("{line}");
-            } else {
-                let fr = &f.frame;
-                println!(
-                    "unit {} pressure {} psig motion {} marker {} turbine {} battery {} charge used {} type {} bch {} fixed {}",
-                    fr.unit_addr,
-                    fr.pressure_psi,
-                    fr.motion,
-                    fr.marker_light,
-                    fr.turbine,
-                    fr.battery_condition_text,
-                    fr.battery_charge_used,
-                    fr.message_type,
-                    fr.bch_ok,
-                    f.corrected
-                );
-            }
+            print(t, &f);
         }
         for c in dec.take_commands() {
             n += 1;
@@ -105,6 +108,11 @@ fn main() {
                 );
             }
         }
+    }
+    // Packets still held for the trailer vote when the file ended.
+    for f in dec.finish() {
+        n += 1;
+        print(pos as f64 / rate, &f);
     }
     println!("packets: {n}");
 }

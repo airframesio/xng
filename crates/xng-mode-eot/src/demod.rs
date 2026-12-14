@@ -43,8 +43,9 @@
 //! burst within about a bit of each other, so a packet is held for
 //! [`HOLD_BITS`] while the other lanes vote on its unchecked trailer, each
 //! weighted by its trailer margin over the median margin of its 63 checked
-//! bits. If no lane reads the trailer with a positive margin, it is left out
-//! (unknown). A later burst with the same 74 bits is a separate copy: it is
+//! bits. If no lane reads the trailer with a positive margin, or the votes
+//! cancel exactly, it is left out (unknown). [`AfskDemod::finish`] reports
+//! the packets still held when the input ends. A later burst with the same 74 bits is a separate copy: it is
 //! folded only if its trailer matches too, so a direct copy and a repeater
 //! copy are both reported.
 
@@ -261,7 +262,7 @@ impl AfskDemod {
             self.n += 1;
 
             if !self.pending.is_empty() {
-                self.release(out);
+                self.release(out, false);
             }
             for li in 0..self.lanes.len() {
                 let lane = &mut self.lanes[li];
@@ -330,17 +331,23 @@ impl AfskDemod {
 }
 
 impl AfskDemod {
-    /// Report the held packets whose vote is over: decide each trailer,
-    /// then drop repeats. A folded packet is remembered too, so a late lane
-    /// of the same burst folds into it rather than into an older copy.
-    fn release(&mut self, out: &mut Vec<DemodPacket>) {
+    /// End of input: report the packets still held for trailer votes.
+    pub fn finish(&mut self, out: &mut Vec<DemodPacket>) {
+        self.release(out, true);
+    }
+
+    /// Report the held packets whose vote is over (all of them when `all`):
+    /// decide each trailer, then drop repeats. A folded packet is remembered
+    /// too, so a late lane of the same burst folds into it rather than into
+    /// an older copy.
+    fn release(&mut self, out: &mut Vec<DemodPacket>, all: bool) {
         let hold = (HOLD_BITS * self.spb) as u64;
         let burst = (SAME_BURST_BITS * self.spb) as u64;
         let horizon = (DEDUP_SECONDS * self.rate) as u64;
         let n = self.n;
         let mut i = 0;
         while i < self.pending.len() {
-            if n - self.pending[i].sample <= hold {
+            if !all && n - self.pending[i].sample <= hold {
                 i += 1;
                 continue;
             }

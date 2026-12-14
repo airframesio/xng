@@ -339,6 +339,26 @@ fn direct_and_repeater_copies_are_both_reported_synth_iq() {
 }
 
 #[test]
+fn finish_reports_a_packet_held_at_the_end_of_input_synth_iq() {
+    // The input stops one bit after the trailer, inside the trailer vote:
+    // the packet comes out of finish(), not process().
+    let mut bits = build_spec_packet(0, 0b11, 0, 61135, 88, 0, 0, 1, 0, 0, 0, 1, 0);
+    bits.push(1);
+    let mut burst: Vec<u8> = (0..24).map(|i| ((i + 1) % 2) as u8).collect();
+    burst.extend(&bits);
+    burst.push(1);
+    let audio = modulate::afsk_audio(&burst, CHANNEL_RATE);
+    let iq = modulate::fm_modulate(&audio, CHANNEL_RATE, 0.0, 0.8);
+    let mut dec = EotChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
+    assert!(dec.process(&iq).is_empty());
+    let frames = dec.finish();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0].frame.unit_addr, 61135);
+    assert_eq!(frames[0].frame.repeater, Some(false));
+    assert!(dec.finish().is_empty());
+}
+
+#[test]
 fn channel_decoder_recovers_with_carrier_offset_via_ddc_synth_iq() {
     // Off-center carrier in a wider capture: the DDC mixes it down and the
     // tone correlators ignore the discriminator DC from residual tuning error.

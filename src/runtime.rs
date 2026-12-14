@@ -1440,7 +1440,8 @@ fn iridium_wide_messages(
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
     /// and an ident still being keyed, a sonde frame cut short, a navaid's
-    /// last partial report interval.
+    /// last partial report interval, an EOT packet still held for its
+    /// trailer vote.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
         if let Self::IridiumWide(dec) = self {
             // Bursts still demodulating on the worker pool at end of stream.
@@ -1539,6 +1540,20 @@ impl ModeChannel {
             let msgs = fpv_messages(det, &events, freq, &prov);
             let seen = msgs.len() as u64;
             out.push(ChannelOut { freq, level: det.level_dbfs(), msgs, seen, ok: seen });
+            return;
+        }
+        if let Self::Eot(dec) = self {
+            // Packets still held for the trailer vote when the input ended.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_eot::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let msgs: Vec<Message> = dec
+                .finish()
+                .iter()
+                .map(|f| xng_mode_eot::to_message(f, freq, level, false, prov.clone()))
+                .collect();
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
             return;
         }
         if let Self::Navaid(dec) = self {

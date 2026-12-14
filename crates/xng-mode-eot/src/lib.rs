@@ -135,6 +135,17 @@ impl EotAudioDecoder {
     pub fn process(&mut self, audio: &[f32]) -> Vec<EotDecodedFrame> {
         self.packets.clear();
         self.demod.process(audio, &mut self.packets);
+        self.frames()
+    }
+
+    /// End of input: returns the frames still held for the trailer vote.
+    pub fn finish(&mut self) -> Vec<EotDecodedFrame> {
+        self.packets.clear();
+        self.demod.finish(&mut self.packets);
+        self.frames()
+    }
+
+    fn frames(&mut self) -> Vec<EotDecodedFrame> {
         self.packets
             .drain(..)
             .filter_map(|p| {
@@ -213,6 +224,11 @@ impl EotChannelDecoder {
             self.prev = x;
         }
         self.audio.process(&self.audio_buf)
+    }
+
+    /// End of input: returns the frames still held for the trailer vote.
+    pub fn finish(&mut self) -> Vec<EotDecodedFrame> {
+        self.audio.finish()
     }
 
     /// HOT -> EOT commands decoded since the last call.

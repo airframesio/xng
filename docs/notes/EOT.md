@@ -96,8 +96,9 @@ Entry points:
 - The lanes of one burst finish within about a bit of each other. A
   packet is held for two bits while they vote on its trailer, each lane
   weighted by its trailer margin over the median margin of its 63 checked
-  bits. When no lane's margin agrees with its reading, the trailer is left
-  out (unknown).
+  bits. When no lane's margin agrees with its reading, or the votes
+  cancel exactly, the trailer is left out (unknown). At the end of the
+  input the packets still held are reported.
 - The same packet again within 0.5 s is reported once if its trailer
   matches too. A direct copy (trailer 1) and a repeater's copy (trailer 0)
   of the same packet are both reported: off air they come 0.12-0.48 s
