@@ -181,14 +181,30 @@ check_max dsc_vhf_max "$dsc_vhf"
 # points at a clone with its LFS files and ffmpeg + numpy are present. Counts
 # S-5800 frames whose packet CRC passes after RS(16,12) correction:
 # ATCSspec200 = four inbound locomotive frames, Atcssample1 = two inbound
-# wayside indications.
+# wayside indications. ATCS Monitor site samples (SCRRA Metrolink, 2004-2007,
+# atcsmon/): atcsmcp = six inbound wayside frames, atcsbcp = fifteen
+# outbound base station frames (the only outbound traffic in the corpus),
+# atcs = acknowledgements from a base (3 on the audio path, 2 on this one).
 ATCS_DIR="${XNG_CORPUS:-}/iq/atcs"
 if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v ffmpeg >/dev/null \
   && python3 -c "import numpy" 2>/dev/null; then
   tmp=$(mktemp -d)
   for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
+    [ -f "$ATCS_DIR/${rec%%:*}.mp3" ] || continue
     python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
     check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
+  done
+  rm -rf "$tmp"
+fi
+# ATCS Monitor site samples: checked on their own, each when present.
+if [ -n "${XNG_CORPUS:-}" ] && [ -d "$ATCS_DIR/atcsmon" ] && command -v ffmpeg >/dev/null \
+  && python3 -c "import numpy" 2>/dev/null; then
+  tmp=$(mktemp -d)
+  for rec in atcsmcp:atcs_real_atcsmon_mcp atcsbcp:atcs_real_atcsmon_bcp atcs:atcs_real_atcsmon_ack; do
+    if [ -f "$ATCS_DIR/atcsmon/${rec%%:*}.wav" ]; then
+      python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/atcsmon/${rec%%:*}.wav" "$tmp/atcs.cs8"
+      check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
+    fi
   done
   rm -rf "$tmp"
 fi

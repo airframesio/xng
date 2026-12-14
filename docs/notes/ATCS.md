@@ -14,9 +14,22 @@ wayside equipment (code line, switches, detectors).
 | `Atcssample1.mp3` (FM audio) | 2 | 2 | Inbound wayside `78026750380202` to host `2802015675`, P(S) 18 and 19, 13-byte indications |
 | `Atcs_AF.mp3` | 0 | 0 | No S-5800 frame sync in the clip |
 | `atcs_IQ.wav` | 0 | 0 | Only an unmodulated carrier |
+| `atcsmon/atcsmcp.wav` (FM audio, SCRRA Tustin, 896.9875 MHz) | 6 | 6 | Inbound code line indications from five control points `7.340.504.0xx.02.02` to host `2.340.04.5504`, one acknowledgement; one repeat shows `unchanged` |
+| `atcsmon/atcsbcp.wav` (FM audio, SCRRA Sierra Peak base, 935.9875 MHz) | 15 | 15 (4 corrected symbols in all) | **Outbound** base traffic: 7 group 2 commands from host `2.340.06.5506` to wayside radios `5.340.01.06.30`/`.28`, one group 2 message to locomotive `1.340.1008760202`, 7 acknowledgements to waysides and the locomotive |
+| `atcsmon/atcs.wav` (FM audio, 2004) | 3 | 3 on the audio example, 2 on the IQ path | Base acknowledgements to three control points |
 
 Bench gates (private corpus only): `atcs_real_spec200 >= 4`,
-`atcs_real_sample1 >= 2` (CRC-good frames, `bench/run.sh`).
+`atcs_real_sample1 >= 2`, `atcs_real_atcsmon_mcp >= 6`,
+`atcs_real_atcsmon_bcp >= 15`, `atcs_real_atcsmon_ack >= 2` (CRC-good
+frames, `bench/run.sh`). The base clip decodes 15 of 15 at 11.025, 22.05,
+44.1 and 48 kHz too.
+
+The SCRRA (Metrolink, ATCS network 340) indications use the same layout as
+the Union Pacific ones (address octet 00, one-octet count and bit count),
+so that on-air layout is now seen on two railroads and in a Siemens manual.
+The group 2 labels the base sends (2.3.4, 2.6.0) are not in Specification
+250 revision 3.0; group 2 also holds Siemens' own labels, so they are
+probably vendor messages and are left unnamed.
 
 ## What a decoded message carries
 
@@ -72,8 +85,8 @@ Not done:
   territory, and draws track diagrams from them; xng has no such database
   and reports bit numbers.
 - The field layouts are those of Specification 250 revision 3.0 (1993).
-  None of them has been seen on a real recording yet (the six real frames
-  are code line indications and one vendor message), and equipment on the
+  None of them has been seen on a real recording yet (the 30 real frames
+  are code line indications, acknowledgements and vendor messages), and equipment on the
   air sends revision 4 layouts for at least some messages. Revision 4.0 of
   the specification, its main body, the recall message 9.1.8 and the
   vendor group 98 are not in the copy that was read. Lists (health lists,
@@ -225,6 +238,8 @@ its territory files.
   in xng; the datagram CRCs as printed do not check (two lines carry one
   CRC over different octets), so they are a header test only. All fifteen
   packets are in xng-corpus `iq/atcs/packets.jsonl`.
+- ATCS Monitor site audio samples (atcsmon.com/samples.html, 2004-2007
+  Wayback captures; xng-corpus `iq/atcs/atcsmon/`).
 - Real recordings: Signal Identification Wiki ATCS page (xng-corpus
   `iq/atcs/SOURCES.md`).
 - No GPL code (ATCS Monitor is closed source anyway; nothing was copied).
@@ -268,10 +283,11 @@ uncalibrated RTL-SDR.
 
 - Hard decisions only. A block with 3+ symbol errors fails. Erasure
   decoding from soft levels could recover some.
-- Six real frames from two recordings is a small sample, and both are
-  inbound (mobile to base) scanner audio. No off-air IQ recording yet.
-- Outbound base frames (continuous transmission, busy bits toggling) have not
-  been seen on a real recording yet.
+- 30 real frames from five scanner-audio recordings, two railroads; no
+  off-air IQ recording yet.
+- Outbound base frames: 15 on one 8 s clip (busy bits clear, as the
+  radio layer expects). The clip is a single burst sequence; a long
+  continuous base recording would test frame-to-frame tracking more.
 - Application layer: code line messages only, bits unnamed (see above).
 - 2026-12-12: full label list (362 names) and field layouts for about 60
   labels from Specification 250 revision 3.0; code line layouts 3 and 4;
@@ -279,3 +295,5 @@ uncalibrated RTL-SDR.
 - 2026-12-13: search for more public recordings found none beyond the
   Signal Identification Wiki ones; added real packets from two more
   Siemens manuals and the Rail Watch page as tests instead.
+- 2026-12-14: the ATCS Monitor site's samples (via the Wayback Machine)
+  added 24 CRC-good frames, the first 15 from a base station; gated.
