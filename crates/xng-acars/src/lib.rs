@@ -12,8 +12,10 @@ pub mod adsc;
 pub mod agm_uplink;
 pub mod airbus_dmu;
 pub mod airline5z;
+pub mod aoc;
 pub mod arinc622;
 pub mod arinc702;
+pub mod bizjet;
 pub mod cpdlc;
 pub mod block;
 pub mod cfb;
@@ -129,6 +131,15 @@ pub enum AcarsApp {
     /// slash reports, Air Canada 4R), the label 52 ground clock and a few
     /// request and ground messages.
     ShortOps(short_ops::ShortOps),
+    /// Airline operations message on 1L (downlink), 3L or 4L (uplink) from
+    /// the Lufthansa group, Austrian, Eurowings, Air Dolomiti and the German
+    /// Air Force, read with the AOC character tables or sent plain.
+    Aoc(Box<aoc::AocMessage>),
+    /// Business aviation message (ARINCDirect, Satcom Direct, FDF), plain
+    /// or keyed with the BIZJET tables: label 41/42 uplinks, downlink
+    /// reports, label 17 automatic position reports, 8X reject notices and
+    /// label 44 reports.
+    Bizjet(Box<bizjet::BizjetMessage>),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -282,6 +293,14 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .then(|| wxrq::parse(label, text))
             .flatten()
             .map(AcarsApp::WeatherRequest)
+            .or_else(|| aoc::parse(label, text).map(|a| AcarsApp::Aoc(Box::new(a))))
+            // A gate message in the MSG01 layout stays a gate report (below).
+            .or_else(|| {
+                (!matches!(label, "41" | "42") || gate::parse_report(label, text).is_none())
+                    .then(|| bizjet::parse(label, text))
+                    .flatten()
+                    .map(|b| AcarsApp::Bizjet(Box::new(b)))
+            })
             .or_else(|| qseries::decode(label, text).map(AcarsApp::QSeries))
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m))))
             // A loadsheet behind a short-label header (label 30) is richer
@@ -321,10 +340,20 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         _ => None,
     });
     // Free-text position reports (labels 20/POS, 4J, H1 POS) → lat/lon.
-    out.position = position::decode(label, text);
+    out.position = position::decode(label, text).or_else(|| out.app.as_ref().and_then(app_position));
     // Winds-aloft / met from the 4J POSWX position-weather report.
     out.met = met::decode(label, text);
     out
+}
+
+/// The aircraft's position from a structured report the text-based
+/// position parsers do not read (AOC position reports).
+fn app_position(app: &AcarsApp) -> Option<position::Position> {
+    match app {
+        AcarsApp::Aoc(a) => Some(position::Position { latitude: a.latitude?, longitude: a.longitude? }),
+        AcarsApp::Bizjet(b) => Some(position::Position { latitude: b.latitude?, longitude: b.longitude? }),
+        _ => None,
+    }
 }
 
 /// Decodes the ACARS message inside a MIAM single transfer: the whole text
@@ -389,6 +418,8 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::ShortOps(r) => Some(r.summary()),
+        AcarsApp::Aoc(a) => Some(a.summary()),
+        AcarsApp::Bizjet(b) => Some(b.summary()),
         AcarsApp::Miam { frame, inner } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
                 "MIAM v{} {}{}{}{}{}",

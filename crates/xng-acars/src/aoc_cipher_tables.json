@@ -1,0 +1,195 @@
+{
+  "description": "Character tables for AOC (labels 1L/3L/4L, Southwest 37/40) and BIZJET messages, from lib/utils/aoc_cipher_tables.ts. Each set has nine tables; position i of a table holds the plain character sent as alphabet[i]; unread marks positions not yet seen.",
+  "unread": "¤",
+  "alphabets": {
+    "A44": " ()*+,-0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "B44": " (),-./0123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "C92": " !\"#$%&'()*+,-0123456789;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~",
+    "P95": " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+  },
+  "sets": {
+    "LH_MAIN": {
+      "note": "Lufthansa mainline narrowbody and widebody",
+      "alphabet": "A44",
+      "stepping": true,
+      "uplinkInverse": true,
+      "tables": [
+        "PHB-5DS2OLR7VYJ9*4K6TE, N:WC0IAQ)3Z8G(M1+UFX",
+        "V+8TI-)Y602M9O4BJF(GLZAP1N5 U*7HDXKS:C,REW3Q",
+        "O6SF,4J7LQVWYT)1H93XR I+D8M:-ANG2(5UKPB0*ZEC",
+        "MSI3PE(V*Z925,GXD8F)COYKUR61: 4NHA+Q07WBL-JT",
+        "R-SW1+6IH8BFXUZ)LDTMJ50(C Y9N,EV4:Q*GK7A2O3P",
+        "EKCOITMA(V7Y-93R5*+1QHBU:48N Z)WFJLD6,S2P0XG",
+        "X2Z)1M7S6CU4EJHP8+9ODYKR*F 35VIL-NT(AB0Q:G,W",
+        "MB49QXK(T-1O36V*I8H,WL7AP2SEZ: J5)NCU0DYR+GF",
+        "CI*X3258,AKEYS7QUHODJ+TZ49)G1W6PL :-BRVN(F0M"
+      ]
+    },
+    "EW_V": {
+      "note": "Eurowings (some tails send without stepping)",
+      "alphabet": "A44",
+      "stepping": true,
+      "uplinkInverse": true,
+      "tables": [
+        "B3IU19):MX864(SQ+-HTL AOYCE0V7PG*RJ25,ZNDWKF",
+        "L+82(B7JVOHE:X5ZP0DAR16 )W4ING,T9CFK*3MYQ-US",
+        "WSG96R2A-CYIP1,4EU5 M+O8FN(L0JXVB3DQHZ*:T7)K",
+        "L71ETJH8Y39-+0OQ5(K)S4D6NGX W,2M:BPAUIFCZ*RV",
+        "A*62K4U)C,E:RPWGM0V3B O+F9TLN7IQ(S-YDZX158JH",
+        "TME(G-IORVC4LY27:PQ9K1UX *A5DHNWB86,3)0FJZ+S",
+        "S0O-WEUZ9*7,Q4M2H)6:J+DYNVRF1 AG3LTPXC(I85BK",
+        "MAYERPD3-5(7BJTGL90)S8OC I2X6H4V,1NFKZ:Q*+UW",
+        "S516C8IA)TKV3R+XZP(4WGU7L- *BQ:JEN29,ODYHM0F"
+      ]
+    },
+    "LH_A350": {
+      "note": "Lufthansa A350 (larger character set)",
+      "alphabet": "C92",
+      "stepping": true,
+      "uplinkInverse": true,
+      "tables": [
+        "Kps¤b!@vUM3,WRB8O-)E175Y<l?¤]xL2TGAZ9Q0+NDJV6X 4S(CF*IHPz;f¤&¤ncw=|ht\"^qek'ygj[oradi%mu`¤¤¤¤",
+        "P&\\#¤}pxY*X1(26DEHM9TKRUb¤¤r?u)C7WO0N FB4,-QILSGAZ35J8+Vmqkygt[%els'~zo<_>a@!{vh\"]|;c=jfwnid",
+        "Qem#sqfc9FZWO6L17BXI*U4,!¤¤a[hEYHP +2K5TAMCNV80(-JRG)SD3¤¤¤nv¤go'`wb\"?\\}jrut^d=xl~zp$i%;¤{yk",
+        "R=`#¤w\\lI-*Y3U5EC816QKMW{n¤¤}q4OZ,JBS7H0()GPANV DX+2LT9Fdtg\"yr<]mac|hseo%?'!k[uz_x~fp$bijv¤&",
+        "Odm¤r%]¤)Z+,XQH75MVSE482n¤¤p\"¤U9DL1W*F-AR36KY(NI GCJ0PBTka}iuzqj?!we&^={lbty$h`;o|c\\~f@[xgvs",
+        "N&@¤¤xg^MIUXZVRQJ931-DSF>¤¤o{kHW5 P2B+O8KETL0C)4Y6,*A(7Gcqh¤em`vfn;$bi[r|=]%d?lazpy~s\"ju¤wt!",
+        "Rfg¤¤ixk19WT4Z5F7HB-OX*)a¤=m|>0AMS(I6DY U2EQ,8G3KNPC+JLVy\"[d_¤c?}&ls]^hnewqj!u<$`z'b@o;%vrpt",
+        "P=\"#st^vVT,XY3M6O8(EGLIRk¤{w_aQ1F7W- 4NC)KZHBS+D0A59U*2Jhfd?ny$gox[`ui<|b>&\\l~rem!j'c@qp¤z¤¤",
+        "Hgu¤qin=4JY,)1F-UCPSM86V't¤¤~xBLR*ITE9X5O02W(GA7Z+DN K3Qv?rca¤};hsdm!^pz>ywj%b{@[e<k&f\\$ol¤¤"
+      ]
+    },
+    "LH_NEO": {
+      "note": "Lufthansa A320neo family",
+      "alphabet": "A44",
+      "stepping": true,
+      "uplinkInverse": true,
+      "tables": [
+        "KFBI)+Q2M9OU4R86WYLEC0AP7*JNS3-VH Z:XG5(,1DT",
+        "T*X-AV3H4O86IMCQ9Z,5JR:BNG1( YUK7+EF02PWLS)D",
+        "RO2JY9D(H*TLWB60+7CP3 KX)-8FNS:QUA,I5EZM1G4V",
+        "S-C4,)XL5IGY2KQOV8R7D9W3J A+:MHN6Z(TB01*EPUF",
+        "EI5MT8*7DWR2G3B,PK HZ(O+1A6UF90JC-N4Q:VLSX)Y",
+        "I1R6Z:FL(C5TWP+U3Y4SJD,MX9 0QAGV)7-O*KB2N8EH",
+        "MF6K1R2)JVD,A8H4YTG*:PU7BL-E3 ZQIO0(W5+NCS9X",
+        "QXJWH7*ET3Z8-O4:)CYK+51DRNI V9(P0,FAS2LBU6GM",
+        "RM(0E3KA1Y5CPGIX79-SFLB 8HW*2OQZDN4:)J,6TU+V"
+      ]
+    },
+    "EN_DOL": {
+      "note": "Air Dolomiti (uplinks on 4L, no stepping)",
+      "alphabet": "A44",
+      "stepping": false,
+      "uplinkInverse": false,
+      "tables": [
+        "SMXZ4E86*BKO13:HT, PQ5DUNGJY2)9CV-L+R7A0I(FW",
+        "VY5)9R(2G1-8+PI4DT0HW*MA6S EL3QKC7Z:U,OXFJNB",
+        "G5+E:WLU7YAJR-*03OTC8N 1F,4KXPHQ(VD)6I2MS9ZB",
+        "K5JWN-U7R+9AP3(Y1E*6TIM:BQDX04FCVLO,82 GSZ)H",
+        "X2M8B6F)ILSO4,ZDR0G3N*Y UEK5T9PQAH-1(C7W+J:V",
+        "QYN-0S6M3UB9*KEPGX2RC8J(O,W)FZ7V4+1A I:L5DHT",
+        "J0:DS8G-UO1(B4LX+6ICQ VKN3FTAZ5H*W9E2MR,7Y)P",
+        "M5*KG)TIE,R09VY2P7:SH1DXL+UN8O(Q4B-JFZW6 A3C",
+        "S9AU4FW+(1*L-58DZQ)GV6M3EPJB ,RCYT07:K2IXHON"
+      ]
+    },
+    "OS_OE": {
+      "note": "Austrian (no stepping)",
+      "alphabet": "B44",
+      "stepping": false,
+      "uplinkInverse": true,
+      "tables": [
+        "GZKC0U(Q)ES5WY/9-NIVBXO1D.R6:ALJ42TF 7M,P8H3",
+        "9P0(,-BLF.WUDSZ:I7TER YK4A)OCJ2Q/G6X8M3H1V5N",
+        "Q3Z97HIUYD.MRKEBTX5(NOC-:2GW)0SV8L16/ P4A,FJ",
+        "E:OKSIZQ36GV)9/,X1H(JR5MA0D W8PBU4NF.Y2TC7-L",
+        "SGZ495MY QU8KC2/-(W3VFAR1LT7,I:JDN0XB6O.HPE)",
+        "3N9XGK-PFW1,7R(:0C8JQ/O)E6YT2A V.B5HMI4DSZLU",
+        "BH-)JX4Q61O7.L9U3(5PDMI,W2FCS:YG08NAK/TRZE V",
+        "SU7/QLFWB39H,2D6).GV5ROC8K0Z-E :A14MTN(IPYXJ",
+        "2CU4XDLO-RYPFVKIT5(3BZ.SJ8G WQ1)MN,6E97A/0H:"
+      ]
+    },
+    "GAF_319": {
+      "note": "German Air Force A319",
+      "alphabet": "A44",
+      "stepping": true,
+      "uplinkInverse": true,
+      "tables": [
+        "R*B05J7,OYEU9L3GPWISM6A+NZF1:DVQK4( XC-T2H8)",
+        "MQ1KIFSU2+5)OYW,86*3DL7R 9XHN(-V0BGP:4JECZAT",
+        "B6EG-+Q9YT1RHU3LXJFOV K5AN)078ZISDM,2WP:C4*(",
+        "FOV-5JIM)1X7A4U9DS3H(Q+W:CRN K6PY0E8T*,BZG2L",
+        "SA79OE*(5Q0D,WGXJMLYU-F8PB4I)N T1:CV+H6R2KZ3",
+        "V1KR3G6FL-TW8*DIOB,ES7XM2J9 A+NHQU)450C(Z:YP",
+        "CV(1GXL3UE,5SJZ:7QB8OHT0*Y 4KD9NWFR2MP+)-AI6",
+        "P9IBT¤-ZARFX246HKDVJYC)Q7GM¤,SOW N5E(+3L108U",
+        "KSQMFOCI(+1-98Y365P*:L4EZWHTB2,J7 NA0RDG)UXV"
+      ]
+    },
+    "GAF_350": {
+      "note": "German Air Force A350 (larger character set)",
+      "alphabet": "C92",
+      "stepping": true,
+      "uplinkInverse": true,
+      "tables": [
+        "G¤¤¤¤¤¤¤X4TRLMF+1WI6K)U2¤¤¤¤¤¤HYBO3S N-(Z7CQ,E0*VJ59DA8P¤¤¤¤w¤%>d{muh\\jq;_xo!a¤~@s\"'^b¤¤¤¤¤¤",
+        "H¤¤¤¤¤¤?C3JVX0+AM8U(E2Q5¤¤¤¤¤¤LRW4DONB7 G-IK1Z9P,FT6*Y)S¤¤¤¤c¤>]ovj&`d~rl$<[g|¤t!b_p;i¤f¤¤¤¤",
+        "W¤¤¤¤¤]¤P7CUG21SE49ZI0XM¤¤¤¤\"¤FRL3BV8*J,YN6QD -H)T+OA5(K¤¤¤¤\\¤^'n>cguq[{jx~els¤<|wai@%`d¤¤¤¤",
+        "T¤¤¤¤¤¤¤)2I7RX(VM51F+L4D!¤¤¤¤¤3UPGY6NB9K-EZHS OA,W*J0C8Q¤¤¤¤e¤&lsi@`dtwoa]<qg\"¤|uby^m$¤[¤¤¤¤",
+        "I¤¤¤¤¤¤¤BY7S+UXE4(L,G19P¤¤¤¤~¤OFVZ83 NHA*KRW5D0-M6J)CT2Q¤¤¤¤=¤;oj@[dtzh¤%w>ybf¤l\"_}\\n{¤s¤¤¤¤",
+        "T¤¤¤¤¤¤¤3BV6FYI5(D29RL+M¤¤¤¤|¤U1KEQZH-O4S7NCA8X *J,W)G0P¤¤¤¤h¤<n\\ud}i%_q?gkx{s¤a\"pe^yl¤~¤¤¤¤",
+        ")=¤¤¤¤¤¤M4I2DQO8U6F+SK1Y¤¤¤¤¤¤(EPX0J-NT5Z9BR3H CV7L*,GAW¤¤¤¤p¤>mweq]|ah¤%j_;c~¤o\"@sg'\\¤{¤¤¤&",
+        "T|¤¤¤¤¤¤RPUBZY(L5WD)J1+F¤¤¤¤¤¤0XKQ,G4C8O 7NV*I6E2M-A39SH¤¤¤¤l¤\"t^ke};owuqb{%my¤[hp`c']s¤¤¤¤¤",
+        "Rw¤¤¤¤¤¤8OIUX54E(S+LB27V¤¤¤¤}¤Q6CWHMA9*FTZ G1KN,3Y)J0-DP¤¤¤¤p¤m%@ud`q<h]~jx>b'¤s|o\"\\ak¤¤¤¤¤¤"
+      ]
+    },
+    "SWA": {
+      "note": "Southwest Airlines (labels 37 and 40, no stepping)",
+      "alphabet": "B44",
+      "stepping": false,
+      "uplinkInverse": true,
+      "literals": {
+        "downlink": {
+          "*": "*",
+          ">": "+"
+        },
+        "uplink": {
+          "*": "*",
+          "?": "?",
+          "'": "'",
+          "#": "#",
+          "_": "_"
+        }
+      },
+      "tables": [
+        "VIK86MRN5-0PZS4UYXACEHLOTW BGD.123Q(7J9:F)/,",
+        "HG.KZL97QY15WRVTN4JA06(D ,:3MPBICU/8EOFSX)2-",
+        "4GXE/QU5FT)20P8RSJ-169AWHLB.,37MNVCYODIKZ (:",
+        "1BEHMPSUY,048DG269JLOQTWZ (-/37:ACFIKNRVX).5",
+        "3579BDFHJLNPRTVXZ(,.02468:ACEGIKMOQSUWY )-/1",
+        "AGFEDCBRQPONMLKJIH:9876543210/.-,)( ZYXWVUTS",
+        ":.02468ACEGIKMOQSUWY )-/13579BDFHJLNPRTVXZ(,",
+        "1MDS/JQ.OWZ79LNR532-6(: ,APEFTVIKYB08H)U4CXG",
+        "6LQMSR UZYVX(7:3-5KPTACB)021,894NODGJEFIHW./"
+      ]
+    },
+    "BIZJET": {
+      "note": "Business aviation datalink: ARINCDirect, Satcom Direct and FDF (labels 41 and 42 uplinks; 17, 41-44, 48, 49, 4A, 4E, 88 and 8X downlinks)",
+      "alphabet": "P95",
+      "stepping": false,
+      "uplinkInverse": false,
+      "tables": [
+        "nd*CQz'48pOw]@;^ PG+SHE~oJ$cmt?9M1`FV5RITDl)6Uf.:q\\3Xgu!=y#xLvZNYs,BKra_i%/<0(W>¤7[-¤hj|eA\"&bk2",
+        "(uxf d/_*9F$02gW3R¤1Uyz-q6BOZ¤¤pn8¤vjS~<e,;asbPGt5¤h.w+)EJ@]=7?:X\\rk#T>\"HQcIV4¤KYCNMDlLo[!i¤A¤m",
+        "¤L[*.(Dy2YoE-4KqOFJ@i<!¤M8)u¤wS=H¤¤d5bs\\CB3?N~+I7¤mVT>9 U;#vafkxZcQhR6Wn¤'\"etP/Gl,g¤1jXA0r_:]¤p",
+        ")2¤./Wc0Ew{9yK]Ao\"?-'#:B@r8<sOi¤C$h=T!5S4;nIXQN[ka>qj¤,b6*Hz1 J_V7xmlp+f&RuMZ3UdPLDv}|YG¤\\Ft(ge",
+        "QqFYV@WZe,`v/_lM;¤HASpK.&2=#[x: o<95w?C+¤TPzR)-OyD~XI(%'EghrcNJB7>dm38bUG$0j\\¤f6tua]n4\"*1iks!L{",
+        "2<Tg{ebd75(=.x1pjD-KRSM,¤48 HsQG[Z#3WO\\t¤J/;EN+Xh:)Fu!¤$aq~Vk%zC9L¤PY'60*UiovrmB?_@I]\"&lAnfywc>",
+        "L:qvA j{R,P.kM0#3s>Q2CFXo=¤15\\dOa}i\"8Nu;h!n[(7?Ug+/zW6reSIwtJE)Y*¤¤fcm¤&p-x9K4Z~<]DVb%$_BTyGlH@",
+        "J('?x¤gm>=-pPnfyBi_¤\\#rD)]A<$EcUdZ :kvt¤bqY70a¤hL;Vz[¤sC@1,.Fo+u46*8R2H¤¤QXw\"T/&jNlO9S5¤MGKeI3W",
+        "JRj(gHdqK%[N6LM¤D8p>0.3¤1k&Qx@n=s^5/$zrET;_?Sc4CBXaeYf)Fw`9¤O]iv:t*,UG\" 2#A!'bZWluI7m-hyo<\\+PV¤"
+      ]
+    }
+  }
+}
