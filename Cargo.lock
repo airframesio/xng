@@ -5075,7 +5075,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-ft8"
-version = "0.39.1"
+version = "0.40.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -5308,7 +5308,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-wspr"
-version = "0.39.1"
+version = "0.40.0"
 dependencies = [
  "chrono",
  "num-complex",
