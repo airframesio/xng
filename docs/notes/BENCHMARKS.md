@@ -109,7 +109,7 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | DME | ident CNR, 919 pairs/s | independent peak count 919/s | Colmenar VOR-DME, Estévez (CC BY) | ident, 950-1100 pp/s gate |
 | VOR | KLO 118.9°/119.6°, ARL 115.1°-115.3° | voracious ~119° / ~115° | voracious off-air fixtures rebuilt as IQ | radial within 2°, idents |
 | ILS localizer | DDM +0.129 | 0.128 from the envelope's own tones | voracious off-air fixture, 110.70 MHz | DDM within 0.010 |
-| ATCS | 6 of 6 frames, both CRCs good | — (no open decoder to run) | two sigidwiki recordings (xng-corpus) | floors 4 and 2 |
+| ATCS | 30 frames, both CRCs good (15 outbound base frames) | — (no open decoder to run) | two sigidwiki recordings and three ATCS Monitor site samples (xng-corpus) | floors 4, 2, 6, 15, 2 |
 | LoRa PHY | 14 of 14 frames, payloads match | dataset ground truth | EPFL LoRaIQ slice (SF7/125 k, SF10/250 k) | — |
 | DJI DroneID | 14 of 14 bursts | DroneSecurity receiver 8 of 14 | RUB-SysSec Mini 2 + Mavic Air 2 captures | corpus test (skips without `XNG_CORPUS`) |
 | Remote ID Wi-Fi beacon | 42 of 42 beacons; 3,383 across 7 captures, 0 field differences | tshark 4.2 (identical) | Open Drone ID samples + synthetic captures | floor 42 |
