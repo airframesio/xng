@@ -312,6 +312,9 @@ fn multi_fronts(fs: f64, offsets: &[f64]) -> Vec<(&'static str, Vdl2MultiChannel
         ("new", Vdl2MultiChannelDecoder::new(fs, offsets).unwrap()),
         ("new_shared", Vdl2MultiChannelDecoder::new_shared(fs, offsets).unwrap()),
     ];
+    if let Ok(d) = Vdl2MultiChannelDecoder::new_fastconv(fs, offsets) {
+        v.push(("new_fastconv", d));
+    }
     if let Ok(d) = Vdl2MultiChannelDecoder::new_channelized(fs, offsets) {
         v.push(("new_channelized", d));
     }
@@ -323,13 +326,12 @@ fn multi_fronts(fs: f64, offsets: &[f64]) -> Vec<(&'static str, Vdl2MultiChannel
     v
 }
 
-/// The default front end on the live 7-channel plan is the 2× oversampled
-/// channelizer (PERF-20).
+/// The default front end on the live 7-channel plan is fast convolution.
 #[test]
-fn multi_channel_default_front_is_oversampled_channelizer() {
+fn multi_channel_default_front_is_fastconv() {
     let dec = Vdl2MultiChannelDecoder::new(2_400_000.0, &PLAN_OFFSETS).unwrap();
     let front = dec.describe_front();
-    assert!(front.starts_with("channelized ") && front.contains("Twice"), "got {front}");
+    assert!(front.starts_with("fastconv "), "got {front}");
 }
 
 /// A plan the 2× channelizer cannot serve falls back to the shared

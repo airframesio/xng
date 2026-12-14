@@ -2,6 +2,7 @@
 
 use num_complex::Complex;
 use xng_mode_acars::modulate::{burst_iq, FrameSpec};
+use xng_dsp::Oversample;
 use xng_mode_acars::{AcarsChannelDecoder, AcarsMultiChannelDecoder};
 use xng_types::{MessageBody, Provenance};
 
@@ -318,8 +319,8 @@ fn shared_front_end_decodes_many_channels() {
 
 #[test]
 fn both_front_ends_decode_equivalently() {
-    // The channelizer (default) and the shared-decimation fallback must both
-    // decode the same raster channels — the front end is a CPU choice, not a
+    // The default (fast convolution), the channelizer and the shared
+    // decimation must all decode the same raster channels — the front end is a CPU choice, not a
     // correctness one. Offsets are on the 25 kHz airband raster.
     let fs = 2_400_000.0;
     let offsets = [50_000.0, -75_000.0, 150_000.0];
@@ -360,12 +361,17 @@ fn both_front_ends_decode_equivalently() {
         got
     };
 
-    let channelized = decode(AcarsMultiChannelDecoder::new(fs, &offsets).unwrap());
+    let default = decode(AcarsMultiChannelDecoder::new(fs, &offsets).unwrap());
+    let channelized = decode(
+        AcarsMultiChannelDecoder::new_channelized_with_oversample(fs, &offsets, Oversample::Twice)
+            .unwrap(),
+    );
     let shared = decode(AcarsMultiChannelDecoder::new_shared(fs, &offsets).unwrap());
+    assert_eq!(default, shared, "front ends must decode identically");
     assert_eq!(channelized, shared, "front ends must decode identically");
-    assert_eq!(channelized[0], ["FRONT END ONE"]);
-    assert_eq!(channelized[1], ["FRONT END TWO"]);
-    assert_eq!(channelized[2], ["FRONT END TRE"]);
+    assert_eq!(default[0], ["FRONT END ONE"]);
+    assert_eq!(default[1], ["FRONT END TWO"]);
+    assert_eq!(default[2], ["FRONT END TRE"]);
 }
 
 /// On the real 16-channel US plan the channelizer's bins are 50 kHz — twice
@@ -373,10 +379,11 @@ fn both_front_ends_decode_equivalently() {
 /// without an anti-alias stage that decimation folds the rest of the bin
 /// (half of it outside the channel) into the passband: ~2.7 dB of extra noise
 /// at the decode threshold. The front end is a CPU choice, not a sensitivity
-/// one, so at a marginal SNR the default (channelizer) front end must decode
-/// as well as the shared-decimation one on the same captures.
+/// one, so at a marginal SNR the default (fast-convolution) front end and the
+/// channelizer fallback must decode as well as the shared-decimation one on
+/// the same captures.
 #[test]
-fn channelizer_matches_shared_sensitivity_on_us_plan() {
+fn front_ends_match_shared_sensitivity_on_us_plan() {
     const PLAN_MHZ: [f64; 16] = [
         130.425, 130.45, 130.55, 130.825, 130.85, 131.125, 131.25, 131.425, 131.45, 131.475,
         131.525, 131.55, 131.65, 131.725, 131.825, 131.85,
@@ -392,10 +399,14 @@ fn channelizer_matches_shared_sensitivity_on_us_plan() {
     let lead = (0.3 * fs) as usize;
     let tail = (0.1 * fs) as usize;
 
-    // This test only means something if `new` actually built the channelizer;
-    // it falls back to the shared front end otherwise.
+    // `new` must build the fast-convolution front end on this plan, or the
+    // first count below measures a fallback.
     let front = AcarsMultiChannelDecoder::new(fs, &offsets).unwrap().describe_front();
-    assert!(front.starts_with("channelized"), "`new` fell back to the shared front end: {front}");
+    assert!(front.starts_with("fastconv"), "`new` fell back: {front}");
+    let channelizer = || {
+        AcarsMultiChannelDecoder::new_channelized_with_oversample(fs, &offsets, Oversample::Twice)
+            .unwrap()
+    };
 
     let decoded = |mut dec: AcarsMultiChannelDecoder, iq: &[Complex<f32>]| -> bool {
         dec.hold_squelch_open(true);
@@ -408,7 +419,7 @@ fn channelizer_matches_shared_sensitivity_on_us_plan() {
         ok
     };
 
-    let (mut channelized, mut shared) = (0u32, 0u32);
+    let (mut fastconv, mut channelized, mut shared) = (0u32, 0u32, 0u32);
     for trial in 0..TRIALS {
         let mut iq = vec![Complex::new(0.0f32, 0.0f32); lead + burst.len() + tail];
         for (i, s) in burst.iter().enumerate() {
@@ -419,19 +430,23 @@ fn channelizer_matches_shared_sensitivity_on_us_plan() {
         for s in &mut iq {
             *s += Complex::new(noise.next() * 3.0, noise.next() * 3.0);
         }
-        channelized +=
+        fastconv +=
             u32::from(decoded(AcarsMultiChannelDecoder::new(fs, &offsets).unwrap(), &iq));
+        channelized += u32::from(decoded(channelizer(), &iq));
         shared +=
             u32::from(decoded(AcarsMultiChannelDecoder::new_shared(fs, &offsets).unwrap(), &iq));
     }
 
-    eprintln!("channelized {channelized}/{TRIALS}, shared {shared}/{TRIALS}");
-    assert!(
-        channelized >= 16 && channelized + 2 >= shared,
-        "channelizer front end decoded {channelized}/{TRIALS} vs shared-decimation \
-         {shared}/{TRIALS}: the front end must not cost sensitivity (needs >= 16 and \
-         within 2 of shared)"
+    eprintln!(
+        "fastconv {fastconv}/{TRIALS}, channelized {channelized}/{TRIALS}, shared {shared}/{TRIALS}"
     );
+    for (name, got) in [("fast-convolution", fastconv), ("channelizer", channelized)] {
+        assert!(
+            got >= 16 && got + 2 >= shared,
+            "{name} front end decoded {got}/{TRIALS} vs shared-decimation {shared}/{TRIALS}: \
+             the front end must not cost sensitivity (needs >= 16 and within 2 of shared)"
+        );
+    }
 }
 
 /// A burst arriving after a long idle period must decode identically to one
