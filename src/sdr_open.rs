@@ -35,18 +35,26 @@ pub fn open_sdr_for(
             args.driver.as_deref().unwrap_or("")
         );
     }
+    let native_airspy = cfg!(feature = "airspy") && !args.force_soapy && args.driver.as_deref() == Some("airspy");
+    if args.airspy_gain.is_set() && !native_airspy {
+        tracing::warn!(
+            "--sdr linearity/sensitivity/lna/mixer/vga keys set the native Airspy R2/Mini backend's gain and are ignored here"
+        );
+    }
     match args.driver.as_deref() {
         Some("airspy") if !args.force_soapy => {
             #[cfg(feature = "airspy")]
             {
                 let serial =
                     args.serial.as_deref().map(crate::sdr_args::parse_airspy_serial).transpose()?;
+                let g = airspy_gain(&args.airspy_gain, gain);
+                tracing::info!("airspy gain: {g}");
                 let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
                 let src = xng_sdr::airspy::AirspyIqSource::open(
                     serial,
                     sample_rate,
                     tuned,
-                    gain,
+                    g,
                     args.bias.unwrap_or(false),
                 )?;
                 if args.offset_hz != 0 {
@@ -153,6 +161,23 @@ pub fn soapy_tuning(
     (tuning, gain)
 }
 
+/// The Airspy gain: the device string's keys when given (they win over a
+/// gain in dB), else what the gain in dB has always meant.
+#[cfg(feature = "airspy")]
+fn airspy_gain(arg: &crate::sdr_args::AirspyGainArg, gain_db: Option<f64>) -> xng_sdr::airspy::AirspyGain {
+    use xng_sdr::airspy::AirspyGain;
+    let g = match (arg.linearity, arg.sensitivity, arg.lna, arg.mixer, arg.vga) {
+        (Some(i), ..) => AirspyGain::Linearity(i),
+        (_, Some(i), ..) => AirspyGain::Sensitivity(i),
+        (_, _, Some(lna), Some(mixer), Some(vga)) => AirspyGain::Manual { lna, mixer, vga },
+        _ => return AirspyGain::from_db(gain_db),
+    };
+    if let Some(db) = gain_db {
+        tracing::warn!("airspy: using {g} from the device string; the gain of {db} dB is ignored");
+    }
+    g
+}
+
 #[cfg(feature = "soapy")]
 fn open_soapy(
     args: &crate::sdr_args::SdrArgs,
@@ -257,5 +282,28 @@ mod tests {
         assert_eq!(t.bandwidth_hz, None);
         assert!(t.gain_elements.is_empty());
         assert_eq!(t.bias, Some(true));
+    }
+}
+
+#[cfg(all(test, feature = "airspy"))]
+mod airspy_tests {
+    use super::airspy_gain;
+    use crate::sdr_args::SdrArgs;
+    use xng_sdr::airspy::AirspyGain;
+
+    fn g(sdr: &str, db: Option<f64>) -> AirspyGain {
+        airspy_gain(&SdrArgs::parse(sdr).airspy_gain, db)
+    }
+
+    #[test]
+    fn device_string_gain_wins_over_db() {
+        assert_eq!(g("driver=airspy", None), AirspyGain::Agc);
+        assert_eq!(g("driver=airspy", Some(38.6)), AirspyGain::Linearity(18));
+        assert_eq!(g("driver=airspy,sensitivity=18", Some(38.6)), AirspyGain::Sensitivity(18));
+        assert_eq!(g("driver=airspy,linearity=12", None), AirspyGain::Linearity(12));
+        assert_eq!(
+            g("driver=airspy,lna=14,mixer=12,vga=10", None),
+            AirspyGain::Manual { lna: 14, mixer: 12, vga: 10 }
+        );
     }
 }

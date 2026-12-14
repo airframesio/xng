@@ -568,7 +568,9 @@ enum Command {
         /// correction), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham
         /// It Up; negative, or downconverter=FREQ, for a downconverter),
-        /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting)
+        /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting).
+        /// Airspy R2/Mini take linearity=N or sensitivity=N (0-21), or
+        /// lna=N,mixer=N,vga=N, which win over --gain
         #[arg(long, default_value = "")]
         sdr: String,
         /// Tuner gain in dB (hardware AGC when omitted)
