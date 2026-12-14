@@ -193,6 +193,12 @@ if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v 
     python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
     check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
   done
+  rm -rf "$tmp"
+fi
+# ATCS Monitor site samples: checked on their own, each when present.
+if [ -n "${XNG_CORPUS:-}" ] && [ -d "$ATCS_DIR/atcsmon" ] && command -v ffmpeg >/dev/null \
+  && python3 -c "import numpy" 2>/dev/null; then
+  tmp=$(mktemp -d)
   for rec in atcsmcp:atcs_real_atcsmon_mcp atcsbcp:atcs_real_atcsmon_bcp atcs:atcs_real_atcsmon_ack; do
     if [ -f "$ATCS_DIR/atcsmon/${rec%%:*}.wav" ]; then
       python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/atcsmon/${rec%%:*}.wav" "$tmp/atcs.cs8"
