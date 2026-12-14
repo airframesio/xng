@@ -1,0 +1,18 @@
+[package]
+name = "xng-mode-ft8"
+description = "Native FT8 and FT4 decoder for xng: Costas sync search, (174,91) LDPC belief propagation and ordered-statistics decoding, signal subtraction, 77-bit message unpacking"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+num-complex.workspace = true
+rayon.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+xng-dsp.workspace = true
+xng-types.workspace = true

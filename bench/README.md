@@ -69,6 +69,17 @@ frames by `crates/xng-mode-uat/examples/uat_synth.rs`; `run.sh` gates the
 5 dB point (`uat_synth_5db`) and a noise-only ceiling (`uat_noise_max`).
 Give the script a `.cu8` path to compare on a recording of your own.
 
+`ft8-compare.sh` and `wspr-compare.sh` run xng beside WSJT-X's `jt9` and
+`wsprd` (from the `wsjtx` package; ft8_lib too when `FT8_LIB_DECODE` names
+its `decode_ft8`) on folders of one-period WAV recordings, and print
+distinct decodes, overlap, CPU seconds and peak memory for each, with the
+decoders' memory of earlier periods on and off. With no
+arguments they run every set in `$XNG_CORPUS/iq/ft8`, `iq/ft4` and
+`iq/wspr`. `run.sh` gates one vendored FT8 recording (`ft8_real_20m`) and,
+with the corpus, `ft8_corpus_20m_busy`, `ft4_corpus_40m` and
+`wspr_corpus_20m`. See [FT8.md](../docs/notes/FT8.md) and
+[WSPR.md](../docs/notes/WSPR.md).
+
 `cpu.sh` measures decode speed (×-realtime) per mode on the same
 fixtures. Aero, STD-C, and Iridium are fenced separately: their
 vendored `tests/data` fixtures assert exact decode results in

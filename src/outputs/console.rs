@@ -708,6 +708,32 @@ pub fn summary(msg: &Message) -> String {
             }
             s
         }
+        MessageBody::Ft8 { details, .. } => {
+            // The line WSJT-X prints: SNR, time offset, audio frequency, text.
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let text = |k: &str| details.get(k).and_then(|v| v.as_str()).unwrap_or("");
+            let mut s = format!("{} {:>3} {:>4.1} {:>4.0}  {}", text("protocol"), num("snr_db"), num("dt_s"), num("audio_hz"), text("text"));
+            if let Some(aid) = details.get("aid").and_then(|v| v.as_str()) {
+                s.push_str(&format!("  ({aid})"));
+            }
+            s
+        }
+        MessageBody::Wspr { details, .. } => {
+            // As wsprd prints: SNR, time offset, frequency, drift, message.
+            let num = |k: &str| details.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let mut s = format!(
+                "WSPR {:>3} {:>4.1} {:.6} {:>2}  {}",
+                num("snr_db"),
+                num("dt_s"),
+                num("rf_hz") / 1e6,
+                num("drift_hz"),
+                details.get("text").and_then(|v| v.as_str()).unwrap_or("")
+            );
+            if let Some(aid) = details.get("aid").and_then(|v| v.as_str()) {
+                s.push_str(&format!("  ({aid})"));
+            }
+            s
+        }
         MessageBody::Itc { kind, details } => {
             let text = |k: &str| details.get(k).and_then(|v| v.as_str());
             let num = |k: &str| details.get(k).and_then(|v| v.as_f64());
