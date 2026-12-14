@@ -24,8 +24,13 @@ capture IQ ─► front end ─► 16 kHz channel ─► AFC ─► AM envelope 
 ```
 
 - **Front end.** One channel: a plain DDC. Several channels: xng-dsp's
-  polyphase FFT channelizer (`ChannelizedDdc`), or the shared-decimation
-  front (`SharedDdc`) when the channel layout does not fit the FFT grid. The
+  polyphase FFT channelizer (`ChannelizedDdc`), critically sampled when it
+  fits (at most 256 bins of up to 4x the 16 kHz channel rate, so 16.4 MS/s,
+  with every channel near a bin center), else the 2x oversampled bank, which
+  takes any capture rate and channel spacing (20-80 MS/s FOBOS or USRP
+  captures, 8.33 kHz channels on bin edges), else the shared-decimation
+  front (`SharedDdc`). `cargo run --release -p xng-mode-airband --example
+  front_bench` prints each rate's front end and CPU cost. The
   front keeps ±7 kHz around each channel; a 95-tap FIR per channel then sets
   the selectivity (default 8 kHz wide for AM, 12.5 kHz for NFM). A narrower
   front let a strong channel 8.33 kHz away fold into its neighbour.
