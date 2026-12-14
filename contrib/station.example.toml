@@ -29,12 +29,11 @@ http = "0.0.0.0:8080"          # live web dashboard (map + messages)
 # Per-mode Airframes feeding (optional). When omitted, `feed-airframes`
 # above governs (ACARS-only, station id used verbatim — the legacy
 # behavior). With this block, each supported mode feeds its own Airframes
-# ingest in that ingest's native format under its own station id; asf-2.0
-# (asf2-grpc/asf2-quic) is fed separately and is unaffected. Ingests:
+# ingest in that ingest's native format under its own station id. Ingests:
 # ACARS udp 5550, VDL2 udp 5552, HFDL tcp 5556, AIS http 5599, Aero udp
 # 5571 (L-band) / 5561 (C-band), Iridium tcp 5590, radiosonde udp 5573
-# (auto_rx payload summary JSON). Modes without one
-# (STD-C, ADS-B, UAT, ...) feed via asf-2.0.
+# (auto_rx payload summary JSON). Modes without one (STD-C, SARSAT, ...)
+# go through the feed gateway only; ADS-B and UAT are never fed.
 # [outputs.airframes]
 # enabled = true
 # station-id = "XX-KSEA"        # base; defaults to the top-level station-id

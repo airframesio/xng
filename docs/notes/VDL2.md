@@ -507,7 +507,7 @@ For ACARS-over-AVLC frames `to_message` additionally carries the AVLC link
 wrapper (src/dst/control) on the `AcarsCore`'s `#[serde(skip)]` transient
 `vdl2_link` field, since the ACARS path otherwise collapses to a bare
 `AcarsCore` that drops the link layer. The field is in-memory only — it never
-serializes into JSONL/MQTT/asf-2.0 and survives multi-block reassembly (unlike
+serializes into JSONL/MQTT and survives multi-block reassembly (unlike
 `app`, which the reassembler overwrites wholesale on completion).
 
 ## dumpvdl2 `decoded:json` feed (FEED-2.1)

@@ -1,8 +1,7 @@
 //! Core types shared across xng: the normalized message model that every
 //! decode core produces and every output consumes.
 //!
-//! This model is the in-process representation of what will become the
-//! `asf-2.0` wire format (see `docs/ARCHITECTURE.md` §4.3). Raw payloads are
+//! This model is what every output serializes. Raw payloads are
 //! always preserved alongside decoded fields so downstream consumers can
 //! re-decode with newer logic.
 

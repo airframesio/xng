@@ -119,7 +119,7 @@ only, no code ported). The mapping is pinned by a `decode.rs` unit test
 asserting each CF's source/addr-type against that reference. Surfaced by
 folding `cf` / `source` / `source_addr_type` / `source_detail` into the
 frame's `adsb_status` (merged with any TC28/29/31 status already present),
-which the crate serializes to JSON/asf-2.0.
+which the crate serializes to JSON.
 
 ## Operational status / aircraft status (2026-06)
 

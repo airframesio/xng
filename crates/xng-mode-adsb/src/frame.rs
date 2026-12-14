@@ -433,7 +433,7 @@ impl Default for FrameValidator {
 /// 5–7 (the low 3 bits of the first byte). The source/cf tag is folded
 /// into `adsb_status` — merged into an existing TC28/29/31 status object
 /// when one is present, otherwise emitted as a standalone object — so the
-/// TIS-B/ADS-R provenance reaches the JSON/asf-2.0 output the crate
+/// TIS-B/ADS-R provenance reaches the JSON output the crate
 /// already serializes from `adsb_status`.
 fn tag_df18_source(f: &mut AdsbFrame) {
     let cf = f.bytes[0] & 0x07;

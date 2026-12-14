@@ -100,8 +100,8 @@ clicks and other blips no longer become transmissions (it used to be 20 ms).
 
 Audio does not go on the message bus. Each transmission puts a `tx_start` and
 a `tx_end` message on the bus (`MessageBody::Airband`, with label, level,
-noise, duration and ATC frequency key) so console, JSONL, MQTT, ZMQ and
-asf-2.0 see activity. The audio itself goes on a process-wide hub
+noise, duration and ATC frequency key) so console, JSONL, MQTT and ZMQ
+see activity. The audio itself goes on a process-wide hub
 (`src/airband/hub.rs`) as these streams:
 
 - **channel** streams, one per frequency;
@@ -384,7 +384,7 @@ Where transcripts go:
 
 - the message bus as an airband message with `kind = "transcript"`
   (`details`: `tx`, `label`, `start`, `end`, `text`, `engine`,
-  `engine_version`, `model`, `language`, `confidence`, `atc_frequency`), so console, JSONL, MQTT, ZMQ and asf-2.0
+  `engine_version`, `model`, `language`, `confidence`, `atc_frequency`), so console, JSONL, MQTT and ZMQ
   get them;
 - the dashboard's transmission history;
 - recordings: the transmission's JSON sidecar gains `transcript`,

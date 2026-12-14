@@ -712,7 +712,7 @@ pub fn to_message(
             // link wrapper (src/dst/control) would otherwise be lost — the
             // dumpvdl2-JSON feed (FEED-2.1) needs it. Carry it on the
             // `#[serde(skip)]` transient `link` field, NOT inside `app`:
-            // `app` is serialized into every public output (JSONL/MQTT/asf-2.0)
+            // `app` is serialized into every public output (JSONL/MQTT)
             // and is overwritten wholesale by the reassembler on completion, so
             // stashing link data there both leaked internal plumbing and got
             // destroyed on multi-block reassembly.

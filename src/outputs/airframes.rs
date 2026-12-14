@@ -2,9 +2,9 @@
 //!
 //! Routes each decoded message to the Airframes ingest for *its* mode, in
 //! that ingest's native wire format, under a per-mode / per-session station
-//! id. This is the legacy per-port push path; asf-2.0 (the multiplexed
-//! gRPC/QUIC feed) is a separate, independent path under the canonical
-//! station ident and does NOT go through this router.
+//! id. Each feed goes through the feed gateway uplink
+//! (`outputs::airframes_quic`) when it is connected, and to its per-port
+//! ingest otherwise.
 //!
 //! Airframes ingests (aggregation-server, `feed.airframes.io`):
 //! - ACARS   UDP  `:5550`  acarsdec flat JSON
@@ -17,8 +17,9 @@
 //! - Sonde   UDP  `:5573`  radiosonde_auto_rx payload summary JSON (the sonde
 //!   intake next to the aggregator, ms-importer-sondehub)
 //!
-//! STD-C / ADS-B / UAT / … have no per-port ingest — those modes reach
-//! Airframes via asf-2.0 only.
+//! STD-C / SARSAT / DSC / … have no per-port ingest: those modes reach
+//! Airframes through the gateway only, once it lists them. ADS-B and UAT
+//! are never fed.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -162,7 +163,7 @@ impl AirframesRouter {
 }
 
 /// The default public Airframes ingest for a mode, or `None` if that mode has
-/// no per-port ingest (feed it via asf-2.0 instead).
+/// no per-port ingest (gateway only, see `airframes_quic::gateway_eligible`).
 pub fn default_endpoint(mode: Mode) -> Option<(&'static str, u16, Proto)> {
     match mode {
         Mode::AcarsPoa => Some((AIRFRAMES_HOST, 5550, Proto::Udp)),
@@ -178,7 +179,7 @@ pub fn default_endpoint(mode: Mode) -> Option<(&'static str, u16, Proto)> {
 }
 
 /// Whether xng can currently serialize this mode into its Airframes native
-/// format. Modes without a serializer route to asf-2.0 only (for now).
+/// format. Modes without one go to the gateway in xng's own JSON, or nowhere.
 pub fn has_serializer(mode: Mode) -> bool {
     default_endpoint(mode).is_some()
 }
@@ -201,32 +202,32 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Sonde => Some("SONDE"),
         Mode::AdsL => Some("ADSL"),
         Mode::Atcs => Some("ATCS"),
-        // No public per-port Airframes ingest — fed via asf-2.0, not the
+        // No public per-port Airframes ingest: gateway only, not the
         // per-mode router (so no station-id suffix).
         Mode::Aprs | Mode::Pocsag | Mode::Eot | Mode::Flex | Mode::Vdes | Mode::Time | Mode::Itc => None,
         Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => None,
         // Navaid reports: shown locally; no Airframes ingest yet.
         Mode::Dme => None,
-        // Drone RF fingerprints: shown locally; fed via asf-2.0 only.
+        // Drone RF fingerprints: shown locally; gateway only, on opt-in.
         Mode::DroneRf => None,
         // Drone Remote ID: shown locally; no Airframes ingest yet.
         Mode::RidWifi => None,
         // Airband audio feeds the ATC aggregator (`--atc-feed`), not the
         // per-port message ingests.
         Mode::Airband => None,
-        // Drone Remote ID goes out over asf-2.0 only.
+        // Drone Remote ID: gateway only, on opt-in.
         Mode::RidBt => None,
-        // Navaid monitoring goes out over asf-2.0 only.
+        // Navaid monitoring stays local.
         Mode::Vor | Mode::Ils => None,
-        // Drone identification goes out over asf-2.0 only.
+        // Drone identification: gateway only, on opt-in.
         Mode::DjiDroneid => None,
         // Drone link detections stay local: no Airframes ingest.
         Mode::DroneLink => None,
-        // Drone detections go out over asf-2.0 only.
+        // Drone detections: gateway only, on opt-in.
         Mode::Fpv => None,
-        // Bluetooth sightings are shown locally and go out over asf-2.0.
+        // Bluetooth sightings are shown locally; no per-port ingest.
         Mode::Ble | Mode::BtClassic | Mode::Ble5 => None,
-        // Analog video reports go out over asf-2.0 only; pictures stay local.
+        // Analog video reports have no per-port ingest; pictures stay local.
         Mode::AnalogVideo => None,
         Mode::Extern => None,
     }
@@ -1125,7 +1126,7 @@ mod tests {
         assert_eq!(default_endpoint(Mode::AeroC), Some((AIRFRAMES_HOST, 5561, Proto::Udp)));
         assert_eq!(default_endpoint(Mode::Iridium), Some((AIRFRAMES_HOST, 5590, Proto::Tcp)));
         assert_eq!(default_endpoint(Mode::Sonde), Some((AIRFRAMES_HOST, 5573, Proto::Udp)));
-        // No public per-port ingest → asf-2.0 only.
+        // No public per-port ingest.
         assert_eq!(default_endpoint(Mode::StdC), None);
         assert_eq!(default_endpoint(Mode::Adsb), None);
     }
