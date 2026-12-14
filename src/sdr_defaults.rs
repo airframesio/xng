@@ -100,22 +100,35 @@ pub fn auto_rate_floor(sdr: &str, mode: Mode, floor: f64) -> f64 {
     }
 }
 
-/// Iridium on a wide capture (6 MS/s and up): one wideband burst hunter
+/// Iridium on a capture of 2 MS/s or more: one wideband burst hunter
 /// centred so the top of the band (1626.5 MHz, where the ring alert and
 /// messaging channels are) sits inside the capture's usable width with a
 /// margin, reaching as far down the 1616-1626.5 MHz duplex channels as the
 /// rate allows. `usable_hz` is the width the radio passes cleanly: 80% of
 /// the rate, or a HackRF's baseband filter. 14.6 MHz of usable width holds
 /// the whole band.
+///
+/// The hunter is the only Iridium decoder fast enough for a busy band: three
+/// per-channel decoders around the ring alert channel ran 6x slower than
+/// real time at 2.5 MS/s (an Airspy R2 then drops most of its samples),
+/// where the hunter runs about 14x faster than real time and hears every
+/// channel in the capture.
+///
+/// The centre sits halfway between two channels (they are 41.667 kHz apart,
+/// centred 20.833 kHz above multiples of 41.667 kHz from 1616 MHz), so no
+/// channel lands in the hunter's DC notch.
 pub fn iridium_wide_center(rate: f64, usable_hz: f64) -> Option<u64> {
-    if rate < 6_000_000.0 {
+    if rate < 2_000_000.0 {
         return None;
     }
     const TOP: f64 = 1_626_500_000.0;
     const MID: f64 = 1_621_250_000.0;
+    const BASE: f64 = 1_616_000_000.0;
+    const SPACING: f64 = 1e9 / 24_000.0; // 41.667 kHz
     let usable = usable_hz.min(rate * 0.8);
     let c = (TOP - usable * 0.45).max(MID);
-    Some(((c / 1000.0).round() * 1000.0) as u64)
+    let c = BASE + ((c - BASE) / SPACING).round() * SPACING;
+    Some(c.round() as u64)
 }
 
 /// The width a radio passes cleanly at `rate`, for [`iridium_wide_center`].
@@ -203,18 +216,21 @@ mod tests {
 
     #[test]
     fn iridium_wide_capture_reaches_down_from_the_top_of_the_band() {
-        assert_eq!(iridium_wide_center(2_500_000.0, 2_000_000.0), None);
+        assert_eq!(iridium_wide_center(1_000_000.0, 800_000.0), None);
+        // Airspy R2 / RTL-SDR at 2.5 MS/s: 2 MHz usable, ring alert channel
+        // (1626.271) 688 kHz above the centre.
+        assert_eq!(iridium_wide_center(2_500_000.0, 2_000_000.0), Some(1_625_583_333));
         // HackRF at 10 MS/s: 7 MHz filter, ring alert channels 3.1 MHz up.
         let hackrf = usable_width("driver=hackrf", 10_000_000.0);
         assert_eq!(hackrf, 7_000_000.0);
         assert_eq!(
             iridium_wide_center(10_000_000.0, hackrf),
-            Some(1_623_350_000)
+            Some(1_623_333_333)
         );
         // SDRplay at 6 MS/s: 4.8 MHz usable.
         assert_eq!(
             iridium_wide_center(6_000_000.0, usable_width("driver=sdrplay", 6e6)),
-            Some(1_624_340_000)
+            Some(1_624_333_333)
         );
         assert_eq!(
             iridium_wide_center(20_000_000.0, 15_000_000.0),

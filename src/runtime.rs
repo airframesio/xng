@@ -2030,6 +2030,21 @@ pub(crate) fn decode_loop(
             stats[g.base_index + k].0 = f;
         }
     }
+    // Which radio a read error is about: a station runs several sessions,
+    // and "Overflow" alone does not say which radio is dropping samples.
+    let radio = {
+        let mut r = sdr
+            .as_ref()
+            .map(|s| match &s.serial {
+                Some(serial) if !serial.is_empty() => format!("{} {serial}", s.driver),
+                _ => s.driver.clone(),
+            })
+            .unwrap_or_else(|| "radio".to_string());
+        if let Some((_, center, rate)) = &live {
+            r.push_str(&format!(" at {:.3} MHz, {} S/s", *center as f64 / 1e6, *rate as u64));
+        }
+        r
+    };
     let base = SharedProvenance { station, app: AppInfo::xng(), sdr };
     let mut out: Vec<ChannelOut> = Vec::new();
     let mut consecutive_errors: u32 = 0;
@@ -2050,7 +2065,7 @@ pub(crate) fn decode_loop(
                 if consecutive_errors >= 10 {
                     return Err(anyhow::anyhow!("giving up after {consecutive_errors} consecutive read errors: {e}"));
                 }
-                tracing::warn!("read error ({consecutive_errors}/10): {e}");
+                tracing::warn!("{radio}: read error ({consecutive_errors}/10): {e}");
                 continue;
             }
         };
