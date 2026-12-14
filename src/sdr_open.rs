@@ -62,6 +62,9 @@ pub fn open_sdr_for(
                 let serial =
                     args.serial.as_deref().map(crate::sdr_args::parse_airspy_serial).transpose()?;
                 let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+                if tuned > u32::MAX as u64 {
+                    anyhow::bail!("airspyhf can't tune {tuned} Hz (offset={} Hz)", args.offset_hz);
+                }
                 let src = xng_sdr::airspyhf::AirspyHfIqSource::open(
                     serial,
                     sample_rate,
