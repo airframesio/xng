@@ -161,6 +161,26 @@ pub fn soapy_tuning(
     (tuning, gain)
 }
 
+/// The gain an Airspy R2/Mini device string sets on its own
+/// (`linearity=`, `sensitivity=`, or `lna=,mixer=,vga=`), as the log names it.
+/// That gain wins over any dB gain. `None` when the string sets none, or when
+/// the native Airspy backend won't open it (the keys are ignored there).
+pub fn device_gain(sdr: &str) -> Option<String> {
+    #[cfg(feature = "airspy")]
+    {
+        let args = crate::sdr_args::SdrArgs::parse(sdr);
+        if args.errors.is_empty()
+            && !args.force_soapy
+            && args.driver.as_deref() == Some("airspy")
+            && args.airspy_gain.is_set()
+        {
+            return Some(airspy_gain(&args.airspy_gain, None).to_string());
+        }
+    }
+    let _ = sdr;
+    None
+}
+
 /// The Airspy gain: the device string's keys when given (they win over a
 /// gain in dB), else what the gain in dB has always meant.
 #[cfg(feature = "airspy")]
@@ -212,6 +232,11 @@ fn open_soapy(
 pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
     use crate::commands::scan::RateCaps;
     let args = crate::sdr_args::SdrArgs::parse(sdr);
+    // A device string with errors never opens the radio: leave it to the open,
+    // which reports them, rather than probe hardware for it here.
+    if !args.errors.is_empty() {
+        return RateCaps::Unknown;
+    }
     let serial = || args.serial.as_deref().and_then(|s| crate::sdr_args::parse_airspy_serial(s).ok());
     let _ = &serial; // used only by the cfg'd arms below
     if !args.force_soapy {
@@ -293,6 +318,27 @@ mod airspy_tests {
 
     fn g(sdr: &str, db: Option<f64>) -> AirspyGain {
         airspy_gain(&SdrArgs::parse(sdr).airspy_gain, db)
+    }
+
+    #[test]
+    fn device_gain_names_what_the_string_sets() {
+        use super::device_gain;
+        assert_eq!(device_gain("driver=airspy,sensitivity=18").as_deref(), Some("sensitivity 18"));
+        assert_eq!(device_gain("driver=airspy,lna=9,mixer=6,vga=7").as_deref(), Some("LNA 9, mixer 6, VGA 7"));
+        assert_eq!(device_gain("driver=airspy"), None);
+        assert_eq!(device_gain("driver=airspy,backend=soapy,sensitivity=18"), None);
+        assert_eq!(device_gain("driver=airspy,sensitivity=22"), None);
+        assert_eq!(device_gain("driver=rtlsdr,sensitivity=18"), None);
+    }
+
+    /// A device string with errors is never probed (the probe can open the
+    /// radio); the open that follows reports the errors.
+    #[test]
+    fn bad_device_string_is_not_probed() {
+        assert!(matches!(
+            super::probe_rate_caps("driver=airspy,sensitivity=22"),
+            crate::commands::scan::RateCaps::Unknown
+        ));
     }
 
     #[test]

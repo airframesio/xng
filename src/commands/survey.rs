@@ -139,6 +139,12 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
     let abort = rep.cancel_flag().clone();
     let mode = opts.mode;
     let (plan_rate, plan_channels) = scan::plan(mode);
+    let device_gain = crate::sdr_open::device_gain(&opts.sdr);
+    if let (true, Some(g)) = (opts.tune_gain, &device_gain) {
+        anyhow::bail!(
+            "--tune-gain sweeps the gain in dB, but the --sdr string sets the Airspy gain ({g}), which would override every step: drop one"
+        );
+    }
     let rate = match opts.sample_rate {
         Some(r) => r,
         None => {
@@ -219,6 +225,8 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
                 }
             }
         }
+    } else if let Some(g) = device_gain {
+        (None, format!("{g} (device string)"))
     } else {
         match opts.gain {
             Some(g) => (Some(g), format!("{g} dB (fixed)")),
@@ -880,6 +888,33 @@ mod tests {
         let _ = std::fs::remove_file(&out);
         assert_eq!(written["mode"], report.mode);
         assert!(written["channels"].as_array().unwrap().is_empty());
+    }
+
+    /// `--tune-gain` would sweep dB steps that an Airspy device-string gain
+    /// overrides, so the pair is refused before any capture.
+    #[cfg(feature = "airspy")]
+    #[test]
+    fn tune_gain_with_a_device_string_gain_is_refused() {
+        let opts = SurveyOpts {
+            sdr: "driver=airspy,serial=0,sensitivity=18".into(),
+            gain: None,
+            mode: Mode::AcarsPoa,
+            sample_rate: Some(10_000_000.0),
+            channels: Vec::new(),
+            duration_secs: 60,
+            interim_secs: 30,
+            scan_first: false,
+            scan_dwell_secs: 5,
+            tune_gain: true,
+            tune_dwell_secs: 5,
+            rotate_dwell_secs: 30,
+            show_messages: false,
+            jsonl: None,
+            out_json: None,
+        };
+        let rep = Reporter::new(|_| {}, Arc::new(AtomicBool::new(false)));
+        let e = run_with(&rep, opts).unwrap_err().to_string();
+        assert!(e.contains("--tune-gain") && e.contains("sensitivity 18"), "{e}");
     }
 
     #[test]
