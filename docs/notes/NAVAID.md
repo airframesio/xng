@@ -21,7 +21,7 @@ xng listen --sdr driver=rtlsdr --mode ils -r 240000 -c 334.350M \
     --channels 334.400
 ```
 
-Each channel reports once every 10 seconds. A report is one asf-2.0
+Each channel reports once every 10 seconds. A report is one
 message (mode `vor` or `ils`, a generic body whose `kind` is `vor`,
 `localizer` or `glideslope`). The dashboard lists the channels on its
 Navaids tab, and the console prints one line per report:
@@ -33,7 +33,7 @@ Navaids tab, and the console prints one line per report:
 ```
 
 Navaid reports are not sent to the Airframes per-mode ingests. They go out
-over asf-2.0 and the JSON outputs only.
+over the JSON outputs only.
 
 ### Report fields
 

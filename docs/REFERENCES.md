@@ -100,8 +100,8 @@ attribution. GPL projects are listed as fact references only.
 |---|---|
 | docs.airframes.io feeding guide + decoder developer guidelines — https://github.com/airframesio/docs | Port/format table, station id conventions, metadata requirements |
 | airframesio/aggregation-server — https://github.com/airframesio/aggregation-server | Legacy port plan, dormant gRPC proto (port 6001), asf-1.0 envelope |
-| airframesio/airframes-client — https://github.com/airframesio/airframes-client | Prior protobuf art for asf-2.0 design |
-| airframesio/stack (53labs) — https://github.com/airframesio/stack | Current Go/NATS ingest architecture asf-2.0 must integrate with |
+| airframesio/airframes-client — https://github.com/airframesio/airframes-client | Prior protobuf art for the removed asf-2.0 feed |
+| airframesio/stack (53labs) — https://github.com/airframesio/stack | Go/NATS ingest architecture (context for the removed asf-2.0 feed) |
 | airframesio/aggregator-atc — https://github.com/airframesio/aggregator-atc | ATC feeder protocol v0.2 (docs/PROTOCOL.md section 4) implemented by the airband ATC feeder; `--dev` server and the pkg/feeder Go client used as the executable spec |
 | RFC 6716 (Opus) | Opus packets: airband recordings, the Icecast stream, and the ATC feed's AUDIO frames (bare Opus packets, not Ogg) |
 | RFC 7845 (Ogg Opus), RFC 3533 (Ogg) | Ogg framing for airband recordings and the Icecast stream only (OpusHead/OpusTags, granule positions, page CRC) |

@@ -55,7 +55,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
-        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: linux-release
@@ -78,7 +78,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
-        sudo apt-get install -y --no-install-recommends libsoapysdr-dev protobuf-compiler
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: linux-test
@@ -101,7 +101,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
-        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev protobuf-compiler
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev
     # Same dependencies as `test`: reuse its cache.
     - uses: Swatinem/rust-cache@v2
       with:
@@ -128,7 +128,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
-        sudo apt-get install -y --no-install-recommends libsoapysdr-dev protobuf-compiler
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev
     - uses: Swatinem/rust-cache@v2
       with:
         shared-key: linux-transcribe
@@ -144,12 +144,6 @@ jobs:
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@v4
-    # Chocolatey's feed fails now and then (503): take protoc from GitHub releases.
-    - name: Install protoc (Windows)
-      uses: arduino/setup-protoc@v3
-      with:
-        version: "29.x"
-        repo-token: ${{ secrets.GITHUB_TOKEN }}
     - uses: ./.github/actions/pothossdr
     - uses: Swatinem/rust-cache@v2
       with:
@@ -185,11 +179,6 @@ jobs:
     runs-on: windows-latest
     steps:
     - uses: actions/checkout@v4
-    - name: Install protoc (Windows)
-      uses: arduino/setup-protoc@v3
-      with:
-        version: "29.x"
-        repo-token: ${{ secrets.GITHUB_TOKEN }}
     - uses: ./.github/actions/pothossdr
     - uses: Swatinem/rust-cache@v2
       with:

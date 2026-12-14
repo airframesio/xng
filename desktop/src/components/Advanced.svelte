@@ -96,12 +96,6 @@
       <div class="checks">
         {@render check("feedAirframes", "Feed Airframes", "Sends decoded messages to feed.airframes.io.")}
       </div>
-      {@render field("asf2Grpc", "asf-2.0 over gRPC", "http://127.0.0.1:6001", "")}
-      {@render field("asf2Quic", "asf-2.0 over QUIC", "host:port", "")}
-      {@render path("asf2QuicCa", "QUIC trusted CA file", "system roots", "PEM certificate to trust for the QUIC ingest.")}
-      <div class="checks">
-        {@render check("asf2QuicInsecure", "Skip QUIC certificate checks", "Lab use only: the feed can be intercepted or spoofed.")}
-      </div>
       {@render field("udp", "acarsdec JSON over UDP", "host:port, host:port", "")}
       {@render field("mqtt", "MQTT broker", "mqtt://user:pass@host:1883", "")}
       {@render field("mqttTopic", "MQTT topic prefix", "xng", "")}

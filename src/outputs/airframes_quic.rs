@@ -23,7 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
 use crate::airband::atc_auth;
-use crate::outputs::asf2_quic::TrustMode;
+use crate::outputs::tls_trust::TrustMode;
 use xng_types::Mode;
 
 pub const ALPN: &[u8] = b"airframes-feed/1";
@@ -874,7 +874,7 @@ impl Dialer {
         } else {
             TrustMode::SystemRoots
         };
-        let crypto = crate::outputs::asf2_quic::client_crypto(
+        let crypto = crate::outputs::tls_trust::client_crypto(
             &trust,
             ALPN,
             "airframes quic (--airframes-quic-ca / --airframes-quic-insecure)",

@@ -15,7 +15,7 @@ use crate::airband::atc_proto as p;
 use crate::airband::config::{parse_streams, AtcFeedSettings};
 use crate::airband::opus_enc::OpusEncoder;
 use crate::airband::{hub, AudioEvent, ChannelMeta, StreamId};
-use crate::outputs::asf2_quic::TrustMode;
+use crate::outputs::tls_trust::TrustMode;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -244,7 +244,7 @@ impl Dialer {
         } else {
             TrustMode::SystemRoots
         };
-        let crypto = crate::outputs::asf2_quic::client_crypto(&trust, p::ALPN, "atc feed (--atc-ca / --atc-insecure)")?;
+        let crypto = crate::outputs::tls_trust::client_crypto(&trust, p::ALPN, "atc feed (--atc-ca / --atc-insecure)")?;
         let host = s.server.rsplit_once(':').map(|(h, _)| h).unwrap_or(&s.server);
         let host = host.trim_start_matches('[').trim_end_matches(']').to_string();
         let quic = if s.transport == "tcp" {

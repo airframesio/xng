@@ -305,20 +305,18 @@ struct OutputOpts {
     /// through the feed gateway once it lists them.
     #[arg(long)]
     airframes_drones: bool,
-    /// Stream asf-2.0 over gRPC to this ingest URL (e.g. http://127.0.0.1:6001)
-    #[arg(long)]
+    /// Removed: asf-2.0 is gone (feed Airframes with --feed-airframes).
+    /// Still accepted so old command lines start; warns and does nothing.
+    #[arg(long, hide = true)]
     asf2_grpc: Option<String>,
-    /// Stream asf-2.0 over QUIC to host:port (TLS verified against
-    /// system roots by default)
-    #[arg(long)]
+    /// Removed with asf-2.0; accepted and ignored.
+    #[arg(long, hide = true)]
     asf2_quic: Option<String>,
-    /// PEM file with the ingest's certificate/CA to trust for
-    /// --asf2-quic (see `xng ingest --quic-cert-out`)
-    #[arg(long)]
+    /// Removed with asf-2.0; accepted and ignored.
+    #[arg(long, hide = true)]
     asf2_quic_ca: Option<PathBuf>,
-    /// DANGEROUS: disable TLS certificate verification for --asf2-quic.
-    /// The feed can be intercepted or spoofed. Lab use only.
-    #[arg(long)]
+    /// Removed with asf-2.0; accepted and ignored.
+    #[arg(long, hide = true)]
     asf2_quic_insecure: bool,
     /// Serve Prometheus metrics on this address (e.g. 0.0.0.0:9090)
     #[arg(long)]
@@ -444,17 +442,13 @@ impl OutputOpts {
     /// Turn the CLI output flags into an output config (default basemap) and
     /// the station identity they name.
     fn build(&self) -> anyhow::Result<(runtime::OutputConfig, String)> {
-        anyhow::ensure!(
-            !(self.asf2_quic_insecure && self.asf2_quic_ca.is_some()),
-            "--asf2-quic-insecure and --asf2-quic-ca are mutually exclusive"
-        );
-        let quic_trust = if self.asf2_quic_insecure {
-            outputs::asf2_quic::TrustMode::Insecure
-        } else if let Some(ca) = &self.asf2_quic_ca {
-            outputs::asf2_quic::TrustMode::CaFile(ca.clone())
-        } else {
-            outputs::asf2_quic::TrustMode::SystemRoots
-        };
+        if self.asf2_grpc.is_some()
+            || self.asf2_quic.is_some()
+            || self.asf2_quic_ca.is_some()
+            || self.asf2_quic_insecure
+        {
+            eprintln!("{}", outputs::ASF2_REMOVED);
+        }
         let udp = self.udp.clone();
         let hfdl = outputs::hfdl_output::parse_sinks(&self.hfdl_output).map_err(|e| anyhow::anyhow!("--hfdl-output: {e}"))?;
         // dumphfdl output on stdout must be the only thing there.
@@ -515,9 +509,6 @@ impl OutputOpts {
                 jsonl: self.jsonl.clone(),
                 udp,
                 hfdl,
-                asf2_grpc: self.asf2_grpc.clone(),
-                asf2_quic: self.asf2_quic.clone(),
-                asf2_quic_trust: quic_trust,
                 metrics: self.metrics.clone(),
                 sbs: self.sbs.clone(),
                 beast: self.beast.clone(),
@@ -773,17 +764,14 @@ enum Command {
         #[command(flatten)]
         tune: TuneOpts,
     },
-    /// Run a reference asf-2.0 ingest server (gRPC and/or QUIC)
+    /// Removed: the asf-2.0 reference ingest server is gone. Kept so the
+    /// old command explains itself instead of failing as unknown.
+    #[command(hide = true)]
     Ingest {
-        /// gRPC listen address (e.g. 0.0.0.0:6001)
         #[arg(long)]
         grpc: Option<String>,
-        /// QUIC listen address (e.g. 0.0.0.0:6011); uses a self-signed
-        /// certificate unless one is provided
         #[arg(long)]
         quic: Option<String>,
-        /// Write the QUIC certificate (PEM) here so feeders can pin it
-        /// via --asf2-quic-ca
         #[arg(long)]
         quic_cert_out: Option<PathBuf>,
     },
@@ -1054,9 +1042,6 @@ fn main() -> anyhow::Result<()> {
                         jsonl: None,
                         udp: vec![],
                         hfdl: vec![],
-                        asf2_grpc: None,
-                        asf2_quic: None,
-                        asf2_quic_trust: outputs::asf2_quic::TrustMode::SystemRoots,
                         metrics: None,
                         sbs: None,
                         beast: None,
@@ -1078,9 +1063,10 @@ fn main() -> anyhow::Result<()> {
                 },
             )
         }
-        Command::Ingest { grpc, quic, quic_cert_out } => {
-            commands::ingest::run(grpc, quic, quic_cert_out.as_deref())
-        }
+        Command::Ingest { .. } => anyhow::bail!(
+            "`xng ingest` was removed with asf-2.0. To collect several stations in one place, \
+             point their --mqtt, --zmq or --udp output at it, or feed Airframes with --feed-airframes."
+        ),
         Command::Atc { cmd } => commands::atc::run(cmd),
         Command::Airframes { cmd } => commands::airframes::run(cmd),
         Command::Selftest { jsonl, json } => commands::selftest::run(jsonl.as_deref(), json),

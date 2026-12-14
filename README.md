@@ -46,7 +46,7 @@ xng listen --sdr driver=rtlsdr -r 2400000 -c 131.500M \
 | **SDR usage** | One SDR per decoder | Many channels from a single capture; one dongle can watch 12 ACARS channels, and modes that fit one capture (ACARS + VDL2 on an Airspy) share a radio |
 | **Validation** | Varies | Every decode core is validated against **real off-air recordings** or the reference implementation's own test vectors, with the captures vendored into CI so conventions can never silently regress |
 | **Application layer** | libacars bolted on, or nothing | Built-in ARINC 622 (ADS-C positions, **CPDLC rendered as readable text** — `REQUEST CLIMB TO FL360`), media advisory, H1 sublabels — shared by every ACARS carrier (VHF, VDL2, HFDL, Aero, Iridium SBD) |
-| **Outputs** | Per-tool formats | Pretty console, JSON/JSONL, acarsdec-compatible UDP, Airframes feeding, Prometheus metrics, and the multiplexed gRPC/QUIC **asf-2.0** protocol — identical across all modes |
+| **Outputs** | Per-tool formats | Pretty console, JSON/JSONL, acarsdec-compatible UDP, Airframes feeding (one QUIC connection to the feed gateway), Prometheus metrics, MQTT and ZMQ — identical across all modes |
 | **Tooling** | None | Interactive TUI (spectrum, waterfall, message browser), auto-scanner that proposes ready-to-run configs, site survey/soak reports with gain tuning, IQ-file inspection, built-in self-test |
 | **License** | Mostly GPL | MIT/Apache-2.0 dual license; cores are clean-room from public specs or ported from MIT/BSD projects with attribution |
 
@@ -239,8 +239,7 @@ engine; use `--whisper-url` there.
 
 ## Building
 
-Requirements: a stable [Rust](https://rustup.rs) toolchain, a **protobuf
-compiler**, **cmake** (builds the bundled Opus codec used by airband
+Requirements: a stable [Rust](https://rustup.rs) toolchain, **cmake** (builds the bundled Opus codec used by airband
 recordings, Icecast and the ATC feed; `--no-default-features --features soapy`
 skips it; the optional `whisper` feature for local airband transcription also
 needs **libclang**; the optional `sherpa` feature downloads a prebuilt
@@ -248,13 +247,13 @@ sherpa-onnx library at build time), and (for live SDR use) **SoapySDR** with you
 
 ```bash
 # Debian / Ubuntu
-sudo apt install protobuf-compiler cmake libsoapysdr-dev soapysdr-module-all
+sudo apt install cmake libsoapysdr-dev soapysdr-module-all
 
 # macOS
-brew install protobuf cmake soapysdr
+brew install cmake soapysdr
 
 # Windows: install PothosSDR and put its bin folder on PATH, then
-#   choco install protoc llvm cmake
+#   choco install llvm cmake
 
 # Build (binary at ./target/release/xng)
 cargo build --release
@@ -522,10 +521,10 @@ Each mode goes to its own Airframes ingest in the format that ingest reads:
 | Radiosonde | UDP `:5573` | radiosonde_auto_rx payload summary JSON (one per frame with a GPS fix) |
 
 Each block (`[outputs.airframes.acars]`, `.vdl2`, `.hfdl`, `.ais`, `.aero`,
-`.iridium`, `.sonde`) takes `enabled`, `station-id`, `station-uuid`, `host` and `port`. Other modes
-(STD-C, ADS-B, UAT, ...) reach Airframes over asf-2.0. The multiplexed **asf-2.0**
-feed carries every mode separately under the canonical station id and is
-independent of this per-port path.
+`.iridium`, `.sonde`) takes `enabled`, `station-id`, `station-uuid`, `host` and `port`. Modes
+with no per-port ingest (STD-C, SARSAT, DSC, NAVTEX, ...) reach Airframes
+through the feed gateway only, in xng's own message JSON, once the gateway
+lists them. ADS-B and UAT are never fed to Airframes.
 
 **Station UUIDs.** The ACARS, VDL2, HFDL, JAERO (aero), Iridium and AIS feeds
 also carry a `station_uuid` (balloon summaries do not), and Airframes
@@ -791,8 +790,6 @@ Every mode and every command shares the same output options:
 --mqtt mqtt://user:pass@broker:1883            # MQTT (JSON to <prefix>/<mode>)
 --mqtt-topic xng                               # MQTT topic prefix
 --zmq tcp://0.0.0.0:5555                        # ZMQ PUB ([mode, json]; repeatable; connect: to connect)
---asf2-grpc http://ingest:6001                 # asf-2.0 over gRPC
---asf2-quic ingest:6011                        # asf-2.0 over QUIC (TLS verified)
 ```
 
 **In place of dumphfdl.** `--hfdl-output` sends every HFDL message as dumphfdl's
@@ -876,23 +873,21 @@ drops the listed ones. Non-ACARS messages always pass. VDL2 console
 lines can name ground stations via `--gs-file stations.json` (a JSON
 object mapping hex AVLC addresses to names).
 
-**asf-2.0** ([docs/ASF2.md](docs/ASF2.md)) is xng's multiplexed feeding
-protocol: one protobuf schema carrying every channel/SDR/mode over a
-single gRPC or QUIC connection, with reconnect and backpressure handling.
-`xng ingest` is the reference server:
-
-```bash
-xng ingest --grpc 0.0.0.0:6001 --quic 0.0.0.0:6011
-```
+**asf-2.0 is gone.** The experimental asf-2.0 protobuf feed (`--asf2-grpc`,
+`--asf2-quic`, `xng ingest`) was removed: Airframes has no ingest for
+it, and the feed gateway (`--feed-airframes`, above) now carries every mode
+over one QUIC connection. The old flags and station keys are still accepted
+and print a notice; `xng ingest` exits with one. To collect several stations
+on your own machine, point their `--mqtt`, `--zmq` or `--udp` output at it.
 
 ### Wrapped external decoders
 
-Existing decoder deployments can join the xng bus (and get asf-2.0,
+Existing decoder deployments can join the xng bus (and get every output,
 Airframes feeding, and the application layer — ADS-C and CPDLC decode
 even from wrapped ACARS):
 
 ```bash
-dumpvdl2 ... | xng extern --format dumpvdl2 --asf2-grpc http://ingest:6001
+dumpvdl2 ... | xng extern --format dumpvdl2 --mqtt mqtt://broker:1883
 xng extern --format dumphfdl --feed-airframes --station-id XX-... \
     -- dumphfdl --soapysdr driver=sdrplay ...
 ```
@@ -939,7 +934,6 @@ ACARS from any carrier flows through one application layer
 | `xng-dsp` | Channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon, CRCs, scramblers |
 | `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf), and IQ-file sample sources |
 | `xng-acars` | ACARS application layer (ARINC 622, ADS-C, CPDLC, media advisory) |
-| `xng-proto` | asf-2.0 protobuf schema + conversions |
 | `xng-mode-*` | One decode core per mode, each with a spec-faithful modulator for loopback tests, vendored validation fixtures, and a `PROVENANCE.md` |
 
 Each core also ships `examples/` harnesses (`offair`, `dumpbits`, …) used

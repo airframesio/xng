@@ -10,7 +10,6 @@ import type {
   ChannelStat,
   DeviceEntry,
   EntityState,
-  IngestReport,
   MessageItem,
   ProposedConfig,
   ResolvedTune,
@@ -60,10 +59,6 @@ export interface Settings {
   feedAirframes: boolean;
   jsonl: string;
   udp: string;
-  asf2Grpc: string;
-  asf2Quic: string;
-  asf2QuicCa: string;
-  asf2QuicInsecure: boolean;
   metrics: string;
   http: string;
   sbs: string;
@@ -88,7 +83,7 @@ const DEFAULTS: Settings = {
   demodEffort: "", maxPpm: "", decodeThreads: "", filterLabels: "", excludeLabels: "",
   aisIncludeTypes: "", aisExcludeTypes: "", aisIncludeMmsi: "", aisExcludeMmsi: "",
   aisMinInterval: "", aisDedupWindow: "", stationId: "", feedAirframes: false,
-  jsonl: "", udp: "", asf2Grpc: "", asf2Quic: "", asf2QuicCa: "", asf2QuicInsecure: false,
+  jsonl: "", udp: "",
   metrics: "", http: "", sbs: "", beast: "", nmeaTcp: "", nmeaUdp: "", nmeaTagBlocks: false,
   gsmtap: "", iridiumSatmap: "", gsFile: "", aircraftDb: "", mqtt: "", mqttTopic: "",
   zmq: "", ownShipMmsi: "",
@@ -176,10 +171,6 @@ export function buildRequest(): SessionRequest {
       jsonl: text(s.jsonl),
       udp: list(s.udp),
       feedAirframes: s.feedAirframes,
-      asf2Grpc: text(s.asf2Grpc),
-      asf2Quic: text(s.asf2Quic),
-      asf2QuicCa: text(s.asf2QuicCa),
-      asf2QuicInsecure: s.asf2QuicInsecure,
       metrics: text(s.metrics),
       sbs: text(s.sbs),
       beast: text(s.beast),
@@ -200,7 +191,7 @@ export function buildRequest(): SessionRequest {
 }
 
 export type Phase = "idle" | "starting" | "running" | "ended";
-export type ToolKind = "scan" | "survey" | "ingest";
+export type ToolKind = "scan" | "survey";
 /** idle: choosing options. stopping: asked to finish, report on its way. */
 export type ToolPhase = "idle" | "running" | "stopping" | "done" | "failed";
 
@@ -255,7 +246,7 @@ class AppState {
   tool = $state<ToolKind | null>(null);
   toolPhase = $state<ToolPhase>("idle");
   toolLines = $state.raw<string[]>([]);
-  toolReport = $state.raw<ScanReport | SurveyReport | IngestReport | null>(null);
+  toolReport = $state.raw<ScanReport | SurveyReport | null>(null);
   /** Which tool produced `toolReport`. */
   toolReportKind = $state<ToolKind | null>(null);
   toolStopped = $state(false);

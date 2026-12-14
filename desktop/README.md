@@ -13,7 +13,7 @@ The UI is Svelte 5 with MapLibre GL, rendered by the system webview.
 
 | Path | What |
 |---|---|
-| `src-tauri/` | Rust side: commands, the request to `SessionConfig` mapping, the pump that batches engine output for the UI, and the scan/survey/ingest runner |
+| `src-tauri/` | Rust side: commands, the request to `SessionConfig` mapping, the pump that batches engine output for the UI, and the scan/survey runner |
 | `src/` | Svelte UI |
 | `src/lib/demo.ts` | Simulated backend used only when the UI runs in a plain browser |
 
@@ -22,12 +22,12 @@ CLI build never needs a webview toolchain.
 
 ## Develop
 
-Prerequisites: Rust, Node 20.19+ or 22.12+, the CLI's native dependencies (SoapySDR,
-protoc), and Tauri's system dependencies for your OS
+Prerequisites: Rust, Node 20.19+ or 22.12+, the CLI's native dependencies (SoapySDR),
+and Tauri's system dependencies for your OS
 (<https://tauri.app/start/prerequisites/>). On Debian/Ubuntu:
 
 ```bash
-sudo apt install libsoapysdr-dev protobuf-compiler libwebkit2gtk-4.1-dev \
+sudo apt install libsoapysdr-dev libwebkit2gtk-4.1-dev \
   libayatana-appindicator3-dev librsvg2-dev libxdo-dev
 ```
 
@@ -93,7 +93,7 @@ anyway" on the SmartScreen prompt.
 The Advanced panel maps one-to-one onto `xng listen` / `xng station` session
 options: sample rate, center, channels, gain, receiver position, demod
 effort, max ppm, decode threads, ACARS label and AIS filters, station ID,
-Airframes feeding, asf-2.0 gRPC/QUIC, UDP, MQTT, ZMQ, JSONL, the web
+Airframes feeding, UDP, MQTT, ZMQ, JSONL, the web
 dashboard, Prometheus, SBS, Beast, NMEA TCP/UDP, GSMTAP, the Iridium
 satellite map, ground-station names and the aircraft database.
 
@@ -115,9 +115,5 @@ a recording:
   app.
 - **Other decoder** is `xng extern`: XNG starts dumpvdl2, dumphfdl or
   acarsdec with the command line you give, reads its JSON from standard
-  output and shows the messages, with JSONL, UDP and asf-2.0 outputs. There
+  output and shows the messages, with JSONL and UDP outputs. There
   is no spectrum, since the other decoder owns the radio.
-
-**Receive feeds** at the bottom of the setup screen is `xng ingest`, the
-reference asf-2.0 server, on gRPC, QUIC or both. Received messages are listed
-as they arrive.

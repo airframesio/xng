@@ -13,7 +13,7 @@
 FROM --platform=$BUILDPLATFORM rust:bookworm AS chef
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    pkg-config libssl-dev libclang-dev clang protobuf-compiler cmake \
+    pkg-config libssl-dev libclang-dev clang cmake \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo install cargo-chef --locked --version 0.1.78
 

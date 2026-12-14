@@ -86,7 +86,7 @@ pub struct AcarsCore {
     /// HFDL MPDU/LPDU addressing (`{who,bps}`, for dumphfdl `decoded:json`),
     /// the Aero AES/GES ids and channel (`{aes_id,ges_id,qno,refno,bit_rate,channel}`, for JAERO JDUMP) and
     /// the Iridium SBD header (for iridium-toolkit JSON). `#[serde(skip)]`
-    /// keeps it out of every serialized output (JSONL, MQTT, asf-2.0); it
+    /// keeps it out of every serialized output (JSONL, MQTT, feeds); it
     /// rides in-memory only, from each mode's `to_message` to the
     /// `outputs::*_json` feed serializers. Not part of the message contract.
     #[serde(skip)]
@@ -329,7 +329,7 @@ pub enum MessageBody {
 }
 
 /// The normalized message: what every decode core emits onto the bus and
-/// every output consumes. In-process form of the future asf-2.0 envelope.
+/// every output consumes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     /// Decode mode that produced this message.
