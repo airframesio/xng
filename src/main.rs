@@ -33,6 +33,7 @@ struct Cli {
 struct TuneOpts {
     /// Decode mode: acars, vdl2, hfdl, aero, aero-c, std-c, ais, adsb, iridium,
     /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot, flex,
+    /// ft8, ft4, wspr (amateur weak-signal modes; the channel is the dial frequency),
     /// vdes, time, dme, meshtastic, meshcore, fanet, vor, ils (localizer and
     /// glideslope), rid-wifi (drone Remote ID, 20 MS/s on the Wi-Fi channel), dji-droneid (DJI drones, 15.36 MS/s),
     /// fpv (analog FPV video transmitter detection),
@@ -693,7 +694,7 @@ enum Command {
         #[arg(short, long)]
         gain: Option<f64>,
         /// Mode to survey: acars, vdl2, hfdl, aero, std-c, ais, adsb, iridium,
-        /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot,
+        /// uat, sarsat, dsc, navtex, sonde, ads-l, atcs, itc, ft8, ft4, wspr, aprs, pocsag, eot,
         /// flex, vdes, time, meshtastic, meshcore, fanet, ble, bt-classic
         #[arg(short, long, default_value = "acars")]
         mode: String,
@@ -859,6 +860,32 @@ fn main() -> anyhow::Result<()> {
                     Some(f) => f.eq_ignore_ascii_case("audio"),
                     None => xng_sdr::audio::is_audio_wav(&file),
                 };
+            // FT8, FT4 and WSPR recordings are single-sideband receiver
+            // audio: passed through as it is, at its own rate unless told
+            // otherwise, with the dial frequency as centre and channel.
+            let sideband = audio && matches!(tune.mode.parse(), Ok(xng_types::Mode::Ft8 | xng_types::Mode::Ft4 | xng_types::Mode::Wspr));
+            let mut tune = tune;
+            if sideband {
+                if tune.sample_rate.is_none() {
+                    tune.sample_rate = xng_sdr::audio::wav_info(&file).map(|w| w.rate);
+                }
+                if tune.center_freq.is_none() {
+                    tune.center_freq = tune.channels.first().cloned();
+                }
+                anyhow::ensure!(
+                    tune.center_freq.is_some(),
+                    "give the dial frequency the audio was recorded on, e.g. -c 14.074"
+                );
+                if tune.channels.is_empty() {
+                    tune.channels = tune.center_freq.iter().cloned().collect();
+                }
+            }
+            if !is_stdin && matches!(tune.mode.parse(), Ok(xng_types::Mode::Ft8 | xng_types::Mode::Ft4 | xng_types::Mode::Wspr)) {
+                // Periods are counted in the recording's own time: from the
+                // start time in a WSJT-X style file name when there is one.
+                let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                xng_mode_ft8::slots::set_replay(xng_mode_ft8::slots::time_from_file_name(stem));
+            }
             let fmt = match format.as_deref() {
                 _ if audio => IqFormat::Cf32,
                 Some(f) => f.parse().map_err(|e: String| anyhow::anyhow!(e))?,
@@ -876,7 +903,9 @@ fn main() -> anyhow::Result<()> {
             outputs.airframes = Some(output.airframes_router(&station_ident, &[mode])?);
             outputs.airband = airband.outputs()?;
             let airband_session = airband.session()?;
-            let source: Box<dyn xng_sdr::IqSource> = if audio {
+            let source: Box<dyn xng_sdr::IqSource> = if sideband {
+                Box::new(xng_sdr::AudioWavSource::open_sideband(&file, rate, center_hz)?)
+            } else if audio {
                 Box::new(xng_sdr::AudioWavSource::open(&file, rate, center_hz)?)
             } else if is_stdin {
                 Box::new(FileIqSource::open_stdin(fmt, rate, center_hz))

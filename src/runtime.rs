@@ -436,6 +436,10 @@ pub(crate) enum ModeChannel {
     Atcs(AtcsChannelDecoder),
     /// ITC 220 MHz rail PTC, both data rates; boxed, it holds two demodulators.
     Itc(Box<xng_mode_itc::ItcChannelDecoder>),
+    /// FT8 or FT4 on one dial frequency; decodes each period on its own thread.
+    Ft8(Box<xng_mode_ft8::Ft8ChannelDecoder>),
+    /// WSPR on one dial frequency; decodes each two-minute period on its own thread.
+    Wspr(Box<xng_mode_wspr::WsprChannelDecoder>),
     Time(TimeChannelDecoder),
     /// LoRa mesh (Meshtastic / MeshCore); boxed, it holds FFT plans per SF.
     Lora(Box<LoraChannelDecoder>),
@@ -608,6 +612,13 @@ impl ModeChannel {
             Mode::RidBt => Ok(Self::RidBt(Box::new(xng_mode_rid_bt::RidBtChannelDecoder::new(sample_rate, offset, freq)?))),
             Mode::Atcs => Ok(Self::Atcs(AtcsChannelDecoder::new(sample_rate, offset)?)),
             Mode::Itc => Ok(Self::Itc(Box::new(xng_mode_itc::ItcChannelDecoder::new(sample_rate, offset)?))),
+            Mode::Wspr => Ok(Self::Wspr(Box::new(xng_mode_wspr::WsprChannelDecoder::new(sample_rate, offset, effort == DemodEffort::Live)?))),
+            // The channel is the dial frequency (upper sideband above it).
+            Mode::Ft8 | Mode::Ft4 => {
+                let protocol = if mode == Mode::Ft8 { xng_mode_ft8::Protocol::Ft8 } else { xng_mode_ft8::Protocol::Ft4 };
+                let live = effort == DemodEffort::Live;
+                Ok(Self::Ft8(Box::new(xng_mode_ft8::Ft8ChannelDecoder::new(protocol, sample_rate, offset, live)?)))
+            }
             Mode::Aprs => Ok(Self::Aprs(AprsChannelDecoder::new(sample_rate, offset)?)),
             // POCSAG: all three rates (512/1200/2400) at once; networks often
             // mix two rates on one frequency.
@@ -735,6 +746,7 @@ impl ModeChannel {
             Mode::RidBt => xng_mode_rid_bt::sdr::CHANNEL_PASSBAND_HZ,
             Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
             Mode::Itc => xng_mode_itc::CHANNEL_PASSBAND_HZ,
+            Mode::Ft8 | Mode::Ft4 | Mode::Wspr => xng_mode_ft8::CHANNEL_PASSBAND_HZ,
             Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
             Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
             Mode::Eot => xng_mode_eot::CHANNEL_PASSBAND_HZ,
@@ -774,6 +786,8 @@ impl ModeChannel {
             Self::RidBt(d) => d.channel_rate(),
             Self::Atcs(_) => xng_mode_atcs::CHANNEL_RATE,
             Self::Itc(_) => xng_mode_itc::CHANNEL_RATE,
+            Self::Ft8(_) => xng_mode_ft8::CHANNEL_RATE,
+            Self::Wspr(_) => xng_mode_wspr::CHANNEL_RATE,
             Self::Aprs(_) => xng_mode_aprs::CHANNEL_RATE,
             Self::Pocsag(_) => xng_mode_pocsag::CHANNEL_RATE,
             Self::Eot(_) => xng_mode_eot::CHANNEL_RATE,
@@ -828,6 +842,8 @@ impl ModeChannel {
             Self::RidBt(d) => d.level_dbfs(),
             Self::Atcs(d) => d.level_dbfs(),
             Self::Itc(d) => d.level_dbfs(),
+            Self::Ft8(d) => d.level_dbfs(),
+            Self::Wspr(d) => d.level_dbfs(),
             Self::Aprs(d) => d.level_dbfs(),
             Self::Pocsag(d) => d.level_dbfs(),
             Self::Eot(d) => d.level_dbfs(),
@@ -1130,6 +1146,20 @@ impl ModeChannel {
                     .map(|d| xng_mode_atcs::to_message(d, freq, level, prov.clone()))
                     .collect();
                 (msgs, seen, crc_ok)
+            }
+            Self::Wspr(dec) => {
+                let decoded = dec.process(iq);
+                let level = dec.level_dbfs();
+                let seen = decoded.len() as u64;
+                let msgs = decoded.iter().map(|d| xng_mode_wspr::to_message(d, freq, level, prov.clone())).collect();
+                (msgs, seen, seen)
+            }
+            Self::Ft8(dec) => {
+                let decoded = dec.process(iq);
+                let level = dec.level_dbfs();
+                let seen = decoded.len() as u64;
+                let msgs = decoded.iter().map(|d| xng_mode_ft8::to_message(d, freq, level, prov.clone())).collect();
+                (msgs, seen, seen)
             }
             Self::Itc(dec) => {
                 // Bursts with a valid header count as seen; only CRC-good
@@ -1462,6 +1492,27 @@ impl ModeChannel {
             let seen = msgs.len() as u64;
             let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
             out.push(ChannelOut { freq: freqs[0], level: scan.level_dbfs(), msgs, seen, ok });
+            return;
+        }
+        if let Self::Wspr(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_wspr::CHANNEL_RATE);
+            let decoded = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = decoded.len() as u64;
+            let msgs = decoded.iter().map(|d| xng_mode_wspr::to_message(d, freq, level, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
+            return;
+        }
+        if let Self::Ft8(dec) = self {
+            // The last period, and any still being decoded.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_ft8::CHANNEL_RATE);
+            let decoded = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = decoded.len() as u64;
+            let msgs = decoded.iter().map(|d| xng_mode_ft8::to_message(d, freq, level, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
             return;
         }
         if let Self::DroneRf(dec) = self {

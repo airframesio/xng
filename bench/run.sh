@@ -31,6 +31,17 @@ count_crc() { # file fmt mode rate center channels — sums CRC-OK frames across
     grep -oE '[0-9]+ with valid CRC' | grep -oE '^[0-9]+' | awk '{s+=$1} END{print s+0}'
 }
 
+count_audio() { # mode dial_mhz wav... — sideband audio, one period per file, each decoded alone
+  local mode="$1" dial="$2" n=0 c f
+  shift 2
+  for f in "$@"; do
+    c=$("$XNG" decode "$f" -m "$mode" -c "$dial" 2>&1 |
+      grep "session complete" | grep -o '[0-9]* frame' | grep -o '[0-9]*')
+    n=$((n + ${c:-0}))
+  done
+  echo "$n"
+}
+
 check() { # name actual
   local min
   min=$(python3 -c "import json;print(json.load(open('$BASE'))['$1'])")
@@ -339,6 +350,22 @@ check rid_wifi_sdr_m2db "${rid_sdr:-0}"
 # vendored with the crate's tests). More in bench/bluetooth/run.sh.
 ble=$(count_crc crates/xng-mode-bluetooth/tests/data/btle_offair_ch37_4msps.cs8 cs8 ble 4000000 2402000000 2402)
 check ble_offair "$ble"
+
+# FT8: one real 15 s period of a busy 20 m band (ft8_lib's test recording,
+# MIT, vendored). WSJT-X 2.7.0-rc3 jt9 -d 3 decodes 27 messages in it.
+check ft8_real_20m "$(count_audio ft8 14.074 crates/xng-mode-ft8/tests/data/ft8_20m_busy_01.wav)"
+# FT8, FT4 and WSPR sets of the corpus. Each file is decoded alone here (no
+# memory of earlier periods), so the counts are below those of
+# bench/ft8-compare.sh and bench/wspr-compare.sh, which run a set in order.
+if [ -n "${XNG_CORPUS:-}" ] && [ -d "$XNG_CORPUS/iq/ft8/ft8lib-20m-busy" ]; then
+  check ft8_corpus_20m_busy "$(count_audio ft8 14.074 "$XNG_CORPUS"/iq/ft8/ft8lib-20m-busy/*.wav)"
+fi
+if [ -n "${XNG_CORPUS:-}" ] && [ -d "$XNG_CORPUS/iq/ft4/ic8tem-40m-2026-11-26" ]; then
+  check ft4_corpus_40m "$(count_audio ft4 7.0475 "$XNG_CORPUS"/iq/ft4/ic8tem-40m-2026-11-26/*.wav)"
+fi
+if [ -n "${XNG_CORPUS:-}" ] && [ -d "$XNG_CORPUS/iq/wspr/n6ol-20m-2017-08-21" ]; then
+  check wspr_corpus_20m "$(count_audio wspr 14.0956 "$XNG_CORPUS"/iq/wspr/n6ol-20m-2017-08-21/170821_16*.wav)"
+fi
 
 # UAT 978: no antenna recording of UAT is public, so this gate is a
 # generated signal. The 51 real frames in crates/xng-mode-uat/tests/data

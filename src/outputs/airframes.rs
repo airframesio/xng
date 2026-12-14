@@ -203,7 +203,7 @@ pub fn mode_suffix(mode: Mode) -> Option<&'static str> {
         Mode::Atcs => Some("ATCS"),
         // No public per-port Airframes ingest — fed via asf-2.0, not the
         // per-mode router (so no station-id suffix).
-        Mode::Aprs | Mode::Pocsag | Mode::Eot | Mode::Flex | Mode::Vdes | Mode::Time | Mode::Itc => None,
+        Mode::Aprs | Mode::Pocsag | Mode::Eot | Mode::Flex | Mode::Vdes | Mode::Time | Mode::Itc | Mode::Ft8 | Mode::Ft4 | Mode::Wspr => None,
         Mode::Meshtastic | Mode::MeshCore | Mode::Fanet => None,
         // Navaid reports: shown locally; no Airframes ingest yet.
         Mode::Dme => None,

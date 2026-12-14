@@ -41,6 +41,12 @@ pub enum Mode {
     Atcs,
     /// ITC — Interoperable Train Control, the 220 MHz rail PTC radio network.
     Itc,
+    /// FT8 — amateur weak-signal digital mode, 15 s periods (8-GFSK, LDPC).
+    Ft8,
+    /// FT4 — the faster contest variant of FT8, 7.5 s periods (4-GFSK).
+    Ft4,
+    /// WSPR — Weak Signal Propagation Reporter beacons, two-minute periods.
+    Wspr,
     /// APRS / AX.25 packet radio (AFSK1200 Bell 202, 144.39 MHz et al.).
     Aprs,
     /// POCSAG radio paging (2-FSK, CCIR 584 / ITU-R M.584).
@@ -132,6 +138,9 @@ impl Mode {
             Mode::AdsL => "ads-l",
             Mode::Atcs => "atcs",
             Mode::Itc => "itc",
+            Mode::Ft8 => "ft8",
+            Mode::Ft4 => "ft4",
+            Mode::Wspr => "wspr",
             Mode::Aprs => "aprs",
             Mode::Pocsag => "pocsag",
             Mode::Eot => "eot",
@@ -179,6 +188,9 @@ impl Mode {
             Mode::AdsL,
             Mode::Atcs,
             Mode::Itc,
+            Mode::Ft8,
+            Mode::Ft4,
+            Mode::Wspr,
             Mode::Aprs,
             Mode::Pocsag,
             Mode::Eot,
@@ -233,6 +245,9 @@ impl std::str::FromStr for Mode {
             "ads-l" | "adsl" | "ads-k" => Ok(Mode::AdsL),
             "atcs" => Ok(Mode::Atcs),
             "itc" | "ptc" | "itcnet" | "i-etms" => Ok(Mode::Itc),
+            "ft8" => Ok(Mode::Ft8),
+            "ft4" => Ok(Mode::Ft4),
+            "wspr" => Ok(Mode::Wspr),
             "aprs" | "ax25" | "ax.25" | "packet" => Ok(Mode::Aprs),
             "pocsag" | "pager" | "paging" => Ok(Mode::Pocsag),
             "eot" | "hot" | "eotd" | "dpu" => Ok(Mode::Eot),

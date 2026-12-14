@@ -57,6 +57,8 @@ Per-mode coverage matrix (✓ = present):
 | POCSAG / FLEX 1600 | ✓ (audio WAV) | ✓ | ✓ | multimon-ng test expectations |
 | EOT | ✓ (audio WAV) | ✓ | ✓ | PyEOT recording, BCH |
 | ATCS | ✓ (xng-corpus, when present) | ✓ | ✓ | AAR S-5800 (spec vectors) |
+| FT8 / FT4 | ✓ (one vendored FT8 period; 198 periods in xng-corpus) | ✓ | ✓ (`ft8code`, `ft4code`) | WSJT-X jt9 2.7.0-rc3 / ft8_lib |
+| WSPR | ✓ (xng-corpus, 102 periods) | ✓ | ✓ (`wsprcode`) | WSJT-X wsprd 2.7.0-rc3 |
 | DME / VOR / ILS | ✓ | ✓ | ✓ | gr-dme, OnAir, vortrack, voracious, dumpils (synthetic IQ) |
 | LoRa (Meshtastic, MeshCore, FANET) | (EPFL LoRaIQ slice, not gated yet) | ✓ | ✓ | dataset payloads / gr-lora_sdr tables |
 | DJI DroneID | (DroneSecurity captures via `XNG_CORPUS`) | ✓ | ✓ | RUB-SysSec/DroneSecurity receiver |
@@ -98,6 +100,9 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
 | FLEX 1600/2 | 34 pages, 7 of 7 FLEX_NEXT lines (split pages joined, group calls with members) | multimon-ng FLEX_NEXT 7 lines | multimon-ng P2000 sample (audio) | floor 34 |
 | EOT | 3/3 BCH-clean | PyEOT (no published counts) | PyEOT demo3eot.wav (audio) | floor 3, ceiling 3 |
+| FT8 | 4361 messages (4133 live setting) | jt9 -d 3 4110, ft8_lib 2156 | 158 real periods, 20 m and 40 m receiver audio | floor 29 on one vendored period; 1035 on 38 corpus periods |
+| FT4 | 197 (196 live setting) | jt9 -d 3 187, ft8_lib 148 | 40 real periods, 40 m receiver audio | floor 181 (corpus, each period alone) |
+| WSPR | 1386 spots (1148 with memory off) | wsprd 1083, -d 1164, -d -o 4 1230 | 102 real two-minute periods, 20 m | floor 98 on 5 corpus periods |
 | Aero 600 bps P channel | 36 unique ISUs | JAERO 30 | JAERO's off-air sample, 78 s | cargo test (exact decode) |
 | Aero 10.5 kbps P channel | 372 unique ISUs | JAERO 366 | JAERO's off-air sample, 240 s | cargo test (exact decode) |
 | Aero C-band 1200 bps bursts | 2 of 2 recordings, every CRC good | JAERO (not run) | JAERO's two burst samples | cargo test (exact decode) |
@@ -954,6 +959,35 @@ to exactly 0, matching both oracles. CI fences this with a ceiling gate:
 `adsb_quiet_max = 4` (measured 0 since the 2026-12-08 rewrite) on the first 20 s of the quiet capture,
 so any future relaxation of the candidate gates that revives the phantoms
 fails the bench job.
+
+## FT8, FT4 and WSPR (receiver audio)
+
+Recordings are one-period WAVs of upper-sideband receiver audio, read with
+`xng decode FILE.wav -m ft8|ft4|wspr -c DIAL_MHZ`. All are real signals.
+`bench/ft8-compare.sh` and `bench/wspr-compare.sh` produce the tables in
+[FT8.md](FT8.md) and [WSPR.md](WSPR.md); the short form:
+
+- FT8, 158 periods: xng 4361 distinct messages, `jt9 -d 3` 4110, ft8_lib
+  2156. CPU 232 s against 431 s (xng's live setting: 4133 in 89 s). Peak
+  memory 14 MiB against 70 MiB.
+- FT4, 40 periods: xng 197, jt9 187, ft8_lib 148. CPU 17 s against 12 s:
+  full depth costs more than jt9 here. Live setting: 196 in 7 s.
+- WSPR, 102 periods: xng 1386 spots; wsprd 1083, 1164 with `-d`, 1230 with
+  `-d -o 4`. CPU 236 s against 327, 988 and 1206 s. Peak memory 14 MiB
+  against 22 MiB.
+
+Two things to say whenever these are quoted. First, xng remembers earlier
+periods (FT8: the replies it expects from stations just heard; WSPR: the
+messages it has already decoded) and the reference runs have nothing quite
+like it switched on: with that memory off, FT8 is level with jt9 (4106
+against 4110), FT4 is 188 against 187, and WSPR is 1148, above wsprd's
+default and below its deeper settings. Second, nothing here was received
+live: the modes have not yet been run on a radio.
+
+Gates: `ft8_real_20m` (a vendored MIT recording, floor 29; jt9 decodes 27
+in it) runs in CI. `ft8_corpus_20m_busy`, `ft4_corpus_40m` and
+`wspr_corpus_20m` run when the corpus is present; they decode each period
+alone, so their counts are a little below the tables.
 
 ## Paging and EOT (receiver audio)
 

@@ -52,6 +52,8 @@ xng-mode-adsl = { path = "crates/xng-mode-adsl" }
 xng-mode-rid-bt = { path = "crates/xng-mode-rid-bt" }
 xng-mode-atcs = { path = "crates/xng-mode-atcs" }
 xng-mode-itc = { path = "crates/xng-mode-itc" }
+xng-mode-ft8 = { path = "crates/xng-mode-ft8" }
+xng-mode-wspr = { path = "crates/xng-mode-wspr" }
 xng-mode-aprs = { path = "crates/xng-mode-aprs" }
 xng-mode-pocsag = { path = "crates/xng-mode-pocsag" }
 xng-mode-eot = { path = "crates/xng-mode-eot" }
@@ -170,6 +172,8 @@ xng-mode-adsl.workspace = true
 xng-mode-rid-bt.workspace = true
 xng-mode-atcs.workspace = true
 xng-mode-itc.workspace = true
+xng-mode-ft8.workspace = true
+xng-mode-wspr.workspace = true
 xng-mode-aprs.workspace = true
 xng-mode-pocsag.workspace = true
 xng-mode-eot.workspace = true

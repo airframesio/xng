@@ -80,6 +80,25 @@ pub fn plan(mode: Mode) -> (f64, Vec<u64>) {
         Mode::AdsL => (2_000_000.0, k(&[868_200, 868_400, 869_525])),
         // ATCS rail data radio (900 MHz band, representative channels).
         Mode::Atcs => (2_400_000.0, k(&[896_000, 900_000])),
+        // FT8 dial frequencies, 160 m to 6 m. A capture holds one band (two
+        // where they are close); `scan` steps through them.
+        Mode::Ft8 => (
+            48_000.0,
+            k(&[1_840, 3_573, 5_357, 7_074, 10_136, 14_074, 18_100, 21_074, 24_915, 28_074, 50_313]),
+        ),
+        // FT4 dial frequencies.
+        Mode::Ft4 => (
+            48_000.0,
+            vec![3_575_000, 7_047_500, 10_140_000, 14_080_000, 18_104_000, 21_140_000, 24_919_000, 28_180_000, 50_318_000],
+        ),
+        // WSPR dial frequencies (the 200 Hz sub-band is 1400 to 1600 Hz above).
+        Mode::Wspr => (
+            48_000.0,
+            vec![
+                1_836_600, 3_568_600, 5_287_200, 7_038_600, 10_138_700, 14_095_600, 18_104_600, 21_094_600, 24_924_600,
+                28_124_600, 50_293_000,
+            ],
+        ),
         // ITC 220 MHz rail PTC: the nationwide wayside channels (101, 113,
         // 114, 125-127) and the common channel (102), where bases beacon.
         Mode::Itc => (
@@ -176,6 +195,9 @@ pub fn core_channels(mode: Mode) -> Vec<u64> {
         Mode::Ble5 => k(&[2_402_000, 2_426_000, 2_480_000]),
         Mode::Fanet => k(&[868_200, 920_800]),
         Mode::Ble => k(&[2_402_000]),
+        Mode::Ft8 => k(&[7_074, 14_074]),
+        Mode::Ft4 => vec![7_047_500, 14_080_000],
+        Mode::Wspr => vec![7_038_600, 14_095_600],
         // The common channel (bases beacon there) and a nationwide wayside channel.
         Mode::Itc => vec![xng_mode_itc::channels::frequency_hz(102), xng_mode_itc::channels::frequency_hz(101)],
         Mode::BtClassic => k(&[2_425_000]),
@@ -199,6 +221,7 @@ pub fn passband(mode: Mode) -> f64 {
         Mode::AdsL => xng_mode_adsl::CHANNEL_PASSBAND_HZ,
         Mode::Atcs => xng_mode_atcs::CHANNEL_PASSBAND_HZ,
         Mode::Itc => xng_mode_itc::CHANNEL_PASSBAND_HZ,
+        Mode::Ft8 | Mode::Ft4 | Mode::Wspr => xng_mode_ft8::CHANNEL_PASSBAND_HZ,
         Mode::Aprs => xng_mode_aprs::CHANNEL_PASSBAND_HZ,
         Mode::Pocsag => xng_mode_pocsag::CHANNEL_PASSBAND_HZ,
         Mode::Eot => xng_mode_eot::CHANNEL_PASSBAND_HZ,
@@ -233,6 +256,7 @@ pub fn channel_rate(mode: Mode) -> f64 {
         Mode::AdsL => xng_mode_adsl::CHANNEL_RATE,
         Mode::Atcs => xng_mode_atcs::CHANNEL_RATE,
         Mode::Itc => xng_mode_itc::CHANNEL_RATE,
+        Mode::Ft8 | Mode::Ft4 | Mode::Wspr => xng_mode_ft8::CHANNEL_RATE,
         Mode::Aprs => xng_mode_aprs::CHANNEL_RATE,
         Mode::Pocsag => xng_mode_pocsag::CHANNEL_RATE,
         Mode::Eot => xng_mode_eot::CHANNEL_RATE,

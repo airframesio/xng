@@ -4792,6 +4792,7 @@ dependencies = [
  "xng-mode-eot",
  "xng-mode-flex",
  "xng-mode-fpv",
+ "xng-mode-ft8",
  "xng-mode-hfdl",
  "xng-mode-iridium",
  "xng-mode-itc",
@@ -4808,6 +4809,7 @@ dependencies = [
  "xng-mode-uat",
  "xng-mode-vdes",
  "xng-mode-vdl2",
+ "xng-mode-wspr",
  "xng-odid",
  "xng-proto",
  "xng-sdr",
@@ -5072,6 +5074,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-mode-ft8"
+version = "0.39.1"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "rayon",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "xng-dsp",
+ "xng-types",
+]
+
+[[package]]
 name = "xng-mode-hfdl"
 version = "0.39.1"
 dependencies = [
@@ -5287,6 +5303,20 @@ dependencies = [
  "xng-acars",
  "xng-dsp",
  "xng-sdr",
+ "xng-types",
+]
+
+[[package]]
+name = "xng-mode-wspr"
+version = "0.39.1"
+dependencies = [
+ "chrono",
+ "num-complex",
+ "rayon",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "xng-mode-ft8",
  "xng-types",
 ]
 

@@ -100,6 +100,8 @@ pub struct AudioWavSource {
     peak_decay: f32,
     phase: f64,
     bytes: Vec<u8>,
+    /// Pass the audio through as the real part instead of FM-modulating it.
+    sideband: bool,
 }
 
 impl AudioWavSource {
@@ -134,7 +136,25 @@ impl AudioWavSource {
             peak_decay: (-1.0 / (2.0 * info.rate)).exp() as f32,
             phase: 0.0,
             bytes: Vec::new(),
+            sideband: false,
         })
+    }
+
+    /// Open `path` as the audio of a single-sideband receiver (FT8, FT4,
+    /// WSPR recordings): the samples become the real part of the IQ, so
+    /// audio frequency `f` sits at `center_freq_hz + f` (and mirrored below
+    /// it, which an upper-sideband channel filter removes). `sample_rate`
+    /// must not be below the recording's own rate.
+    pub fn open_sideband(path: impl AsRef<Path>, sample_rate: f64, center_freq_hz: u64) -> Result<Self, SdrError> {
+        let mut s = Self::open(path, sample_rate, center_freq_hz)?;
+        if sample_rate < s.info.rate {
+            return Err(SdrError::Config(format!(
+                "sample rate {sample_rate} is below the recording's {} Hz",
+                s.info.rate
+            )));
+        }
+        s.sideband = true;
+        Ok(s)
     }
 
     /// Rate of the recording itself.
@@ -203,6 +223,12 @@ impl IqSource for AudioWavSource {
                     + (-p0 + p2) * t
                     + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t * t
                     + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t * t * t);
+            if self.sideband {
+                buf[n] = Complex::new(a, 0.0);
+                n += 1;
+                self.pos += self.step;
+                continue;
+            }
             let level = if self.peak > 1e-4 {
                 (a / self.peak).clamp(-1.5, 1.5)
             } else {

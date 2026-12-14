@@ -88,7 +88,7 @@ xng/
 │   ├── xng-proto          # asf-2.0 .proto + prost/tonic codegen + conversions
 │   └── xng-mode-*         # one decode core per mode (18: acars, vdl2, hfdl,
 │                          #   aero, ais, adsb, stdc, iridium, uat, sarsat, dsc,
-│                          #   navtex, sonde, ads-l, atcs, itc, aprs, pocsag, eot),
+│                          #   navtex, sonde, ads-l, atcs, itc, ft8, wspr, aprs, pocsag, eot),
 │                          #   each with a spec-faithful
 │                          #   modulator for loopback tests, vendored fixtures, PROVENANCE.md
 ├── src/                   # the xng binary

@@ -221,6 +221,19 @@ pub enum MessageBody {
         kind: String,
         details: serde_json::Value,
     },
+    /// FT8 or FT4 amateur weak-signal message (the mode says which); `kind` =
+    /// cq / standard / free text / telemetry / ..., `details` = text,
+    /// callsigns, locator, report, SNR, time and frequency offsets.
+    Ft8 {
+        kind: String,
+        details: serde_json::Value,
+    },
+    /// WSPR beacon spot; `kind` = type1 / type2 / type3, `details` = callsign,
+    /// locator, power, SNR, drift, time and frequency offsets.
+    Wspr {
+        kind: String,
+        details: serde_json::Value,
+    },
     /// APRS / AX.25 packet; `kind` = packet/data type (position/weather/message/
     /// status/telemetry/…), `details` = decoded AX.25 addresses + APRS fields.
     Aprs {

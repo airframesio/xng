@@ -145,6 +145,8 @@ impl From<&Message> for asf2::DecodedMessage {
             | MessageBody::AdsL { kind, details }
             | MessageBody::Atcs { kind, details }
             | MessageBody::Itc { kind, details }
+            | MessageBody::Ft8 { kind, details }
+            | MessageBody::Wspr { kind, details }
             | MessageBody::Aprs { kind, details }
             | MessageBody::Pocsag { kind, details }
             | MessageBody::Eot { kind, details }
