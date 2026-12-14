@@ -859,8 +859,16 @@ such as a device that will not open exits with 1.
 | `--read-buffer-size` | not needed |
 | `--output …basestation…` | none; `--sbs` serves BaseStation for every mode |
 
-The `--sdr` keys `antenna`, `ppm`, `offset`, `gain.NAME` and `set.KEY` are for
+The `--sdr` keys `antenna`, `ppm`, `gain.NAME` and `set.KEY` are for
 SoapySDR devices and work in `listen`, `tui` and station configs alike.
+
+`offset` works on every radio, native Airspy and Airspy HF+ included: it is a
+frequency converter in front of the radio, and xng tunes the radio to the
+wanted frequency plus the offset while channels, plans and output keep the
+real frequencies. For HF through a SpyVerter: `--sdr
+driver=airspy,offset=120M --mode hfdl` (a Ham It Up is `offset=125M`).
+`upconverter=120M` says the same; a downconverter is `offset=-1998M` or
+`downconverter=1998M`.
 
 ACARS traffic can be filtered by label before it reaches any output:
 `--filter-labels H1,Q0` passes only those labels; `--exclude-labels SQ`
