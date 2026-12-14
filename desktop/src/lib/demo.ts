@@ -322,7 +322,6 @@ let toolStop: (() => void) | null = null;
 /** Play a scan or survey at about 20x speed. Returns a stop function that
  *  ends it early and still delivers the report, as the real tools do. */
 function simulateTool(req: ToolRequest, onEvent: (e: ToolEvent) => void): () => void {
-  if (req.kind === "ingest") return simulateIngest(req, onEvent);
   const modes = req.kind === "scan" ? req.modes : [req.mode];
   const heard = modes.flatMap((mode) =>
     plan(mode).channels.map((f, i) => {
@@ -388,27 +387,3 @@ function simulateTool(req: ToolRequest, onEvent: (e: ToolEvent) => void): () => 
   return () => finish(true);
 }
 
-/** A feeder connecting to the ingest server and sending a trickle. */
-function simulateIngest(req: Extract<ToolRequest, { kind: "ingest" }>, onEvent: (e: ToolEvent) => void): () => void {
-  let messages = 0;
-  if (req.grpc) onEvent({ type: "line", text: `Listening for gRPC feeds on ${req.grpc}` });
-  if (req.quic) onEvent({ type: "line", text: `Listening for QUIC feeds on ${req.quic} (self-signed certificate)` });
-  const transport = req.grpc ? "grpc" : "quic";
-  const hello = window.setTimeout(
-    () => onEvent({ type: "line", text: `[${transport}] hello from XX-KSFO-1 (demo) — xng v0.21.0 (proto v2)` }),
-    700,
-  );
-  const timer = window.setInterval(() => {
-    messages++;
-    const text = `[${transport}] XX-KSFO-1 acars 131.550 MHz ACARS N${Math.floor(rnd(100, 999))}UA ${pick(AIRLINES)}${Math.floor(rnd(10, 2400))} lbl=${pick(LABELS)}`;
-    onEvent({ type: "line", text });
-  }, 900);
-  let finished = false;
-  return () => {
-    if (finished) return;
-    finished = true;
-    clearTimeout(hello);
-    clearInterval(timer);
-    onEvent({ type: "done", report: { feeders: 1, messages }, stopped: true });
-  };
-}

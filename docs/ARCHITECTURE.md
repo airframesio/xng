@@ -9,8 +9,7 @@ external client is supported but second-class.
 
 This document is the system architecture. Per-mode PHY/FEC/protocol
 detail lives in [`docs/notes/`](notes/); sourcing in
-[`docs/REFERENCES.md`](REFERENCES.md) and per-crate `PROVENANCE.md`; the
-feed protocol in [`docs/ASF2.md`](ASF2.md).
+[`docs/REFERENCES.md`](REFERENCES.md) and per-crate `PROVENANCE.md`.
 
 ## Licensing model
 
@@ -46,9 +45,9 @@ from where.
                                     │ fan-out (broadcast)
       ┌──────────┬─────────────┬────┴──────────┬──────────────┬───────────────┐
       ▼          ▼             ▼               ▼              ▼               ▼
-  asf-2.0     asf-2.0      legacy JSON     console/log    metrics         local sinks
-  gRPC        QUIC         (acarsdec/      (pretty/JSON)  (Prometheus,    (JSONL, SBS,
-  (tonic)     (quinn)      dumpvdl2/...)                  web dashboard)  Beast, NMEA)
+  Airframes   MQTT /       native JSON     console/log    metrics         local sinks
+  feed gate-  ZMQ          (acarsdec/      (pretty/JSON)  (Prometheus,    (JSONL, SBS,
+  way (QUIC)               dumpvdl2/...)                  web dashboard)  Beast, NMEA)
 ```
 
 Key properties:
@@ -85,7 +84,6 @@ xng/
 │   ├── xng-sdr            # SoapySDR + native Airspy (libairspy/libairspyhf)
 │   │                      #   capture, device enumeration, IQ replay, rate negotiation
 │   ├── xng-acars          # application layer: ARINC 618/620/622, ADS-C, CPDLC, MIAM
-│   ├── xng-proto          # asf-2.0 .proto + prost/tonic codegen + conversions
 │   └── xng-mode-*         # one decode core per mode (18: acars, vdl2, hfdl,
 │                          #   aero, ais, adsb, stdc, iridium, uat, sarsat, dsc,
 │                          #   navtex, sonde, ads-l, atcs, itc, ft8, wspr, aprs, pocsag, eot),
@@ -93,10 +91,10 @@ xng/
 │                          #   modulator for loopback tests, vendored fixtures, PROVENANCE.md
 ├── src/                   # the xng binary
 │   ├── main.rs, commands/ # CLI (listen, scan, survey, decode, iq-info, devices,
-│   │                      #   selftest, tui, station, status, ingest, extern, config)
+│   │                      #   selftest, tui, station, status, extern, config)
 │   ├── runtime.rs, bus.rs # session supervisor + message bus
 │   ├── outputs/           # console, JSON/JSONL, acarsdec UDP, dumpvdl2 UDP/TCP,
-│   │                      #   Airframes, Prometheus, SBS/Beast, NMEA, MQTT, ZMQ, asf-2.0,
+│   │                      #   Airframes, Prometheus, SBS/Beast, NMEA, MQTT, ZMQ,
 │   │                      #   and the web dashboard (map + geo export); airband audio
 │   │                      #   outputs (recordings, UDP PCM, Icecast, ATC feeder)
 │   ├── airband/           # airband runtime: channel sets, audio hub (channel/mix/scan
@@ -104,13 +102,12 @@ xng/
 │   ├── tui.rs             # ratatui TUI
 │   ├── beam.rs, satmap.rs # Iridium beam-pattern reconstruction + satellite naming
 │   └── freq.rs, sdr_args.rs
-├── proto/                 # asf-2.0 protobuf sources
 ├── bench/                 # off-air decode-count regression gate (run.sh + baselines.json)
 └── docs/
 ```
 
 The library crates useful beyond xng (`xng-acars`, `xng-dsp`,
-`xng-types`, `xng-proto`) are the permissive building blocks the
+`xng-types`) are the permissive building blocks the
 ecosystem otherwise lacks. Outputs, stats, the TUI, and extern wrappers
 live in the binary rather than as separate crates.
 
@@ -127,20 +124,21 @@ serves five carriers.
 
 Every mode and command shares one output set: pretty console, JSON/JSONL,
 acarsdec-compatible UDP, Airframes feeding, Prometheus `/metrics`,
-SBS/Beast (Mode S), NMEA AIVDM (AIS), MQTT, ZMQ, and **asf-2.0** — one
-protobuf schema multiplexing every channel/SDR/mode over a single gRPC
-(tonic/HTTP/2) or QUIC (quinn) connection, with the raw payload always
-preserved for server-side re-decode. `xng ingest` is the reference
-server. Legacy decoder-native JSON is retained so existing Airframes
-ingests work unchanged: ACARS feeds acarsdec flat JSON (UDP `:5550`),
+SBS/Beast (Mode S), NMEA AIVDM (AIS), MQTT and ZMQ. Airframes feeding
+goes over one QUIC connection to the feed gateway (ALPN
+`airframes-feed/1`, TLS over TCP when UDP is blocked; `src/outputs/airframes_quic.rs`,
+protocol in aggregation-server `gateway/docs/PROTOCOL.md`), one stream per
+feed, each in the decoder-native JSON its Airframes ingest reads. The
+per-port ingests are the fallback while the gateway is unreachable: ACARS feeds acarsdec flat JSON (UDP `:5550`),
 VDL2 dumpvdl2 `decoded:json` (UDP `:5552`, verified field-for-field
 against dumpvdl2 2.6.0), HFDL dumphfdl `decoded:json` (TCP `:5556`), AIS
 AIS-catcher JSON batches (HTTP `:5599`), Aero JAERO JDUMP JSON (UDP `:5571` /
 `:5561`), Iridium iridium-toolkit JSON (TCP `:5590`) and radiosondes as
 radiosonde_auto_rx payload summaries (UDP `:5573`)
-(`src/outputs/airframes.rs`). Modes without a per-port ingest reach
-Airframes via asf-2.0 only. Full protocol in
-[ASF2.md](ASF2.md).
+(`src/outputs/airframes.rs`). Modes without a per-port ingest go through
+the gateway only, as xng's normalized message JSON, once it lists them.
+(The earlier asf-2.0 protobuf feed over gRPC/QUIC and its `xng ingest`
+reference server were removed in favour of the gateway.)
 
 The web dashboard (`--http`) also exports positioned entities over
 `/data/export.geojson` (RFC 7946), `/data/export.gpx` (GPX 1.1), and
@@ -163,8 +161,8 @@ protocol over QUIC or TLS/TCP). Details in [notes/AIRBAND.md](notes/AIRBAND.md).
 Per-(sdr, channel, mode, output) counters track messages, frames, FEC
 corrections, CRC failures, signal/noise, bandwidth, sample drops, and
 uptime. They surface as log lines, JSONL, Prometheus (label families
-compatible with acarshub's acars/vdlm/hfdl/imsl/irdm), `StationStats`
-frames in asf-2.0, the TUI, and the web dashboard. `xng status` queries
+compatible with acarshub's acars/vdlm/hfdl/imsl/irdm), the TUI, and the
+web dashboard. `xng status` queries
 a running station's dashboard endpoint for a live per-session table. The
 Prometheus endpoint emits `xng_frames_total` / `xng_frames_crc_ok_total`
 / `xng_channel_level_dbfs` per `(mode, freq)`, `xng_samples_total` per

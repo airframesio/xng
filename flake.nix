@@ -45,12 +45,10 @@
               pkgs.soapyrtlsdr
               pkgs.airspy
               pkgs.airspyhf
-              pkgs.protobuf
               pkgs.python3
             ];
 
             LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
-            PROTOC = "${pkgs.protobuf}/bin/protoc";
             SOAPY_SDR_PLUGIN_PATH = pkgs.lib.makeSearchPath pkgs.soapysdr.passthru.searchPath [
               pkgs.soapyrtlsdr
             ];

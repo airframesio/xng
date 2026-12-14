@@ -233,14 +233,6 @@
             <span>Send acarsdec JSON by UDP to</span>
             <input class="input" bind:value={settings.udp} placeholder="host:port, host:port" />
           </label>
-          <label class="field">
-            <span>asf-2.0 gRPC feed</span>
-            <input class="input" bind:value={settings.asf2Grpc} placeholder="https://host:port" />
-          </label>
-          <label class="field">
-            <span>asf-2.0 QUIC feed</span>
-            <input class="input" bind:value={settings.asf2Quic} placeholder="host:port" />
-          </label>
         </div>
       {:else}
         <div class="filebox">
@@ -305,11 +297,6 @@
       {#if showAdvanced}<Advanced />{/if}
     </section>
     {/if}
-
-    <section class="more">
-      <span class="hint">Want other XNG stations to feed this computer?</span>
-      <button class="btn sm" onclick={() => app.openTool("ingest")}><Icon name="inbox" size={14} /> Receive feeds</button>
-    </section>
   </div>
 
   <footer>
@@ -587,15 +574,6 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
-  .more {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 10px;
-    border-top: 1px solid var(--line);
-    padding-top: 16px;
-  }
-
   .modes {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));

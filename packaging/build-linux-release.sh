@@ -11,9 +11,7 @@
 # architecture) or armhf (cross-compiled on amd64).
 # Output: dist/xng-<tag>-<rust target>.tar.gz and dist/xng-<version>-<arch>.deb.
 #
-# Environment: XNG_TAG names the tarball (default: v<Cargo.toml version>),
-# PROTOC points at a protoc binary (otherwise one is downloaded: Ubuntu
-# 22.04's protoc 3.12 can't compile proto3 `optional` fields).
+# Environment: XNG_TAG names the tarball (default: v<Cargo.toml version>).
 set -euo pipefail
 
 ARCH=${1:?usage: build-linux-release.sh amd64|arm64|armhf}
@@ -67,15 +65,6 @@ else
   export PKG_CONFIG_ALLOW_CROSS=1
   export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
   export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="--target=arm-linux-gnueabihf --sysroot=/usr/arm-linux-gnueabihf -idirafter /usr/include"
-fi
-
-if [ -z "${PROTOC:-}" ]; then
-  PROTOC_VERSION=28.3
-  case "$HOST_ARCH" in amd64) P=x86_64 ;; arm64) P=aarch_64 ;; esac
-  curl -fsSL --retry 5 --retry-delay 10 --retry-all-errors -o /tmp/protoc.zip \
-    "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-linux-${P}.zip"
-  mkdir -p /tmp/protoc && unzip -qo /tmp/protoc.zip -d /tmp/protoc
-  export PROTOC=/tmp/protoc/bin/protoc
 fi
 
 if ! command -v cargo >/dev/null; then

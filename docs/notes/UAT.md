@@ -13,7 +13,7 @@ loopback. Source: `crates/xng-mode-uat/src/`.
 > **STATUS — runnable mode.** `--mode uat` is wired end-to-end: the
 > `xng-types::Mode::Uat` variant, the `MessageBody::Uat { kind, details }`
 > body, the `UatChannelDecoder` in `src/runtime.rs`, and CLI / TUI / scan /
-> asf-2.0 output all exist. UAT is treated as **wideband like ADS-B** — it
+> JSON output all exist. UAT is treated as **wideband like ADS-B** — it
 > consumes the whole capture, so the runtime forces offset 0 and refuses a
 > non-zero `-c` offset ("tune -c to 978.000M and pass --channels 978").
 > **Sensitivity is measured head-to-head with dump978-fa** on a generated
@@ -440,9 +440,8 @@ front-end. Unit tests also live in `bits.rs` / `dlac.rs`.
 - UAT downlinks (`kind: "adsb"`) plot as **aircraft** on the HTTP dashboard
   and **merge with 1090 ADS-B by ICAO** (`src/outputs/http.rs`), so an
   aircraft seen on both links is one track with two sources (`adsb` + `uat`).
-- The console renderer prints `UAT ADSB` / `UAT FISB` lines; asf-2.0 output
-  carries the `MessageBody::Uat { kind, details }` body
-  (`crates/xng-proto/src/lib.rs`).
+- The console renderer prints `UAT ADSB` / `UAT FISB` lines; the JSON outputs
+  carry the `MessageBody::Uat { kind, details }` body.
 
 ### 1090-ES re-synthesis for raw-Beast consumers (XM-2.2, NEW-P0-1.3)
 

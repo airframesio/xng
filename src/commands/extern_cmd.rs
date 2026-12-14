@@ -1,6 +1,6 @@
 //! `xng extern` — second-class wrapped external decoders: spawn a child
 //! decoder (or read stdin) and normalize its JSON output onto the bus,
-//! so wrapped decoders get every xng output (asf-2.0, feeds, JSONL,
+//! so wrapped decoders get every xng output (feeds, JSONL,
 //! console) and the xng-acars application layer.
 
 use crate::bus::{MessageBus, WeakBus};
@@ -179,7 +179,7 @@ pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -
 pub(crate) type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 
 /// Start the outputs a wrapped decoder supports: console, JSONL, UDP, the
-/// per-mode Airframes feeds, the asf-2.0 feeds and the web dashboard.
+/// per-mode Airframes feeds and the web dashboard.
 pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
     let mut tasks = Vec::new();
     if outputs.console != console::ConsoleFormat::Off {
@@ -212,20 +212,6 @@ pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &
             station.ident.clone(),
             Vec::new(),
             outputs.map.clone(),
-        )));
-    }
-    if let Some(url) = outputs.asf2_grpc.clone() {
-        let (id, ident) = (station.id.to_string(), station.ident.clone());
-        tasks.push(tokio::spawn(crate::outputs::asf2_grpc::run(bus.subscribe(), url, id, ident)));
-    }
-    if let Some(target) = outputs.asf2_quic.clone() {
-        let (id, ident) = (station.id.to_string(), station.ident.clone());
-        tasks.push(tokio::spawn(crate::outputs::asf2_quic::run(
-            bus.subscribe(),
-            target,
-            outputs.asf2_quic_trust.clone(),
-            id,
-            ident,
         )));
     }
     tasks
@@ -559,9 +545,6 @@ mod tests {
             jsonl: None,
             udp: vec![],
             hfdl: vec![],
-            asf2_grpc: None,
-            asf2_quic: None,
-            asf2_quic_trust: crate::outputs::asf2_quic::TrustMode::SystemRoots,
             metrics: None,
             sbs: None,
             beast: None,

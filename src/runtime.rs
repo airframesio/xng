@@ -52,12 +52,6 @@ pub struct OutputConfig {
     pub udp: Vec<String>,
     /// dumphfdl-compatible HFDL feeder outputs (`--hfdl-output`).
     pub hfdl: Vec<crate::outputs::hfdl_output::HfdlSink>,
-    /// asf-2.0 gRPC ingest URL.
-    pub asf2_grpc: Option<String>,
-    /// asf-2.0 QUIC ingest host:port.
-    pub asf2_quic: Option<String>,
-    /// Certificate trust for the QUIC output.
-    pub asf2_quic_trust: crate::outputs::asf2_quic::TrustMode,
     /// Prometheus metrics listen address (host:port).
     pub metrics: Option<String>,
     /// SBS-1 (BaseStation, dump1090 port-30003 style) TCP server address.
@@ -86,8 +80,8 @@ pub struct OutputConfig {
     /// PUB socket attaches to every endpoint (fan-out). Each binds by default
     /// (`tcp://…`/`ipc://…`); prefix `connect:` to connect instead.
     pub zmq: Vec<String>,
-    /// Per-mode Airframes feed router (legacy per-port native-format push;
-    /// asf-2.0 multiplexes every mode separately under the canonical ident).
+    /// Per-mode Airframes feed router (the feed gateway uplink, with the
+    /// per-port native-format push as its fallback).
     pub airframes: Option<crate::outputs::airframes::AirframesRouter>,
     /// Own-ship MMSI: when set (with a station `receiver-pos`), an AIVDO Type 1
     /// position report is emitted periodically so chart plotters show the
@@ -1745,17 +1739,6 @@ pub(crate) fn spawn_outputs(
             }
             Ok(())
         }));
-    }
-    if let Some(url) = outputs.asf2_grpc.clone() {
-        let rx = bus.subscribe();
-        let (id, ident) = (station.id.to_string(), station.ident.clone());
-        output_tasks.push(tokio::spawn(crate::outputs::asf2_grpc::run(rx, url, id, ident)));
-    }
-    if let Some(target) = outputs.asf2_quic.clone() {
-        let rx = bus.subscribe();
-        let trust = outputs.asf2_quic_trust.clone();
-        let (id, ident) = (station.id.to_string(), station.ident.clone());
-        output_tasks.push(tokio::spawn(crate::outputs::asf2_quic::run(rx, target, trust, id, ident)));
     }
     // Sonde tracker (dashboard flights, history) and SondeHub/APRS uploads.
     let sonde_session = sessions.iter().any(|s| s["mode"] == "sonde");

@@ -28,7 +28,7 @@ Capture needs `CAP_NET_RAW` (and `CAP_NET_ADMIN` to change channel): run as
 root or `sudo setcap cap_net_raw,cap_net_admin+ep $(command -v xng)`.
 
 All three feed the console, `--json`/`--jsonl`, the web dashboard's drone
-layer (`--http`) and asf-2.0; the SDR route also has every other `listen`
+layer (`--http`); the SDR route also has every other `listen`
 output. Remote ID is not sent to the Airframes gateway (there is no ingest
 for it yet).
 

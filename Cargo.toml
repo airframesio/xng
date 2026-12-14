@@ -6,7 +6,7 @@ exclude = ["legacy", "desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.40.0"
+version = "0.41.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/airframesio/xng"
@@ -35,7 +35,6 @@ xng-sdr = { path = "crates/xng-sdr" }
 xng-mode-acars = { path = "crates/xng-mode-acars" }
 xng-mode-ais = { path = "crates/xng-mode-ais" }
 xng-mode-adsb = { path = "crates/xng-mode-adsb" }
-xng-proto = { path = "crates/xng-proto" }
 xng-acars = { path = "crates/xng-acars" }
 xng-odid = { path = "crates/xng-odid" }
 xng-mode-vdl2 = { path = "crates/xng-mode-vdl2" }
@@ -75,14 +74,11 @@ xng-wifi-ofdm = { path = "crates/xng-wifi-ofdm" }
 xng-mode-fpv = { path = "crates/xng-mode-fpv" }
 xng-mode-bluetooth = { path = "crates/xng-mode-bluetooth" }
 xng-mode-atv = { path = "crates/xng-mode-atv" }
-prost = "0.13"
-tonic = "0.12"
 quinn = "0.11"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 ratatui = "0.30"
 rcgen = "0.13"
 rustls-pemfile = "2"
-tokio-stream = "0.1"
 webpki-roots = "0.26"
 zeromq = { version = "0.6.0", default-features = false, features = ["tokio-runtime", "tcp-transport", "ipc-transport"] }
 
@@ -155,7 +151,6 @@ xng-sdr.workspace = true
 xng-mode-acars.workspace = true
 xng-mode-ais.workspace = true
 xng-mode-adsb.workspace = true
-xng-proto.workspace = true
 xng-acars.workspace = true
 xng-odid.workspace = true
 xng-mode-vdl2.workspace = true
@@ -195,14 +190,10 @@ jpeg-encoder = "0.7"
 xng-mode-airband.workspace = true
 xng-wifi.workspace = true
 xng-mode-rid-wifi.workspace = true
-prost.workspace = true
-tonic.workspace = true
 quinn.workspace = true
 rustls.workspace = true
 ratatui.workspace = true
-rcgen.workspace = true
 rustls-pemfile.workspace = true
-tokio-stream.workspace = true
 webpki-roots.workspace = true
 zeromq.workspace = true
 opus = { version = "0.3", optional = true }
@@ -214,3 +205,6 @@ sha2 = { version = "0.10", optional = true }
 base64 = "0.22"
 bytes = "1"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[dev-dependencies]
+rcgen.workspace = true
