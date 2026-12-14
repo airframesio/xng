@@ -139,6 +139,18 @@ pub struct BizjetMessage {
     pub complete: bool,
 }
 
+/// Fields after the last one read; empty fields left by a trailing comma are
+/// not unread text.
+fn unknown_rest(r: &mut BizjetMessage, rest: &[&str]) {
+    let mut n = rest.len();
+    while n > 0 && rest[n - 1].is_empty() {
+        n -= 1;
+    }
+    if n > 0 {
+        r.unknown(&rest[..n].join(","));
+    }
+}
+
 impl BizjetMessage {
     fn unknown_sep(&mut self, s: &str, sep: &str) {
         match &mut self.remaining {
@@ -872,9 +884,7 @@ fn plain44(text: &str) -> Option<BizjetMessage> {
         r.time = tod_opt(d[6]);
         r.eta = tod_opt(d[7]);
         r.fuel_remaining = js_number(d[8]);
-        if d.len() > 9 {
-            r.unknown(&d[9..].join(","));
-        }
+        unknown_rest(&mut r, &d[9..]);
         return Some(r);
     }
     for (kind, desc, min) in [
@@ -911,9 +921,7 @@ fn plain44(text: &str) -> Option<BizjetMessage> {
             }
         };
         r.fuel_remaining = js_number(d[fuel_at]);
-        if d.len() > fuel_at + 1 {
-            r.unknown(&d[fuel_at + 1..].join(","));
-        }
+        unknown_rest(&mut r, d.get(fuel_at + 1..).unwrap_or(&[]));
         return Some(r);
     }
     if starts_with_any(text, &["POS"]) {

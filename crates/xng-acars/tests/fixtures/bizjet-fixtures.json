@@ -1,5 +1,14 @@
 {
   "description": "Business aviation messages (ARINCDirect, Satcom Direct, FDF): label 41/42 uplinks, downlink reports on 17, 41-43, 48, 49, 4A, 4E, 88, 8X, and label 44 reports, keyed with the BIZJET tables or plain. Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "units": {
+    "message_timestamp, eta_time, off_time, on_time, in_time, out_time, waypoint time": "Seconds since midnight UTC, except: label 41/42 BIZJET uplinks and BIZJET downlinks with a day field use day of month x 86400 + seconds since midnight (MSG02,302055 = day 30 20:55 = 2667300; month and year are not in the number), and A350 ACMS reports inside MIAM (Label_MA 1/2) use Unix seconds (1575788322 = 2019-12-08T06:58:42Z).",
+    "position.latitude, position.longitude": "Decimal degrees, south and west negative, as IEEE-754 doubles (compare as numbers with a tolerance).",
+    "altitude": "Feet.",
+    "fuel_in_tons": "Metric tons.",
+    "fuel_remaining": "As sent: tons on the label 44 POS/ETA/OFF/ON/IN reports (10.4), the integer of the airline's unit on Label_44_Slash briefings (1943).",
+    "fuel_on_board": "The number as sent, in the airline's unit (KLM 37.0 -> 37).",
+    "level partial with remaining null": "Everything read is in raw, but not as fields: the plaintext is in raw.text (AOC/SWA layouts that did not match, or with the unread mark), the body is in raw.miam_data (EFB JSON), or the part is cut (part_cut)."
+  },
   "cases": [
     {
       "name": "Label_Bizjet_Downlink 1",
@@ -1700,6 +1709,7 @@
       "name": "Label_41_42_Bizjet 3",
       "label": "41",
       "text": "MSG02,302055,MESSAGE,30-NOV-26 20:55Z\n\tFR: GDFS\n\tTO: T7ARG\n\tEMAIL SENT TO OPS",
+      "note": "message_timestamp is day of month x 86400 + clock (302055 = day 30 20:55 = 2667300), not Unix time; see units.",
       "decoder": "label-41-42-bizjet",
       "level": "full",
       "description": "Uplink Message",
@@ -2083,6 +2093,7 @@
       "name": "Label_44_ON 1",
       "label": "44",
       "text": "ON01,N33522W084181,KCLT,KPDK,1106,004023,---.-,",
+      "note": "Fuel ---.- is no value (like *) and is not stored; the trailing empty field is not unread text.",
       "decoder": "label-44-on",
       "level": "full",
       "description": "On Runway Report",
@@ -2097,7 +2108,7 @@
         "day": 6,
         "on_time": 2423
       },
-      "remaining": ""
+      "remaining": null
     },
     {
       "name": "Label_44_ON 2",
@@ -2249,6 +2260,7 @@
       "name": "Label_44_Slash 2",
       "label": "44",
       "text": " /FB ----/AD KTPA/N 27.971,W 82.558,JBU91,FLS03,KTPA,53988,53988,----,1943,1943,1,1L,VIS1L,0,2,0,,",
+      "note": "53988 is not a clock (no eta_time); fuel_remaining 1943 is the integer as sent, not tons.",
       "decoder": "label-44-slash",
       "level": "partial",
       "description": "Flight Briefing",
@@ -2259,7 +2271,6 @@
         },
         "flight_number": "JBU91",
         "arrival_icao": "KTPA",
-        "eta_time": 196688,
         "fuel_remaining": 1943,
         "arrival_runway": "1L",
         "procedures": [
@@ -2271,7 +2282,7 @@
           }
         ]
       },
-      "remaining": " /FB ----,FLS03,53988,----,1943,1,0,2,0,,"
+      "remaining": " /FB ----,FLS03,53988,53988,----,1943,1,0,2,0,,"
     }
   ]
 }

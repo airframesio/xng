@@ -1,5 +1,14 @@
 {
   "description": "MIAM single transfers in base 41 on H1 and on label MA: LZMA bodies and application bodies (weather observations 0TU, winds 0PW, weather requests, OOOI 2OO, EFB JSON). Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "units": {
+    "message_timestamp, eta_time, off_time, on_time, in_time, out_time, waypoint time": "Seconds since midnight UTC, except: label 41/42 BIZJET uplinks and BIZJET downlinks with a day field use day of month x 86400 + seconds since midnight (MSG02,302055 = day 30 20:55 = 2667300; month and year are not in the number), and A350 ACMS reports inside MIAM (Label_MA 1/2) use Unix seconds (1575788322 = 2019-12-08T06:58:42Z).",
+    "position.latitude, position.longitude": "Decimal degrees, south and west negative, as IEEE-754 doubles (compare as numbers with a tolerance).",
+    "altitude": "Feet.",
+    "fuel_in_tons": "Metric tons.",
+    "fuel_remaining": "As sent: tons on the label 44 POS/ETA/OFF/ON/IN reports (10.4), the integer of the airline's unit on Label_44_Slash briefings (1943).",
+    "fuel_on_board": "The number as sent, in the airline's unit (KLM 37.0 -> 37).",
+    "level partial with remaining null": "Everything read is in raw, but not as fields: the plaintext is in raw.text (AOC/SWA layouts that did not match, or with the unread mark), the body is in raw.miam_data (EFB JSON), or the part is cut (part_cut)."
+  },
   "cases": [
     {
       "name": "Label_MA 1",
@@ -36,6 +45,7 @@
       "label": "H1",
       "sublabel": "DF",
       "text": "A350,000354,1,1,TB000000/REP035,01,02;H01,035,01,02,4000,00066,.F-HREV,3,0,08,12,19,06,58,42,071/H02,KSFO LFPO,FBU711  ,S0285,S0385,S0142S0185/H03,  /A10,06,58,40,+26535,+01198,045,+0493,321723,XXXXXX,--------,0423,+0573/A11,06,58,32,+26356,+01221,041,+0502,324326,XXXXXX,--------,0424,+0614/:",
+      "note": "The message inside Label_MA 1, decoded by its own plugin (not MIAM); message_timestamp is Unix seconds.",
       "decoder": "label-h1-airbus-acms",
       "level": "partial",
       "description": "Airbus ACMS Report",
@@ -95,6 +105,7 @@
       "name": "Label_MA 5",
       "label": "80",
       "text": "3D01 RMPSRV 2501/02 LEMD/MMUN .EC-NOI\n/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N/WCHRR 01/WCHRS --/WCHRC --/UMNR --/MAAS N\nBUENAS NOCHES, ETA 0055Z Y NOS HAN PEDIDO UNA WCHR QUE AL PARECER NO TENIAMOS CONSTANCIA DE ELLA, POR SI PODEIS PEDIRLO A OPS CUN. MUCHAS GRACIAS",
+      "note": "The message inside Label_MA 4, decoded by its own plugin (not MIAM). The registration is the one in the decoder tests (Label_MA.test.ts).",
       "decoder": "label-80",
       "level": "partial",
       "description": "Airline Defined Position Report",
@@ -649,6 +660,7 @@
       "name": "Label_H1_MIAM 5",
       "label": "H1",
       "text": "TBB0CU00A7QWACK5)L/IUYEYGHS58Y+AMKAGJ58F5A5IKAFGJ8Y+9(SJ1K",
+      "note": "EFB JSON: the body is in raw.miam_data, nothing is interpreted, so the level is partial with remaining null.",
       "decoder": "label-h1-miam",
       "level": "partial",
       "description": "MIAM Message",

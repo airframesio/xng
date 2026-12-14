@@ -1,5 +1,14 @@
 {
   "description": "AOC messages on labels 1L/3L/4L (Lufthansa group, Austrian, Eurowings, Air Dolomiti, German Air Force) and Southwest labels 37/40, read with the character tables in aoc-cipher-tables.json. Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "units": {
+    "message_timestamp, eta_time, off_time, on_time, in_time, out_time, waypoint time": "Seconds since midnight UTC, except: label 41/42 BIZJET uplinks and BIZJET downlinks with a day field use day of month x 86400 + seconds since midnight (MSG02,302055 = day 30 20:55 = 2667300; month and year are not in the number), and A350 ACMS reports inside MIAM (Label_MA 1/2) use Unix seconds (1575788322 = 2019-12-08T06:58:42Z).",
+    "position.latitude, position.longitude": "Decimal degrees, south and west negative, as IEEE-754 doubles (compare as numbers with a tolerance).",
+    "altitude": "Feet.",
+    "fuel_in_tons": "Metric tons.",
+    "fuel_remaining": "As sent: tons on the label 44 POS/ETA/OFF/ON/IN reports (10.4), the integer of the airline's unit on Label_44_Slash briefings (1943).",
+    "fuel_on_board": "The number as sent, in the airline's unit (KLM 37.0 -> 37).",
+    "level partial with remaining null": "Everything read is in raw, but not as fields: the plaintext is in raw.text (AOC/SWA layouts that did not match, or with the unread mark), the body is in raw.miam_data (EFB JSON), or the part is cut (part_cut)."
+  },
   "cases": [
     {
       "name": "Label_1L_3L_4L_AocCipher 1",
@@ -350,6 +359,7 @@
       "name": "Label_37_SWA 10",
       "label": "37",
       "text": "01 :/3O\n6g",
+      "note": "Plaintext is in raw.text and holds the unread mark, so remaining is empty and the level stays partial.",
       "decoder": "label-37-swa",
       "level": "partial",
       "description": "Voice Call Request",
@@ -599,6 +609,7 @@
       "name": "Label_37_SWA 18",
       "label": "37",
       "text": "01.:/3P\n)JH(ZOOO-ZS\n",
+      "note": "Plaintext is in raw.text (one field does not match the layout), so remaining is empty and the level stays partial.",
       "decoder": "label-37-swa",
       "level": "partial",
       "description": "Maintenance Report",
@@ -666,6 +677,7 @@
       "name": "Label_37_SWA 19",
       "label": "37",
       "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MM4KI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLH",
+      "note": "Plaintext is in raw.text: the altitude 3799X does not match the POS01 layout, so no field is read, remaining is empty and the level stays partial.",
       "decoder": "label-37-swa",
       "level": "partial",
       "description": "Position Report",
