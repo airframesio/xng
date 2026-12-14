@@ -256,14 +256,15 @@ pub fn encrypted_length(d: &[u8]) -> Option<usize> {
         *p += 1;
         b
     };
+    // A length never larger than the bytes left, so cursor moves cannot overflow.
     fn varint(d: &[u8], p: &mut usize) -> Option<usize> {
-        let mut v = 0usize;
+        let mut v = 0u64;
         for s in (0..=28).step_by(7) {
             let b = *d.get(*p)?;
             *p += 1;
-            v |= ((b & 0x7F) as usize) << s;
+            v |= u64::from(b & 0x7F) << s;
             if b & 0x80 == 0 {
-                return Some(v);
+                return usize::try_from(v).ok().filter(|&n| n <= d.len());
             }
         }
         None
@@ -272,11 +273,11 @@ pub fn encrypted_length(d: &[u8]) -> Option<usize> {
         return None;
     }
     let inner_len = varint(d, &mut p)?;
-    let inner_end = p + inner_len;
+    let inner_end = p.checked_add(inner_len)?;
     if byte(&mut p)? != 0x0A || varint(d, &mut p)? != 16 {
         return None;
     }
-    p += 16;
+    p = p.checked_add(16)?;
     if byte(&mut p) != Some(0x10) {
         return None;
     }
@@ -284,7 +285,8 @@ pub fn encrypted_length(d: &[u8]) -> Option<usize> {
     if byte(&mut p) != Some(0x1A) {
         return None;
     }
-    p += varint(d, &mut p)?;
+    let skip = varint(d, &mut p)?;
+    p = p.checked_add(skip)?;
     if p != inner_end || byte(&mut p) != Some(0x12) {
         return None;
     }
@@ -292,12 +294,13 @@ pub fn encrypted_length(d: &[u8]) -> Option<usize> {
     if length == 0 || length % 16 != 0 {
         return None;
     }
-    p += length;
+    p = p.checked_add(length)?;
     if p < d.len() {
         if byte(&mut p) != Some(0x1A) {
             return None;
         }
-        p += varint(d, &mut p)?;
+        let skip = varint(d, &mut p)?;
+        p = p.checked_add(skip)?;
     }
     (p == d.len()).then_some(length)
 }
@@ -305,10 +308,10 @@ pub fn encrypted_length(d: &[u8]) -> Option<usize> {
 // ------------------------------------------------------------------ 0TU
 
 static WX_HEAD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(\d\dEP)(\d\d)([A-Z0-9]{4})([A-Z0-9]{4})").unwrap());
+    LazyLock::new(|| Regex::new(r"^([0-9][0-9]EP)([0-9][0-9])([A-Z0-9]{4})([A-Z0-9]{4})").unwrap());
 static WX_OBS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^([NS])(\d\d)(\d\d\d)([EW])(\d{3})(\d\d\d)(\d\d)(\d\d)(\d{4}|M\d{3})([PM])(\d{3})(\d{3})(\d{3})([A-Z])(.{13})$",
+        r"^([NS])([0-9][0-9])([0-9][0-9][0-9])([EW])([0-9]{3})([0-9][0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9]{4}|M[0-9]{3})([PM])([0-9]{3})([0-9]{3})([0-9]{3})([A-Z])(.{13})$",
     )
     .unwrap()
 });
@@ -392,11 +395,12 @@ fn weather_observations(text: &str) -> Read {
 
 // ------------------------------------------------------------------ 0PW
 
-const WD_POINT: &str = r"[A-Z0-9]{1,7},\d{6}(?:,\d{3}[PM]\d{1,2})?";
-static WD_FIELD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"^WD\d{{3}},{WD_POINT}(?:\.{WD_POINT})*\.?$")).unwrap());
+const WD_POINT: &str = r"[A-Z0-9]{1,7},[0-9]{6}(?:,[0-9]{3}[PM][0-9]{1,2})?";
+static WD_FIELD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^WD[0-9]{{3}},{WD_POINT}(?:\.{WD_POINT})*\.?$")).unwrap()
+});
 static LEVEL_FIELD: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:CB|DD)\d{9}(?:\.\d{9})*\.?$").unwrap());
+    LazyLock::new(|| Regex::new(r"^(?:CB|DD)[0-9]{9}(?:\.[0-9]{9})*\.?$").unwrap());
 
 /// FMS wind uplinks: `/WD` winds at a cruise level by waypoint, `/CB`
 /// climb and `/DD` descent winds, as in ARINC 702 PWI uplinks. Every field
@@ -502,14 +506,17 @@ fn json_object(text: &str) -> Option<serde_json::Map<String, serde_json::Value>>
     }
 }
 
-static ISO_TIME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-\d\dT(\d\d):(\d\d):(\d\d)Z$").unwrap());
-static ISO_DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-(\d\d)Z$").unwrap());
+static ISO_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[0-9]{4}-[0-9][0-9]-[0-9][0-9]T([0-9][0-9]):([0-9][0-9]):([0-9][0-9])Z$").unwrap()
+});
+static ISO_DATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[0-9]{4}-[0-9][0-9]-([0-9][0-9])Z$").unwrap());
 
 fn iso_time(v: Option<&serde_json::Value>) -> Option<u32> {
     let m = ISO_TIME.captures(v?.as_str()?)?;
-    let n = |i: usize| m[i].parse::<u32>().unwrap();
-    Some(n(1) * 3600 + n(2) * 60 + n(3))
+    let n = |i: usize| m[i].parse::<u32>().ok();
+    let (h, mi, se) = (n(1)?, n(2)?, n(3)?);
+    (h < 24 && mi < 60 && se < 60).then_some(h * 3600 + mi * 60 + se)
 }
 
 /// `2OO`: the flight (`fnr`: airline, number, date), departure airport,

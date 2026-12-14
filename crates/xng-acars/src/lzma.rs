@@ -154,15 +154,13 @@ pub fn decode_alone(src: &[u8], max_output: usize) -> Result<(Vec<u8>, bool), Lz
     let size_known = src[5..13].iter().any(|&b| b != 0xFF);
     let mut unpack = 0usize;
     if size_known {
-        if src[11] != 0 || src[12] != 0 || src[10] > 0x1F {
+        let declared =
+            u64::from_le_bytes(src[5..13].try_into().map_err(|_| LzmaError::ShortHeader)?);
+        // Compared as u64 first: on 32-bit targets usize cannot hold every declared size.
+        if declared > max_output as u64 {
             return Err(LzmaError::SizeTooLarge);
         }
-        for i in (0..8).rev() {
-            unpack = unpack * 256 + src[5 + i] as usize;
-        }
-        if unpack > max_output {
-            return Err(LzmaError::SizeTooLarge);
-        }
+        unpack = declared as usize;
     }
 
     let mut out: Vec<u8> = Vec::new();
@@ -307,10 +305,11 @@ pub fn decode_alone(src: &[u8], max_output: usize) -> Result<(Vec<u8>, bool), Lz
                 }
             }
             len += 2;
+            // A match that runs past the declared size is not a whole symbol.
+            if size_known && out.len() + len as usize > unpack {
+                return Err(LzmaError::OutputTooLarge.into());
+            }
             for _ in 0..len {
-                if size_known && out.len() >= unpack {
-                    break;
-                }
                 let b = back(out, rep0);
                 put(out, b)?;
             }

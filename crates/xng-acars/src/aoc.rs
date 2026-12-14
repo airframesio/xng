@@ -191,11 +191,13 @@ fn re(p: &str) -> Regex {
 }
 
 static PREAMBLE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^[A-Z]\d\d[A-Z][A-Z0-9]{2}\d{4}\d{8}[279]\d{2}"));
-static DOWNLINK: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^(\d{5})(\d{3})([279])(\d)(\d)(.*)$"));
-static UPLINK: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^(.*?,)(00\d{1,2}),(\d)(\d)(.*)$"));
+    LazyLock::new(|| re(r"^[A-Z][0-9][0-9][A-Z][A-Z0-9]{2}[0-9]{4}[0-9]{8}[279][0-9]{2}"));
+static DOWNLINK: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?s)^([0-9]{5})([0-9]{3})([279])([0-9])([0-9])(.*)$"));
+static UPLINK: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?s)^(.*?,)(00[0-9]{1,2}),([0-9])([0-9])(.*)$"));
 static UPLINK_TITLE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?s)(?:[0-9A-F]{6,12}[0-9A-Z]{2,4}[120][MZ]|^\d{4,8}[0-9A-Z]{2,4}[120][MZ])(.*)$")
+    re(r"(?s)(?:[0-9A-F]{6,12}[0-9A-Z]{2,4}[120][MZ]|^[0-9]{4,8}[0-9A-Z]{2,4}[120][MZ])(.*)$")
 });
 
 fn uplink_title(prefix: &str) -> String {
@@ -375,48 +377,51 @@ const BIGRAMS: [&str; 60] = [
 ];
 
 static POS_STD: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^([NS])(\d{2})(\d{3})([EW])([\d ]{3})(\d{3})"));
-static POS_TIME: LazyLock<Regex> = LazyLock::new(|| re(r"^[^,]*,(\d{2})(\d{2})(\d{2})"));
+    LazyLock::new(|| re(r"^([NS])([0-9]{2})([0-9]{3})([EW])([[0-9] ]{3})([0-9]{3})"));
+static POS_TIME: LazyLock<Regex> = LazyLock::new(|| re(r"^[^,]*,([0-9]{2})([0-9]{2})([0-9]{2})"));
 static ROUTE_207: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^[A-Z]{4},[A-Z]{4},(\d{2})(\d{2}),(\d{2})(\d{2}),[NS]"));
+    LazyLock::new(|| re(r"^[A-Z]{4},[A-Z]{4},([0-9]{2})([0-9]{2}),([0-9]{2})([0-9]{2}),[NS]"));
 static PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"^\s*(?:LH|EW|4Y|VL|EN|OS|GAF)[A-Z0-9]{2,5},[CDEMABF],(?:[A-Z]{4}|----),(?:(\d{2})(\d{2}))?,",
+        r"^\s*(?:LH|EW|4Y|VL|EN|OS|GAF)[A-Z0-9]{2,5},[CDEMABF],(?:[A-Z]{4}|----),(?:([0-9]{2})([0-9]{2}))?,",
     )
 });
-static PROGRESS_ALT: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^\s*[A-Z0-9]{4,7},[CDEMABF],(?:[A-Z]{4}|----),(?:(\d{2})(\d{2}))?,"));
+static PROGRESS_ALT: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^\s*[A-Z0-9]{4,7},[CDEMABF],(?:[A-Z]{4}|----),(?:([0-9]{2})([0-9]{2}))?,")
+});
 static STAND: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:(?:EW|4Y|LH|EWG)[A-Z0-9]{1,5},|-*,\.[A-Z0-9-]{4,7},)"));
 static FLIGHT_LAYOUTS: LazyLock<HashMap<&'static str, Regex>> = LazyLock::new(|| {
     HashMap::from([
         (
             "221",
-            re(r"^\s*[A-Z][A-Z0-9]\d{1,4}[A-Z]?,[A-Z]{4},\d+,[A-Z]{3},\d{3,4},\d+,[A-Z]{1,3},"),
+            re(
+                r"^\s*[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?,[A-Z]{4},[0-9]+,[A-Z]{3},[0-9]{3,4},[0-9]+,[A-Z]{1,3},",
+            ),
         ),
         (
             "237",
-            re(r"^\s*[A-Z][A-Z0-9]\d{1,4}[A-Z]?,[A-Z]{4},\d+,\d+,"),
+            re(r"^\s*[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?,[A-Z]{4},[0-9]+,[0-9]+,"),
         ),
         (
             "295",
-            re(r"^\s*[A-Z][A-Z0-9]\d{1,4}[A-Z]?,\d{1,2},[A-Z]{4},[A-Z]{3},\d*,\d+,"),
+            re(r"^\s*[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?,[0-9]{1,2},[A-Z]{4},[A-Z]{3},[0-9]*,[0-9]+,"),
         ),
         (
             "296",
-            re(r"^\s*[A-Z][A-Z0-9]\d{1,4}[A-Z]?,[A-Z]{4},\d+(?:,\d+){4}"),
+            re(r"^\s*[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?,[A-Z]{4},[0-9]+(?:,[0-9]+){4}"),
         ),
-        ("248", re(r"^\d+,[A-Z]{1,3},\d{3,4},[A-Z]{3},")),
+        ("248", re(r"^[0-9]+,[A-Z]{1,3},[0-9]{3,4},[A-Z]{3},")),
     ])
 });
 static FLIGHT_TIME_SCORE: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^\s*(?:[A-Z][A-Z0-9]\d{1,4}[A-Z]? *,[A-Z]{4},)?(\d{2})(\d{2})(\d{2})?\s*$")
+    re(r"^\s*(?:[A-Z][A-Z0-9][0-9]{1,4}[A-Z]? *,[A-Z]{4},)?([0-9]{2})([0-9]{2})([0-9]{2})?\s*$")
 });
 static FLIGHT_LEG: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^\s*[A-Z][A-Z0-9]\d{1,4}[A-Z]?,[A-Z]{4},[A-Z]{3},"));
+    LazyLock::new(|| re(r"^\s*[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?,[A-Z]{4},[A-Z]{3},"));
 static FLIGHT_COUNT: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"^\s*(?:[A-Z][A-Z0-9]\d{1,4}[A-Z]?|[A-Z]{3}\d[A-Z0-9]{0,3}|D[A-Z]{4}|OE[A-Z]{3}|I[A-Z]{4}|9H[A-Z]{3}|HB[A-Z]{3}|\d{4}) *,\d{0,3}\s*$",
+        r"^\s*(?:[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?|[A-Z]{3}[0-9][A-Z0-9]{0,3}|D[A-Z]{4}|OE[A-Z]{3}|I[A-Z]{4}|9H[A-Z]{3}|HB[A-Z]{3}|[0-9]{4}) *,[0-9]{0,3}\s*$",
     )
 });
 static AIRPORT_LIST_SCORE: LazyLock<Regex> =
@@ -425,16 +430,16 @@ static FOUR_LETTERS: LazyLock<Regex> = LazyLock::new(|| re(r"[A-Z]{4}"));
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| re(r"^(?:[COSTM][A-Z]{4}|OM[A-Z]{4}|TAIR2AIR|CC[A-Z]{3,5}|OPS[A-Z]{2,4}),"));
 static UPLINK_FLIGHT_DAY: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"^\s*(?:[A-Z][A-Z0-9] ?\d{1,4}[A-Z]? ?/\d{2}(?:\b|-R)|PART \d+ OF \d+\b)")
+    re(r"^\s*(?:[A-Z][A-Z0-9] ?[0-9]{1,4}[A-Z]? ?/[0-9]{2}(?:\b|-R)|PART [0-9]+ OF [0-9]+\b)")
 });
 static UPLINK_STRONG: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)LAST UPDATE:|ARRIVAL PIL|STATUS CLOSED|DEPGATE |ARRGATE |\bLS01 |NEWTOBT|NEWTSAT|\bCI \d|SNOWTAM|NOTAMN|ZFCG:|ETA:\d{4}|ARR GATE |ARR POS |FLTNBR |OFP \d+:|TAXI-IN:|TAXI-DIN:|WEIGHTS IN KILOGRAMS|LATEST ZFW:|WATER PRESELECT|SIGNATURE REPORT|TOBT\d{4}|TSAT\d{4}|MINTOF \d|PAX \d+/\d+|MCD \d+/\d+|LOADSHEET|FLIGHT PLAN|METAR |TAF ",
+        r"(?i)LAST UPDATE:|ARRIVAL PIL|STATUS CLOSED|DEPGATE |ARRGATE |\bLS01 |NEWTOBT|NEWTSAT|\bCI [0-9]|SNOWTAM|NOTAMN|ZFCG:|ETA:[0-9]{4}|ARR GATE |ARR POS |FLTNBR |OFP [0-9]+:|TAXI-IN:|TAXI-DIN:|WEIGHTS IN KILOGRAMS|LATEST ZFW:|WATER PRESELECT|SIGNATURE REPORT|TOBT[0-9]{4}|TSAT[0-9]{4}|MINTOF [0-9]|PAX [0-9]+/[0-9]+|MCD [0-9]+/[0-9]+|LOADSHEET|FLIGHT PLAN|METAR |TAF ",
     )
 });
 static KEYWORDS: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"(?i)\b(?:ETA|ETD|PAX|GATE|POS|OFP|ZFW|TOW|FOB|FL\d{2,3}|EDDF|EDDM|EDDK|EDDL|EDDS|EDDB|EDDH|EDDN|EDDV|LOWW|LOWG|LOWI|LOWS|LIPZ|LIMC|LIRF|LTOP|ACCDF|DANKE|GRUSS|HALLO|PLEASE|PLS|THX|THANKS|REGARDS|FUEL|FLIGHT|CREW|STAND|SLOT|CTOT|DELAY|CAPT|INFO|MSG|SORRY|REQUEST|CONFIRM|CHECK|ARR|DEP|STD|STA|ATD|ATA|BAGGAGE|WHEELCHAIR|WCHR|MEDICAL|TECH|MAINT|DEICE|PUSHBACK|BOARDING|RAMP|OPS|DISP|DISPATCH|LIDO|CONNEX|SHL|BPC|EUK|TOT|SKT)\b",
+        r"(?i)\b(?:ETA|ETD|PAX|GATE|POS|OFP|ZFW|TOW|FOB|FL[0-9]{2,3}|EDDF|EDDM|EDDK|EDDL|EDDS|EDDB|EDDH|EDDN|EDDV|LOWW|LOWG|LOWI|LOWS|LIPZ|LIMC|LIRF|LTOP|ACCDF|DANKE|GRUSS|HALLO|PLEASE|PLS|THX|THANKS|REGARDS|FUEL|FLIGHT|CREW|STAND|SLOT|CTOT|DELAY|CAPT|INFO|MSG|SORRY|REQUEST|CONFIRM|CHECK|ARR|DEP|STD|STA|ATD|ATA|BAGGAGE|WHEELCHAIR|WCHR|MEDICAL|TECH|MAINT|DEICE|PUSHBACK|BOARDING|RAMP|OPS|DISP|DISPATCH|LIDO|CONNEX|SHL|BPC|EUK|TOT|SKT)\b",
     )
 });
 
@@ -885,20 +890,23 @@ fn downlink_name(t: &str) -> Option<&'static str> {
     })
 }
 
-const FLIGHT: &str = r"[A-Z][A-Z0-9]\d{1,4}[A-Z]?";
-static FLIGHT_TIME: LazyLock<Regex> =
-    LazyLock::new(|| re(&format!(r"^({FLIGHT}) *,([A-Z]{{4}}),(\d{{4}}|\d{{6}})$")));
-static BARE_TIME: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{4}|\d{6})$"));
+const FLIGHT: &str = r"[A-Z][A-Z0-9][0-9]{1,4}[A-Z]?";
+static FLIGHT_TIME: LazyLock<Regex> = LazyLock::new(|| {
+    re(&format!(
+        r"^({FLIGHT}) *,([A-Z]{{4}}),([0-9]{{4}}|[0-9]{{6}})$"
+    ))
+});
+static BARE_TIME: LazyLock<Regex> = LazyLock::new(|| re(r"^([0-9]{4}|[0-9]{6})$"));
 static AIRPORT_LIST: LazyLock<Regex> = LazyLock::new(|| re(r"^(?:[A-Z]{4})?(?:,(?:[A-Z]{4})?)*$"));
 static FREE_TEXT_ADDRESS: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z][A-Z0-9]{3,7}$"));
 static FLIGHT_FIELD: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^ *{FLIGHT}$")));
 static FLIGHT_EXACT: LazyLock<Regex> = LazyLock::new(|| re(&format!(r"^{FLIGHT}$")));
-static ACK: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^(\d{5})1AD(\d{3})(,.*)?$"));
-static COMMAND: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{3})00001([A-Z]{2})/([^\r\n]*)$"));
-static FIELDS: LazyLock<Regex> = LazyLock::new(|| re(r"^([0-9A-F]{7})1(\d{3}/[^\r\n]*)$"));
+static ACK: LazyLock<Regex> = LazyLock::new(|| re(r"(?s)^([0-9]{5})1AD([0-9]{3})(,.*)?$"));
+static COMMAND: LazyLock<Regex> = LazyLock::new(|| re(r"^([0-9]{3})00001([A-Z]{2})/([^\r\n]*)$"));
+static FIELDS: LazyLock<Regex> = LazyLock::new(|| re(r"^([0-9A-F]{7})1([0-9]{3}/[^\r\n]*)$"));
 static WEATHER: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"\b(?:METAR|TAF|NOSIG|TEMPO|BECMG|CAVOK|Q[01]\d{3}|\d{5}KT|RWY \d{2}[LRC]? COND|(?:FEW|SCT|BKN|OVC)\d{3})\b",
+        r"\b(?:METAR|TAF|NOSIG|TEMPO|BECMG|CAVOK|Q[01][0-9]{3}|[0-9]{5}KT|RWY [0-9]{2}[LRC]? COND|(?:FEW|SCT|BKN|OVC)[0-9]{3})\b",
     )
 });
 
@@ -1066,14 +1074,16 @@ fn downlink_fields(m: &mut AocMessage, t: &str, body: &str) {
     }
 }
 
-static TIME_LEVEL: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{6})([\d -]{3})([A-Z0-9-]*)$"));
-static SAT: LazyLock<Regex> = LazyLock::new(|| re(r"^(M|MS|P|PS)(\d{1,3})$"));
-static WIND: LazyLock<Regex> = LazyLock::new(|| re(r"^([\d ]{3}|---)([\d ]{3}|---)(\d{1,5})$"));
-static MACH_ETA: LazyLock<Regex> = LazyLock::new(|| re(r"^(\d{3}|---)(\d{4})(\d)$"));
-static FL: LazyLock<Regex> = LazyLock::new(|| re(r"^ *\d+$"));
-static GS: LazyLock<Regex> = LazyLock::new(|| re(r"^ *(\d{1,3})$"));
+static TIME_LEVEL: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^([0-9]{6})([[0-9] -]{3})([A-Z0-9-]*)$"));
+static SAT: LazyLock<Regex> = LazyLock::new(|| re(r"^(M|MS|P|PS)([0-9]{1,3})$"));
+static WIND: LazyLock<Regex> =
+    LazyLock::new(|| re(r"^([[0-9] ]{3}|---)([[0-9] ]{3}|---)([0-9]{1,5})$"));
+static MACH_ETA: LazyLock<Regex> = LazyLock::new(|| re(r"^([0-9]{3}|---)([0-9]{4})([0-9])$"));
+static FL: LazyLock<Regex> = LazyLock::new(|| re(r"^ *[0-9]+$"));
+static GS: LazyLock<Regex> = LazyLock::new(|| re(r"^ *([0-9]{1,3})$"));
 static POS_STD_FULL: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^([NS])(\d{2})(\d{3})([EW])([\d ]{3})(\d{3})([A-Z0-9-]*)$"));
+    LazyLock::new(|| re(r"^([NS])([0-9]{2})([0-9]{3})([EW])([[0-9] ]{3})([0-9]{3})([A-Z0-9-]*)$"));
 static WAYPOINT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9-]*$"));
 
 fn round3(x: f64) -> f64 {

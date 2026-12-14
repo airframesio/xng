@@ -198,11 +198,12 @@ impl BizjetMessage {
 
 // --- label 41/42 uplinks ------------------------------------------------------------
 
-static PART41: LazyLock<Regex> = LazyLock::new(|| re(r"MSG0([1-9])(\d\d)?"));
-static PART42: LazyLock<Regex> = LazyLock::new(|| re(r"(?:TWX|WTA|SIG|MWX)0[1-9](\d\d)"));
-static HEADER: LazyLock<Regex> = LazyLock::new(|| re(r"^,(\d\d)(\d\d)(\d\d),"));
-static DATED_HEADER: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^,(\d\d)(\d\d)(\d\d)(\d\d)(\d\d)(\d\d),"));
+static PART41: LazyLock<Regex> = LazyLock::new(|| re(r"MSG0([1-9])([0-9][0-9])?"));
+static PART42: LazyLock<Regex> = LazyLock::new(|| re(r"(?:TWX|WTA|SIG|MWX)0[1-9]([0-9][0-9])"));
+static HEADER: LazyLock<Regex> = LazyLock::new(|| re(r"^,([0-9][0-9])([0-9][0-9])([0-9][0-9]),"));
+static DATED_HEADER: LazyLock<Regex> = LazyLock::new(|| {
+    re(r"^,([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9])([0-9][0-9]),")
+});
 
 struct Clock {
     day: u32,
@@ -425,27 +426,29 @@ fn uplink(label: &str, text: &str) -> Option<BizjetMessage> {
 // --- downlink reports ------------------------------------------------------------------
 
 static PREAMBLE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^[A-Z]\d\d[A-Z][A-Z0-9]{6}(?:0\d|[A-Z]{2,3}\d\d,)"));
+    LazyLock::new(|| re(r"^[A-Z][0-9][0-9][A-Z][A-Z0-9]{6}(?:0[0-9]|[A-Z]{2,3}[0-9][0-9],)"));
 static TYPE: LazyLock<Regex> =
-    LazyLock::new(|| re(r"^([A-Z]{2,3})(\d{2,3})(,|[NS]\d{5}[EW]\d{6})"));
-static POSITION: LazyLock<Regex> = LazyLock::new(|| re(r"^[NS]\d{5}[EW]\d{6}$"));
+    LazyLock::new(|| re(r"^([A-Z]{2,3})([0-9]{2,3})(,|[NS][0-9]{5}[EW][0-9]{6})"));
+static POSITION: LazyLock<Regex> = LazyLock::new(|| re(r"^[NS][0-9]{5}[EW][0-9]{6}$"));
 static STATION: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9]{3,5}$"));
 static AIRPORT: LazyLock<Regex> = LazyLock::new(|| re(r"^[A-Z0-9]{3,4}$"));
 static MASK: LazyLock<Regex> = LazyLock::new(|| re(r"^(\**|-*)$"));
-static HHMM: LazyLock<Regex> = LazyLock::new(|| re(r"^([01]\d|2[0-3])[0-5]\d$"));
-static ALT3: LazyLock<Regex> = LazyLock::new(|| re(r"^-?\d{1,3} *$"));
-static ALT45: LazyLock<Regex> = LazyLock::new(|| re(r"^\d{4,5}$"));
-static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"^ *\d+$"));
+static HHMM: LazyLock<Regex> = LazyLock::new(|| re(r"^([01][0-9]|2[0-3])[0-5][0-9]$"));
+static ALT3: LazyLock<Regex> = LazyLock::new(|| re(r"^-?[0-9]{1,3} *$"));
+static ALT45: LazyLock<Regex> = LazyLock::new(|| re(r"^[0-9]{4,5}$"));
+static NUMBER: LazyLock<Regex> = LazyLock::new(|| re(r"^ *[0-9]+$"));
 static POA: LazyLock<Regex> = LazyLock::new(|| {
     re(
-        r"^(POA\d\d)([A-Z0-9]{0,8})/(\d\d)(\d\d)(\d{4})([A-Z0-9*]{4})([A-Z0-9*]{4})/([NS])(\d\d) (\d\d\.\d)/([EW])(\d{3}) (\d\d\.\d)/([^/]{3})/([^/]{3})/([^/]{3})/([-+ ][^/]{2,3})/([A-Z]+)/(\d+)",
+        r"^(POA[0-9][0-9])([A-Z0-9]{0,8})/([0-9][0-9])([0-9][0-9])([0-9]{4})([A-Z0-9*]{4})([A-Z0-9*]{4})/([NS])([0-9][0-9]) ([0-9][0-9]\.[0-9])/([EW])([0-9]{3}) ([0-9][0-9]\.[0-9])/([^/]{3})/([^/]{3})/([^/]{3})/([-+ ][^/]{2,3})/([A-Z]+)/([0-9]+)",
     )
 });
 static REJECT: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?s)^(REJ\d\d)([A-Z0-9]{0,8})/(\d\d)(\d\d)(\d{4})\r?\n([^\r\n]*)(?:\r?\n(.*))?$")
+    re(
+        r"(?s)^(REJ[0-9][0-9])([A-Z0-9]{0,8})/([0-9][0-9])([0-9][0-9])([0-9]{4})\r?\n([^\r\n]*)(?:\r?\n(.*))?$",
+    )
 });
-static ECHO: LazyLock<Regex> = LazyLock::new(|| re(r"^([A-Z]{3}\d\d)(0[1-9])"));
-static TEMP: LazyLock<Regex> = LazyLock::new(|| re(r"^([-+ ]) *(\d+)$"));
+static ECHO: LazyLock<Regex> = LazyLock::new(|| re(r"^([A-Z]{3}[0-9][0-9])(0[1-9])"));
+static TEMP: LazyLock<Regex> = LazyLock::new(|| re(r"^([-+ ]) *([0-9]+)$"));
 
 /// The preamble and key split off, and the rest decoded.
 fn unkey(text: &str) -> (Option<String>, Option<u32>, String, usize) {
@@ -477,8 +480,12 @@ fn tod_opt(t: &str) -> Option<u32> {
         t.to_string()
     };
     let part = |a: usize, b: usize| js_number(t.get(a..b.min(t.len())).unwrap_or(""));
-    let v = part(0, 2)? * 3600.0 + part(2, 4)? * 60.0 + part(4, 6)?;
-    (v >= 0.0).then_some(v as u32)
+    let (h, m, s) = (part(0, 2)?, part(2, 4)?, part(4, 6)?);
+    // Hours over 23 or minutes/seconds over 59 are not a clock.
+    if !(0.0..24.0).contains(&h) || !(0.0..60.0).contains(&m) || !(0.0..60.0).contains(&s) {
+        return None;
+    }
+    Some((h * 3600.0 + m * 60.0 + s) as u32)
 }
 
 fn js_number(s: &str) -> Option<f64> {
@@ -836,11 +843,11 @@ fn reject(text: &str) -> Option<BizjetMessage> {
 
 // --- label 44 ---------------------------------------------------------------------------
 
-static REPORT44: LazyLock<Regex> = LazyLock::new(|| re(r"^([A-Z]{2,3})0\d(,|[NS]\d)"));
+static REPORT44: LazyLock<Regex> = LazyLock::new(|| re(r"^([A-Z]{2,3})0[0-9](,|[NS][0-9])"));
 static POS44: LazyLock<Regex> = LazyLock::new(|| {
     re(r"^[^,]*,([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*),([^,]*)$")
 });
-static ETA_NO_COMMA: LazyLock<Regex> = LazyLock::new(|| re(r"^((?:00)?ETA0\d)([NS]\d)"));
+static ETA_NO_COMMA: LazyLock<Regex> = LazyLock::new(|| re(r"^((?:00)?ETA0[0-9])([NS][0-9])"));
 
 fn starts_with_any(text: &str, kinds: &[&str]) -> bool {
     kinds.iter().any(|k| {
@@ -856,7 +863,9 @@ fn date44(r: &mut BizjetMessage, f: &str) {
 }
 
 fn position44(r: &mut BizjetMessage, f: &str) {
-    if let Some((la, lo)) = decimal_minutes(f) {
+    if let Some((la, lo)) =
+        decimal_minutes(f).filter(|&(la, lo)| la.abs() <= 90.0 && lo.abs() <= 180.0)
+    {
         r.latitude = Some(la);
         r.longitude = Some(lo);
     }
