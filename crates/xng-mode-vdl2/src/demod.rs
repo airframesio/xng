@@ -6,9 +6,12 @@
 //!
 //! Acquisition: differential correlation against the 16-symbol unique
 //! word; the correlation phase yields the per-symbol carrier offset
-//! rotation. Demod: symbol-spaced differential phase → nearest π/4
-//! multiple → inverse Gray triplet, with decision-directed phase-drift
-//! tracking; bits are descrambled on the fly, the 25-bit header gives the
+//! rotation. Demod: decision-feedback differential detection — each
+//! symbol's phase is taken against a reference that averages the past
+//! symbols, each rotated by its decided phase step, rather than against
+//! the previous symbol alone — → nearest π/4 multiple → inverse Gray
+//! triplet, with decision-directed phase-drift tracking; bits are
+//! descrambled on the fly, the 25-bit header gives the
 //! transmission length, and the burst completes through deinterleave/RS
 //! into an AVLC bit stream.
 
@@ -90,7 +93,19 @@ const DROPOUT_RATIO: f32 = 8.0;
 const DROPOUT_BLOCKS: u32 = 2;
 const ENERGY_FACTOR: f32 = 12.0;
 const NOISE_ALPHA: f32 = 1e-4;
-const PHASE_GAIN: f32 = 0.1;
+/// Carrier-drift loop gain (rad of correction per rad of decision residual).
+/// With the averaged DF-DD reference below, a slower loop decodes more: on
+/// a 5-minute KHVN off-air capture, 0.02–0.05 all beat 0.1, and 0.2 lost
+/// frames.
+const PHASE_GAIN: f32 = 0.03;
+/// Decision-feedback differential detection (DF-DD) memory. Plain
+/// differential detection compares each symbol with the previous one, so
+/// both carry noise; DF-DD compares it with `s[k-1] + β·ref[k-1]·e^{jΔφ}`,
+/// the past symbols rotated by their decided phase steps and summed, whose
+/// noise averages down (effective memory 1/(1-β) ≈ 3 symbols). β → 1
+/// approaches coherent detection but follows residual carrier drift worse;
+/// on the KHVN capture 0.7–0.8 decoded the most (0.9 less, 0.93 ≈ plain).
+const DFDD_BETA: f32 = 0.7;
 /// Channel samples per noise-floor block (0.64 ms at 100 kS/s): short
 /// enough that a 5 ms inter-burst gap holds several noise-only blocks.
 const FLOOR_BLOCK: usize = 64;
@@ -236,7 +251,12 @@ struct Collecting {
     /// The initial preamble-fit carrier-rotation estimate (rad/symbol),
     /// preserved (unlike `theta`, which drifts) for the burst's freq skew.
     cfo: f32,
+    /// DF-DD phase reference: the decided-phase-aligned, β-weighted sum of
+    /// the symbols so far (the last UW symbol at the start).
     prev: Complex<f32>,
+    /// DF-DD memory for this pass: `DFDD_BETA`, or 0 (plain differential
+    /// detection) on the fallback pass over a burst that failed with it.
+    beta: f32,
     /// Descrambled bits collected so far.
     bits: Vec<u8>,
     /// Per-symbol decision confidence: |phase residual| at the π/4 grid
@@ -611,13 +631,17 @@ impl Vdl2Demod {
                     }
                 }
             }
+            // `prev` is the DF-DD reference, not the bare previous symbol.
             let d = s * c.prev.conj();
-            c.prev = s;
             c.next_pos += self.sps;
             let ph = d.arg() - c.theta;
             let idx_f = (ph / (PI / 4.0)).round();
             let idx = (idx_f as i32).rem_euclid(8) as usize;
             let residual = ph - idx_f * (PI / 4.0);
+            // Rotate the reference by this symbol's decided step (and the
+            // carrier rotation) so it lines up with `s`, then fold `s` in.
+            let step = Complex::from_polar(1.0, idx_f * (PI / 4.0) + c.theta);
+            c.prev = s + c.beta * c.prev * step;
             c.theta += PHASE_GAIN * residual;
             c.conf.push(residual.abs());
             let (x, y, z) = GRAY_INV[idx];
@@ -625,6 +649,49 @@ impl Vdl2Demod {
                 c.bits.push(b ^ c.scr.next_bit());
             }
         }
+    }
+
+    /// A collection from the UW at `uw_pos` with preamble-fit carrier
+    /// rotation `theta`, demodulated with DF-DD memory `beta`.
+    fn start_collect(&mut self, uw_pos: f64, theta: f32, beta: f32) -> Box<Collecting> {
+        let last_uw = uw_pos + 15.0 * self.sps;
+        let prev = self.sample(last_uw).unwrap();
+        Box::new(Collecting {
+            uw_start: uw_pos,
+            next_pos: last_uw + self.sps,
+            theta,
+            cfo: theta, // preamble-fit CFO, kept undrifted
+            prev,
+            beta,
+            bits: std::mem::take(&mut self.spare.0),
+            conf: std::mem::take(&mut self.spare.1),
+            scr: Scrambler::new(),
+            needed: None,
+            dropout_energy: 0.0,
+            dropout_syms: 0,
+            dropout_low_run: 0,
+            lock_noise: self.noise,
+        })
+    }
+
+    /// After a header, RS or FCS failure under DF-DD: demodulate the same
+    /// burst again with plain differential detection. DF-DD's averaged
+    /// reference wins on most bursts but amplifies a carrier-rotation
+    /// error the PLL has not yet tracked out (by 1/(1-β)), which the
+    /// plain detector absorbs as a fixed offset; the burst samples are
+    /// still buffered back to the UW, so the retry costs only demod work.
+    /// Hands the collection back if this already was the plain pass.
+    fn retry_plain(&mut self, c: Box<Collecting>) -> Option<Box<Collecting>> {
+        if c.beta == 0.0 {
+            return Some(c);
+        }
+        let (uw, cfo) = (c.uw_start, c.cfo);
+        self.recycle(*c);
+        if self.debug {
+            eprintln!("RETRY plain uw={uw}");
+        }
+        self.state = State::Collect(self.start_collect(uw, cfo, 0.0));
+        None
     }
 
     /// Keep a finished collection's buffers (emptied) for the next one.
@@ -663,23 +730,7 @@ impl Vdl2Demod {
                         self.cursor = uw_pos + 17.0 * self.sps;
                     }
                     Some((uw_pos, theta)) => {
-                        let last_uw = uw_pos + 15.0 * self.sps;
-                        let prev = self.sample(last_uw).unwrap();
-                        self.state = State::Collect(Box::new(Collecting {
-                            uw_start: uw_pos,
-                            next_pos: last_uw + self.sps,
-                            theta,
-                            cfo: theta, // preamble-fit CFO, kept undrifted
-                            prev,
-                            bits: std::mem::take(&mut self.spare.0),
-                            conf: std::mem::take(&mut self.spare.1),
-                            scr: Scrambler::new(),
-                            needed: None,
-                            dropout_energy: 0.0,
-                            dropout_syms: 0,
-                            dropout_low_run: 0,
-                            lock_noise: self.noise,
-                        }));
+                        self.state = State::Collect(self.start_collect(uw_pos, theta, DFDD_BETA));
                     }
                     None => break, // need more samples
                 },
@@ -689,6 +740,9 @@ impl Vdl2Demod {
                         break; // need more samples
                     }
                     Some(Err(CollectFail::Header)) => {
+                        let Some(c) = self.retry_plain(c) else {
+                            continue;
+                        };
                         STAT_HDR_FAIL.fetch_add(1, AOrd::Relaxed);
                         // Bad header: resume hunting just past this UW.
                         self.recycle(*c);
@@ -710,6 +764,7 @@ impl Vdl2Demod {
                     }
                     Some(Ok(())) => {
                         let n = c.needed.unwrap();
+                        let mut retry = false;
                         let hdr: [u8; HEADER_BITS] = c.bits[..HEADER_BITS].try_into().unwrap();
                         let (tl, hdr_bits_fixed) = header::decode_with_fixed(&hdr).unwrap();
                         let tl_bits = tl as usize;
@@ -761,6 +816,8 @@ impl Vdl2Demod {
                                     self.cursor = c.next_pos; // skip past the burst
                                 }
                             }
+                            Some(_) if c.beta > 0.0 => retry = true,
+                            None if c.beta > 0.0 => retry = true,
                             Some(_) => {
                                 // RS passed but no frame has a valid FCS. RS
                                 // alone can miscorrect a false lock (e.g. on a
@@ -814,8 +871,13 @@ impl Vdl2Demod {
                                 self.cursor = c.uw_start + 1.0;
                             }
                         }
-                        self.recycle(*c);
-                        self.state = State::Hunt;
+                        if retry {
+                            // Always taken: this was the DF-DD pass.
+                            let _ = self.retry_plain(c);
+                        } else {
+                            self.recycle(*c);
+                            self.state = State::Hunt;
+                        }
                     }
                 },
             }
