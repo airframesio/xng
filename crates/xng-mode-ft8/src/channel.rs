@@ -50,7 +50,7 @@ impl Ft8ChannelDecoder {
         let options = if live {
             Options::live()
         } else {
-            Options::max()
+            Options::max_for(protocol)
         };
         let (jobs, job_rx) = sync_channel::<Slot>(4);
         let (done_tx, done) = sync_channel::<Vec<Ft8Decoded>>(1024);

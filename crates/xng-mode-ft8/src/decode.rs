@@ -88,6 +88,23 @@ impl Options {
     }
 }
 
+impl Options {
+    /// The deepest search worth its cost for `protocol`. FT4's shorter
+    /// frame gains nothing from the extra ordered-statistics inputs that
+    /// pay off in FT8, so it runs fewer of them.
+    pub fn max_for(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::Ft8 => Self::max(),
+            Protocol::Ft4 => Self {
+                osd_sets: 4,
+                osd_snapshots: 0,
+                sync_min: 1.2,
+                ..Self::max()
+            },
+        }
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self::max()
@@ -399,6 +416,7 @@ impl SlotDecoder {
         let mut out: Vec<Decode> = Vec::new();
         let mut seen: HashSet<u128> = HashSet::new();
         let mut noise: Option<Vec<f32>> = None;
+        let mut stale: Vec<(usize, isize)> = Vec::new();
         let scramble = self.protocol.scramble();
         let passes = self.options.max_passes;
         // The last round is the history search, on what the passes left.
@@ -430,10 +448,26 @@ impl SlotDecoder {
                     continue;
                 }
                 let big = self.spectrum(&buf);
-                cands
+                // A candidate that failed before, with nothing subtracted
+                // near it since, would see the same samples again.
+                let fresh: Vec<&Candidate> = cands
+                    .iter()
+                    .filter(|c| {
+                        !stale
+                            .iter()
+                            .any(|&(b, t)| b == c.bin && (t - c.t).abs() <= 1)
+                    })
+                    .collect();
+                let tried: Vec<Option<Hit>> = fresh
                     .par_iter()
-                    .filter_map(|c| self.try_candidate(&big, c))
-                    .collect()
+                    .map(|c| self.try_candidate(&big, c))
+                    .collect();
+                for (c, h) in fresh.iter().zip(&tried) {
+                    if h.is_none() {
+                        stale.push((c.bin, c.t));
+                    }
+                }
+                tried.into_iter().flatten().collect()
             };
             hits.sort_by(|a, b| a.weak.cmp(&b.weak).then(b.score.total_cmp(&a.score)));
             let mut new = 0;
@@ -449,6 +483,11 @@ impl SlotDecoder {
                 }
                 seen.insert(h.bits77);
                 let power = self.subtract(&mut buf, &h, !history);
+                // Whatever failed within reach of this signal gets another
+                // look now that it is gone.
+                let reach = (self.protocol.ntones() as f64 + 4.0) * self.protocol.baud();
+                let per_bin = SAMPLE_RATE / self.nfft1 as f64;
+                stale.retain(|&(b, _)| (b as f64 * per_bin - h.f0 as f64).abs() > reach);
                 let hash = &mut session.hash;
                 for c in &msg.calls {
                     hash.insert(c);
@@ -1044,6 +1083,13 @@ impl SlotDecoder {
                 }
             }
         }
+        // Two strong stations on one frequency with the same timing: which
+        // one is on top changes as they fade. Try each stretch both ways.
+        if ok * 4 >= p.sync_blocks().iter().map(|(_, b)| b.len()).sum::<usize>() * 3 {
+            if let Some(d) = self.try_shared(&cs) {
+                return hit(d, false, false);
+            }
+        }
         // A-priori CQ: the first 29 bits (CQ, no suffix) and the type.
         let ap_bits: u128 = (2u128 << 49 | 1) ^ p.scramble();
         let ap_mask: u128 = ((1u128 << 29) - 1) << 48 | 7;
@@ -1129,6 +1175,136 @@ impl SlotDecoder {
             return hit(d, false, true);
         }
         None
+    }
+
+    /// Decode one of two signals sharing a frequency and timing. In each
+    /// symbol the two strongest tones are taken to be the two signals;
+    /// which is which changes as they fade. Where the two are of similar
+    /// strength only the bits they agree on are used. The stretches between
+    /// are tried both ways round. A result counts only if nearly every
+    /// symbol it implies is one of the two strongest.
+    fn try_shared(&self, cs: &[C32]) -> Option<Decoded> {
+        const MAX_STRETCHES: usize = 9;
+        const SECOND_MIN: f32 = 0.5;
+        // A second tone must stand this far above the third to count as a signal.
+        const RATIO: f32 = 1.0;
+        let p = self.protocol;
+        let nt = p.ntones();
+        let bps = p.bits_per_symbol();
+        let nsym = cs.len() / nt;
+        let mut rest = cs.to_vec();
+        let mut first = vec![0u8; nsym];
+        let mut second = vec![0u8; nsym];
+        let mut close = vec![false; nsym];
+        let mut trust = vec![0f32; nsym];
+        let argmax = |row: &[C32]| {
+            row.iter().enumerate().fold((0, -1f32), |m, (i, v)| {
+                if v.norm_sqr() > m.1 {
+                    (i, v.norm_sqr())
+                } else {
+                    m
+                }
+            })
+        };
+        for sym in 0..nsym {
+            let row = &mut rest[sym * nt..(sym + 1) * nt];
+            let (a, pa) = argmax(row);
+            row[a] = C32::default();
+            let (b, pb) = argmax(row);
+            first[sym] = a as u8;
+            second[sym] = b as u8;
+            close[sym] = pa < 2.56 * pb;
+            let (_, pc) = {
+                let mut r2 = row.to_vec();
+                r2[b] = C32::default();
+                argmax(&r2)
+            };
+            trust[sym] = ((pb / pc.max(1e-20)).sqrt() - 1.0).clamp(0.0, RATIO) / RATIO;
+        }
+        let top = self.soft_bits(cs, 1, false);
+        let under = self.soft_bits(&rest, 1, false);
+        // Data symbols in bit order, and the stretch each belongs to.
+        let order: Vec<usize> = p
+            .data_blocks()
+            .iter()
+            .flat_map(|&(start, count)| start..start + count)
+            .collect();
+        let mut stretch = vec![usize::MAX; order.len()];
+        let mut runs: Vec<usize> = Vec::new();
+        let mut open = false;
+        for (d, &sym) in order.iter().enumerate() {
+            if close[sym] {
+                open = false;
+                continue;
+            }
+            if !open {
+                runs.push(0);
+                open = true;
+            }
+            stretch[d] = runs.len() - 1;
+            *runs.last_mut().unwrap() += 1;
+        }
+        // Too many stretches to try every way: fold the shortest into the
+        // one before it.
+        while runs.len() > MAX_STRETCHES {
+            let k = (1..runs.len()).min_by_key(|&k| runs[k]).unwrap();
+            runs[k - 1] += runs[k];
+            runs.remove(k);
+            for v in stretch.iter_mut() {
+                if *v != usize::MAX && *v >= k {
+                    *v -= 1;
+                }
+            }
+        }
+        // No second signal: nothing here for this method.
+        let second_there = trust.iter().sum::<f32>() / nsym as f32;
+        if runs.len() < 2 || second_there < SECOND_MIN {
+            return None;
+        }
+        let build = |mask: usize| {
+            let mut llr = top;
+            for (i, v) in llr.iter_mut().enumerate() {
+                let st = stretch[i / bps];
+                if st == usize::MAX {
+                    if (*v > 0.0) != (under[i] > 0.0) {
+                        *v = 0.0;
+                    }
+                } else if (mask >> st) & 1 != 0 {
+                    *v = under[i] * trust[order[i / bps]];
+                }
+            }
+            llr
+        };
+        let fits = |d: &Decoded| {
+            let tones = p.tones_of_codeword(&d.codeword);
+            let fit = tones
+                .iter()
+                .enumerate()
+                .filter(|&(k, &t)| t == first[k] || t == second[k])
+                .count();
+            fit * 10 >= nsym * 9 && d.word91 >> 14 != 0
+        };
+        for mask in 1usize..(1 << runs.len()) {
+            if let Some(d) = ldpc::bp_decode(&build(mask), 30) {
+                if fits(&d) {
+                    return Some(d);
+                }
+            }
+        }
+        // With this many bits left open belief propagation often stalls
+        // where ordered statistics does not. The best margin over all the
+        // ways round wins, if it is a clear one.
+        let mut best: Option<Decoded> = None;
+        for mask in 1usize..(1 << runs.len()) {
+            let d = ldpc::osd_decode(&build(mask), 2, 20);
+            if ldpc::crc_ok(d.word91)
+                && fits(&d)
+                && best.as_ref().is_none_or(|b| d.margin > b.margin)
+            {
+                best = Some(d);
+            }
+        }
+        best.filter(|d| d.margin >= 3.0)
     }
 
     /// Rebuild the decoded signal and take it out of `buf`. Returns the

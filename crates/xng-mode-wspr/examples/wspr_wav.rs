@@ -48,12 +48,19 @@ fn main() {
             s if s.starts_with("--sync-deep=") => options.sync_deep = s[12..].parse().unwrap(),
             s if s.starts_with("--sync-min=") => options.sync_min = s[11..].parse().unwrap(),
             s if s.starts_with("--decoys=") => options.decoys = s[9..].parse().unwrap(),
+            "--scramble" => options.scramble = true,
             s if s.starts_with("--history-z=") => options.history_z = s[12..].parse().unwrap(),
             s if s.starts_with("--blocks=") => {
                 options.blocks = s[9..]
                     .split(',')
                     .map(|x| x.parse::<usize>().unwrap())
-                    .map(|v| (v % 10, v >= 10))
+                    .map(|v| {
+                        if (10..20).contains(&v) {
+                            (v - 10, true)
+                        } else {
+                            (v, false)
+                        }
+                    })
                     .collect()
             }
             _ => files.push(a),

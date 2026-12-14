@@ -72,7 +72,8 @@ Give the script a `.cu8` path to compare on a recording of your own.
 `ft8-compare.sh` and `wspr-compare.sh` run xng beside WSJT-X's `jt9` and
 `wsprd` (from the `wsjtx` package; ft8_lib too when `FT8_LIB_DECODE` names
 its `decode_ft8`) on folders of one-period WAV recordings, and print
-distinct decodes, overlap, CPU seconds and peak memory for each. With no
+distinct decodes, overlap, CPU seconds and peak memory for each, with the
+decoders' memory of earlier periods on and off. With no
 arguments they run every set in `$XNG_CORPUS/iq/ft8`, `iq/ft4` and
 `iq/wspr`. `run.sh` gates one vendored FT8 recording (`ft8_real_20m`) and,
 with the corpus, `ft8_corpus_20m_busy`, `ft4_corpus_40m` and

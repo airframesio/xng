@@ -7,7 +7,7 @@
 //! there is nowhere left to go. This is the textbook Fano algorithm, written
 //! from its description.
 
-use crate::protocol::{branch, NBITS, NSYM, NTAIL};
+use crate::protocol::{NBITS, NSYM, NTAIL, POLY1, POLY2};
 
 /// Result of a completed search.
 #[derive(Debug, Clone, Copy)]
@@ -29,12 +29,45 @@ pub fn decode(llr: &[f32; NSYM], delta: f32, max_moves: u32) -> Option<Path> {
 
 /// As [`decode`], with the per-bit bias (nominally the code rate) given.
 pub fn decode_biased(llr: &[f32; NSYM], delta: f32, bias: f32, max_moves: u32) -> Option<Path> {
+    decode_from(llr, delta, bias, max_moves, false)
+}
+
+/// As [`decode_biased`], from either end of the message. The encoder
+/// starts and ends with its register empty, so the coded bits read
+/// backwards are a code of the same kind (the taps in reverse order) and
+/// the same search runs on them. A stretch of bad symbols near the start
+/// costs a forward search most of its moves and a backward one few, and
+/// the other way round.
+pub fn decode_from(
+    llr: &[f32; NSYM],
+    delta: f32,
+    bias: f32,
+    max_moves: u32,
+    backward: bool,
+) -> Option<Path> {
+    let (p1, p2) = if backward {
+        (POLY1.reverse_bits(), POLY2.reverse_bits())
+    } else {
+        (POLY1, POLY2)
+    };
+    let branch = |reg: u32| {
+        (
+            ((reg & p1).count_ones() & 1) as u8,
+            ((reg & p2).count_ones() & 1) as u8,
+        )
+    };
     // Branch metric of a coded bit: log2 of P(received | bit) over
     // P(received), less the code rate. For a likelihood ratio L that is
     // 1 - log2(1 + exp(-L)) for a 1 and 1 - log2(1 + exp(L)) for a 0.
     let rate = bias;
     let mut m = [[0f32; 2]; NSYM];
-    for (i, &l) in llr.iter().enumerate() {
+    for (i, slot) in m.iter_mut().enumerate() {
+        // Backwards, pair `s` is the forward pair `80 - s`.
+        let l = if backward {
+            llr[2 * (NTAIL - 1 - i / 2) + (i & 1)]
+        } else {
+            llr[i]
+        };
         let soft = |x: f32| {
             if x > 30.0 {
                 x / std::f32::consts::LN_2
@@ -42,8 +75,8 @@ pub fn decode_biased(llr: &[f32; NSYM], delta: f32, bias: f32, max_moves: u32) -
                 (1.0 + x.exp()).log2()
             }
         };
-        m[i][1] = 1.0 - soft(-l) - rate;
-        m[i][0] = 1.0 - soft(l) - rate;
+        slot[1] = 1.0 - soft(-l) - rate;
+        slot[0] = 1.0 - soft(l) - rate;
     }
     // Node i is reached after i bits. reg[i] is the encoder register there,
     // gamma[i] the path metric, pick[i] which of the two branches leaving
@@ -118,6 +151,10 @@ pub fn decode_biased(llr: &[f32; NSYM], delta: f32, bias: f32, max_moves: u32) -
     for k in 0..NBITS {
         msg = (msg << 1) | (reg[k + 1] & 1) as u64;
     }
+    if backward {
+        // The path is the message last bit first.
+        msg = msg.reverse_bits() >> (64 - NBITS);
+    }
     Some(Path {
         msg,
         metric: gamma[NTAIL],
@@ -160,6 +197,16 @@ mod tests {
             }
         }
         assert!(ok >= 25, "{ok}");
+    }
+
+    #[test]
+    fn backward_search_finds_the_same_message() {
+        let msg = 0x1_5A5A_0F0F_3C3C & ((1u64 << 50) - 1);
+        for seed in 1..=10u64 {
+            let l = llrs(msg, 0.7, seed * 131);
+            let p = decode_from(&l, 1.0, 0.5, 200_000, true).expect("decodes");
+            assert_eq!(p.msg, msg);
+        }
     }
 
     #[test]

@@ -26,8 +26,8 @@ pub const NOMINAL_START_S: f64 = 1.0;
 /// Period length, seconds.
 pub const PERIOD_S: f64 = 120.0;
 
-const POLY1: u32 = 0xF2D0_5351;
-const POLY2: u32 = 0xE461_3C47;
+pub const POLY1: u32 = 0xF2D0_5351;
+pub const POLY2: u32 = 0xE461_3C47;
 
 /// The synchronising bit of each symbol.
 pub const SYNC: [u8; NSYM] = sync_bits(
@@ -433,6 +433,30 @@ pub fn waveform(
             let f = f0_hz
                 + s as f64 * BAUD
                 + drift_at(i as f64 + k as f64 / sps as f64 - 0.5, drift_hz, bow_hz);
+            out.push(Complex::new(phase.cos() as f32, phase.sin() as f32));
+            phase = (phase + std::f64::consts::TAU * f / rate) % std::f64::consts::TAU;
+        }
+    }
+    out
+}
+
+/// As [`waveform`], with the frequency of each symbol's middle relative to
+/// `f0_hz` given by `track`, and straight lines between.
+pub fn waveform_along(
+    symbols: &[u8; NSYM],
+    f0_hz: f64,
+    track: &[f64],
+    sps: usize,
+    rate: f64,
+) -> Vec<Complex<f32>> {
+    let mut out = Vec::with_capacity(NSYM * sps);
+    let mut phase = 0f64;
+    for (i, &s) in symbols.iter().enumerate() {
+        for k in 0..sps {
+            let x = i as f64 + k as f64 / sps as f64 - 0.5;
+            let a = (x.floor().max(0.0) as usize).min(NSYM - 2);
+            let t = (x - a as f64).clamp(0.0, 1.0);
+            let f = f0_hz + s as f64 * BAUD + track[a] * (1.0 - t) + track[a + 1] * t;
             out.push(Complex::new(phase.cos() as f32, phase.sin() as f32));
             phase = (phase + std::f64::consts::TAU * f / rate) % std::f64::consts::TAU;
         }

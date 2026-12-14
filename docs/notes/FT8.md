@@ -12,61 +12,71 @@ Modes: `--mode ft8` and `--mode ft4`.
 ## Status: decodes real recordings, more of them than WSJT-X
 
 Measured on 198 real receiver recordings (xng-corpus `iq/ft8/`, `iq/ft4/`)
-with `bench/ft8-compare.sh`. Every decoder gets the files of a set in time
-order. Counts are distinct messages per period.
+with `bench/ft8-compare.sh`. Counts are distinct messages per period. jt9
+is WSJT-X 2.7.0-rc3 at its deepest setting (`-d 3`).
 
-| FT8 set | Periods | xng | xng live | jt9 -d 3 | jt9 -d 3, wide | ft8_lib |
-|---|---|---|---|---|---|---|
-| `ft8lib-20m-busy` (crowded 20 m) | 38 | **1080** | 1036 | 1037 | 1030 | 694 |
-| `ft8lib-test` | 24 | 431 | 412 | **432** | 431 | 285 |
-| `ic8tem-40m-2026-11-26` (40 m evening) | 73 | **2586** | 2423 | 2399 | 2387 | 1014 |
-| `ic8tem-n5j-pileup-2024-08-11` (DXpedition pile-up) | 21 | **220** | 219 | 203 | 198 | 140 |
-| `ic8tem-misc` | 2 | **44** | 43 | 39 | 35 | 23 |
-| **All FT8** | 158 | **4361** | 4133 | 4110 | 4081 | 2156 |
-| CPU seconds for all 158 (2370 s of audio) | | 232 | 89 | 431 | 473 | 3 |
-| Peak memory, MiB | | 14 | 15 | 70 | 70 | 15 |
+Both decoders use what they heard in earlier periods, so there are two
+comparisons: as used (every decoder gets the files of a set in time order
+in one run), and with that memory off on both sides (xng `--no-history`;
+jt9 as one process per file), which compares the decoding of a period on
+its own.
 
-| FT4 set | Periods | xng | xng live | jt9 -d 3 | jt9 -d 3, wide | ft8_lib |
-|---|---|---|---|---|---|---|
-| `ic8tem-40m-2026-11-26` | 40 | **197** | 196 | 187 | 187 | 148 |
-| CPU seconds (300 s of audio) | | 17.0 | 7.2 | 12.1 | 14.6 | 0.4 |
-| Peak memory, MiB | | 14 | 14 | 60 | 60 | 14 |
+| FT8 set | Periods | xng | xng live | jt9 -d 3 | jt9 -d 3, wide | ft8_lib | xng, no memory | jt9, no memory |
+|---|---|---|---|---|---|---|---|---|
+| `ft8lib-20m-busy` (crowded 20 m) | 38 | **1084** | 1040 | 1037 | 1030 | 694 | **1084** | 1032 |
+| `ft8lib-test` | 24 | **435** | 417 | 432 | 431 | 285 | **435** | 429 |
+| `ic8tem-40m-2026-11-26` (40 m evening) | 73 | **2591** | 2426 | 2399 | 2387 | 1014 | **2344** | 2142 |
+| `ic8tem-n5j-pileup-2024-08-11` (DXpedition pile-up) | 21 | **220** | 219 | 203 | 198 | 140 | **212** | 196 |
+| `ic8tem-misc` | 2 | **44** | 43 | 39 | 35 | 23 | **44** | 39 |
+| **All FT8** | 158 | **4374** | 4145 | 4110 | 4081 | 2156 | **4119** | 3838 |
+| CPU seconds for all 158 (2370 s of audio) | | 200 | 87 | 399 | 445 | 3 | 198 | 498 |
+| Peak memory, MiB | | 14 | 15 | 70 | 70 | 15 | 15 | 70 |
+
+| FT4 set | Periods | xng | xng live | jt9 -d 3 | jt9 -d 3, wide | ft8_lib | xng, no memory | jt9, no memory |
+|---|---|---|---|---|---|---|---|---|
+| `ic8tem-40m-2026-11-26` | 40 | **197** | 196 | 187 | 187 | 148 | **188** | 187 |
+| CPU seconds (300 s of audio) | | 7.4 | 5.8 | 10.0 | 12.7 | 0.4 | 7.3 | 34 |
+| Peak memory, MiB | | 14 | 14 | 60 | 60 | 15 | 14 | 60 |
 
 CPU seconds are user plus system time of the whole decoder process on a
 4-core x86 cloud machine; they move by about 10% from run to run there.
+jt9's "no memory" CPU includes starting the program once per file, so
+compare CPU against the `jt9 -d 3` column.
 
 What the numbers say, and what they do not:
 
-- **Decodes.** xng decodes more than `jt9 -d 3` (WSJT-X 2.7.0-rc3 at its
-  deepest setting) on four of the five FT8 sets and on the FT4 set, and
-  6% more over all FT8 periods. jt9 is shown at its default audio range
-  (200 to 4007 Hz) and with the range opened to the 100 to 5000 Hz xng
-  searches; it decodes slightly fewer with the wide range.
-- **Part of the lead is memory.** xng remembers who called whom in the last
-  two periods and looks for the replies it expects (marked `aid: history`
-  in the output). jt9 has a similar aid that needs the operator's own
-  callsign and contact state, which a monitoring receiver does not have.
-  With memory off (`--no-history` in the example program), xng is level
-  with jt9: FT8 4106 against 4110, FT4 188 against 187.
-- **CPU.** FT8 at full depth costs a little over half of jt9's CPU time.
-  The live setting (`--demod-effort live`, the default when listening to a
-  radio) costs about a fifth and still decodes slightly more than jt9.
-  **FT4 at full depth costs more CPU than jt9** (17 s against 12 s); the
-  live setting costs about 60% of jt9's and decodes more than jt9 (196
-  against 187). There is only one FT4 set, so the FT4 figures rest on 40
-  periods from one evening.
+- **Decodes.** At full depth xng decodes more than `jt9 -d 3` on every FT8
+  set and on the FT4 set, both as used and with memory off on both sides:
+  6% more over all FT8 periods as used, 7% more with memory off. jt9 is
+  shown at its default audio range (200 to 4007 Hz) and with the range
+  opened to the 100 to 5000 Hz xng searches; it decodes slightly fewer
+  with the wide range.
+- **What memory is.** xng remembers who called whom in the last two
+  periods and looks for the replies it expects (marked `aid: history` in
+  the output). jt9 does something similar across the files of one run
+  (its `a7` decodes: 257 on the 40 m set). Running jt9 one file at a time
+  switches that off, which is the "no memory" column.
+- **The margins that are thin.** `ft8lib-test`: 435 against 432. FT4 with
+  memory off: 188 against 187. There is only one FT4 set, so the FT4
+  figures rest on 40 periods from one evening.
+- **The live setting** (`--demod-effort live`, the default when listening
+  to a radio) trades decodes for CPU: about a fifth of jt9's CPU on FT8
+  and still more decodes than jt9 over all sets (4,145 against 4,110),
+  but fewer than jt9 on one set (`ft8lib-test`, 417 against 432).
+- **CPU.** FT8 at full depth costs half of jt9's CPU time. FT4 at full
+  depth costs about three quarters of jt9's (7.4 s against 10.0 s).
 - **Memory.** About 14 MiB peak for xng's decoder process against 60 to 70
   MiB for jt9.
 - **ft8_lib** (the small MIT decoder used in embedded projects) is far
   faster than both and decodes about half as much on these sets.
-- On one set, `ft8lib-test`, jt9 is one decode ahead (432 against 431).
 - **False decodes.** Noise alone gives none (test `noise_gives_no_decodes`).
-  On the two largest sets, every message xng decodes and jt9 does not was
-  checked for a callsign that jt9 decodes somewhere in the same set: 380
-  of 404 have one, and the other 24 are repeated messages from five
-  stations whose callsign prefix and grid square agree (a Belgian call in
-  JO20, a Latvian one in KO27, and so on). That is a plausibility check,
-  not a proof: nobody has the ground truth of an on-air recording.
+  Every message xng decodes and jt9 does not, anywhere in the same set,
+  was checked for a callsign that jt9 decodes somewhere in that set or
+  that xng decodes more than once: seven messages in the 158 periods have
+  neither, and in each the callsign prefix and grid square agree (an
+  Italian call in JN33, a Hawaiian one in BL01, and so on). That is a
+  plausibility check, not a proof: nobody has the ground truth of an
+  on-air recording.
 - **What was not measured.** No live reception: all of this is from saved
   audio. The recordings are from two bands (20 m and 40 m) and three
   receivers. Decoding from an SDR's IQ is tested only on generated signals
@@ -131,12 +141,18 @@ One period of 12 kHz audio in, messages out (`src/decode.rs`):
 4. **Decoding.** The (174,91) code is decoded by belief propagation
    (min-sum), then by ordered-statistics decoding of the most reliable
    bits when that fails. The 14-bit CRC must pass.
-5. **Assumptions.** If nothing decodes, the first 29 bits are assumed to be
+5. **Two stations on one frequency.** When the sync is clear and nothing
+   decodes, the strongest and second-strongest tone of each symbol are
+   taken as two stations; where they differ, each stretch of symbols is
+   tried with the stronger and with the weaker one on top.
+6. **Assumptions.** If nothing decodes, the first 29 bits are assumed to be
    a plain CQ and decoding is tried again; then the messages expected from
    stations heard in the last two periods are compared with the signal.
-6. **Subtraction.** Each decoded signal is rebuilt (GFSK, with its measured
+7. **Subtraction.** Each decoded signal is rebuilt (GFSK, with its measured
    amplitude and phase over time), subtracted from the audio, and the
-   search runs again on what is left: up to four passes.
+   search runs again on what is left: up to four passes. A candidate that
+   failed is tried again in a later pass only if something was subtracted
+   near it.
 
 Hashed callsigns (`<...>`) are resolved from a table of the 10, 12 and
 22-bit hashes of every callsign heard in the session.

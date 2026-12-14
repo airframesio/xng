@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Side-by-side WSPR decode counts, CPU time and peak memory: xng against
-# WSJT-X's wsprd (default, -d and -d -o 4) on the same recordings.
+# WSJT-X's wsprd (default, -d and -d -o 4) on the same recordings, with each
+# decoder's memory of earlier periods on and off.
 #
 # Usage:
 #   bench/wspr-compare.sh [--dial MHZ] DIR...   # WAVs of one 2-minute period each

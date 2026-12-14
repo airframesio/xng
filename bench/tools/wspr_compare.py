@@ -11,6 +11,11 @@ callsign hash table, xng that and the messages it has heard).
 
 wsprd is run, never linked, at three settings: default, `-d` (deeper
 search) and `-d -o 4` (deeper search plus ordered-statistics decoding).
+
+Both decoders are also run with that memory off, to compare the decoding of
+a period on its own: xng with `--no-history`, wsprd with `-H` (no hash
+table) in a fresh directory for every file. `<...>` and a resolved
+`<CALL>` count as the same message.
 """
 import os, re, shutil, subprocess, sys, tempfile
 
@@ -37,7 +42,8 @@ def split(out):
             continue
         m = LINE.match(l)
         if m:
-            cur[re.sub(r'\s+', ' ', m.group(6)).strip()] = (int(m.group(2)), m.group(7) or '')
+            text = re.sub(r'<[^>]*>', '<>', re.sub(r'\s+', ' ', m.group(6)).strip())
+            cur[text] = (int(m.group(2)), m.group(7) or '')
     return blocks
 
 
@@ -75,18 +81,27 @@ def main():
                     cpu += c
                     rss = max(rss, r)
             rows[name] = (blocks, cpu, rss)
+        for name, extra in (('wsprd', []), ('wsprd -d', ['-d']), ('wsprd -d -o 4', ['-d', '-o', '4'])):
+            blocks, cpu, rss = [], 0.0, 0.0
+            for f in files:
+                with tempfile.TemporaryDirectory() as d:
+                    out, c, r = run(['wsprd', '-H', '-f', dial] + extra + [f], cwd=d)
+                blocks += split(out) or [{}]
+                cpu += c
+                rss = max(rss, r)
+            rows[name + ', no memory'] = (blocks, cpu, rss)
 
     base = rows['xng'][0]
     aided = sum(1 for b in base for v in b.values() if 'hist' in v[1])
     print(f'{len(files)} periods, {seconds:.0f} s of audio; {aided} of xng\'s decodes are repeats found from memory')
-    print(f'{"decoder":14} {"decodes":>8} {"with xng":>9} {"only here":>10} {"only xng":>9} {"CPU s":>8} {"x real time":>12} {"peak MiB":>9}')
+    print(f'{"decoder":24} {"decodes":>8} {"with xng":>9} {"only here":>10} {"only xng":>9} {"CPU s":>8} {"x real time":>12} {"peak MiB":>9}')
     for name, (blocks, cpu, rss) in rows.items():
         if len(blocks) != len(base):
             sys.exit(f'{name}: {len(blocks)} periods of output for {len(files)} files')
         n = sum(len(b) for b in blocks)
         both = sum(len(set(a) & set(b)) for a, b in zip(blocks, base))
         mine = sum(len(set(b) - set(a)) for a, b in zip(blocks, base))
-        print(f'{name:14} {n:8} {both:9} {n - both:10} {mine:9} {cpu:8.1f} {seconds / cpu:12.1f} {rss:9.0f}')
+        print(f'{name:24} {n:8} {both:9} {n - both:10} {mine:9} {cpu:8.1f} {seconds / cpu:12.1f} {rss:9.0f}')
         if show and not name.startswith('xng'):
             for f, a, b in zip(files, blocks, base):
                 for t in sorted(set(a) - set(b)):

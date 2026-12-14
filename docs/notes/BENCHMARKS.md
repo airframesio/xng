@@ -100,9 +100,9 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
 | FLEX 1600/2 | 34 pages, 7 of 7 FLEX_NEXT lines (split pages joined, group calls with members) | multimon-ng FLEX_NEXT 7 lines | multimon-ng P2000 sample (audio) | floor 34 |
 | EOT | 3/3 BCH-clean | PyEOT (no published counts) | PyEOT demo3eot.wav (audio) | floor 3, ceiling 3 |
-| FT8 | 4361 messages (4133 live setting) | jt9 -d 3 4110, ft8_lib 2156 | 158 real periods, 20 m and 40 m receiver audio | floor 29 on one vendored period; 1035 on 38 corpus periods |
-| FT4 | 197 (196 live setting) | jt9 -d 3 187, ft8_lib 148 | 40 real periods, 40 m receiver audio | floor 181 (corpus, each period alone) |
-| WSPR | 1386 spots (1148 with memory off) | wsprd 1083, -d 1164, -d -o 4 1230 | 102 real two-minute periods, 20 m | floor 98 on 5 corpus periods |
+| FT8 | 4374 messages (4145 live setting; 4119 with memory off) | jt9 -d 3 4110 (3838 with memory off), ft8_lib 2156 | 158 real periods, 20 m and 40 m receiver audio | floor 29 on one vendored period; 1044 on 38 corpus periods |
+| FT4 | 197 (196 live setting; 188 with memory off) | jt9 -d 3 187 (187 with memory off), ft8_lib 148 | 40 real periods, 40 m receiver audio | floor 179 (corpus, each period alone) |
+| WSPR | 1462 spots (1406 live setting; 1234 with memory off) | wsprd 1083, -d 1164, -d -o 4 1230 (memory off: 1083, 1163, 1161) | 102 real two-minute periods, 20 m | floor 103 on 5 corpus periods |
 | Aero 600 bps P channel | 36 unique ISUs | JAERO 30 | JAERO's off-air sample, 78 s | cargo test (exact decode) |
 | Aero 10.5 kbps P channel | 372 unique ISUs | JAERO 366 | JAERO's off-air sample, 240 s | cargo test (exact decode) |
 | Aero C-band 1200 bps bursts | 2 of 2 recordings, every CRC good | JAERO (not run) | JAERO's two burst samples | cargo test (exact decode) |
@@ -967,22 +967,24 @@ Recordings are one-period WAVs of upper-sideband receiver audio, read with
 `bench/ft8-compare.sh` and `bench/wspr-compare.sh` produce the tables in
 [FT8.md](FT8.md) and [WSPR.md](WSPR.md); the short form:
 
-- FT8, 158 periods: xng 4361 distinct messages, `jt9 -d 3` 4110, ft8_lib
-  2156. CPU 232 s against 431 s (xng's live setting: 4133 in 89 s). Peak
+- FT8, 158 periods: xng 4374 distinct messages, `jt9 -d 3` 4110, ft8_lib
+  2156. CPU 200 s against 399 s (xng's live setting: 4145 in 87 s). Peak
   memory 14 MiB against 70 MiB.
-- FT4, 40 periods: xng 197, jt9 187, ft8_lib 148. CPU 17 s against 12 s:
-  full depth costs more than jt9 here. Live setting: 196 in 7 s.
-- WSPR, 102 periods: xng 1386 spots; wsprd 1083, 1164 with `-d`, 1230 with
-  `-d -o 4`. CPU 236 s against 327, 988 and 1206 s. Peak memory 14 MiB
+- FT4, 40 periods: xng 197, jt9 187, ft8_lib 148. CPU 7.4 s against
+  10.0 s. Live setting: 196 in 5.8 s.
+- WSPR, 102 periods: xng 1462 spots; wsprd 1083, 1164 with `-d`, 1230 with
+  `-d -o 4`. CPU 265 s against 327, 988 and 1206 s. Peak memory 15 MiB
   against 22 MiB.
 
-Two things to say whenever these are quoted. First, xng remembers earlier
-periods (FT8: the replies it expects from stations just heard; WSPR: the
-messages it has already decoded) and the reference runs have nothing quite
-like it switched on: with that memory off, FT8 is level with jt9 (4106
-against 4110), FT4 is 188 against 187, and WSPR is 1148, above wsprd's
-default and below its deeper settings. Second, nothing here was received
-live: the modes have not yet been run on a radio.
+Two things to say whenever these are quoted. First, both sides remember
+earlier periods (xng: the replies it expects from stations just heard, and
+WSPR messages it has already decoded; jt9 and wsprd: their own forms of the
+same), so each set was also run with that memory off on both sides, every
+period decoded alone: FT8 4119 against 3838, FT4 188 against 187, WSPR 1234
+against 1083, 1163 and 1161. xng is ahead on every set both ways; the
+thinnest margins are FT4 with memory off (one decode in 40 periods) and one
+FT8 set (435 against 432). Second, nothing here was received live: the
+modes have not yet been run on a radio.
 
 Gates: `ft8_real_20m` (a vendored MIT recording, floor 29; jt9 decodes 27
 in it) runs in CI. `ft8_corpus_20m_busy`, `ft4_corpus_40m` and

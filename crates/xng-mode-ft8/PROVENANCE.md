@@ -47,7 +47,9 @@ The receiver is written from the signal definition, not from another
 decoder: the spectrogram and Costas search, the per-candidate baseband and
 fine alignment, soft bits over one to four symbols, the min-sum belief
 propagation schedule, the ordered-statistics decoder and when it is tried,
-signal reconstruction and subtraction, and the memory of earlier periods
+signal reconstruction and subtraction, the decoder for two strong stations
+on one frequency (the second-strongest tone of each symbol carries the
+weaker station where the two differ), and the memory of earlier periods
 (who called whom, and so which messages to look for). Belief propagation
 and ordered-statistics decoding are textbook algorithms (Fossorier and Lin,
 1995, for the latter).

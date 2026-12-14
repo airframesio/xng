@@ -52,7 +52,20 @@ const QUICK_MOVES: u32 = 10_000;
 /// poorly (4.7 to 5.5 seen), a real one well (6.3 and up in 890 decodes).
 const Z1_MIN: f32 = 6.0;
 /// Soft-bit sets of the quick try.
-const QUICK_SETS: [(usize, bool); 4] = [(1, true), (3, false), (6, false), (1, false)];
+/// Soft-bit kind: single symbols weighed by the noise measured on each
+/// tone around them.
+const ROBUST: usize = 7;
+/// Least sync score of a candidate whose second fit in drift is tried, and
+/// of one whose frequency is followed when it does not decode.
+const ALT_MIN: f32 = 0.2;
+const FOLLOW_MIN: f32 = 0.2;
+const QUICK_SETS: [(usize, bool); 5] = [
+    (1, true),
+    (ROBUST, false),
+    (3, false),
+    (6, false),
+    (1, false),
+];
 
 /// What a decode relied on besides the signal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -90,13 +103,17 @@ pub struct Options {
     /// Test aid: add this many messages nobody sent (calls starting with
     /// Q) to the history search of every period, to count false matches.
     pub decoys: usize,
+    /// Test aid: flip the soft bits by a fixed random pattern before
+    /// decoding, so that nothing sent can decode and whatever is reported
+    /// is false.
+    pub scramble: bool,
 }
 
 impl Options {
     /// Everything on: for recordings.
     pub fn max() -> Self {
         Self {
-            half_span_hz: 110.0,
+            half_span_hz: 112.0,
             max_passes: 8,
             max_candidates: 100,
             sync_min: 0.08,
@@ -104,9 +121,11 @@ impl Options {
             sync_deep: 0.10,
             blocks: vec![
                 (1, true),
+                (ROBUST, false),
                 (3, false),
                 (6, false),
                 (1, false),
+                (0, false),
                 (4, false),
                 (2, false),
                 (3, true),
@@ -114,6 +133,7 @@ impl Options {
             history: true,
             history_z: 5.4,
             decoys: 0,
+            scramble: false,
         }
     }
 
@@ -123,7 +143,13 @@ impl Options {
             max_passes: 4,
             max_candidates: 60,
             max_moves: 100_000,
-            blocks: vec![(1, true), (3, false), (6, false), (1, false)],
+            blocks: vec![
+                (1, true),
+                (ROBUST, false),
+                (3, false),
+                (6, false),
+                (1, false),
+            ],
             ..Self::max()
         }
     }
@@ -209,6 +235,9 @@ struct Hit {
     z1: f32,
     zmin: f32,
     moves: u32,
+    /// Frequency of each symbol relative to the candidate's, when it was
+    /// followed instead of fitted with a line or a curve.
+    track: Option<Vec<f64>>,
 }
 
 /// Decoder with its transform plans; share one between periods.
@@ -339,17 +368,19 @@ impl Decoder {
         let t_lo = ((protocol::NOMINAL_START_S - 4.2) * BB_RATE / STEP as f64).floor() as isize;
         let t_hi = ((protocol::NOMINAL_START_S + 4.5) * BB_RATE / STEP as f64).ceil() as isize;
         let drifts: Vec<f64> = (-5..=5).map(|d| d as f64).collect();
-        let best: Vec<Candidate> = (lo..=hi)
+        let nil = |k0: isize| Candidate {
+            f0: k0 as f64 * bin_hz,
+            t0: 0.0,
+            drift: 0.0,
+            bow: 0.0,
+            score: f32::MIN,
+        };
+        let both: Vec<(Candidate, Candidate)> = (lo..=hi)
             .into_par_iter()
             .map(|k0| {
-                let mut best = Candidate {
-                    f0: k0 as f64 * bin_hz,
-                    t0: 0.0,
-                    drift: 0.0,
-                    bow: 0.0,
-                    score: f32::MIN,
-                };
-                for &drift in &drifts {
+                let mut best = nil(k0);
+                let mut per_drift = vec![nil(k0); drifts.len()];
+                for (kd, &drift) in drifts.iter().enumerate() {
                     // Bin shift of each symbol for this drift.
                     let shift: Vec<isize> = (0..NSYM)
                         .map(|i| {
@@ -370,8 +401,8 @@ impl Decoder {
                             norm += row[0] + row[2] + row[4] + row[6];
                         }
                         let score = if norm > 0.0 { s / norm } else { 0.0 };
-                        if score > best.score {
-                            best = Candidate {
+                        if score > per_drift[kd].score {
+                            per_drift[kd] = Candidate {
                                 f0: k0 as f64 * bin_hz,
                                 t0: (t0 * STEP as isize) as f64,
                                 drift,
@@ -380,10 +411,22 @@ impl Decoder {
                             };
                         }
                     }
+                    if per_drift[kd].score > best.score {
+                        best = per_drift[kd];
+                    }
                 }
-                best
+                // Two signals on one frequency drifting apart: the best
+                // fit elsewhere in drift.
+                let mut other = nil(k0);
+                for c in &per_drift {
+                    if (c.drift - best.drift).abs() >= 2.0 && c.score > other.score {
+                        other = *c;
+                    }
+                }
+                (best, other)
             })
             .collect();
+        let best: Vec<Candidate> = both.iter().map(|b| b.0).collect();
         // Peaks along frequency.
         let mut out: Vec<Candidate> = (0..best.len())
             .filter(|&i| {
@@ -396,6 +439,18 @@ impl Decoder {
             .collect();
         out.sort_by(|a, b| b.score.total_cmp(&a.score));
         out.truncate(self.options.max_candidates);
+        // After those, the second fits of the strong ones.
+        let alts: Vec<Candidate> = (0..best.len())
+            .filter(|&i| {
+                let (s, o) = (best[i].score, both[i].1.score);
+                s >= ALT_MIN
+                    && o >= 0.6 * s
+                    && (i == 0 || best[i - 1].score <= s)
+                    && (i + 1 == best.len() || best[i + 1].score < s)
+            })
+            .map(|i| both[i].1)
+            .collect();
+        out.extend(alts);
         out
     }
 
@@ -419,11 +474,17 @@ impl Decoder {
     /// symbol to symbol, so a phase-continuous transmitter gives
     /// correlations that add coherently across symbols.
     fn correlate(y: &[C32], f0: f64, t0: f64, drift: f64, bow: f64) -> Corr {
+        Self::correlate_along(y, f0, t0, |i| protocol::drift_at(i as f64, drift, bow))
+    }
+
+    /// As [`Self::correlate`], with the frequency of each symbol relative
+    /// to `f0` given by `offset`.
+    fn correlate_along(y: &[C32], f0: f64, t0: f64, offset: impl Fn(usize) -> f64) -> Corr {
         let mut out = vec![[C32::new(0.0, 0.0); 4]; NSYM];
         let start = t0.round() as isize;
         let mut phase = 0f64;
         for (i, slot) in out.iter_mut().enumerate() {
-            let f = f0 + protocol::drift_at(i as f64, drift, bow);
+            let f = f0 + offset(i);
             let w = std::f64::consts::TAU * f / NARROW_RATE;
             let n0 = start + (i * SPS_N) as isize;
             if n0 >= 0 && (n0 as usize + SPS_N) <= y.len() {
@@ -514,11 +575,208 @@ impl Decoder {
         best.1
     }
 
+    /// Follow a signal's frequency through the transmission: the offset
+    /// from the fitted track that gives the best sync in each stretch of
+    /// 18 symbols, smoothed and joined up. Returns the frequency of each
+    /// symbol relative to `p[0]` and the sync score along it, when that is
+    /// clearly better than the fitted track's `score`.
+    fn follow(y: &[C32], p: &[f64; 4], score: f32) -> Option<(Vec<f64>, f32)> {
+        const SEG: usize = 9;
+        const NSEG: usize = NSYM / SEG;
+        const STEPS: i32 = 12;
+        const NK: usize = 2 * STEPS as usize + 1;
+        const STEP_HZ: f64 = 0.25;
+        let base: Vec<f64> = (0..NSYM)
+            .map(|i| protocol::drift_at(i as f64, p[2], p[3]))
+            .collect();
+        // Sync of each stretch at each offset.
+        let mut table = [[0f32; NK]; NSEG];
+        for k in 0..NK {
+            let df = (k as i32 - STEPS) as f64 * STEP_HZ;
+            let c = Self::correlate_along(y, p[0], p[1], |i| base[i] + df);
+            for (g, row) in table.iter_mut().enumerate() {
+                for i in g * SEG..(g + 1) * SEG {
+                    let d = c[i][1].norm() + c[i][3].norm() - c[i][0].norm() - c[i][2].norm();
+                    row[k] += if SYNC[i] == 1 { d } else { -d };
+                }
+            }
+        }
+        // The path through the stretches with the most sync, a change of
+        // frequency from one stretch to the next costing in proportion.
+        let mut tops: Vec<f32> = table
+            .iter()
+            .map(|r| r.iter().copied().fold(f32::MIN, f32::max))
+            .collect();
+        tops.sort_by(|a, b| a.total_cmp(b));
+        let lambda = 0.15 * tops[NSEG / 2].max(0.0);
+        let mut total = [[0f32; NK]; NSEG];
+        let mut from = [[0usize; NK]; NSEG];
+        total[0] = table[0];
+        for g in 1..NSEG {
+            for k in 0..NK {
+                let (mut best, mut arg) = (f32::MIN, 0);
+                for j in 0..NK {
+                    let v = total[g - 1][j] - lambda * (k as f32 - j as f32).abs();
+                    if v > best {
+                        (best, arg) = (v, j);
+                    }
+                }
+                total[g][k] = table[g][k] + best;
+                from[g][k] = arg;
+            }
+        }
+        let mut k = (0..NK)
+            .max_by(|&a, &b| total[NSEG - 1][a].total_cmp(&total[NSEG - 1][b]))
+            .unwrap_or(STEPS as usize);
+        let mut path = [0f64; NSEG];
+        for g in (0..NSEG).rev() {
+            path[g] = (k as i32 - STEPS) as f64 * STEP_HZ;
+            k = from[g][k];
+        }
+        if path.iter().all(|d| d.abs() < 2.0 * STEP_HZ) {
+            return None;
+        }
+        let track: Vec<f64> = (0..NSYM)
+            .map(|i| {
+                // Straight lines between the middles of the stretches.
+                let x = (i as f64 + 0.5) / SEG as f64 - 0.5;
+                let g = (x.floor().max(0.0) as usize).min(NSEG - 2);
+                let t = (x - g as f64).clamp(0.0, 1.0);
+                base[i] + path[g] * (1.0 - t) + path[g + 1] * t
+            })
+            .collect();
+        let s = Self::sync_score(&Self::correlate_along(y, p[0], p[1], |i| track[i]));
+        (s > score + 0.03).then_some((track, s))
+    }
+
+    /// Noise power on each tone around each symbol, the signal's power, and
+    /// the band's noise power. The sync bit says which two tones a symbol
+    /// cannot be on, so what is on them is noise or another signal.
+    fn tone_noise(c: &Corr, half: usize) -> (Vec<[f32; 4]>, f32, f32) {
+        let pw: Vec<[f32; 4]> = c
+            .iter()
+            .map(|r| {
+                [
+                    r[0].norm_sqr(),
+                    r[1].norm_sqr(),
+                    r[2].norm_sqr(),
+                    r[3].norm_sqr(),
+                ]
+            })
+            .collect();
+        let mut off: Vec<f32> = (0..NSYM)
+            .flat_map(|i| {
+                let s = SYNC[i] as usize;
+                [pw[i][1 - s], pw[i][3 - s]]
+            })
+            .collect();
+        off.sort_unstable_by(|x, y| x.total_cmp(y));
+        // The median of an exponential is ln 2 of its mean.
+        let floor = (off[off.len() / 2] / std::f32::consts::LN_2).max(1e-30);
+        let mut on: Vec<f32> = (0..NSYM)
+            .map(|i| {
+                let s = SYNC[i] as usize;
+                pw[i][s].max(pw[i][s + 2])
+            })
+            .collect();
+        on.sort_unstable_by(|x, y| x.total_cmp(y));
+        let a2 = (on[NSYM / 2] - floor).max(0.25 * floor);
+        let var = (0..NSYM)
+            .map(|i| {
+                let (lo, hi) = (i.saturating_sub(half), (i + half + 1).min(NSYM));
+                std::array::from_fn(|k| {
+                    let (mut sum, mut n) = (0f32, 0u32);
+                    for j in lo..hi {
+                        if (SYNC[j] as usize ^ k) & 1 == 1 {
+                            sum += pw[j][k];
+                            n += 1;
+                        }
+                    }
+                    // Mixed with the floor so a few quiet symbols do not
+                    // make a tone look better than the band is.
+                    ((sum + 2.0 * floor) / (n as f32 + 2.0)).max(floor)
+                })
+            })
+            .collect();
+        (var, a2, floor)
+    }
+
     /// Soft data bits (positive = 1), unit RMS, in symbol order, detecting
     /// `block` symbols together.
     fn soft_bits(c: &Corr, block: usize, weighted: bool) -> [f32; NSYM] {
         let mut d = [0f32; NSYM];
-        if block == 1 {
+        if block >= 20 {
+            // Blocks of symbols, each symbol first divided by the noise
+            // power measured on its tone around it.
+            let (var, _, floor) = Self::tone_noise(c, 4);
+            let white: Corr = c
+                .iter()
+                .zip(&var)
+                .map(|(r, v)| std::array::from_fn(|k| r[k] * (floor / v[k])))
+                .collect();
+            return Self::soft_bits(&white, block - 20, weighted);
+        }
+        if block == 0 {
+            // Single symbols, hardened against a carrier or another signal
+            // sitting on one of the tones: each tone's own running median
+            // (it is used a quarter of the time, so the median is what is
+            // there when it is not) is taken off it, and outsize values
+            // are cut down.
+            const HALF: usize = 10;
+            let mag: Vec<[f32; 4]> = c
+                .iter()
+                .map(|r| [r[0].norm(), r[1].norm(), r[2].norm(), r[3].norm()])
+                .collect();
+            let mut flat = mag.clone();
+            let mut win = Vec::with_capacity(2 * HALF + 1);
+            for i in 0..NSYM {
+                let (a, b) = (i.saturating_sub(HALF), (i + HALF + 1).min(NSYM));
+                for k in 0..4 {
+                    win.clear();
+                    win.extend(mag[a..b].iter().map(|m| m[k]));
+                    win.sort_unstable_by(|x, y| x.total_cmp(y));
+                    flat[i][k] = mag[i][k] - win[win.len() / 2];
+                }
+            }
+            for i in 0..NSYM {
+                let s = SYNC[i] as usize;
+                d[i] = flat[i][s + 2] - flat[i][s];
+            }
+            let mut size: Vec<f32> = d.iter().map(|x| x.abs()).collect();
+            size.sort_unstable_by(|x, y| x.total_cmp(y));
+            let cap = 2.5 * size[NSYM / 2];
+            for x in &mut d {
+                *x = x.clamp(-cap, cap);
+            }
+        } else if block == ROBUST {
+            // Likelihoods with the noise measured where it is: by tone and
+            // by time. The sync bit says which two tones a symbol cannot
+            // be on, so what is on them is noise or another signal, and
+            // its power around each symbol is known without knowing the
+            // data. A symbol under a carrier or a burst then counts for
+            // little instead of for a lot.
+            let (var, a2, _) = Self::tone_noise(c, 4);
+            let a = a2.sqrt();
+            let pw = |i: usize, k: usize| c[i][k].norm_sqr();
+            let ln_i0 = |x: f32| -> f32 {
+                if x < 3.75 {
+                    let t = (x / 3.75).powi(2);
+                    (1.0 + t
+                        * (3.5156229
+                            + t * (3.0899424
+                                + t * (1.2067492
+                                    + t * (0.2659732 + t * (0.0360768 + t * 0.0045813))))))
+                        .ln()
+                } else {
+                    x - 0.5 * (std::f32::consts::TAU * x).ln()
+                }
+            };
+            for i in 0..NSYM {
+                let s = SYNC[i] as usize;
+                let ll = |k: usize| ln_i0(2.0 * a * pw(i, k).sqrt() / var[i][k]) - a2 / var[i][k];
+                d[i] = ll(s + 2) - ll(s);
+            }
+        } else if block == 1 {
             for i in 0..NSYM {
                 let s = SYNC[i] as usize;
                 d[i] = c[i][s + 2].norm() - c[i][s].norm();
@@ -603,11 +861,25 @@ impl Decoder {
         s / (NSYM as f32).sqrt()
     }
 
+    /// Whether a decode that took a long search is believable. A search
+    /// that long has tried enough messages to find one that fits noise
+    /// fairly well, and of messages picked at random five in six are of
+    /// the compound-callsign and six-character-locator kinds, which on the
+    /// air are a few in a hundred: those need a better fit.
+    fn credible(hit: &Hit) -> bool {
+        const LONG_SEARCH: u32 = 20_000;
+        const FIT_MIN: f32 = 15.5;
+        if hit.moves <= LONG_SEARCH || hit.z + hit.z1 >= FIT_MIN {
+            return true;
+        }
+        protocol::unpack(hit.bits, &mut CallHash::default()).is_some_and(|m| m.message_type == 1)
+    }
+
     /// Run the sequential decoder on one set of soft bits.
     fn fano_try(&self, set: usize, d: &[f32; NSYM], budget: u32) -> Option<(u64, u32)> {
         // Scale, bias and threshold step that decode the most real signals
-        // for each kind of soft bit (see `examples/fano_tune.rs`).
-        let (scale, bias, delta) = if set >= 10 {
+        // for each kind of soft bit, found by trial on the recordings.
+        let (scale, bias, delta) = if (10..20).contains(&set) {
             (4.0, 0.4, 2.0)
         } else {
             (2.5, 0.4, 4.0)
@@ -616,9 +888,17 @@ impl Decoder {
         for p in 0..NSYM {
             llr[p] = scale * d[self.order[p]];
         }
-        let path = fano::decode_biased(&llr, delta, bias, budget)?;
-        protocol::unpack(path.msg, &mut CallHash::default())?;
-        Some((path.msg, path.moves))
+        // From the front, then from the back: where one end of the message
+        // was covered, the search from the other end gets through.
+        let share = budget / 2;
+        for backward in [false, true] {
+            if let Some(path) = fano::decode_from(&llr, delta, bias, share, backward) {
+                if protocol::unpack(path.msg, &mut CallHash::default()).is_some() {
+                    return Some((path.msg, path.moves));
+                }
+            }
+        }
+        None
     }
 
     /// Refine a candidate and try to decode it. `deep` spends the full
@@ -692,8 +972,9 @@ impl Decoder {
             Hit {
                 z1: softs
                     .iter()
-                    .find(|(b, _)| *b == 1)
-                    .map_or(0.0, |(_, d)| Self::match_z(d, &data)),
+                    .filter(|(b, _)| *b == 1 || *b == ROBUST)
+                    .map(|(_, d)| Self::match_z(d, &data))
+                    .fold(0.0, f32::max),
                 zmin: all.iter().copied().fold(f32::MAX, f32::min),
                 bits,
                 cand: Candidate {
@@ -709,21 +990,34 @@ impl Decoder {
                 block: set as u8,
                 z: z.unwrap_or_else(|| Self::match_z(d, &data)),
                 moves,
+                track: None,
             }
         };
         // Blocks of symbols are detected at the coherently refined
         // frequency and timing, single symbols where the sync pattern put them.
-        let soft_sets =
-            |corr: &Corr, coherent: &Corr, sets: &[(usize, bool)]| -> Vec<(usize, [f32; NSYM])> {
-                sets.iter()
-                    .map(|&(b, w)| {
-                        (
-                            b + 10 * w as usize,
-                            Self::soft_bits(if b > 1 { coherent } else { corr }, b, w),
-                        )
-                    })
-                    .collect()
-            };
+        let soft_sets = |corr: &Corr,
+                         coherent: &Corr,
+                         sets: &[(usize, bool)]|
+         -> Vec<(usize, [f32; NSYM])> {
+            sets.iter()
+                .map(|&(b, w)| {
+                    let mut d =
+                        Self::soft_bits(if b > 1 && b != ROBUST { coherent } else { corr }, b, w);
+                    if self.options.scramble {
+                        let mut r = 0x9E37_79B9_7F4A_7C15u64;
+                        for x in d.iter_mut() {
+                            r ^= r << 13;
+                            r ^= r >> 7;
+                            r ^= r << 17;
+                            if r & 1 == 1 {
+                                *x = -*x;
+                            }
+                        }
+                    }
+                    (b + 10 * w as usize, d)
+                })
+                .collect()
+        };
         // Quick: one symbol at a time, plain and weighted, small budget.
         let quick = self.options.max_moves.min(QUICK_MOVES);
         let corr = Self::correlate(&y, p[0], p[1], p[2], p[3]);
@@ -736,7 +1030,7 @@ impl Decoder {
                     return None;
                 }
                 let hit = hit_of(&p, best, &corr, &first, bits, *set, moves, Aid::None, None);
-                if hit.z1 >= Z1_MIN {
+                if hit.z1 >= Z1_MIN && Self::credible(&hit) {
                     return Some(hit);
                 }
             }
@@ -786,7 +1080,7 @@ impl Decoder {
                         return None;
                     }
                     let hit = hit_of(&p, best, &corr, &softs, bits, *set, moves, Aid::None, None);
-                    if hit.z1 >= Z1_MIN {
+                    if hit.z1 >= Z1_MIN && Self::credible(&hit) {
                         return Some(hit);
                     }
                 }
@@ -794,6 +1088,37 @@ impl Decoder {
         }
         if softs.is_empty() {
             softs = first;
+        }
+        // A clear signal that still does not decode may wander in
+        // frequency in a way no line or curve fits (a transmitter warming
+        // up): follow it piece by piece and try again.
+        if best >= FOLLOW_MIN {
+            if let Some((track, score)) = Self::follow(&y, &p, best) {
+                let followed = Self::correlate_along(&y, p[0], p[1], |i| track[i]);
+                let again = soft_sets(&followed, &followed, &self.options.blocks);
+                for (set, d) in &again {
+                    if let Some((bits, moves)) = self.fano_try(*set, d, self.options.max_moves) {
+                        if skip.contains(&bits) {
+                            return None;
+                        }
+                        let mut hit = hit_of(
+                            &p,
+                            score,
+                            &followed,
+                            &again,
+                            bits,
+                            *set,
+                            moves,
+                            Aid::None,
+                            None,
+                        );
+                        if hit.z1 >= Z1_MIN && Self::credible(&hit) {
+                            hit.track = Some(track);
+                            return Some(hit);
+                        }
+                    }
+                }
+            }
         }
         // Not decodable alone: is it a message heard before?
         if !known.is_empty() {
@@ -868,7 +1193,10 @@ impl Decoder {
     /// Remove a decoded signal from the wide baseband.
     fn subtract(z: &mut [C32], hit: &Hit) {
         let c = &hit.cand;
-        let wave = protocol::waveform(&hit.symbols, c.f0, c.drift, c.bow, SPS, BB_RATE);
+        let wave = match &hit.track {
+            Some(track) => protocol::waveform_along(&hit.symbols, c.f0, track, SPS, BB_RATE),
+            None => protocol::waveform(&hit.symbols, c.f0, c.drift, c.bow, SPS, BB_RATE),
+        };
         let start = c.t0.round() as isize;
         let n = wave.len();
         // Complex amplitude: the product with the conjugate waveform,
@@ -965,9 +1293,6 @@ impl Decoder {
                 noise = Self::noise_floor(&spec, steps);
             }
             let cands = self.candidates(&spec, steps);
-            if cands.is_empty() {
-                break;
-            }
             let mut spectrum = z.clone();
             self.bb_fft.process(&mut spectrum);
             // A quick try of every candidate; the expensive tries only when

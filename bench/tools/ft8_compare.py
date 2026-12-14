@@ -6,7 +6,10 @@ usage: ft8_compare.py [--ft4] [--list] XNG_EXAMPLE WAV_OR_DIR...
 
 Each WAV is one period (12 kHz, 16-bit mono), named so that sorting gives
 time order. Every decoder gets the files in that order in as few runs as it
-allows, so a decoder that remembers earlier periods can use them.
+allows, so a decoder that remembers earlier periods can use them. xng and
+jt9 both do, so each is also run with that memory off ("no memory": xng
+with `--no-history`, jt9 as one process per file), to compare the decoding
+of a period on its own.
 
 References, used when found: `jt9` (WSJT-X) on PATH, and ft8_lib's
 `decode_ft8` named by $FT8_LIB_DECODE. They are run, never linked.
@@ -74,6 +77,8 @@ def main():
     rows['xng'] = (split(out, '<DecodeFinished>'), cpu, rss)
     out, cpu, rss = run([xng, '--live'] + mode + files)
     rows['xng live'] = (split(out, '<DecodeFinished>'), cpu, rss)
+    out, cpu, rss = run([xng, '--no-history'] + mode + files)
+    rows['xng no memory'] = (split(out, '<DecodeFinished>'), cpu, rss)
 
     if shutil.which('jt9'):
         # jt9 writes scratch files where it runs. Depth 3 is its deepest. It
@@ -83,6 +88,14 @@ def main():
             with tempfile.TemporaryDirectory() as d:
                 out, cpu, rss = run(['jt9', '-5' if ft4 else '-8', '-d', '3'] + extra + files, cwd=d)
             rows[name] = (split(out, '<DecodeFinished>'), cpu, rss)
+        blocks, cpu, rss = [], 0.0, 0.0
+        for f in files:
+            with tempfile.TemporaryDirectory() as d:
+                out, c, r = run(['jt9', '-5' if ft4 else '-8', '-d', '3', f], cwd=d)
+            blocks += split(out, '<DecodeFinished>') or [[]]
+            cpu += c
+            rss = max(rss, r)
+        rows['jt9 no memory'] = (blocks, cpu, rss)
     lib = os.environ.get('FT8_LIB_DECODE')
     if lib:
         blocks, cpu, rss = [], 0.0, 0.0
@@ -95,7 +108,7 @@ def main():
 
     base = [texts(b) for b in rows['xng'][0]]
     print(f'{len(files)} periods, {seconds:.0f} s of audio')
-    print(f'{"decoder":10} {"decodes":>8} {"with xng":>9} {"only here":>10} {"only xng":>9} {"CPU s":>8} {"x real time":>12} {"peak MiB":>9}')
+    print(f'{"decoder":14} {"decodes":>8} {"with xng":>9} {"only here":>10} {"only xng":>9} {"CPU s":>8} {"x real time":>12} {"peak MiB":>9}')
     for name, (blocks, cpu, rss) in rows.items():
         sets = [texts(b) for b in blocks]
         if len(sets) != len(base):
@@ -103,7 +116,7 @@ def main():
         n = sum(len(s) for s in sets)
         both = sum(len(a & b) for a, b in zip(sets, base))
         mine = sum(len(b - a) for a, b in zip(sets, base))
-        print(f'{name:10} {n:8} {both:9} {n - both:10} {mine:9} {cpu:8.1f} {seconds / cpu:12.1f} {rss:9.0f}')
+        print(f'{name:14} {n:8} {both:9} {n - both:10} {mine:9} {cpu:8.1f} {seconds / cpu:12.1f} {rss:9.0f}')
         if show and name != 'xng':
             for f, a, b in zip(files, sets, base):
                 for t in sorted(a - b):

@@ -2,7 +2,7 @@
 
 use num_complex::Complex;
 use xng_mode_wspr::protocol::{
-    pack_type1, symbols, synth, waveform, BAUD, NOMINAL_START_S, PERIOD_S,
+    pack_type1, symbols, synth, waveform, waveform_along, BAUD, NOMINAL_START_S, PERIOD_S,
 };
 use xng_mode_wspr::{Aid, Decoder, Options, Session, WsprChannelDecoder};
 
@@ -183,4 +183,58 @@ fn channel_decoder_finds_signals_in_iq() {
     let mut texts: Vec<&str> = out.iter().map(|d| d.decode.message.text.as_str()).collect();
     texts.sort();
     assert_eq!(texts, ["G4JNT IO90 23", "K1ABC FN42 37"]);
+}
+
+/// A carrier ten times the signal's amplitude sits on one of its tones for
+/// forty symbols: the soft bits must discount what is under it.
+#[test]
+fn decodes_under_a_carrier() {
+    let sigma = 0.05;
+    let msg = pack_type1("K1ABC", "FN42", 37).unwrap();
+    let (f0, amp) = (1450.0 - 1.5 * BAUD, amplitude(sigma, -19.0));
+    let mut audio = synth(msg, f0, 0.0, 0.0, amp);
+    let symbol = 8192usize;
+    let start = (NOMINAL_START_S * 12_000.0) as usize + 60 * symbol;
+    for (k, a) in audio[start..start + 40 * symbol].iter_mut().enumerate() {
+        let t = k as f64 / 12_000.0;
+        *a += 10.0 * amp * (std::f64::consts::TAU * (f0 + 2.0 * BAUD) * t).cos() as f32;
+    }
+    add_noise(&mut audio, sigma, 11);
+    let out = Decoder::new(Options::max()).decode_period(&audio, None, &mut Session::new());
+    assert!(
+        out.iter().any(|d| d.message.text == "K1ABC FN42 37"),
+        "{:?}",
+        out.iter().map(|d| &d.message.text).collect::<Vec<_>>()
+    );
+}
+
+/// A transmitter that holds its frequency and then slides up 3 Hz in the
+/// last third: no line or curve fits, the decoder has to follow it.
+#[test]
+fn follows_a_wandering_frequency() {
+    let sigma = 0.05;
+    let msg = pack_type1("G4JNT", "IO90", 23).unwrap();
+    let track: Vec<f64> = (0..162)
+        .map(|i| {
+            if i < 108 {
+                0.0
+            } else {
+                3.0 * (i - 108) as f64 / 54.0
+            }
+        })
+        .collect();
+    let wave = waveform_along(&symbols(msg), 1520.0 - 1.5 * BAUD, &track, 8192, 12_000.0);
+    let mut audio = vec![0f32; (PERIOD_S * 12_000.0) as usize];
+    let start = (NOMINAL_START_S * 12_000.0) as usize;
+    let amp = amplitude(sigma, -14.0);
+    for (a, z) in audio[start..].iter_mut().zip(&wave) {
+        *a += amp * z.re;
+    }
+    add_noise(&mut audio, sigma, 5);
+    let out = Decoder::new(Options::max()).decode_period(&audio, None, &mut Session::new());
+    assert!(
+        out.iter().any(|d| d.message.text == "G4JNT IO90 23"),
+        "{:?}",
+        out.iter().map(|d| &d.message.text).collect::<Vec<_>>()
+    );
 }

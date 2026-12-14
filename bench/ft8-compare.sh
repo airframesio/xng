@@ -11,9 +11,10 @@
 #
 # The recordings are real receiver audio (see docs/notes/FT8.md for the
 # sets and their sources). jt9 comes from the `wsjtx` package; it is run at
-# its deepest setting (-d 3), at its default audio range and at xng's. Every decoder sees the files of a set in time
-# order in one run, so each may use what it heard in earlier periods, as it
-# would on the air.
+# its deepest setting (-d 3), at its default audio range and at xng's. Every
+# decoder sees the files of a set in time order in one run, so each may use
+# what it heard in earlier periods, as it would on the air; xng and jt9 are
+# also run with that memory off (jt9: one process per file).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 cargo build --release -q -p xng-mode-ft8 --examples

@@ -24,7 +24,8 @@ fn read_wav(path: &str) -> Vec<f32> {
 
 fn main() {
     let mut protocol = Protocol::Ft8;
-    let mut options = Options::max();
+    let ft4 = std::env::args().any(|a| a == "--ft4");
+    let mut options = Options::max_for(if ft4 { Protocol::Ft4 } else { Protocol::Ft8 });
     let mut files = Vec::new();
     let mut verbose = false;
     let mut no_history = false;

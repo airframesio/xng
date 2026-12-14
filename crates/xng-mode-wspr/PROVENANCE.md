@@ -32,12 +32,20 @@ programs were run as oracles:
 
 The receiver is written from the signal definition: the 375 Hz baseband,
 the sync search over frequency, time and drift, the refinement of each
-candidate (including drift that bends over the two minutes), soft bits from
-single symbols and from blocks of two to six symbols detected together, the
-Fano sequential decoder (the textbook algorithm, with our own metric
-settings), signal reconstruction and subtraction, the rule that rejects
-weak-evidence decodes, and the memory that looks again for messages heard in
-earlier periods.
+candidate (including drift that bends over the two minutes, and following
+a frequency that wanders stretch by stretch), soft bits from single symbols
+and from blocks of two to six symbols detected together, soft bits weighed
+by the noise measured on each tone around each symbol (the sync bit names
+two tones a symbol cannot be on, so they show the noise and any other
+signal there), the Fano sequential decoder (the textbook algorithm, with
+our own metric settings) run from both ends of the message, signal
+reconstruction and subtraction, the rules that reject weak-evidence
+decodes, and the memory that looks again for messages heard in earlier
+periods.
+
+Decoding from the end of the message uses only the code's definition: the
+encoder starts and ends with an empty register, so the coded bits read
+backwards are a convolutional code with the tap order reversed.
 
 ## Tests
 
@@ -45,6 +53,7 @@ earlier periods.
 - Generated signal with noise: four transmissions at -18 to -27 dB (2500
   Hz reference bandwidth) with drift and time offsets; a repeat too weak to
   decode alone that the memory finds; the channel path from 48 kHz IQ.
-- Noise only: no decodes.
+- Noise only: no decodes. The backward search returns the same message as
+  the forward one.
 - Real signal: 102 recordings in the corpus (`bench/wspr-compare.sh`, bench
   gate `wspr_corpus_20m`). None is small enough to vendor (2.7 MB each).
