@@ -182,7 +182,13 @@ pub fn resolve_tune_auto(
     // Iridium on a wide capture: one wideband burst hunter at the capture
     // centre (a channel at zero offset), placed to hear the ring alert and
     // as many duplex channels as fit.
-    if mode == xng_types::Mode::Iridium && tune.center_freq.is_none() {
+    // The wideband decoder takes whole multiples of 250 kS/s; other rates
+    // keep the per-channel plan, whose DDCs resample.
+    if mode == xng_types::Mode::Iridium
+        && tune.center_freq.is_none()
+        && (rate as u64) % 250_000 == 0
+        && rate.fract() == 0.0
+    {
         let usable = crate::sdr_defaults::usable_width(sdr, rate);
         if let Some(center) = crate::sdr_defaults::iridium_wide_center(rate, usable) {
             let half = usable / 2.0;

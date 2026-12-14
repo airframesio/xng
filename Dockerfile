@@ -81,11 +81,11 @@ RUN . /opt/xng-build-env && \
     cargo build --release --bin xng $CARGO_ARGS && \
     cp "$OUT" /usr/local/bin/xng
 
-# SoapySDR module for SDRplay RSPs (SoapySDRPlay3, MIT licence), built for
+# SoapySDR module for SDRplay RSPs (SoapySDRPlay3, MIT license), built for
 # the image's architecture. It compiles against SDRplay's API headers and
 # library, fetched from sdrplay.com for this stage only: the image carries
 # none of SDRplay's files. A device downloads the API itself once its owner
-# accepts SDRplay's licence (XNG_SDRPLAY_LICENSE, packaging/docker/entrypoint.sh).
+# accepts SDRplay's license (XNG_SDRPLAY_LICENSE, packaging/docker/entrypoint.sh).
 FROM debian:bookworm-slim AS soapy-sdrplay
 ARG SDRPLAY_API_VERSION=3.15.2
 ARG SOAPY_SDRPLAY3_TAG=soapy-sdrplay3-0.5.3
@@ -95,6 +95,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git g++ cmake make libsoapysdr-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
+# SDRplay's files are removed in the same step: build caches export every
+# layer, and none of SDRplay's files may be published.
 RUN set -e; \
     curl -fsSL --retry 3 -o api.run "$SDRPLAY_API_URL"; \
     sh ./api.run --noexec --target api </dev/null >/dev/null 2>&1 \
@@ -105,11 +107,12 @@ RUN set -e; \
     cmake -S src -B b -DCMAKE_BUILD_TYPE=Release \
         -DLIBSDRPLAY_INCLUDE_DIRS=/build/api/inc -DLIBSDRPLAY_LIBRARIES="/build/$lib"; \
     cmake --build b -j"$(nproc)"; \
-    mkdir -p /out; cp b/libsdrPlaySupport.so /out/
+    mkdir -p /out; cp b/libsdrPlaySupport.so /out/; \
+    cd /; rm -rf /build/api.run /build/api /build/b /build/src
 
 FROM debian:bookworm-slim
 
-# curl fetches SDRplay's API on devices that accept its licence.
+# curl fetches SDRplay's API on devices that accept its license.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libsoapysdr0.8 soapysdr-module-all ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*

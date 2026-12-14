@@ -124,8 +124,8 @@ second-class path — they get every xng output and the application layer.
 | HackRF One / HackRF Pro | `driver=hackrf` | SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given |
 | Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
 
-`bias=1` / `bias=0` switches the antenna bias tee on the native Airspy
-backends and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
+`bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
+Mini backend (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
 `bandwidth=8M` sets a SoapySDR radio's analog filter.
 
 `--gain` is in dB everywhere, and omitting it selects hardware AGC. The
@@ -226,7 +226,7 @@ docker run --rm ghcr.io/airframesio/xng:latest --version
 
 SDRplay radios in Docker: SDRplay's API is proprietary, so the image does
 not contain it. Set `XNG_SDRPLAY_LICENSE=accept` once you have read and
-accepted [SDRplay's licence](https://www.sdrplay.com/api/); the container
+accepted [SDRplay's license](https://www.sdrplay.com/api/); the container
 then downloads the API from sdrplay.com into `/var/cache/xng` (once),
 starts its service and opens RSPs as `driver=sdrplay`. The container needs
 the RSP's USB device (`--device /dev/bus/usb` or `-v /dev/bus/usb:/dev/bus/usb
