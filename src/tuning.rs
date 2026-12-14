@@ -337,7 +337,7 @@ mod radio_default_tests {
     fn iridium_on_a_hackrf_hunts_a_wide_capture() {
         let (_, rate, center, channels) = resolve_tune_auto(&tune("iridium"), "driver=hackrf,serial=none").unwrap();
         assert_eq!(rate, 10_000_000.0);
-        assert_eq!(center, 1_623_350_000);
+        assert_eq!(center, 1_623_333_333);
         assert_eq!(channels, vec![center]);
     }
 
@@ -346,6 +346,19 @@ mod radio_default_tests {
         let (_, rate, _, channels) = resolve_tune_auto(&tune("acars"), "driver=hackrf,serial=none").unwrap();
         assert_eq!(rate, 8_000_000.0);
         assert!(!channels.is_empty());
+    }
+
+    // Airspy R2 and RTL-SDR run Iridium at 2.5 MS/s: one wideband hunter
+    // centred between channels, not per-channel decoders around 1626.271
+    // MHz, which ran 6x slower than real time on a busy band.
+    #[test]
+    fn iridium_at_2_5_msps_hunts_the_whole_capture() {
+        let mut t = tune("iridium");
+        t.sample_rate = Some(2_500_000.0);
+        let (_, rate, center, channels) = resolve_tune_auto(&t, "driver=airspy,serial=none").unwrap();
+        assert_eq!(rate, 2_500_000.0);
+        assert_eq!(center, 1_625_583_333);
+        assert_eq!(channels, vec![center]);
     }
 
     #[test]
