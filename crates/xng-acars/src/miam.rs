@@ -68,6 +68,12 @@ pub struct CorePdu {
     pub text: Option<String>,
     /// Inner content length in bytes (text or binary).
     pub data_len: usize,
+    /// Compression as sent (v1: 0 none, 1 deflate; v2: 0 none, 1 deflate,
+    /// 2 LZMA).
+    pub compression: u8,
+    /// Body of an application that is not an ACARS label (`0TU`, `2OO`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub application: Option<Box<crate::miam_apps::MiamApplication>>,
 }
 
 /// Parse a label-MA ACARS text as MIAM. `None` = not MIAM.
@@ -78,6 +84,9 @@ pub fn parse(text: &str) -> Option<MiamFrame> {
     };
     let num = |s: &str, n: usize| -> Option<u32> { s.get(..n)?.parse().ok() };
     match first {
+        'T' if matches!(rest.as_bytes(), [b'A' | b'B' | b'.' | b'-', b'A' | b'B', ..]) => {
+            base41_single_transfer(rest).map(MiamFrame::SingleTransfer)
+        }
         'T' => core_pdu(rest).map(MiamFrame::SingleTransfer),
         'F' => Some(MiamFrame::FileTransferReq {
             file_id: num(rest, 3)? as u16,
@@ -309,7 +318,7 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
     // base85 group never got there, and one cut on a group boundary is
     // told by the v1 PDU length below.
     let mut body_pad = 0usize;
-    let mut body: Vec<u8> = match bpad {
+    let body: Vec<u8> = match bpad {
         b'0'..=b'3' => {
             let v = base85_decode(body_txt)?;
             let groups_full = body_txt
@@ -327,6 +336,19 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         _ => Vec::new(), // '.': no body
     };
 
+    data_pdu(hdr, body, body_pad, false, body_txt)
+}
+
+/// Reads a CORE PDU from its decoded header and body (either transfer
+/// encoding). `payload` is the body as received, kept for applications
+/// whose body is not read.
+fn data_pdu(
+    hdr: Vec<u8>,
+    mut body: Vec<u8>,
+    body_pad: usize,
+    v2_cut: bool,
+    payload: &str,
+) -> Option<CorePdu> {
     let version = hdr[0] & 0xF;
     let pdu_type_v = (hdr[0] >> 4) & 0xF;
     let pdu_type = match pdu_type_v {
@@ -353,6 +375,8 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         compressed: false,
         text: None,
         data_len: 0,
+        compression: 0,
+        application: None,
     };
     // v1 Ack PDU: pdu_len (3), aircraft id (7), acknowledged msg_num (7
     // bits of octet 11), result (high nibble of octet 12: 0 ack, 1 nack,
@@ -388,6 +412,10 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
         h = &h[7..];
     } else if h.len() < 6 {
         return Some(pdu);
+    } else {
+        // v2 carries no PDU length; the transfer encoding says when the
+        // body stops short of a whole one (base 41 only).
+        pdu.complete = !v2_cut;
     }
     if pdu.complete {
         body.truncate(body.len() - body_pad);
@@ -418,9 +446,23 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
             pdu.crc = Some(c.iter().fold(0u32, |a, &b| (a << 8) | b as u32));
         }
     }
-    pdu.compressed = compression == 0x1; // DEFLATE
+    let lzma = version == 2 && compression == 0x2;
+    pdu.compression = compression;
+    pdu.compressed = compression == 0x1 || lzma; // DEFLATE, v2 LZMA
 
-    let data: Vec<u8> = if pdu.compressed && !body.is_empty() {
+    let mut unpack_failed = false;
+    let data: Vec<u8> = if lzma && !body.is_empty() {
+        match crate::lzma::decode_alone(&body, crate::lzma::MAX_OUTPUT) {
+            Ok((v, whole)) => {
+                pdu.complete &= whole;
+                v
+            }
+            Err(_) => {
+                unpack_failed = true;
+                Vec::new()
+            }
+        }
+    } else if compression == 0x1 && !body.is_empty() {
         // Raw deflate stream (libacars: inflateInit2 windowBits −15). A
         // stream cut short still gives the bytes before the cut.
         match inflate_raw(&body) {
@@ -438,12 +480,88 @@ fn core_pdu(text: &str) -> Option<CorePdu> {
             crc16_arinc(&data) as u32
         };
         pdu.crc_ok = Some(pdu.complete && pdu.crc == Some(check));
+    } else if unpack_failed {
+        pdu.crc_ok = Some(false);
     }
     pdu.data_len = data.len();
     if !data.is_empty() && data.iter().all(|&c| c == b'\r' || c == b'\n' || c == b'\t' || (0x20..0x7F).contains(&c)) {
         pdu.text = Some(String::from_utf8_lossy(&data).into_owned());
     }
+    if app_type > 2 {
+        if let Some(app_id) = pdu.app_id.clone() {
+            pdu.application = Some(Box::new(crate::miam_apps::dispatch(
+                &app_id,
+                pdu.complete,
+                pdu.crc_ok.unwrap_or(true),
+                &data,
+                payload,
+            )));
+        }
+    }
     Some(pdu)
+}
+
+/// Base-41 single transfer (`TBB0...`, on H1): body padding (`A` none, `B`
+/// one byte, `-` body sent as text, `.` no body), header padding (`A`/`B`),
+/// 15 header characters, `/`, then the body. A trailing `#` stands for zero
+/// words. Characters after the body's last whole word mean the copy stops
+/// short. Only v2 DATA PDUs are sent this way.
+fn base41_single_transfer(txt: &str) -> Option<CorePdu> {
+    let b = txt.as_bytes();
+    let bpad = b[0];
+    let hpad = usize::from(b[1] == b'B');
+    let delim = txt.find('/')?;
+    let mut raw_hdr = txt.get(2..delim)?.to_owned();
+    if raw_hdr.ends_with('#') {
+        raw_hdr.pop();
+        while raw_hdr.len() < 15 {
+            raw_hdr.push('0');
+        }
+    }
+    if raw_hdr.len() != 15 {
+        return None;
+    }
+    let mut hdr = base41_decode(&raw_hdr)?;
+    hdr.truncate(hdr.len() - hpad);
+    let payload = &txt[delim + 1..];
+    let (body, body_pad, cut) = match bpad {
+        b'-' => (payload.as_bytes().to_vec(), 0, false),
+        b'.' => (Vec::new(), 0, false),
+        _ if payload.is_empty() => (Vec::new(), 0, false),
+        _ => {
+            let mut raw = payload.to_owned();
+            if raw.ends_with('#') {
+                raw.pop();
+                raw.push_str("000");
+            }
+            let d = base41_decode(&raw)?;
+            (d, usize::from(bpad == b'B'), !raw.len().is_multiple_of(3))
+        }
+    };
+    if hdr[0] & 0xF != 2 || hdr[0] >> 4 != 0 {
+        return None;
+    }
+    data_pdu(hdr, body, body_pad, cut, payload)
+}
+
+const BASE41_ALPHABET: &[u8; 41] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ:()*+";
+
+/// Whole words of a base-41 run: every three characters are one big-endian
+/// 16-bit word, c1 * 1681 + c2 * 41 + c3. Characters after the last whole
+/// word are ignored. `None` when a character is outside the alphabet or a
+/// word passes 16 bits.
+pub(crate) fn base41_decode(s: &str) -> Option<Vec<u8>> {
+    let idx = |c: u8| BASE41_ALPHABET.iter().position(|&a| a == c).map(|i| i as u32);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len() / 3 * 2);
+    for w in b.chunks_exact(3) {
+        let v = idx(w[0])? * 1681 + idx(w[1])? * 41 + idx(w[2])?;
+        if v > 0xFFFF {
+            return None;
+        }
+        out.extend_from_slice(&(v as u16).to_be_bytes());
+    }
+    Some(out)
 }
 
 #[cfg(test)]

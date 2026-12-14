@@ -12,8 +12,10 @@ pub mod adsc;
 pub mod agm_uplink;
 pub mod airbus_dmu;
 pub mod airline5z;
+pub mod aoc;
 pub mod arinc622;
 pub mod arinc702;
+pub mod bizjet;
 pub mod cpdlc;
 pub mod block;
 pub mod cfb;
@@ -25,6 +27,8 @@ pub mod maintenance;
 pub mod media_adv;
 pub mod met;
 pub mod miam;
+pub mod miam_apps;
+pub mod lzma;
 pub mod military;
 pub mod min;
 pub mod ohma;
@@ -129,6 +133,15 @@ pub enum AcarsApp {
     /// slash reports, Air Canada 4R), the label 52 ground clock and a few
     /// request and ground messages.
     ShortOps(short_ops::ShortOps),
+    /// Airline operations message on 1L (downlink), 3L or 4L (uplink) from
+    /// the Lufthansa group, Austrian, Eurowings, Air Dolomiti and the German
+    /// Air Force, read with the AOC character tables or sent plain.
+    Aoc(Box<aoc::AocMessage>),
+    /// Business aviation message (ARINCDirect, Satcom Direct, FDF), plain
+    /// or keyed with the BIZJET tables: label 41/42 uplinks, downlink
+    /// reports, label 17 automatic position reports, 8X reject notices and
+    /// label 44 reports.
+    Bizjet(Box<bizjet::BizjetMessage>),
 }
 
 /// Result of running the application layer over one ACARS message.
@@ -230,7 +243,8 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         // H1 carries ARINC 622, OHMA, or the #CFB maintenance family; #CFB
         // is recognized from the original text (the `#CFB` preamble is the
         // H1 `CF` sublabel, already stripped from `body`).
-        "H1" => arinc622::parse(body, downlink)
+        "H1" => h1_miam(body, downlink)
+            .or_else(|| arinc622::parse(body, downlink))
             .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
@@ -282,6 +296,14 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
             .then(|| wxrq::parse(label, text))
             .flatten()
             .map(AcarsApp::WeatherRequest)
+            .or_else(|| aoc::parse(label, text).map(|a| AcarsApp::Aoc(Box::new(a))))
+            // A gate message in the MSG01 layout stays a gate report (below).
+            .or_else(|| {
+                (!matches!(label, "41" | "42") || gate::parse_report(label, text).is_none())
+                    .then(|| bizjet::parse(label, text))
+                    .flatten()
+                    .map(|b| AcarsApp::Bizjet(Box::new(b)))
+            })
             .or_else(|| qseries::decode(label, text).map(AcarsApp::QSeries))
             .or_else(|| military::parse(text).map(|m| AcarsApp::Military(Box::new(m))))
             // A loadsheet behind a short-label header (label 30) is richer
@@ -321,10 +343,50 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         _ => None,
     });
     // Free-text position reports (labels 20/POS, 4J, H1 POS) → lat/lon.
-    out.position = position::decode(label, text);
+    out.position = position::decode(label, text).or_else(|| out.app.as_ref().and_then(app_position));
     // Winds-aloft / met from the 4J POSWX position-weather report.
     out.met = met::decode(label, text);
     out
+}
+
+/// The aircraft's position from a structured report the text-based
+/// position parsers do not read (AOC position reports).
+fn app_position(app: &AcarsApp) -> Option<position::Position> {
+    match app {
+        AcarsApp::Aoc(a) => Some(position::Position { latitude: a.latitude?, longitude: a.longitude? }),
+        AcarsApp::Bizjet(b) => Some(position::Position { latitude: b.latitude?, longitude: b.longitude? }),
+        _ => None,
+    }
+}
+
+/// MIAM single transfers sent on H1 in base 41 (`TBB0...`), optionally
+/// behind a `#T1B`/`#T2B` sublabel (taken off already on downlinks). A
+/// whole frame must pass its CRC and name a printable application, or it
+/// is not taken for MIAM at all.
+fn h1_miam(body: &str, downlink: bool) -> Option<AcarsApp> {
+    static FRAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^T[AB.\-][AB][0-9A-Z:()*+#]{4,15}/").unwrap()
+    });
+    let b = body.as_bytes();
+    let frame = if b.len() > 4 && b[0] == b'#' && b[1] == b'T' && b[2].is_ascii_digit() && b[3] == b'B' {
+        &body[4..]
+    } else {
+        body
+    };
+    if !FRAME.is_match(frame) {
+        return None;
+    }
+    let f = miam::parse(frame)?;
+    let miam::MiamFrame::SingleTransfer(p) = &f else { return None };
+    let app_id = p.app_id.as_deref().unwrap_or("");
+    if (p.complete && p.crc_ok == Some(false))
+        || app_id.is_empty()
+        || !app_id.bytes().all(|c| (b'!'..=b'~').contains(&c))
+    {
+        return None;
+    }
+    let inner = miam_inner(&f, downlink).map(Box::new);
+    Some(AcarsApp::Miam { frame: f, inner })
 }
 
 /// Decodes the ACARS message inside a MIAM single transfer: the whole text
@@ -389,12 +451,18 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Maintenance(m) => Some(m.summary()),
         AcarsApp::WeatherObs(w) => Some(w.summary()),
         AcarsApp::ShortOps(r) => Some(r.summary()),
+        AcarsApp::Aoc(a) => Some(a.summary()),
+        AcarsApp::Bizjet(b) => Some(b.summary()),
         AcarsApp::Miam { frame, inner } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
-                "MIAM v{} {}{}{}{}{}",
+                "MIAM v{} {}{}{}{}{}{}",
                 p.version,
                 p.pdu_type,
                 p.app_id.as_deref().map(|a| format!(" app={a}")).unwrap_or_default(),
+                p.application
+                    .as_ref()
+                    .map(|a| format!(" {}", a.summary()))
+                    .unwrap_or_default(),
                 if p.compressed { format!(" ({} bytes inflated)", p.data_len) } else { String::new() },
                 if p.complete { "" } else { " incomplete" },
                 inner

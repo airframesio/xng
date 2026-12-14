@@ -1,0 +1,325 @@
+{
+  "description": "Position report fixes from December 2026: label 10 slash and Cathay 32 APR V03 positions in degrees and decimal minutes, Jetstar 3L with spaces, KLM H1 (POS- with tenths of a minute. Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "units": {
+    "message_timestamp, eta_time, off_time, on_time, in_time, out_time, waypoint time": "Seconds since midnight UTC, except: label 41/42 BIZJET uplinks and BIZJET downlinks with a day field use day of month x 86400 + seconds since midnight (MSG02,302055 = day 30 20:55 = 2667300; month and year are not in the number), and A350 ACMS reports inside MIAM (Label_MA 1/2) use Unix seconds (1575788322 = 2019-12-08T06:58:42Z).",
+    "position.latitude, position.longitude": "Decimal degrees, south and west negative, as IEEE-754 doubles (compare as numbers with a tolerance).",
+    "altitude": "Feet.",
+    "fuel_in_tons": "Metric tons.",
+    "fuel_remaining": "As sent: tons on the label 44 POS/ETA/OFF/ON/IN reports (10.4), the integer of the airline's unit on Label_44_Slash briefings (1943).",
+    "fuel_on_board": "The number as sent, in the airline's unit (KLM 37.0 -> 37).",
+    "level partial with remaining null": "Everything read is in raw, but not as fields: the plaintext is in raw.text (AOC/SWA layouts that did not match, or with the unread mark), the body is in raw.miam_data (EFB JSON), or the part is cut (part_cut)."
+  },
+  "cases": [
+    {
+      "name": "10 1",
+      "label": "10",
+      "text": "/N39.182/W077.217/10/0.42/180/055/KIAD/0004/0028/00015/MOWAT/HUSEL/2349/YACKK/2352/",
+      "decoder": "label-10-slash",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 39.30333333333333,
+          "longitude": -77.36166666666666
+        },
+        "heading": 180,
+        "altitude": 5500,
+        "arrival_icao": "KIAD",
+        "eta_time": 240,
+        "route": {
+          "waypoints": [
+            {
+              "name": "MOWAT"
+            },
+            {
+              "name": "HUSEL",
+              "time": 85740
+            },
+            {
+              "name": "YACKK",
+              "time": 85920
+            }
+          ]
+        }
+      },
+      "remaining": "10/0.42/0028/00015"
+    },
+    {
+      "name": "10 2",
+      "label": "10",
+      "text": "/N39.019/W078.468/10/0.83/246/400/KCVG/0155/0073/00018/COLNS/STEVY/0120/FAIIR/0126/KTEB/",
+      "decoder": "label-10-slash",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 39.031666666666666,
+          "longitude": -78.78
+        },
+        "heading": 246,
+        "altitude": 40000,
+        "arrival_icao": "KCVG",
+        "eta_time": 6900,
+        "route": {
+          "waypoints": [
+            {
+              "name": "COLNS"
+            },
+            {
+              "name": "STEVY",
+              "time": 4800
+            },
+            {
+              "name": "FAIIR",
+              "time": 5160
+            }
+          ]
+        },
+        "departure_icao": "KTEB"
+      },
+      "remaining": "10/0.83/0073/00018/"
+    },
+    {
+      "name": "10 3",
+      "label": "10",
+      "text": "/N44.517/W093.252/10/0.78/335/430/KRRT/2214/0036/00016/KRRT /-----/----/-----/----/",
+      "decoder": "label-10-slash",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 44.861666666666665,
+          "longitude": -93.42000000000002
+        },
+        "heading": 335,
+        "altitude": 43000,
+        "arrival_icao": "KRRT",
+        "eta_time": 80040,
+        "route": {
+          "waypoints": [
+            {
+              "name": "KRRT "
+            },
+            {
+              "name": "-----"
+            },
+            {
+              "name": "-----"
+            }
+          ]
+        }
+      },
+      "remaining": "10/0.78/0036/00016"
+    },
+    {
+      "name": "10 4",
+      "label": "10",
+      "text": "/N44.617/W093.252/10/0.78/335/430/KRRT/2214/0036/00016/KRRT /-----/----/-----/----/",
+      "decoder": "label-10-slash",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "heading": 335,
+        "altitude": 43000,
+        "arrival_icao": "KRRT",
+        "eta_time": 80040,
+        "route": {
+          "waypoints": [
+            {
+              "name": "KRRT "
+            },
+            {
+              "name": "-----"
+            },
+            {
+              "name": "-----"
+            }
+          ]
+        }
+      },
+      "remaining": "N44.617/W093.252/10/0.78/0036/00016"
+    },
+    {
+      "name": "32 1",
+      "label": "32",
+      "text": "APR,V03,CX 327320261130 1,KMIA,PANC,N050.028,W113.507,34001, 545",
+      "decoder": "label-32-apr",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "flight_number": "CX3273",
+        "departure_day": 30,
+        "month": 11,
+        "departure_year": 2026,
+        "departure_icao": "KMIA",
+        "arrival_icao": "PANC",
+        "position": {
+          "latitude": 50.04666666666667,
+          "longitude": -113.84500000000001
+        },
+        "altitude": 34001
+      },
+      "remaining": "1,545"
+    },
+    {
+      "name": "32 2",
+      "label": "32",
+      "text": "APR,V03,CX 329020261125 2,PANC,KORD,N044.523,W092.527,33012, 197",
+      "decoder": "label-32-apr",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "flight_number": "CX3290",
+        "departure_day": 25,
+        "month": 11,
+        "departure_year": 2026,
+        "departure_icao": "PANC",
+        "arrival_icao": "KORD",
+        "position": {
+          "latitude": 44.87166666666667,
+          "longitude": -92.87833333333334
+        },
+        "altitude": 33012
+      },
+      "remaining": "2,197"
+    },
+    {
+      "name": "32 3",
+      "label": "32",
+      "text": "APR,V03,CX 329020261125 2,PANC,KORD,N044.623,W092.527,33012, 197",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "APR,V03,CX 329020261125 2,PANC,KORD,N044.623,W092.527,33012, 197"
+    },
+    {
+      "name": "32 4",
+      "label": "32",
+      "text": "APR,V04,CX 105 20261201 1,0-37.841,+144.784,038,009500",
+      "decoder": "label-32-apr",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "flight_number": "CX105",
+        "departure_day": 1,
+        "month": 12,
+        "departure_year": 2026,
+        "position": {
+          "latitude": -37.841,
+          "longitude": 144.784
+        },
+        "altitude": 3800
+      },
+      "remaining": "1,0,009500"
+    },
+    {
+      "name": "3L 1",
+      "label": "3L",
+      "text": "S 36.942/E173.870 /UTC 0001",
+      "decoder": "label-3l-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": -36.942,
+          "longitude": 173.87
+        },
+        "message_timestamp": 60
+      },
+      "remaining": null
+    },
+    {
+      "name": "3L 2",
+      "label": "3L",
+      "text": "S 21.940 / E 147.806  / UTC 2146",
+      "decoder": "label-3l-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": -21.94,
+          "longitude": 147.806
+        },
+        "message_timestamp": 78360
+      },
+      "remaining": null
+    },
+    {
+      "name": "3L 3",
+      "label": "3L",
+      "text": "N 12.345 / W 123.456 / UTC 0000",
+      "decoder": "label-3l-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 12.345,
+          "longitude": -123.456
+        },
+        "message_timestamp": 0
+      },
+      "remaining": null
+    },
+    {
+      "name": "3L 4",
+      "label": "3L",
+      "text": "N12.345/E123.456 /UTC 1430 TRAILING",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "N12.345/E123.456 /UTC 1430 TRAILING"
+    },
+    {
+      "name": "H1 1",
+      "label": "H1",
+      "text": "(POS-KLM296  -3911N07600W/234212 F250\r\nRMK/FUEL  37.0 M0.69)",
+      "decoder": "label-h1-paren",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "flight_number": "KLM296",
+        "position": {
+          "latitude": 39.18333333333333,
+          "longitude": -76
+        },
+        "message_timestamp": 85332,
+        "altitude": 25000,
+        "fuel_on_board": 37,
+        "mach": 0.69
+      },
+      "remaining": null
+    },
+    {
+      "name": "H1 2",
+      "label": "H1",
+      "text": "(POS-KLM296  39117N07600W/234212 F250\r\nRMK/FUEL  37.0 M0.69)",
+      "decoder": "label-h1-paren",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "flight_number": "KLM296",
+        "position": {
+          "latitude": 39.195,
+          "longitude": -76
+        },
+        "message_timestamp": 85332,
+        "altitude": 25000,
+        "fuel_on_board": 37,
+        "mach": 0.69
+      },
+      "remaining": null
+    },
+    {
+      "name": "H1 3",
+      "label": "H1",
+      "text": "(POS-KLM296  9117N07600W/234212 F250\r\nRMK/FUEL  37.0 M0.69)",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "(POS-KLM296  9117N07600W/234212 F250\r\nRMK/FUEL  37.0 M0.69)"
+    }
+  ]
+}

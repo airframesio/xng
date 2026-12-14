@@ -1,0 +1,2288 @@
+{
+  "description": "Business aviation messages (ARINCDirect, Satcom Direct, FDF): label 41/42 uplinks, downlink reports on 17, 41-43, 48, 49, 4A, 4E, 88, 8X, and label 44 reports, keyed with the BIZJET tables or plain. Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "units": {
+    "message_timestamp, eta_time, off_time, on_time, in_time, out_time, waypoint time": "Seconds since midnight UTC, except: label 41/42 BIZJET uplinks and BIZJET downlinks with a day field use day of month x 86400 + seconds since midnight (MSG02,302055 = day 30 20:55 = 2667300; month and year are not in the number), and A350 ACMS reports inside MIAM (Label_MA 1/2) use Unix seconds (1575788322 = 2019-12-08T06:58:42Z).",
+    "position.latitude, position.longitude": "Decimal degrees, south and west negative, as IEEE-754 doubles (compare as numbers with a tolerance).",
+    "altitude": "Feet.",
+    "fuel_in_tons": "Metric tons.",
+    "fuel_remaining": "As sent: tons on the label 44 POS/ETA/OFF/ON/IN reports (10.4), the integer of the airline's unit on Label_44_Slash briefings (1943).",
+    "fuel_on_board": "The number as sent, in the airline's unit (KLM 37.0 -> 37).",
+    "level partial with remaining null": "Everything read is in raw, but not as fields: the plaintext is in raw.text (AOC/SWA layouts that did not match, or with the unread mark), the body is in raw.miam_data (EFB JSON), or the part is cut (part_cut)."
+  },
+  "cases": [
+    {
+      "name": "Label_Bizjet_Downlink 1",
+      "label": "41",
+      "text": "M63AXA7OKS08xuyLeZqL`YKY=YL``}tZ`LLZ~xu:Zd mmZYKvtZs,uZmKszuZs,uZ7=:dBs,uB=m:Bd mmBYcYLA",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "table_key": 8,
+        "preamble": "M63AXA7OKS",
+        "position": {
+          "latitude": 4.285,
+          "longitude": 104.73166666666667
+        },
+        "altitude": 40000,
+        "departure_icao": "WMSA",
+        "arrival_icao": "RJTT",
+        "message_timestamp": 64740,
+        "text": "OPS,T7OKS,OPS,DEAR OPS ETA RJTT 1810Z"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 2",
+      "label": "41",
+      "text": "00MSG03,N37104W106527,410,KSLC,KSAT,1913,SIGNATURE,N323QS,2108280551,GOOD MORNING,CE680 ETA 1430L W/2 PAX,RQST PAX RIDE PLANESIDE,RQST FUEL THANKS",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG03",
+        "table_key": 0,
+        "position": {
+          "latitude": 37.17333333333333,
+          "longitude": -106.87833333333333
+        },
+        "altitude": 41000,
+        "departure_icao": "KSLC",
+        "arrival_icao": "KSAT",
+        "message_timestamp": 69180,
+        "text": "SIGNATURE,N323QS,2108280551,GOOD MORNING,CE680 ETA 1430L W/2 PAX,RQST PAX RIDE PLANESIDE,RQST FUEL THANKS"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 3",
+      "label": "42",
+      "text": "08~m:LeZqv}`}e~LLcLK`Z}cLZ=yP\\Zzu7PZu?qsmZq|\\mJ",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Winds Aloft Request",
+      "raw": {
+        "message_type": "WTA02",
+        "table_key": 8,
+        "position": {
+          "latitude": 53.72,
+          "longitude": -8.123333333333333
+        },
+        "altitude": 38000,
+        "departure_icao": "EGLF",
+        "arrival_icao": "KSDL",
+        "weather_request": {
+          "kind": "Winds aloft",
+          "stations": [
+            "SUNOT",
+            "NIFTY"
+          ]
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 4",
+      "label": "42",
+      "text": "03TfvxJqLDxte(+xx9x-(q(--q+&&!q@!!8qxq+&&!",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Terminal Weather Request",
+      "raw": {
+        "message_type": "TWX03",
+        "table_key": 3,
+        "position": {
+          "latitude": 50.27,
+          "longitude": 8.07
+        },
+        "altitude": 24400,
+        "departure_icao": "EDDL",
+        "arrival_icao": "HLLM",
+        "weather_request": {
+          "kind": "Terminal weather",
+          "stations": [
+            "EDDL"
+          ]
+        }
+      },
+      "remaining": "0"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 5",
+      "label": "42",
+      "text": "TWX01,N53117W111498,32587,CYEG,CYOO,0,CYOO",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Terminal Weather Request",
+      "raw": {
+        "message_type": "TWX01",
+        "position": {
+          "latitude": 53.195,
+          "longitude": -111.83
+        },
+        "altitude": 32587,
+        "departure_icao": "CYEG",
+        "arrival_icao": "CYOO",
+        "weather_request": {
+          "kind": "Terminal weather",
+          "stations": [
+            "CYOO"
+          ]
+        }
+      },
+      "remaining": "0"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 6",
+      "label": "42",
+      "text": "WTA01,-------------,---,HESH,----,EKBI",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Winds Aloft Request",
+      "raw": {
+        "message_type": "WTA01",
+        "departure_icao": "HESH",
+        "weather_request": {
+          "kind": "Winds aloft",
+          "stations": [
+            "EKBI"
+          ]
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 7",
+      "label": "43",
+      "text": "05OI4jx)]uBCxjXjxxdou)udj)}}_h)6IX_)]3I)&",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Oceanic Track Request",
+      "raw": {
+        "message_type": "OTS01",
+        "table_key": 5,
+        "position": {
+          "latitude": 49.85,
+          "longitude": 11.606666666666667
+        },
+        "altitude": 43000,
+        "departure_icao": "LLBG",
+        "arrival_icao": "KTEB",
+        "track_request": [
+          "NAT",
+          "W"
+        ]
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 8",
+      "label": "48",
+      "text": "SPN02,N49111W123101,008,CYVR,KPSP,CMF-1350-091001,DB7030975-04000,XAA-C0150-0004P,CITS-XXXXX",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Software Part Numbers",
+      "raw": {
+        "message_type": "SPN02",
+        "position": {
+          "latitude": 49.185,
+          "longitude": -123.16833333333334
+        },
+        "altitude": 800,
+        "departure_icao": "CYVR",
+        "arrival_icao": "KPSP",
+        "part_numbers": [
+          "CMF-1350-091001",
+          "DB7030975-04000",
+          "XAA-C0150-0004P",
+          "CITS-XXXXX"
+        ]
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 9",
+      "label": "48",
+      "text": "0141_lSb_E?S?L6lAqEESb'00b644yb6ccFbAAl'bl(lLb^IbL?llLE~(sEl~bl",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Software Part Numbers",
+      "raw": {
+        "message_type": "SPN03",
+        "table_key": 1,
+        "position": {
+          "latitude": 59.66,
+          "longitude": 17.921666666666667
+        },
+        "altitude": 400,
+        "departure_icao": "ESSA",
+        "arrival_icao": "EBBR",
+        "report_time": {
+          "month": 11,
+          "day": 4,
+          "time": 29160
+        }
+      },
+      "remaining": "ZD,69006528-502,0"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 10",
+      "label": "88",
+      "text": "00AMI03,N37448W097134,GRD,KAAO,KSLC,1104,1646,GS,69001248-501   ",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Report",
+      "raw": {
+        "message_type": "AMI03",
+        "table_key": 0,
+        "position": {
+          "latitude": 37.74666666666667,
+          "longitude": -97.22333333333333
+        },
+        "altitude": 0,
+        "departure_icao": "KAAO",
+        "arrival_icao": "KSLC",
+        "report_time": {
+          "month": 11,
+          "day": 4,
+          "time": 60360
+        }
+      },
+      "remaining": "GS,69001248-501   "
+    },
+    {
+      "name": "Label_Bizjet_Downlink 11",
+      "label": "49",
+      "text": "07(]\\.0)E4k<m.T.kMmD4).4m)l}_Y)l-(6)m;%YEs$ Yr)-X{.0).m444.)-]XX${]).miE?si4U%44!4.n\r\ny}YX%y$Y %YX%E?y\r\n$Oy}?(Yn]r%x_%y}]\r\n{r6X+\r\n* ]$X]%5$  \r\nU.4i0U<iM.4.\r\n",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Reject Notice",
+      "raw": {
+        "message_type": "REJ03",
+        "table_key": 7,
+        "position": {
+          "latitude": 29.9,
+          "longitude": -97.80333333333333
+        },
+        "altitude": 2400,
+        "departure_icao": "KHYI",
+        "arrival_icao": "KMRF",
+        "reject_reason": "41 INVALID",
+        "text": "MSG03,042220,MESSAGE,04-NOV-26 22:20Z\r\nTHIS TAIL IS NOT\r\nAUTHORIZED BY THE\r\nGDFS.\r\nPLEASE CALL\r\n602-365-7020"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 12",
+      "label": "8X",
+      "text": "01F69lA^I?q?yjl'l'Al'l\r\n'A0G_Dy\\GI\r\n@42l~lA|J&yJ&J|#CLL5LH51'Gl-L''Y~L|\r\n#9uMVXlZx[3l(_lIgY>Q>\r\n0(x[K9`s_W_kNu9*.(k\r\r\n#R2~E5lARYg'l'Q>46|l'Q>4\\|l'Q>4>|l'Q>QJ|l'Q",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Reject Notice",
+      "raw": {
+        "message_type": "REJ01",
+        "table_key": 1,
+        "flight_id": "ZD979A",
+        "day": 4,
+        "message_timestamp": 38400,
+        "reject_reason": "41 INVALID",
+        "text": "MSG0201,041040,FREETEXT:SD MESSAGE,\r\nFlight Crew of VNA979\r\nnoreply@fdfmail.com\r\r\nFLIGHT PLANS S7935, S7936, S7939, S7970, S7"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 13",
+      "label": "17",
+      "text": "011*ylA^IlllljALALA('?d*1CdH6cj_S(0l?O~jnlqq0l~OljS~(j0EljSL(js0LljyMH*F1jAl",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Automatic Position Report",
+      "raw": {
+        "message_type": "POA01",
+        "table_key": 1,
+        "flight_id": "ZD0000",
+        "day": 16,
+        "message_timestamp": 67740,
+        "departure_icao": "KOPF",
+        "arrival_icao": "KTEB",
+        "position": {
+          "latitude": 38.153333333333336,
+          "longitude": -77.03333333333333
+        },
+        "wind_direction": 328,
+        "wind_speed": 50,
+        "altitude": 36800,
+        "outside_air_temperature": -60,
+        "report_kind": "AUTORP"
+      },
+      "remaining": "10"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 14",
+      "label": "17",
+      "text": "POA01ZD0493/06061954KMTNKMLB/N38 58.0/W077 17.6/229/ 75/229/- 23/AUTORP/10",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Automatic Position Report",
+      "raw": {
+        "message_type": "POA01",
+        "flight_id": "ZD0493",
+        "day": 6,
+        "message_timestamp": 71640,
+        "departure_icao": "KMTN",
+        "arrival_icao": "KMLB",
+        "position": {
+          "latitude": 38.96666666666667,
+          "longitude": -77.29333333333334
+        },
+        "wind_direction": 229,
+        "wind_speed": 75,
+        "altitude": 22900,
+        "outside_air_temperature": -23,
+        "report_kind": "AUTORP"
+      },
+      "remaining": "10"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 15",
+      "label": "88",
+      "text": "AMI03,N37448W097134,GRD,KAAO,KSLC,1131,1646,GS,69001248-501",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Report",
+      "raw": {
+        "message_type": "AMI03",
+        "position": {
+          "latitude": 37.74666666666667,
+          "longitude": -97.22333333333333
+        },
+        "altitude": 0,
+        "departure_icao": "KAAO",
+        "arrival_icao": "KSLC"
+      },
+      "remaining": "1131,1646,GS,69001248-501"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 16",
+      "label": "41",
+      "text": "MSG02,N38395E023486,430,HESX,EDDM,2460,OPS,HELLO",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "position": {
+          "latitude": 38.65833333333333,
+          "longitude": 23.81
+        },
+        "altitude": 43000,
+        "departure_icao": "HESX",
+        "arrival_icao": "EDDM",
+        "text": "OPS,HELLO"
+      },
+      "remaining": "2460"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 17",
+      "label": "41",
+      "text": "MSG02,N99999E999999,430,HESX,EDDM,1759,OPS,HELLO",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "altitude": 43000,
+        "departure_icao": "HESX",
+        "arrival_icao": "EDDM",
+        "message_timestamp": 64740,
+        "text": "OPS,HELLO"
+      },
+      "remaining": "N99999E999999"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 18",
+      "label": "41",
+      "text": "MSG02,N38600E023486,430,HESX,EDDM,1759,OPS,HELLO",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "altitude": 43000,
+        "departure_icao": "HESX",
+        "arrival_icao": "EDDM",
+        "message_timestamp": 64740,
+        "text": "OPS,HELLO"
+      },
+      "remaining": "N38600E023486"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 19",
+      "label": "41",
+      "text": "MSG02,N90000E180000,430,HESX,EDDM,1759,OPS,HELLO",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "position": {
+          "latitude": 90,
+          "longitude": 180
+        },
+        "altitude": 43000,
+        "departure_icao": "HESX",
+        "arrival_icao": "EDDM",
+        "message_timestamp": 64740,
+        "text": "OPS,HELLO"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 20",
+      "label": "41",
+      "text": "MSG02,N38395E023486,430,HESX,EDDM,1759,OPS,HELLO\r\n",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "Downlink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "position": {
+          "latitude": 38.65833333333333,
+          "longitude": 23.81
+        },
+        "altitude": 43000,
+        "departure_icao": "HESX",
+        "arrival_icao": "EDDM",
+        "message_timestamp": 64740,
+        "text": "OPS,HELLO"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 21",
+      "label": "42",
+      "text": "TWX02,N51422W000075,4",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Terminal Weather Request",
+      "raw": {
+        "message_type": "TWX02",
+        "position": {
+          "latitude": 51.70333333333333,
+          "longitude": -0.125
+        }
+      },
+      "remaining": "4"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 22",
+      "label": "42",
+      "text": "TWX02,N51422W000075,400,EHAM,MD-SD,MDSD",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Terminal Weather Request",
+      "raw": {
+        "message_type": "TWX02",
+        "position": {
+          "latitude": 51.70333333333333,
+          "longitude": -0.125
+        },
+        "altitude": 40000,
+        "departure_icao": "EHAM",
+        "weather_request": {
+          "kind": "Terminal weather",
+          "stations": [
+            "MDSD"
+          ]
+        }
+      },
+      "remaining": "MD-SD"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 23",
+      "label": "17",
+      "text": "POA01ZD0493/06061954KMTNKMLB/N38 58.0/W077 17.6/400/ 75/229/- 23/AUTORP/10",
+      "decoder": "label-bizjet-downlink",
+      "level": "partial",
+      "description": "Automatic Position Report",
+      "raw": {
+        "message_type": "POA01",
+        "flight_id": "ZD0493",
+        "day": 6,
+        "message_timestamp": 71640,
+        "departure_icao": "KMTN",
+        "arrival_icao": "KMLB",
+        "position": {
+          "latitude": 38.96666666666667,
+          "longitude": -77.29333333333334
+        },
+        "altitude": 22900,
+        "outside_air_temperature": -23,
+        "report_kind": "AUTORP"
+      },
+      "remaining": "400/ 75/10"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 24",
+      "label": "41",
+      "text": "MSG01,200008,MESSAGE,GIVE ME A CALL BACK",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG01",
+        "table_key": 0,
+        "message_timestamp": 1728480,
+        "message_kind": "MESSAGE",
+        "text": "GIVE ME A CALL BACK"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_Bizjet_Downlink 25",
+      "label": "41",
+      "text": "05 THIS IS NOT A REPORT",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "05 THIS IS NOT A REPORT"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 26",
+      "label": "42",
+      "text": "TWX02,N5142,400,EHAM,MDSD",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "TWX02,N5142,400,EHAM,MDSD"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 27",
+      "label": "4A",
+      "text": "0123456789ABCDEF",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "0123456789ABCDEF"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 28",
+      "label": "17",
+      "text": "052017 KSLC KBOS7\r\n/FN 0657",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "052017 KSLC KBOS7\r\n/FN 0657"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 29",
+      "label": "8X",
+      "text": "REJ01 NOT A NOTICE",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "REJ01 NOT A NOTICE"
+    },
+    {
+      "name": "Label_Bizjet_Downlink 30",
+      "label": "43",
+      "text": "ATI02,N49334W094129,410,CYYC,CYUL,CYUL",
+      "decoder": "label-bizjet-downlink",
+      "level": "full",
+      "description": "ATIS Request",
+      "raw": {
+        "message_type": "ATI02",
+        "position": {
+          "latitude": 49.556666666666665,
+          "longitude": -94.215
+        },
+        "altitude": 41000,
+        "departure_icao": "CYYC",
+        "arrival_icao": "CYUL",
+        "weather_request": {
+          "kind": "ATIS",
+          "stations": [
+            "CYUL"
+          ]
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 1",
+      "label": "44",
+      "text": "08,suL}Zqec}`c~LcYevcZ`}LZzmx0ZzyWJZYeYYZeLvaZeeLcZLY`[L",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 28.58,
+          "longitude": -81.43
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 75360,
+        "eta_time": 79680,
+        "fuel_in_tons": 14,
+        "departure_icao": "KTMB",
+        "arrival_icao": "KGCY",
+        "altitude": 43000,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 2",
+      "label": "44",
+      "text": "POS03,N28348W081258,430,KTMB,KGCY,1211,2056,2208,014.0",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 28.58,
+          "longitude": -81.43
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 75360,
+        "eta_time": 79680,
+        "fuel_in_tons": 14,
+        "departure_icao": "KTMB",
+        "arrival_icao": "KGCY",
+        "altitude": 43000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 3",
+      "label": "44",
+      "text": "011*4lAb_SA'?(nlq(A(Eb'qlbd@GybdH6cbA~A~bAASSbASASbllqO~",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 31.83,
+          "longitude": -78.30833333333334
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41580,
+        "eta_time": 47580,
+        "fuel_in_tons": 7.2,
+        "departure_icao": "KMIA",
+        "arrival_icao": "KTEB",
+        "altitude": 47000,
+        "table_key": 1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 4",
+      "label": "44",
+      "text": "POS01,N31498W078185,470,KMIA,KTEB,1212,1133,1313,007.2",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 31.83,
+          "longitude": -78.30833333333334
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41580,
+        "eta_time": 47580,
+        "fuel_in_tons": 7.2,
+        "departure_icao": "KMIA",
+        "arrival_icao": "KTEB",
+        "altitude": 47000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 5",
+      "label": "44",
+      "text": "02N;E,3Irmm,,9X,-9,3AIm,,I;s*YIXOEEI3-3-I3300I3m-QI3-T0$",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 44.01,
+          "longitude": 26.03
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41580,
+        "eta_time": 51900,
+        "fuel_in_tons": 12.3,
+        "departure_icao": "OMFJ",
+        "arrival_icao": "EGSS",
+        "altitude": 40000,
+        "table_key": 2
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 6",
+      "label": "44",
+      "text": "POS01,N44006E026018,400,OMFJ,EGSS,1212,1133,1425,12.3 ",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 44.01,
+          "longitude": 26.03
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41580,
+        "eta_time": 51900,
+        "fuel_in_tons": 12.3,
+        "departure_icao": "OMFJ",
+        "arrival_icao": "EGSS",
+        "altitude": 40000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 7",
+      "label": "44",
+      "text": "03m0>xJqLD(xJefxxtJt-qtD(q+oHHq+o!1qt(t(qttJ-qt(xDqxxt$-",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 52.06,
+          "longitude": -1.5233333333333334
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41640,
+        "eta_time": 43500,
+        "fuel_in_tons": 1.4,
+        "departure_icao": "EGCC",
+        "arrival_icao": "EGLF",
+        "altitude": 15200,
+        "table_key": 3
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 8",
+      "label": "44",
+      "text": "POS03,N52036W001314,152,EGCC,EGLF,1212,1134,1205,001.4",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 52.06,
+          "longitude": -1.5233333333333334
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41640,
+        "eta_time": 43500,
+        "fuel_in_tons": 1.4,
+        "departure_icao": "EGCC",
+        "arrival_icao": "EGLF",
+        "altitude": 15200
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 9",
+      "label": "44",
+      "text": "04p=G'mVNF'!Fm('':F\\:V\\:'VqGlqV(rqrV\\!\\!V\\\\!!V\\\\F!V''\\#\\",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 50.42166666666667,
+          "longitude": 8.863333333333333
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 40920,
+        "eta_time": 42720,
+        "fuel_in_tons": 1.1,
+        "departure_icao": "LSZL",
+        "arrival_icao": "EDLD",
+        "altitude": 18000,
+        "table_key": 4
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 10",
+      "label": "44",
+      "text": "POS03,N50253E008518,180,LSZL,EDLD,1212,1122,1152,001.1",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 50.42166666666667,
+          "longitude": 8.863333333333333
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 40920,
+        "eta_time": 42720,
+        "fuel_in_tons": 1.1,
+        "departure_icao": "LSZL",
+        "arrival_icao": "EDLD",
+        "altitude": 18000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 11",
+      "label": "44",
+      "text": "05JO4jd)]Cj9`eXjjjueC)xex)}4h})Xh22)x9x9)xxdj)xxC`)jjx7u",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 50.46333333333333,
+          "longitude": 0.8083333333333333
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41400,
+        "eta_time": 43020,
+        "fuel_in_tons": 1.4,
+        "departure_icao": "LSGL",
+        "arrival_icao": "EGHH",
+        "altitude": 18100,
+        "table_key": 5
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 12",
+      "label": "44",
+      "text": "POS03,N50278E000485,181,LSGL,EGHH,1212,1130,1157,001.4",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 50.46333333333333,
+          "longitude": 0.8083333333333333
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41400,
+        "eta_time": 43020,
+        "fuel_in_tons": 1.4,
+        "departure_icao": "LSGL",
+        "arrival_icao": "EGHH",
+        "altitude": 18100
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 13",
+      "label": "44",
+      "text": "06cE5gC7M9:C()Lg.)):)7 9g7a3\"o7a5A57. . 7...g7. .97gg , ",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 48.625,
+          "longitude": 15.975
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 40200,
+        "eta_time": 44040,
+        "fuel_in_tons": 2.2,
+        "departure_icao": "LKTB",
+        "arrival_icao": "LSZS",
+        "altitude": 24000,
+        "table_key": 6
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 14",
+      "label": "44",
+      "text": "POS03,N48375E015585,240,LKTB,LSZS,1212,1110,1214,002.2",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 48.625,
+          "longitude": 15.975
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 40200,
+        "eta_time": 44040,
+        "fuel_in_tons": 2.2,
+        "departure_icao": "LKTB",
+        "arrival_icao": "LSZS",
+        "altitude": 24000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 15",
+      "label": "44",
+      "text": "07*?X.4)E0DmM.T;.<<4<)m0.)-(?5)lx6Y);4;4);;;<);0;D).;4+4",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 38.78333333333333,
+          "longitude": -105.875
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 40500,
+        "eta_time": 47880,
+        "fuel_in_tons": 12.2,
+        "departure_icao": "MROC",
+        "arrival_icao": "KBFI",
+        "altitude": 43000,
+        "table_key": 7
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 16",
+      "label": "44",
+      "text": "POS02,N38470W105525,430,MROC,KBFI,1212,1115,1318,012.2",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 38.78333333333333,
+          "longitude": -105.875
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 40500,
+        "eta_time": 47880,
+        "fuel_in_tons": 12.2,
+        "departure_icao": "MROC",
+        "arrival_icao": "KBFI",
+        "altitude": 43000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 17",
+      "label": "44",
+      "text": "08,suL}Zq}eeae~LtvL`tZ}t}Zz:7uZzs,\\ZYeYeZYY}eZY}eLZLYY[e",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 32.43666666666667,
+          "longitude": -95.08166666666666
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41520,
+        "eta_time": 48000,
+        "fuel_in_tons": 11.2,
+        "departure_icao": "KADS",
+        "arrival_icao": "KOPF",
+        "altitude": 39300,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 18",
+      "label": "44",
+      "text": "POS03,N32262W095049,393,KADS,KOPF,1212,1132,1320,011.2",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 32.43666666666667,
+          "longitude": -95.08166666666666
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41520,
+        "eta_time": 48000,
+        "fuel_in_tons": 11.2,
+        "departure_icao": "KADS",
+        "arrival_icao": "KOPF",
+        "altitude": 39300
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 19",
+      "label": "44",
+      "text": "09|\\L4hc+66NZhG4hN6N8cNNZc-Ln%c\\.0oc8h8hc88hZc8NB1c4h454",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 33.82,
+          "longitude": 24.568333333333335
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41340,
+        "eta_time": 53880,
+        "fuel_in_tons": 20,
+        "departure_icao": "LSZH",
+        "arrival_icao": "OMDW",
+        "altitude": 44900,
+        "table_key": 9
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 20",
+      "label": "44",
+      "text": "POS02,N33492E024341,449,LSZH,OMDW,1212,1129,1458,020.0",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 33.82,
+          "longitude": 24.568333333333335
+        },
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 41340,
+        "eta_time": 53880,
+        "fuel_in_tons": 20,
+        "departure_icao": "LSZH",
+        "arrival_icao": "OMDW",
+        "altitude": 44900
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 21",
+      "label": "44",
+      "text": "02Xe|,3r0)3,,/,]9m90Im0,IoeX:IoqveI3-3-I,0m3I,m-9I,3,Tm",
+      "decoder": "label-44-bizjet-label-44-eta",
+      "level": "full",
+      "description": "ETA Report",
+      "raw": {
+        "position": {
+          "latitude": 39.166666666666664,
+          "longitude": -76.77166666666666
+        },
+        "altitude": 43000,
+        "departure_icao": "KTEB",
+        "arrival_icao": "KCLT",
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 13260,
+        "eta_time": 15960,
+        "fuel_remaining": 10.4,
+        "table_key": 2
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 22",
+      "label": "44",
+      "text": "ETA01N39100W076463,430,KTEB,KCLT,1212,0341,0426,010.4",
+      "decoder": "label-44-eta",
+      "level": "full",
+      "description": "ETA Report",
+      "raw": {
+        "position": {
+          "latitude": 39.166666666666664,
+          "longitude": -76.77166666666666
+        },
+        "altitude": 43000,
+        "departure_icao": "KTEB",
+        "arrival_icao": "KCLT",
+        "month": 12,
+        "day": 12,
+        "message_timestamp": 13260,
+        "eta_time": 15960,
+        "fuel_remaining": 10.4
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 23",
+      "label": "44",
+      "text": "01*CClSb_E?Sq?6lAqE~'b644cb64_MbA~A~bl?'qbAl'qbllSO(",
+      "decoder": "label-44-bizjet-label-44-off",
+      "level": "full",
+      "description": "Off Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 59.63166666666667,
+          "longitude": 17.873333333333335
+        },
+        "departure_icao": "ESSB",
+        "arrival_icao": "ESNU",
+        "month": 12,
+        "day": 12,
+        "off_time": 35220,
+        "eta_time": 38820,
+        "fuel_remaining": 3.8,
+        "table_key": 1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 24",
+      "label": "44",
+      "text": "OFF03,N59379E017524,ESSB,ESNU,1212,0947,1047,003.8",
+      "decoder": "label-44-off",
+      "level": "full",
+      "description": "Off Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 59.63166666666667,
+          "longitude": 17.873333333333335
+        },
+        "departure_icao": "ESSB",
+        "arrival_icao": "ESNU",
+        "month": 12,
+        "day": 12,
+        "off_time": 35220,
+        "eta_time": 38820,
+        "fuel_remaining": 3.8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 25",
+      "label": "44",
+      "text": "01*_l~b_'lEA~nlq'lSLbdcnGbdH6cbA~A~bl~A~blAAOl",
+      "decoder": "label-44-bizjet-label-44-on",
+      "level": "full",
+      "description": "On Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 40.85333333333333,
+          "longitude": -74.06
+        },
+        "departure_icao": "KBWI",
+        "arrival_icao": "KTEB",
+        "month": 12,
+        "day": 12,
+        "on_time": 7920,
+        "fuel_remaining": 11,
+        "table_key": 1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 26",
+      "label": "44",
+      "text": "ON02,N40512W074036,KBWI,KTEB,1212,0212,011.0",
+      "decoder": "label-44-on",
+      "level": "full",
+      "description": "On Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 40.85333333333333,
+          "longitude": -74.06
+        },
+        "departure_icao": "KBWI",
+        "arrival_icao": "KTEB",
+        "month": 12,
+        "day": 12,
+        "on_time": 7920,
+        "fuel_remaining": 11
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 27",
+      "label": "44",
+      "text": "01G_l~b_S(E(Anlqq~qAbd#ydbdGyIbA~A~blAlSbll(O~",
+      "decoder": "label-44-bizjet-label-44-in",
+      "level": "full",
+      "description": "In Gate Report",
+      "raw": {
+        "position": {
+          "latitude": 38.968333333333334,
+          "longitude": -77.45166666666667
+        },
+        "departure_icao": "KCAK",
+        "arrival_icao": "KIAD",
+        "month": 12,
+        "day": 12,
+        "in_time": 3780,
+        "fuel_remaining": 8.2,
+        "table_key": 1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 28",
+      "label": "44",
+      "text": "IN02,N38581W077271,KCAK,KIAD,1212,0103,008.2",
+      "decoder": "label-44-in",
+      "level": "full",
+      "description": "In Gate Report",
+      "raw": {
+        "position": {
+          "latitude": 38.968333333333334,
+          "longitude": -77.45166666666667
+        },
+        "departure_icao": "KCAK",
+        "arrival_icao": "KIAD",
+        "month": 12,
+        "day": 12,
+        "in_time": 3780,
+        "fuel_remaining": 8.2
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 29",
+      "label": "44",
+      "text": "01H*#lSb_''ELl6lAlll~b~(lb\\G@\\b\\GFybA~A~bAlEEbAA~(bllEO?",
+      "decoder": "label-44-bizjet",
+      "level": "partial",
+      "description": "Top of Climb Report",
+      "raw": {
+        "table_key": 1,
+        "text": "TOC03,N44560E010002,280,LIML,LIRA,1212,1055,1128,005.9"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 30",
+      "label": "44",
+      "text": "TOC03,N44560E010002,280,LIML,LIRA,1212,1055,1128,005.9",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "TOC03,N44560E010002,280,LIML,LIRA,1212,1055,1128,005.9"
+    },
+    {
+      "name": "Label_44_Bizjet 31",
+      "label": "44",
+      "text": "08s?mL}ZqvLv`K=LLv`aLZ=f0zZ=yy,ZYeYeZYL}LZLL`[}",
+      "decoder": "label-44-bizjet",
+      "level": "partial",
+      "description": "Out Gate Report",
+      "raw": {
+        "table_key": 8,
+        "text": "OUT03,N50547E005460,EHBK,EGGP,1212,1030,004.3"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 32",
+      "label": "44",
+      "text": "OUT03,N50547E005460,EHBK,EGGP,1212,1030,004.3",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "OUT03,N50547E005460,EHBK,EGGP,1212,1030,004.3"
+    },
+    {
+      "name": "Label_44_Bizjet 33",
+      "label": "44",
+      "text": "07XO-.;)E<;.<<T...mM4);.M)_)_)]{ 6)?xl});4;4);.<;))EXy)O ])).0)444)4;D);k);D",
+      "decoder": "label-44-bizjet",
+      "level": "partial",
+      "description": "Unknown Report",
+      "raw": {
+        "table_key": 7,
+        "text": "SUM01,N51055W000472,107,Y,Y,EGLF,OBKH,1212,1051,,NST,ULE,,03,222,218,19,18"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 34",
+      "label": "44",
+      "text": "SUM01,N51055W000472,107,Y,Y,EGLF,OBKH,1212,1051,,NST,ULE,,03,222,218,19,18",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "SUM01,N51055W000472,107,Y,Y,EGLF,OBKH,1212,1051,,NST,ULE,,03,222,218,19,18"
+    },
+    {
+      "name": "Label_44_Bizjet 35",
+      "label": "44",
+      "text": "08,suL}Zq}K}Lc~YeeYvLZyd7ZzuiPZzmdzZYeYYZeeeLZe}L`ZLLY[c",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 37.513333333333335,
+          "longitude": -122.25
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 80400,
+        "eta_time": 83040,
+        "fuel_in_tons": 1.8,
+        "departure_icao": "KSQL",
+        "arrival_icao": "KTRK",
+        "altitude": 0,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 36",
+      "label": "44",
+      "text": "POS03,N37308W122150,GRD,KSQL,KTRK,1211,2220,2304,001.8",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 37.513333333333335,
+          "longitude": -122.25
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 80400,
+        "eta_time": 83040,
+        "fuel_in_tons": 1.8,
+        "departure_icao": "KSQL",
+        "arrival_icao": "KTRK",
+        "altitude": 0
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 37",
+      "label": "44",
+      "text": "08,suL}ZqeKv`c~LceeKLZ*LYZzm,\\Zz=J~ZYeLcZYKYKZYce}ZLLe[}",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 27.913333333333334,
+          "longitude": -82.45
+        },
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 62220,
+        "eta_time": 66180,
+        "fuel_in_tons": 2.3,
+        "departure_icao": "KTPF",
+        "arrival_icao": "KEYW",
+        "altitude": -100,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 38",
+      "label": "44",
+      "text": "POS03,N27548W082270,-01,KTPF,KEYW,1208,1717,1823,002.3",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 27.913333333333334,
+          "longitude": -82.45
+        },
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 62220,
+        "eta_time": 66180,
+        "fuel_in_tons": 2.3,
+        "departure_icao": "KTPF",
+        "arrival_icao": "KEYW",
+        "altitude": -100
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 39",
+      "label": "44",
+      "text": "08,suL}Zq`Lvat~LK``vcZec`Zz0ydZz JsZYeYYZee`aZe}YeZbbbbb",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 40.94833333333333,
+          "longitude": -74.76333333333334
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 81960,
+        "eta_time": 83520,
+        "departure_icao": "KBGR",
+        "arrival_icao": "KJYO",
+        "altitude": 28400,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 40",
+      "label": "44",
+      "text": "POS03,N40569W074458,284,KBGR,KJYO,1211,2246,2312,*****",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 40.94833333333333,
+          "longitude": -74.76333333333334
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 81960,
+        "eta_time": 83520,
+        "departure_icao": "KBGR",
+        "arrival_icao": "KJYO",
+        "altitude": 28400
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 41",
+      "label": "44",
+      "text": "08,suL}Zq``YLL=LeYvY}ZeL`ZbZbZYeYYZYceeZYc}tZLLL[v",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 44.166666666666664,
+          "longitude": 21.855
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 66120,
+        "eta_time": 67140,
+        "fuel_in_tons": 0.5,
+        "altitude": 20400,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 42",
+      "label": "44",
+      "text": "POS03,N44100E021513,204,*,*,1211,1822,1839,000.5",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 44.166666666666664,
+          "longitude": 21.855
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 66120,
+        "eta_time": 67140,
+        "fuel_in_tons": 0.5,
+        "altitude": 20400
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 43",
+      "label": "44",
+      "text": "08,suL}Zq`Y}cY~LcavecZeaLZz:dyZc7`BZYeYYZeL}tZeLv`ZLLe[a",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 41.635,
+          "longitude": -86.88
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 74340,
+        "eta_time": 75240,
+        "fuel_in_tons": 2.6,
+        "departure_icao": "KARG",
+        "arrival_icao": "8D4",
+        "altitude": 26000,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 44",
+      "label": "44",
+      "text": "POS03,N41381W086528,260,KARG,8D4 ,1211,2039,2054,002.6",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 41.635,
+          "longitude": -86.88
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 74340,
+        "eta_time": 75240,
+        "fuel_in_tons": 2.6,
+        "departure_icao": "KARG",
+        "arrival_icao": "8D4",
+        "altitude": 26000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 45",
+      "label": "44",
+      "text": "08,suL}ZuYaL}Y~L`vLeYZ`vLZu0yPZu0xiZYeYYZLtYtZYYvYZLL`[Y",
+      "decoder": "label-44-bizjet-label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": -16.051666666666666,
+          "longitude": -45.035
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 33540,
+        "eta_time": 42660,
+        "fuel_in_tons": 4.1,
+        "departure_icao": "SBGL",
+        "arrival_icao": "SBMQ",
+        "altitude": 45000,
+        "table_key": 8
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 46",
+      "label": "44",
+      "text": "POS03,S16031W045021,450,SBGL,SBMQ,1211,0919,1151,004.1",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": -16.051666666666666,
+          "longitude": -45.035
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 33540,
+        "eta_time": 42660,
+        "fuel_in_tons": 4.1,
+        "departure_icao": "SBGL",
+        "arrival_icao": "SBMQ",
+        "altitude": 45000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 47",
+      "label": "44",
+      "text": "08,suL}Zqec}`c~LcYevcZ`}LZzmx0ZzyWJZYeYYZeLvaZeeLcZLY`[LZ",
+      "decoder": "label-44-bizjet",
+      "level": "partial",
+      "description": "Unknown Report",
+      "raw": {
+        "table_key": 8,
+        "text": "POS03,N28348W081258,430,KTMB,KGCY,1211,2056,2208,014.0,"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Bizjet 48",
+      "label": "44",
+      "text": "POS03,N28348W081258,430,KTMB,KGCY,1211,2056,2208,014.0,",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "POS03,N28348W081258,430,KTMB,KGCY,1211,2056,2208,014.0,"
+    },
+    {
+      "name": "Label_44_Bizjet 49",
+      "label": "44",
+      "text": "0200,0150,",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "0200,0150,"
+    },
+    {
+      "name": "Label_44_Bizjet 50",
+      "label": "44",
+      "text": "08,HELLO WORLD",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "08,HELLO WORLD"
+    },
+    {
+      "name": "Label_44_Bizjet 51",
+      "label": "44",
+      "text": "00POS03,N28348W081258,430,KTMB,KGCY,1211,2056,2208,014.0",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 28.58,
+          "longitude": -81.43
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 75360,
+        "eta_time": 79680,
+        "fuel_in_tons": 14,
+        "departure_icao": "KTMB",
+        "arrival_icao": "KGCY",
+        "altitude": 43000
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 1",
+      "label": "41",
+      "text": "MSG0208ZeLLLYtZx=uu:y=Z\r\n\\P|yfmBuJqs,u|unf:A:d7u\nsqB7=,:dm?d=ZBR\\dBWsq7|m|squB:d=B=j,=Wm=7B?q7=dB=P=R:m=7BW|yuB:q7B?qd=umd|Wm=7BRu0J[BP|yfmB~|q7uB0Ps~Bs?mBs\\Bmf=Bus?mf[\r\n\r\n=qBds?m=ZB:\\m=dB:BuxssmfBWd?|u=ZBmf=B =mBumd=:xB",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "table_key": 8,
+        "message_timestamp": 1729140,
+        "message_kind": "MESSAGE",
+        "text": "\r\nFLIGHT SYNOPSIS/HAZARDS\nON DEPARTURE, VFR CONDITIONS ARE EXPECTED UNDER ELEVATED CIGS AND UNRESTRICTED VSBY. LIGHT WINDS BLOW OUT OF THE SOUTH.\r\n\r\nEN ROUTE, AFTER A SMOOTH CRUISE, THE JET STREAM "
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 2",
+      "label": "41",
+      "text": "MSG01,200008,MESSAGE,GIVE ME A CALL BACK\r\n",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG01",
+        "table_key": 0,
+        "message_timestamp": 1728480,
+        "message_kind": "MESSAGE",
+        "text": "GIVE ME A CALL BACK\r\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 3",
+      "label": "41",
+      "text": "MSG02,302055,MESSAGE,30-NOV-26 20:55Z\n\tFR: GDFS\n\tTO: T7ARG\n\tEMAIL SENT TO OPS",
+      "note": "message_timestamp is day of month x 86400 + clock (302055 = day 30 20:55 = 2667300), not Unix time; see units.",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "table_key": 0,
+        "message_timestamp": 2667300,
+        "message_kind": "MESSAGE",
+        "text": "30-NOV-26 20:55Z\n\tFR: GDFS\n\tTO: T7ARG\n\tEMAIL SENT TO OPS"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 4",
+      "label": "41",
+      "text": "MSG01,301200,MESSAGE",
+      "decoder": "label-41-42-bizjet",
+      "level": "partial",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG01",
+        "table_key": 0,
+        "message_timestamp": 2635200,
+        "part_cut": true,
+        "text": "MESSAGE"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 5",
+      "label": "41",
+      "text": "MSG0101b~llEE?b@644y26b_S(l66by11gD_IFgC1_b\"b\"b~ls_*Ds~L0lEPE?^\n\tCF*@P02IC4\n\t00H*P0_S(l66\n\tC\\G25H01\\y_0ZI(LLLb0dGyIsd4yD0A~ll^06HIb0G40_*n0yDyG\\yc\\60C*F0F6#y\\\\",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG01",
+        "table_key": 1,
+        "message_timestamp": 1749540,
+        "message_kind": "MESSAGE",
+        "text": "N380EE,APP_VNDR_FPN,*,*,20-NOV-26 05:59Z\n\tFROM: GDFS\n\t  TO: N380EE\n\tFLIGHT PLAN #D8666, KIAD-KSAV 1200Z ETD, IS NOW AVAILABLE FOR RECALL"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 6",
+      "label": "41",
+      "text": "MSG0208ZL`YYvYZx=uu:y=Z\n\t\\dCB~?7|B\n\tmsCB0av:,\n\tAufWB,05vLe",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "table_key": 8,
+        "message_timestamp": 388260,
+        "message_kind": "MESSAGE",
+        "text": "\n\tFR: WUDI \n\tTO: B65AP\n\tZSHC PB#502"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 7",
+      "label": "41",
+      "text": "MSG0200,200324,MESSAGE,KSAN DATIS WILL NO LONGER AUTO UPDATE",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "table_key": 0,
+        "message_timestamp": 1740240,
+        "message_kind": "MESSAGE",
+        "text": "KSAN DATIS WILL NO LONGER AUTO UPDATE"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 8",
+      "label": "42",
+      "text": "TWX02067 ggg9C7dooM;\"L46;DO\r\n;9\r\n",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Terminal Weather Reply",
+      "raw": {
+        "message_type": "TWX02",
+        "table_key": 6,
+        "message_timestamp": 1730580,
+        "message_kind": "YBBN TERM WX",
+        "text": " 4\r\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 9",
+      "label": "42",
+      "text": "WTA0202I-m30mAI4:::$/krtEI\r\n4:::$*;1Xq|Ee$-m,,,,\r\n3A,,,$-Q)&,0]$$$73m\r\n-m,,,$-Q-&,mQ$$$7-)\r\n0,,,,$-Q3&,Q9$$$7m0\r\n0m,,,$-m)&,99$$$7Q-\r\n0),,,$-Q-&,A,$$$79-\r\nmQ,,,$-Q,&,9A$$$799\r\n",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Winds Aloft Reply",
+      "raw": {
+        "message_type": "WTA02",
+        "table_key": 2,
+        "message_timestamp": 2123280,
+        "message_kind": "UBBB WINDS",
+        "text": "\r\nUBBB FORECAST 240000\r\n18000 259/037   -14\r\n24000 252/045   -29\r\n30000 251/056   -43\r\n34000 249/066   -52\r\n39000 252/080   -62\r\n45000 250/068   -66\r\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 10",
+      "label": "42",
+      "text": "SIG0201b~SAEl(b4G2@6H4b\n\td51_sHD4y\n\t\n\td^n`0d^@y0H9^404G2@6H02*\\C0A(0Dy\\GI0~SASEEj~SAqEE0dd#Gs\n\t\n\t_6n0`*Fd0*#6y_G#0CGF0@Gy@G0*#6y_G#0CGF04y_09My_0*#6y_G#0CGF0CF$\n\t\n\tH40*c40yH0ASEE^0nG0_~(S'0nlL(Al0s0_~~~L0nlL~Sq0s0_~AAl0nlL~~?0s\n\t\n\t_~lEL0nlLql'0s0_~'ll0nlLq~E0s0_~L~?0nlqlAA0s0_~(S'0nlL(AlO0H*1\n\t\n\tC\\'llO0@*D0__60AldHO0_#O\n\td^n`0d^@y04G2@6H0dG\\*0'0Dy\\GI0~SA'E~j~SA(E~0dd#Gs\n\t_6n0`*Fd0*#6y_G#0CGF0@Gy@G0*#6y_G#0CGF0CF$0H40*c40yH0A'E~^0nG\n\t_SLS?0nlqA~l0s0_SSAA0nlLq'?0s0_~ElE0nlqSES0s0_~EEq0nlqLl~0s0_SASq\n\tnlq~Sq0s0_SLS?0nlqA~lO0H*10C\\S(lO0@*D06_60~EdHO0_#O\n\t",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "SIGMET Reply",
+      "raw": {
+        "message_type": "SIG02",
+        "table_key": 1,
+        "message_timestamp": 2041680,
+        "message_kind": "SIGMETS",
+        "text": "\n\tKHPN-TVSA\n\t\n\tKZWY KZMA TJZS SIGMET GOLF 18 VALID 231355/231755 KKCI-\n\t\n\tNEW YORK OCEANIC FIR MIAMI OCEANIC FIR SAN JUAN OCEANIC FIR FRQ\n\t\n\tTS OBS AT 1355Z WI N2834 W06810 - N2226 W06237 - N2110 W06229 -\n\t\n\tN2056 W06704 - N2400 W06725 - N2629 W07011 - N2834 W06810. TOP\n\t\n\tFL400. MOV NNE 10KT. NC.\n\tKZWY KZMA SIGMET KILO 4 VALID 231452/231852 KKCI-\n\tNEW YORK OCEANIC FIR MIAMI OCEANIC FIR FRQ TS OBS AT 1452Z WI\n\tN3639 W07120 - N3311 W06749 - N2505 W07353 - N2557 W07602 - N3137\n\tW07237 - N3639 W07120. TOP FL380. MOV ENE 25KT. NC.\n\t"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 11",
+      "label": "42",
+      "text": "MWX0207)4M;<4D)l5{6%-]y(?%T7)y$6!%OE$s$Y $x ]",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Weather Reply",
+      "raw": {
+        "message_type": "MWX02",
+        "table_key": 7,
+        "message_timestamp": 2388480,
+        "message_kind": "KCGF METRO WX",
+        "text": "TAF: UNAVAILABLE"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 12",
+      "label": "42",
+      "text": "TWX0102I3330-930-,Q)IeX1s$/`$$$I/kIok|tIsXe|1_$sXe|1$ok|t$30-,Q-<$0m,,]oe$3,Es$:or,mQ$,)&,,$|-)]0$1so$|;-$EvN,99$e,,)m,,,,$Q0,33$+$$e|*_$e|*$ok|t$303]0m<$303A&3m-m$00,3-O-3oe$N9Es$:or,mQ$*s30-0,,$0Q,,)oe$N9Es$Eqe,9,$*",
+      "decoder": "label-41-42-bizjet",
+      "level": "full",
+      "description": "Terminal Weather Reply",
+      "raw": {
+        "message_type": "TWX01",
+        "table_key": 2,
+        "message_date": "2026-11-13",
+        "message_timestamp": 1198740,
+        "message_kind": "TERM WX",
+        "text": "WI,KIAD,METAR: METAR KIAD 132052Z 34007KT 10SM BKN045 09/00 A2973 RMK AO2 SLP066 T00940000 53011 $  TAF: TAF KIAD 131734Z 1318/1424 33012G21KT P6SM BKN045 FM132300 35009KT P6SM SCT060 F"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 13",
+      "label": "41",
+      "text": "MSG0208ZeYYaYvZx=uu:y=Z\r\n,7WBqac`xm\r\nz0s|*zu W\r\n*:mWBWP=:d:qW=*\r\nWPdB:uB\\|P=7\r\n*\\|P=7B\\P|yfmB,P:q*\r\nz0s|BfJR:PBd=sBWf0P|B0d|jj`\r\nzu W\r\n*d=x:dzu*\r\nqsBu|7\r\n\\PJBd?q~:JBf=:7|qy\r\nx:|qm:|qBYaLLL\\m\r\n=j,B`}LBYLBx|qB:\\mB7,Z7,\\diBMSG02067 ..f.)76L55x?L7\r\nSas?<\";caxM;xg)f`;*3oEs;2;35I_R;SE4;\"xsa;Mf:96\";s5;x[xsaxoaL;SE4;4L_xaa\r\n",
+      "decoder": "label-41-42-bizjet",
+      "level": "partial",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG02",
+        "table_key": 8,
+        "message_timestamp": 1872900,
+        "message_kind": "MESSAGE",
+        "part_cut": true,
+        "text": "\r\nPDC N684MT\r\nKBOI-KSJC\r\n-ATC CLEARANCE-\r\nCLR AS FILED\r\n-FILED FLIGHT PLAN-\r\nKBOI HYVAL REO CHBLI BRIXX4\r\nKSJC\r\n-REMARKS-\r\nNO SID\r\nFLY RUNWAY HEADING\r\nMAINTAIN 16000FT\r\nEXP 430 10 MIN AFT DP,DPFRQ ",
+        "parts": [
+          {
+            "type": "MSG02",
+            "key": 8,
+            "day": 21,
+            "hour": 16,
+            "minute": 15,
+            "kind": "MESSAGE",
+            "text": "\r\nPDC N684MT\r\nKBOI-KSJC\r\n-ATC CLEARANCE-\r\nCLR AS FILED\r\n-FILED FLIGHT PLAN-\r\nKBOI HYVAL REO CHBLI BRIXX4\r\nKSJC\r\n-REMARKS-\r\nNO SID\r\nFLY RUNWAY HEADING\r\nMAINTAIN 16000FT\r\nEXP 430 10 MIN AFT DP,DPFRQ ",
+            "complete": false
+          },
+          {
+            "type": "MSG02",
+            "key": 6,
+            "day": 21,
+            "hour": 16,
+            "minute": 15,
+            "kind": "MESSAGE",
+            "text": "\r\nFLIGHT PLAN A0569 (KBOI - KSJC) FOR TAIL N684MT IS AVAILABLE FOR RECALL\r\n",
+            "complete": true
+          }
+        ]
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 14",
+      "label": "41",
+      "text": "MSG0108ZYtY}L`Zx=uu:y=Zq}Ke0yZW7|x:dW:qmsq|sX0=d~|q7[WZsxZbZu?0 CBd=CBq}Ke0y\r\nd=qm:PBW:duB:d=Bsqu|m=B:q7B~|PPB0=B,P:q=u|7=GBW7Bgmf|uB=*x:|PBx:J\r\nWsqm:|qB|q\\sdx:m|sqBmf:mB|uBWsq\\|7=qm|:PBsdB,d|R|P=y=7[B|\\BJs?B:d=Bqsm\r\nmf=",
+      "decoder": "label-41-42-bizjet",
+      "level": "partial",
+      "description": "Uplink Message",
+      "raw": {
+        "message_type": "MSG01",
+        "table_key": 8,
+        "message_timestamp": 1688640,
+        "message_kind": "MESSAGE",
+        "text": "N372BG,CDIMARCANTONIO@BERWIND.C,OM,*,SUBJ: RE: N372BG\r\nRENTAL CARS ARE ONSITE AND WILL BE PLANESIDE¤ CD ¤THIS E-MAIL MAY\r\nCONTAIN INFORMATION THAT IS CONFIDENTIAL OR PRIVILEGED. IF YOU ARE NOT\r\nTHE"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_41_42_Bizjet 15",
+      "label": "41",
+      "text": "MSG01,321200,MESSAGE,TEST",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG01,321200,MESSAGE,TEST"
+    },
+    {
+      "name": "Label_41_42_Bizjet 16",
+      "label": "41",
+      "text": "MSG01,001200,MESSAGE,TEST",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG01,001200,MESSAGE,TEST"
+    },
+    {
+      "name": "Label_41_42_Bizjet 17",
+      "label": "41",
+      "text": "MSG01,302400,MESSAGE,TEST",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG01,302400,MESSAGE,TEST"
+    },
+    {
+      "name": "Label_41_42_Bizjet 18",
+      "label": "41",
+      "text": "MSG01,301260,MESSAGE,TEST",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG01,301260,MESSAGE,TEST"
+    },
+    {
+      "name": "Label_41_42_Bizjet 19",
+      "label": "41",
+      "text": "MSG01,3012",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG01,3012"
+    },
+    {
+      "name": "Label_41_42_Bizjet 20",
+      "label": "41",
+      "text": "MSG0212,301200,MESSAGE,TEST",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG0212,301200,MESSAGE,TEST"
+    },
+    {
+      "name": "Label_41_42_Bizjet 21",
+      "label": "41",
+      "text": "XMSG01,301200,MESSAGE,TEST",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "XMSG01,301200,MESSAGE,TEST"
+    },
+    {
+      "name": "Label_41_42_Bizjet 22",
+      "label": "41",
+      "text": "INR,221156,  GATE:514",
+      "decoder": "label-gate-report",
+      "level": "partial",
+      "description": "Arrival Gate",
+      "raw": {
+        "arrival_gate": "514"
+      },
+      "remaining": "INR,221156,"
+    },
+    {
+      "name": "Label_41_42_Bizjet 23",
+      "label": "44",
+      "text": "MSG01,200008,MESSAGE,GIVE ME A CALL BACK\r\n",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "MSG01,200008,MESSAGE,GIVE ME A CALL BACK\r\n"
+    },
+    {
+      "name": "Label_44_ETA 1",
+      "label": "44",
+      "text": "00ETA03,N38241W081357,330,KBNA,KBWI,1107,0123,0208,008.1",
+      "decoder": "label-44-eta",
+      "level": "full",
+      "description": "ETA Report",
+      "raw": {
+        "position": {
+          "latitude": 38.401666666666664,
+          "longitude": -81.595
+        },
+        "altitude": 33000,
+        "departure_icao": "KBNA",
+        "arrival_icao": "KBWI",
+        "month": 11,
+        "day": 7,
+        "message_timestamp": 4980,
+        "eta_time": 7680,
+        "fuel_remaining": 8.1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_ETA 2",
+      "label": "44",
+      "text": "00ETA03,N38241W081357,330,KBNA,KBWI,1107,ABCD,0208,008.1",
+      "decoder": "label-44-eta",
+      "level": "full",
+      "description": "ETA Report",
+      "raw": {
+        "position": {
+          "latitude": 38.401666666666664,
+          "longitude": -81.595
+        },
+        "altitude": 33000,
+        "departure_icao": "KBNA",
+        "arrival_icao": "KBWI",
+        "month": 11,
+        "day": 7,
+        "eta_time": 7680,
+        "fuel_remaining": 8.1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_ETA 3",
+      "label": "44",
+      "text": "00OFF01 Bogus message",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "00OFF01 Bogus message"
+    },
+    {
+      "name": "Label_44_IN 1",
+      "label": "44",
+      "text": "IN01,N33528W084181,KCLT,KPDK,1106,0045,---.-",
+      "decoder": "label-44-in",
+      "level": "full",
+      "description": "In Gate Report",
+      "raw": {
+        "position": {
+          "latitude": 33.88,
+          "longitude": -84.30166666666666
+        },
+        "departure_icao": "KCLT",
+        "arrival_icao": "KPDK",
+        "month": 11,
+        "day": 6,
+        "in_time": 2700
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_ON 1",
+      "label": "44",
+      "text": "ON01,N33522W084181,KCLT,KPDK,1106,004023,---.-,",
+      "note": "Fuel ---.- is no value (like *) and is not stored; the trailing empty field is not unread text.",
+      "decoder": "label-44-on",
+      "level": "full",
+      "description": "On Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 33.87,
+          "longitude": -84.30166666666666
+        },
+        "departure_icao": "KCLT",
+        "arrival_icao": "KPDK",
+        "month": 11,
+        "day": 6,
+        "on_time": 2423
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_ON 2",
+      "label": "44",
+      "text": "ON02,N38333W121178,KRNO,KMHR,0806,2350,005.2",
+      "decoder": "label-44-on",
+      "level": "full",
+      "description": "On Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 38.555,
+          "longitude": -121.29666666666667
+        },
+        "departure_icao": "KRNO",
+        "arrival_icao": "KMHR",
+        "month": 8,
+        "day": 6,
+        "on_time": 85800,
+        "fuel_remaining": 5.2
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_IN 2",
+      "label": "44",
+      "text": "IN02,N38338W121179,KMHR,KPDX,0806,2355,005.1",
+      "decoder": "label-44-in",
+      "level": "full",
+      "description": "In Gate Report",
+      "raw": {
+        "position": {
+          "latitude": 38.56333333333333,
+          "longitude": -121.29833333333333
+        },
+        "departure_icao": "KMHR",
+        "arrival_icao": "KPDX",
+        "month": 8,
+        "day": 6,
+        "in_time": 86100,
+        "fuel_remaining": 5.1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_POS 1",
+      "label": "44",
+      "text": "POS02,N38171W077507,319,KJFK,KUZA,0926,0245,0327,004.6",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 38.285,
+          "longitude": -77.845
+        },
+        "month": 9,
+        "day": 26,
+        "message_timestamp": 9900,
+        "eta_time": 12420,
+        "fuel_in_tons": 4.6,
+        "departure_icao": "KJFK",
+        "arrival_icao": "KUZA",
+        "altitude": 31900
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_POS 2",
+      "label": "44",
+      "text": "POS02 Bogus message",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "POS02 Bogus message"
+    },
+    {
+      "name": "Label_44_POS 3",
+      "label": "44",
+      "text": "POS02,N38338W121179,GRD,KMHR,KPDX,0807,0003,0112,005.1,X",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "POS02,N38338W121179,GRD,KMHR,KPDX,0807,0003,0112,005.1,X"
+    },
+    {
+      "name": "Label_44_POS 4",
+      "label": "44",
+      "text": "00POS03,N44100E021513,204,8D4 ,*,1211,1822,1839,*****",
+      "decoder": "label-44-pos",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "position": {
+          "latitude": 44.166666666666664,
+          "longitude": 21.855
+        },
+        "month": 12,
+        "day": 11,
+        "message_timestamp": 66120,
+        "eta_time": 67140,
+        "departure_icao": "8D4",
+        "altitude": 20400
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_OFF 1",
+      "label": "44",
+      "text": "OFF02,N39247W077226,KFDK,KSNA,1106,2124,0248,011.1",
+      "decoder": "label-44-off",
+      "level": "full",
+      "description": "Off Runway Report",
+      "raw": {
+        "position": {
+          "latitude": 39.41166666666667,
+          "longitude": -77.37666666666667
+        },
+        "departure_icao": "KFDK",
+        "arrival_icao": "KSNA",
+        "month": 11,
+        "day": 6,
+        "off_time": 77040,
+        "eta_time": 10080,
+        "fuel_remaining": 11.1
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_44_Slash 1",
+      "label": "44",
+      "text": " /FB 0160/AD KORH/N 38.655,W 75.325,JBU2834,INA03,KORH,2043",
+      "decoder": "label-44-slash",
+      "level": "partial",
+      "description": "Flight Briefing",
+      "raw": {
+        "position": {
+          "latitude": 38.655,
+          "longitude": -75.325
+        },
+        "flight_number": "JBU2834",
+        "arrival_icao": "KORH",
+        "eta_time": 74580
+      },
+      "remaining": " /FB 0160,INA03"
+    },
+    {
+      "name": "Label_44_Slash 2",
+      "label": "44",
+      "text": " /FB ----/AD KTPA/N 27.971,W 82.558,JBU91,FLS03,KTPA,53988,53988,----,1943,1943,1,1L,VIS1L,0,2,0,,",
+      "note": "53988 is not a clock (no eta_time); fuel_remaining 1943 is the integer as sent, not tons.",
+      "decoder": "label-44-slash",
+      "level": "partial",
+      "description": "Flight Briefing",
+      "raw": {
+        "position": {
+          "latitude": 27.971,
+          "longitude": -82.558
+        },
+        "flight_number": "JBU91",
+        "arrival_icao": "KTPA",
+        "fuel_remaining": 1943,
+        "arrival_runway": "1L",
+        "procedures": [
+          {
+            "type": "arrival",
+            "route": {
+              "name": "VIS1L"
+            }
+          }
+        ]
+      },
+      "remaining": " /FB ----,FLS03,53988,53988,----,1943,1,0,2,0,,"
+    }
+  ]
+}

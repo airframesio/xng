@@ -1,0 +1,1459 @@
+{
+  "description": "AOC messages on labels 1L/3L/4L (Lufthansa group, Austrian, Eurowings, Air Dolomiti, German Air Force) and Southwest labels 37/40, read with the character tables in aoc-cipher-tables.json. Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "units": {
+    "message_timestamp, eta_time, off_time, on_time, in_time, out_time, waypoint time": "Seconds since midnight UTC, except: label 41/42 BIZJET uplinks and BIZJET downlinks with a day field use day of month x 86400 + seconds since midnight (MSG02,302055 = day 30 20:55 = 2667300; month and year are not in the number), and A350 ACMS reports inside MIAM (Label_MA 1/2) use Unix seconds (1575788322 = 2019-12-08T06:58:42Z).",
+    "position.latitude, position.longitude": "Decimal degrees, south and west negative, as IEEE-754 doubles (compare as numbers with a tolerance).",
+    "altitude": "Feet.",
+    "fuel_in_tons": "Metric tons.",
+    "fuel_remaining": "As sent: tons on the label 44 POS/ETA/OFF/ON/IN reports (10.4), the integer of the airline's unit on Label_44_Slash briefings (1943).",
+    "fuel_on_board": "The number as sent, in the airline's unit (KLM 37.0 -> 37).",
+    "level partial with remaining null": "Everything read is in raw, but not as fields: the plaintext is in raw.text (AOC/SWA layouts that did not match, or with the unread mark), the body is in raw.miam_data (EFB JSON), or the part is cut (part_cut)."
+  },
+  "cases": [
+    {
+      "name": "Label_1L_3L_4L_AocCipher 1",
+      "label": "1L",
+      "text": "00009209271G+VVTHJT++GGH1K,G7GIVIV++33UII5JJKE48K353J+",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "LH_MAIN",
+        "position": {
+          "latitude": 51.17,
+          "longitude": 11.198
+        },
+        "message_timestamp": 46068,
+        "altitude": 28000,
+        "wind_direction": 330,
+        "wind_speed": 5,
+        "fuel_on_board": 110,
+        "mach": 0.79,
+        "eta_time": 47940
+      },
+      "remaining": "1"
+    },
+    {
+      "name": "Label_37_SWA 1",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "position": {
+          "latitude": 38.523,
+          "longitude": -100.807
+        },
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_direction": 274,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 2",
+      "label": "37",
+      "text": "05/0.CE\nNOJMANO.TA3VECBG, ATVG,B)CCADZCC AD,GAEC,ABFFCAV)BFADZDGACFDADGCAC(EAXDCAP//A8AZ EEECAVVVZADZCZ(CAZ CE(CACCCCC",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Frequency Handoff Report",
+      "raw": {
+        "preamble": "FHD04",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KMDW",
+        "position": {
+          "latitude": 40.893,
+          "longitude": -89.7
+        },
+        "altitude": 21003,
+        "indicated_airspeed": 298,
+        "airspeed": 409,
+        "mach": 0.66,
+        "fuel_on_board": 7600,
+        "eta_time": 77280,
+        "track": 62,
+        "wind_direction": 280,
+        "wind_speed": 54,
+        "outside_air_temperature": -20,
+        "gross_weight": 134440,
+        "event": "OFF",
+        "frequency": "130.450 MHz"
+      },
+      "remaining": "   1,210150,00000"
+    },
+    {
+      "name": "Label_37_SWA 3",
+      "label": "37",
+      "text": "04PB(38\nS-PC2S(6B2TH85Y5ZZ2\nFH5 Y85:\n MYL2 44Z",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Climb Report",
+      "raw": {
+        "preamble": "CLB02",
+        "departure_icao": "KMCO",
+        "arrival_icao": "KBDL",
+        "position": {
+          "latitude": 28.855,
+          "longitude": -81.289
+        },
+        "fuel_on_board": 17300,
+        "eta_time": 53100
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 4",
+      "label": "37",
+      "text": "08JLHR:\nO()2GO6ZHGR RWG :0:G7FW 0WRWG2F450SSS",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "ETA Report",
+      "raw": {
+        "preamble": "ETA03",
+        "departure_icao": "KMDW",
+        "arrival_icao": "KLGA",
+        "eta_time": 3840,
+        "fuel_on_board": 13300,
+        "position": {
+          "latitude": 41.404,
+          "longitude": -79.888
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 2",
+      "label": "1L",
+      "text": "00009209296MSG++U,33RYAMU2YXLJ(37J88RPP 131:9M44-WUWF*3II+5I",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "GAF_319",
+        "position": {
+          "latitude": 52.56,
+          "longitude": 8.393
+        },
+        "message_timestamp": 46086,
+        "altitude": 13000,
+        "wind_direction": 44,
+        "wind_speed": 13,
+        "fuel_on_board": 156,
+        "eta_time": 47400,
+        "groundspeed": 389
+      },
+      "remaining": "1"
+    },
+    {
+      "name": "Label_37_SWA 5",
+      "label": "37",
+      "text": "01GL.3N\n)4L:Z)EA6Z0I71M1,,ZHNOOM1,-\nEOZFZN3NUZ3PPSN,",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Door Report",
+      "raw": {
+        "preamble": "TDM01",
+        "departure_icao": "KPDX",
+        "arrival_icao": "KLAS",
+        "position": {
+          "latitude": 45.588,
+          "longitude": -122.586
+        },
+        "door_event": {
+          "door": "L2 (aft entry)",
+          "state": "open"
+        },
+        "month": 10,
+        "day": 19,
+        "message_timestamp": 13038
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 6",
+      "label": "37",
+      "text": "07N16)G\nQGZTGZ0GZL)ZGGIZ)--K",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Engine and Fuel State",
+      "raw": {
+        "preamble": "FCM01",
+        "left_engine": "running",
+        "right_engine": "running",
+        "apu": "running",
+        "fuel_on_board": 11500,
+        "message_timestamp": 17340
+      },
+      "remaining": "B0"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 3",
+      "label": "1L",
+      "text": "00009209200N51102E011119WETFI,124748280RIPAT,,M45,330005110,79013191,  450",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "plain",
+        "position": {
+          "latitude": 51.17,
+          "longitude": 11.198
+        },
+        "waypoint": "WETFI",
+        "message_timestamp": 46068,
+        "altitude": 28000,
+        "next_waypoint": "RIPAT",
+        "outside_air_temperature": -45,
+        "wind_direction": 330,
+        "wind_speed": 5,
+        "fuel_on_board": 110,
+        "mach": 0.79,
+        "eta_time": 47940,
+        "groundspeed": 450
+      },
+      "remaining": "1"
+    },
+    {
+      "name": "Label_37_SWA 7",
+      "label": "37",
+      "text": "01.:/3P\n)JH(ZOOO-Z3\n",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Maintenance Report",
+      "raw": {
+        "preamble": "MXR03",
+        "arrival_icao": "KBWI",
+        "eta_time": 80760,
+        "maintenance_code": "0 (Nothing to report)"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 4",
+      "label": "1L",
+      "text": "00155266228TQ3PC8LIPC62I5P6QGII22255MC8MQP)Q5KKKP222P",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "266",
+        "sequence_number": 155,
+        "aoc_tables": "OS_OE",
+        "position": {
+          "latitude": 49.26,
+          "longitude": 15.383
+        },
+        "message_timestamp": 46080,
+        "altitude": 33300,
+        "wind_direction": 56,
+        "wind_speed": 41,
+        "fuel_on_board": 74,
+        "eta_time": 48780
+      },
+      "remaining": "1"
+    },
+    {
+      "name": "Label_37_SWA 8",
+      "label": "37",
+      "text": "01WGL3O\n)AGEZ)LC0\nT86GIKFGIBECA/CLIJAB)I(0\n",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Free Text to Dispatch",
+      "raw": {
+        "preamble": "FTD02",
+        "departure_icao": "KATL",
+        "arrival_icao": "KDEN",
+        "text": "JUST GOT CLEARED BACK IN\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 5",
+      "label": "1L",
+      "text": "00128266206(M3 O5KAG399O9UA43A39QH3A344KH)M 94///3",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "266",
+        "sequence_number": 128,
+        "aoc_tables": "OS_OE",
+        "position": {
+          "latitude": 13.728,
+          "longitude": 100.048
+        },
+        "message_timestamp": 65456,
+        "altitude": 18100
+      },
+      "remaining": "269 30,---1"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 6",
+      "label": "1L",
+      "text": "01400266206(MQKO5K3GMMMOKKA49Q 5 5 5944KUUM5K4///3",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "266",
+        "sequence_number": 1400,
+        "aoc_tables": "OS_OE",
+        "position": {
+          "latitude": 52.721,
+          "longitude": 0.228
+        },
+        "message_timestamp": 20257,
+        "altitude": 37000
+      },
+      "remaining": "244 72,---1"
+    },
+    {
+      "name": "Label_37_SWA 9",
+      "label": "37",
+      "text": "01 :/3O\nLAE",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Voice Call Request",
+      "raw": {
+        "preamble": "VXR02",
+        "station_iata": "DAL"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 7",
+      "label": "1L",
+      "text": "00008226797N7(U11T RRBL+Y+3",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC ETA Report",
+      "raw": {
+        "aoc_type": "226",
+        "sequence_number": 8,
+        "aoc_tables": "LH_MAIN",
+        "flight_number": "LH2066",
+        "arrival_icao": "EDDM",
+        "eta_time": 47940
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 10",
+      "label": "37",
+      "text": "01 :/3O\n6g",
+      "note": "Plaintext is in raw.text and holds the unread mark, so remaining is empty and the level stays partial.",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Voice Call Request",
+      "raw": {
+        "preamble": "VXR02",
+        "text": "S¤"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 11",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MK***KH HK9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "position": {
+          "latitude": 38.523,
+          "longitude": -100.807
+        },
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 8",
+      "label": "1L",
+      "text": "00074234256QDBS33EJE RRUEV:V3TVITM",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Progress Report",
+      "raw": {
+        "aoc_type": "234",
+        "sequence_number": 74,
+        "aoc_tables": "LH_MAIN",
+        "flight_number": "LH1677",
+        "arrival_icao": "EDDM",
+        "eta_time": 51420
+      },
+      "remaining": "C,28,A"
+    },
+    {
+      "name": "Label_37_SWA 12",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NK***K9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "position": {
+          "latitude": 38.523,
+          "longitude": -100.807
+        },
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_direction": 274,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 13",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KK86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_direction": 274,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": "N 38.523"
+    },
+    {
+      "name": "Label_37_SWA 14",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-K9999Y999K9999Y999K86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_direction": 274,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 9",
+      "label": "1L",
+      "text": "17946257246NARFCUKGI8U01410V",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Flight Event",
+      "raw": {
+        "aoc_type": "257",
+        "sequence_number": 17946,
+        "aoc_tables": "LH_A350",
+        "flight_number": "LH425",
+        "station": "KBOS",
+        "event_time": 6112
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 15",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/MJYHHJKXJLJYHHJK86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_direction": 274,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": "N 91.001,W181.001"
+    },
+    {
+      "name": "Label_37_SWA 16",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MMMKI:IKN HKY6M6KJ:YNKIN HKI:MKI6NKH HK9:8KJNIHLH",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "position": {
+          "latitude": 38.523,
+          "longitude": -100.807
+        },
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "track": 259,
+        "wind_direction": 274,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080
+      },
+      "remaining": "2460"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 10",
+      "label": "1L",
+      "text": "000042552000608",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Flight Event",
+      "raw": {
+        "aoc_type": "255",
+        "sequence_number": 4,
+        "aoc_tables": "plain",
+        "event_time": 22080
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 17",
+      "label": "37",
+      "text": "01.:/3P\n)JH(ZO7-3Z3\n",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Maintenance Report",
+      "raw": {
+        "preamble": "MXR03",
+        "arrival_icao": "KBWI",
+        "maintenance_code": "0 (Nothing to report)"
+      },
+      "remaining": "2460"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 11",
+      "label": "1L",
+      "text": "00002259200",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Flight Event",
+      "raw": {
+        "aoc_type": "259",
+        "sequence_number": 2,
+        "aoc_tables": "plain"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 18",
+      "label": "37",
+      "text": "01.:/3P\n)JH(ZOOO-ZS\n",
+      "note": "Plaintext is in raw.text (one field does not match the layout), so remaining is empty and the level stays partial.",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Maintenance Report",
+      "raw": {
+        "preamble": "MXR03",
+        "text": "KBWI,2226,7\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 12",
+      "label": "1L",
+      "text": "00041216700EDDH,EDDM,EDDN,LSZH",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Airport List",
+      "raw": {
+        "aoc_type": "216",
+        "sequence_number": 41,
+        "aoc_tables": "plain",
+        "airports": [
+          "EDDH",
+          "EDDM",
+          "EDDN",
+          "LSZH"
+        ]
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 13",
+      "label": "1L",
+      "text": "000142017117CFXXMN6NV77LL3I 4:),W271Z5:GN3LZUG+T9TAOL-FU/OX-+M/S6OZMYES WITH ME2TXEN5K2MP 45HE7J0NVH7L1",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Free Text",
+      "raw": {
+        "aoc_type": "201",
+        "sequence_number": 14,
+        "aoc_tables": "EW_V",
+        "ground_address": "SLOWW",
+        "text": "TXT:,,,,ETA:0645,WCHR0 WCHS0 WCHC0,HDC:/,MIC:/,REF:YES WITH PAX,WAT:NO,CLE:NO,LAV:NO,Y"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 14",
+      "label": "1L",
+      "text": "00126297786)NP8Q7R.K,I)KCL26G7ZMFL4AAB,LSZH,PKA2OPQJ4RV-M+)1RLL/M/,/,/O/RRL/LMM/,  OORRLLMM,D,O/ORR/LLM",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Stand Report",
+      "raw": {
+        "aoc_type": "297",
+        "sequence_number": 126,
+        "aoc_tables": "EW_V",
+        "flight_number": "EW8762",
+        "tail": "D-AEWS",
+        "departure_icao": "EDDB",
+        "arrival_icao": "LSZH"
+      },
+      "remaining": "30NOV26,1605,1654,FINGER,,,/,/,/,/,/,,,/,,,/,  ,,,,,,,,,D,,/,,,/,,,"
+    },
+    {
+      "name": "Label_37_SWA 19",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MM4KI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLH",
+      "note": "Plaintext is in raw.text: the altitude 3799X does not match the POS01 layout, so no field is read, remaining is empty and the level stays partial.",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "text": "KMCI,KLAS,N 38.523,W100.807,3799X,252,460,.797,15.4,2022,259,274,060,-53,142080"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 20",
+      "label": "37",
+      "text": "036S954\n6GS(K6GOHKOX4BJ5B0KFB0MJCMLKM0M7K405K470KJ LLKXMJMKBC4 K5 LK57 K5BLKXXDKB4B455KBCBD40",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS02",
+        "departure_icao": "PHOG",
+        "arrival_icao": "PHNL",
+        "position": {
+          "latitude": 21.015,
+          "longitude": -157.673
+        },
+        "altitude": 7578,
+        "indicated_airspeed": 250,
+        "airspeed": 285,
+        "mach": 0.433,
+        "fuel_on_board": 7700,
+        "eta_time": 59040,
+        "track": 43,
+        "wind_direction": 84,
+        "wind_speed": 13,
+        "outside_air_temperature": 9,
+        "gross_weight": 121200,
+        "message_timestamp": 58765
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 15",
+      "label": "3L",
+      "text": "015C3543ZF152MZF Notification,0002,42,[]s\"]NG2A:N17022WR%h\r\nRPPPPNG25B:N35.98\r\n\r\nCrossmscmbPc<!iPI0L.\r\n7!@][e]N [z?`pfiNif new ABNRe_R\\[[lsl.\r\n",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Uplink (ZF Notification)",
+      "raw": {
+        "aoc_uplink": "015C3543ZF152MZF Notification,0002",
+        "aoc_tables": "LH_A350",
+        "text": "Latest ZFW: 170229 kg\n      ZFCG: 35.98\n\nCrosscheck with OFP.\nContact Dispatch if new OFP is needed."
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 21",
+      "label": "37",
+      "text": "09BP-HJ\nA,EVKA(D-KO/8LY:I8KXJHHYLH6K86MMMKI:IKN HKY6M6KJ:YNKIHIIKI:MKI6NKH HK9:8KJNIHLHKHN8H8I",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Position Report",
+      "raw": {
+        "preamble": "POS01",
+        "departure_icao": "KMCI",
+        "arrival_icao": "KLAS",
+        "position": {
+          "latitude": 38.523,
+          "longitude": -100.807
+        },
+        "altitude": 37999,
+        "indicated_airspeed": 252,
+        "airspeed": 460,
+        "mach": 0.797,
+        "fuel_on_board": 15400,
+        "eta_time": 73320,
+        "track": 259,
+        "wind_direction": 274,
+        "wind_speed": 60,
+        "outside_air_temperature": -53,
+        "gross_weight": 142080,
+        "message_timestamp": 16232
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 22",
+      "label": "37",
+      "text": "02N96C:\n,FB.H, TPH3RJCH3R30H3Y)JH9GJC)3YJH5G/4):4D",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "In Range Report",
+      "raw": {
+        "preamble": "INR04",
+        "departure_icao": "KDAL",
+        "arrival_icao": "KHOU",
+        "eta_time": 66600,
+        "message_timestamp": 65820,
+        "fuel_on_board": 12300,
+        "position": {
+          "latitude": 30.123,
+          "longitude": -95.456
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 16",
+      "label": "3L",
+      "text": "7315EAC3AD312MFree Text HAMCELH,0008,35SSBTK0N*TVJHJ*,T772\r\n(/P:)8O202\r\nSTAT+):WDY\r\n\r\nD8QCT)A STKQCTQND:HK1K8\r\n\r\n5D8VT3*E T,*O3*:THSH0\r\n\r\nR0XT DUE 6FJQTBQUCKQ:T9TWQD3R/RU8HOW\r\n\r\n7,,J8ZIO6IQ0M,lM-C3:G12MF)MM+eVD:F+)L7P\r\n\r",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Uplink (Free Text HAMCELH)",
+      "raw": {
+        "aoc_uplink": "7315EAC3AD312MFree Text HAMCELH,0008",
+        "aoc_tables": "GAF_350",
+        "text": "+++ CAMO STATUS +++\nA/C: 10+02\nSTATUS: OK\n\nOPEN WORK PACKAGE: NONE\n\nOPEN WORK ORDER: NONE\n\nNEXT DUE MAINTENANCE: 5 DAYS / 43 FC\n\nISSUED AT DATE_TIME: 29-07-26_19:56 UTC"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 17",
+      "label": "4L",
+      "text": "05800003PC581ZCONNEX INFO,0027,081-XAD5Y5\r\nX33W+X-1WS45X\r\nX33W9LBWWS45\r\n",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Uplink (CONNEX INFO)",
+      "raw": {
+        "aoc_uplink": "05800003PC581ZCONNEX INFO,0027",
+        "aoc_tables": "EN_DOL",
+        "text": "ETA:1939\nARR GATE F09A\nARR POS  F09"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 18",
+      "label": "4L",
+      "text": "9700000314701ZAIRPORT WX,0027,00NO CONNECTION TO EHAM ATIS SERVICE. TRY DIRECT ATIS OR CONSULT OTHER SOURCES\r\n (VOICE ATIS)\r\n\r\nEHAM\r\nSA 301055 19009KT 4000 BR BKN003 06/05 Q1026\r\n",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Uplink (AIRPORT WX)",
+      "raw": {
+        "aoc_uplink": "9700000314701ZAIRPORT WX,0027",
+        "aoc_tables": "plain",
+        "text": "NO CONNECTION TO EHAM ATIS SERVICE. TRY DIRECT ATIS OR CONSULT OTHER SOURCES\n (VOICE ATIS)\n\nEHAM\nSA 301055 19009KT 4000 BR BKN003 06/05 Q1026"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 23",
+      "label": "37",
+      "text": "063XYKH\n7- 6O7:3XOJIKFOIHMGOIHMJOJIKG",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Out Report",
+      "raw": {
+        "preamble": "OUT03",
+        "departure_icao": "KDAL",
+        "arrival_icao": "KHOU",
+        "out_time": 43500,
+        "fuel_on_board": 23400,
+        "front_door_closed_time": "12:04:00"
+      },
+      "remaining": "23.1"
+    },
+    {
+      "name": "Label_37_SWA 24",
+      "label": "37",
+      "text": "07UW4),\n5M0QZ5O7:ZG,G)Z,H(H",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Taxi Report",
+      "raw": {
+        "preamble": "TXI02",
+        "departure_icao": "KDAL",
+        "arrival_icao": "KHOU",
+        "taxi_start_time": "12:10:00",
+        "fuel_on_board": 23300
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 25",
+      "label": "37",
+      "text": "08N77R:\nOT1VGO)H6G :R9G :R4G A0 G1GXGXG1",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "In Report",
+      "raw": {
+        "preamble": "INN03",
+        "departure_icao": "KHOU",
+        "arrival_icao": "KDAL",
+        "in_time": 47100,
+        "front_door_open_time": "13:07:00",
+        "fuel_on_board": 12100
+      },
+      "remaining": "O,C,C,O"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 19",
+      "label": "1L",
+      "text": "001281AD536,?",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Acknowledgement",
+      "raw": {
+        "sequence_number": 128
+      },
+      "remaining": "536,?"
+    },
+    {
+      "name": "Label_37_SWA 26",
+      "label": "37",
+      "text": "05/2MCZ\nN.I2AN0PSAZZ CAD B,A3V DBGE)ATV,FBG(Z",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Flight Initialization",
+      "raw": {
+        "preamble": "FLI01",
+        "departure_icao": "KDAL",
+        "arrival_icao": "KHOU",
+        "message_timestamp": 41400,
+        "fuel_on_board": 23900,
+        "position": {
+          "latitude": 32.847,
+          "longitude": -96.851
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 20",
+      "label": "3L",
+      "text": "97200001PR/Y,20\r\n",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Uplink Command PR",
+      "raw": {
+        "aoc_command": "PR"
+      },
+      "remaining": "972,Y,20"
+    },
+    {
+      "name": "Label_37_SWA 27",
+      "label": "37",
+      "text": "0382(50\nVTEHKXXXXKB45BKB457KB45DK4LJ KSKQKQKQ",
+      "decoder": "label-37-swa",
+      "level": "partial",
+      "description": "Return to Gate Report",
+      "raw": {
+        "preamble": "RTG05",
+        "departure_icao": "KDAL",
+        "out_time": 43260,
+        "in_time": 43680,
+        "message_timestamp": 43740,
+        "fuel_on_board": 23400
+      },
+      "remaining": "O,C,C,C"
+    },
+    {
+      "name": "Label_37_SWA 28",
+      "label": "37",
+      "text": "056I5CDAN-PRANO.TACFCADDZDE,A3VEDB FFATV)CB,GG",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Southwest Message",
+      "raw": {
+        "preamble": "TAR02",
+        "text": "KBOS,KMDW,060,221249,N 42.366,W 70.988"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 29",
+      "label": "37",
+      "text": "014F63NO-N3P37O\n)LAEZ)DF8",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "014F63NO-N3P37O\n)LAEZ)DF8"
+    },
+    {
+      "name": "Label_37_SWA 30",
+      "label": "37",
+      "text": "019997N\n)LAEZ)DF8",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "019997N\n)LAEZ)DF8"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 21",
+      "label": "3L",
+      "text": "37000001878/89I,879/0004\r\n",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Uplink Fields",
+      "raw": {
+        "aoc_id": "3700000"
+      },
+      "remaining": "878/89I,879/0004"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 22",
+      "label": "4L",
+      "text": "EDDM\r\nSA 021220 24008KT 9999 FEW030 08/02 Q1018 NOSIG\r\n",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC Weather Uplink",
+      "raw": {
+        "text": "EDDM\nSA 021220 24008KT 9999 FEW030 08/02 Q1018 NOSIG"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 23",
+      "label": "1L",
+      "text": "00009209270N51102E011119,124748280,,",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "00009209270N51102E011119,124748280,,"
+    },
+    {
+      "name": "Label_37_SWA 31",
+      "label": "37",
+      "text": "0368N5B\nB4L 0CMKVTEHKVGS/\n",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Southwest Message",
+      "raw": {
+        "preamble": "PRM01",
+        "text": "1234567,KDAL,KHOU\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 24",
+      "label": "1L",
+      "text": "S 37.668/E144.776 /UTC 0641",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "S 37.668/E144.776 /UTC 0641"
+    },
+    {
+      "name": "Label_37_SWA 32",
+      "label": "37",
+      "text": "04QE638\nS6OB2S,C0\nPOH 8L4ZHCTH(COU6\n",
+      "decoder": "label-37-swa",
+      "level": "full",
+      "description": "Free Text to Dispatch",
+      "raw": {
+        "preamble": "FTD02",
+        "departure_icao": "KDAL",
+        "arrival_icao": "KHOU",
+        "text": "CA 12345 ON BOARD\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_37_SWA 33",
+      "label": "37",
+      "text": "01ABCDE",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "01ABCDE"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 25",
+      "label": "1L",
+      "text": "00009209271ZZZZZZZZZZZZZZZZZZZZZZZZ",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "00009209271ZZZZZZZZZZZZZZZZZZZZZZZZ"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 26",
+      "label": "1L",
+      "text": "00009209200N51602E011119,124748280,,330  5110,79013191",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "plain"
+      },
+      "remaining": "N51602E011119,124748280,,330  5110,79013191"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 27",
+      "label": "1L",
+      "text": "00009209200N91000E011119,124748280,,330  5110,79013191",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "plain"
+      },
+      "remaining": "N91000E011119,124748280,,330  5110,79013191"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 28",
+      "label": "1L",
+      "text": "00008226200LH2066,EDDM,2460",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC ETA Report",
+      "raw": {
+        "aoc_type": "226",
+        "sequence_number": 8,
+        "aoc_tables": "plain"
+      },
+      "remaining": "LH2066,EDDM,2460"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 29",
+      "label": "1L",
+      "text": "00009209200N51102E011119,246048280,,330  5110,79013191",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "plain"
+      },
+      "remaining": "N51102E011119,246048280,,330  5110,79013191"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 30",
+      "label": "1L",
+      "text": "00009209200N51102E011119,124748280,,361005110,79013191",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "plain",
+        "position": {
+          "latitude": 51.17,
+          "longitude": 11.198
+        },
+        "message_timestamp": 46068,
+        "altitude": 28000
+      },
+      "remaining": "361005110,79013191"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 31",
+      "label": "1L",
+      "text": "00009209200N51102E011119,124748280,,36100511,79013191",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "partial",
+      "description": "AOC Position Report",
+      "raw": {
+        "aoc_type": "209",
+        "sequence_number": 9,
+        "aoc_tables": "plain",
+        "position": {
+          "latitude": 51.17,
+          "longitude": 11.198
+        },
+        "message_timestamp": 46068,
+        "altitude": 28000
+      },
+      "remaining": "36100511,79013191"
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 32",
+      "label": "1L",
+      "text": "00008226200LH2066,EDDM,131952",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC ETA Report",
+      "raw": {
+        "aoc_type": "226",
+        "sequence_number": 8,
+        "aoc_tables": "plain",
+        "flight_number": "LH2066",
+        "arrival_icao": "EDDM",
+        "eta_time": 47992
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_1L_3L_4L_AocCipher 33",
+      "label": "1L",
+      "text": "000082262001319",
+      "decoder": "label-1l-3l-4l-aoc-cipher",
+      "level": "full",
+      "description": "AOC ETA Report",
+      "raw": {
+        "aoc_type": "226",
+        "sequence_number": 8,
+        "aoc_tables": "plain",
+        "eta_time": 47940
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 1",
+      "label": "40",
+      "text": "ASR01,08OLN9SO7RSOZNS15N5S1.J.S/.JRS19J7S15JW\n\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Approach Stability Report",
+      "raw": {
+        "preamble": "ASR01",
+        "reverser_distance": "1675",
+        "max_ias": "148",
+        "min_ias": "137",
+        "touchdown_distance": "979",
+        "glideslope_above": "0.0",
+        "glideslope_below": "-0.8",
+        "max_pitch": "5.4",
+        "tailstrike_pitch": "9.2"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 2",
+      "label": "40",
+      "text": "ASR01,02QVTQKQ51KQ1YKHNNWK))L)K))L)KH5LVKQYL1\n\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Approach Stability Report",
+      "raw": {
+        "preamble": "ASR01",
+        "reverser_distance": "1781",
+        "max_ias": "143",
+        "min_ias": "132",
+        "touchdown_distance": "995",
+        "max_pitch": "4.7",
+        "tailstrike_pitch": "12.3"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 3",
+      "label": "40",
+      "text": "GAR03,01EPZV81818/818185-YM0NN8\n",
+      "decoder": "label-40-swa",
+      "level": "partial",
+      "description": "Gate Assignment Response",
+      "raw": {
+        "preamble": "GAR03",
+        "arrival_gate": "C45",
+        "ramp_frequency": "129.300 MHz"
+      },
+      "remaining": "N,N,Y,N,N"
+    },
+    {
+      "name": "Label_40_SWA 4",
+      "label": "40",
+      "text": "POS01,Y,05",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Position Report Request",
+      "raw": {
+        "preamble": "POS01",
+        "report_interval": 5
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 5",
+      "label": "40",
+      "text": "FTX01,07L",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "Q"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 6",
+      "label": "40",
+      "text": "FTX01,01H 73AJEWV.7T\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 7",
+      "label": "40",
+      "text": "FTX01,026:EUJO0,HBE \n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 8",
+      "label": "40",
+      "text": "FTX01,039BOV-D6L47OH\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 9",
+      "label": "40",
+      "text": "FTX01,04Q(KCJNO 17KZ\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 10",
+      "label": "40",
+      "text": "FTX01,052AUO,W0:3IU8\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 11",
+      "label": "40",
+      "text": "FTX01,0672Z):Y83A.Z4\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 12",
+      "label": "40",
+      "text": "FTX01,07)5PJWR 3:DP1\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 13",
+      "label": "40",
+      "text": "FTX01,08(P8Y2H6A1V8,\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 14",
+      "label": "40",
+      "text": "FTX01,09A2JOKET069J)\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 15",
+      "label": "40",
+      "text": "GEN01,05IU836SMI30S4)3U0:42YG4\nLT3.MUB.)A\n0,43JLNPR36M43TRPNLJ\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Company Message",
+      "raw": {
+        "preamble": "GEN01",
+        "text": "MSG FROM CREW SCHEDULE\n26 BOS-BWI\nCAE 12345 FOE 654321\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 16",
+      "label": "40",
+      "text": "FTX01,0672Z):Y83A.Z4\n5,ALMNOPQA2ZA,-AY36AZ8367X/6\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Dispatch Free Text",
+      "raw": {
+        "preamble": "FTX01",
+        "text": "DISPATCH MSG\nFO 654321 IS ON THE SCHEDULE\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 17",
+      "label": "40",
+      "text": "GEN01,00PRE DEPT CLR ,PDC MSG RECEIVED        ,\nPDC NOT AVAILABLE       \nCONTACT CLNC DEL        \n\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Company Message",
+      "raw": {
+        "preamble": "GEN01",
+        "text": "PRE DEPT CLR ,PDC MSG RECEIVED        ,\nPDC NOT AVAILABLE       \nCONTACT CLNC DEL        \n\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 18",
+      "label": "40",
+      "text": "ABC12,07L",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "ABC12,07L"
+    },
+    {
+      "name": "Label_40_SWA 19",
+      "label": "40",
+      "text": "PIC01,03ZBDL47- 4A D4-K-B3\n3-DAOD4NWW4DB7A4505F:\n",
+      "decoder": "label-40-swa",
+      "level": "full",
+      "description": "Part 117 Duty Extension Request",
+      "raw": {
+        "preamble": "PIC01",
+        "text": "WITH MAX EXT AVAIL\nLATEST OFF TIME 0501Z\n"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_40_SWA 20",
+      "label": "40",
+      "text": "HELLO WORLD",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "HELLO WORLD"
+    }
+  ]
+}

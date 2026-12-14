@@ -245,6 +245,7 @@ pub fn decode(label: &str, text: &str) -> Option<Position> {
         "15" => decode_fst01(text),
         "5Z" => decode_5z_os(text),
         "3L" => decode_3l(text),
+        "10" => decode_10_slash(text),
         "32" => decode_apr(text).or_else(|| report(label, text).map(|r| r.position)),
         "36" => decode_jbu(text),
         "16" => decode_pos02(text)
@@ -516,16 +517,56 @@ fn signed_decimal(field: &str, lat: bool) -> Option<f64> {
     Some(sign * num.parse::<f64>().ok()?)
 }
 
-/// Jetstar label 3L: `S 33.984/E151.553 /UTC 0004`.
+/// Jetstar label 3L: `S 33.984/E151.553 /UTC 0004`, also with spaces
+/// around the slashes (`S 21.940 / E 147.806  / UTC 2146`).
 fn decode_3l(text: &str) -> Option<Position> {
-    let (lat, rest) = text.trim_end().split_once('/')?;
-    let (lon, time) = rest.split_once(" /UTC ")?;
-    if time.len() != 4 || !time.bytes().all(|c| c.is_ascii_digit()) {
+    static RE3L: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"^([NS])\s*(\d{1,2}\.\d{3})\s*/\s*([EW])\s*(\d{1,3}\.\d{3})\s*/\s*UTC\s+(?:[01]\d|2[0-3])[0-5]\d\s*$",
+        )
+        .unwrap()
+    });
+    let c = RE3L.captures(text)?;
+    let lat: f64 = c[2].parse().ok()?;
+    let lon: f64 = c[4].parse().ok()?;
+    valid(Position {
+        latitude: if &c[1] == "S" { -lat } else { lat },
+        longitude: if &c[3] == "W" { -lon } else { lon },
+    })
+}
+
+/// Label 10 slash report: `/N39.182/W077.217/10/0.42/180/055/KIAD/0004/...`
+/// (17 or more `/` fields), the position in degrees and decimal minutes
+/// (`N39.182` is 39 deg 18.2 min). Minutes of 60 or more give no position.
+fn decode_10_slash(text: &str) -> Option<Position> {
+    let parts: Vec<&str> = text.split('/').collect();
+    if !text.starts_with('/') || parts.len() < 17 {
         return None;
     }
+    let dm = |field: &str, hemis: [u8; 2], deg_digits: usize| -> Option<f64> {
+        let b = field.as_bytes();
+        let sign = match *b.first()? {
+            c if c == hemis[0] => 1.0,
+            c if c == hemis[1] => -1.0,
+            _ => return None,
+        };
+        let rest = &field[1..];
+        let (deg, min) = rest.split_once('.')?;
+        if deg.len() != deg_digits
+            || min.len() != 3
+            || !deg.bytes().chain(min.bytes()).all(|c| c.is_ascii_digit())
+        {
+            return None;
+        }
+        let min: f64 = min.parse::<f64>().ok()? / 10.0;
+        if min >= 60.0 {
+            return None;
+        }
+        Some(sign * (deg.parse::<f64>().ok()? + min / 60.0))
+    };
     valid(Position {
-        latitude: signed_decimal(lat, true)?,
-        longitude: signed_decimal(lon, false)?,
+        latitude: dm(parts[1], *b"NS", 2)?,
+        longitude: dm(parts[2], *b"EW", 3)?,
     })
 }
 
@@ -559,6 +600,8 @@ fn decode_apr(text: &str) -> Option<Position> {
     };
     match (f[1], f.len()) {
         ("V03", 9) => {
+            // DDD.MMm: degrees, then minutes and tenths of a minute
+            // (`N044.523` is 44 deg 52.3 min), not decimal degrees.
             let fixed = |v: &str, lat: bool| -> Option<f64> {
                 let b = v.as_bytes();
                 let sign = match (*b.first()?, lat) {
@@ -566,10 +609,15 @@ fn decode_apr(text: &str) -> Option<Position> {
                     (b'S', true) | (b'W', false) => -1.0,
                     _ => return None,
                 };
-                if b.len() != 8 || b[4] != b'.' {
+                if b.len() != 8 || b[4] != b'.' || !v[1..4].bytes().chain(v[5..].bytes()).all(|c| c.is_ascii_digit()) {
                     return None;
                 }
-                Some(sign * v[1..].parse::<f64>().ok()?)
+                let deg: f64 = v[1..4].parse().ok()?;
+                let min: f64 = format!("{}.{}", &v[5..7], &v[7..]).parse().ok()?;
+                if min >= 60.0 {
+                    return None;
+                }
+                Some(sign * (deg + min / 60.0))
             };
             valid(Position {
                 latitude: fixed(f[5], true)?,
@@ -1041,18 +1089,20 @@ mod round4 {
 
     static PAREN: LazyLock<Regex> = LazyLock::new(|| {
         re(
-            r"^\(POS-\w+\s+-?(\d{2})(\d{2})([NS])(\d{3})(\d{2})([EW])/(\d{6})\s+F\d{3}\s+RMK/FUEL\s+\d{1,3}\.\d\s+M\d\.\d{2}\)\s*$",
+            r"^\(POS-\w+\s+-?(\d{2})(\d{2}\d?)([NS])(\d{3})(\d{2})([EW])/(\d{6})\s+F\d{3}\s+RMK/FUEL\s+\d{1,3}\.\d\s+M\d\.\d{2}\)\s*$",
         )
     });
 
-    /// KLM `(POS-KLM569 -5020N00303E/055331 F370 RMK/FUEL 6.4 M0.81)`.
+    /// KLM `(POS-KLM569 -5020N00303E/055331 F370 RMK/FUEL 6.4 M0.81)`; the
+    /// latitude minutes may carry tenths (`39117N` = 39 deg 11.7 min).
     pub fn icao_paren(text: &str) -> Option<Position> {
         let c = PAREN.captures(text)?;
         let n = |i: usize| c[i].parse::<f64>().ok();
-        if n(2)? >= 60.0 || n(5)? >= 60.0 || !clock(&c[7]) {
+        let lat_min = if c[2].len() == 3 { n(2)? / 10.0 } else { n(2)? };
+        if lat_min >= 60.0 || n(5)? >= 60.0 || !clock(&c[7]) {
             return None;
         }
-        let lat = n(1)? + n(2)? / 60.0;
+        let lat = n(1)? + lat_min / 60.0;
         let lon = n(4)? + n(5)? / 60.0;
         pos(
             signed(&c[3], &lat.to_string())?,
@@ -1455,7 +1505,7 @@ mod tests {
         let p = decode("32", "APR,V04,CX 105 20261201 1,0-37.841,+144.784,038,009500").unwrap();
         assert!(close(p.latitude, -37.841) && close(p.longitude, 144.784));
         let p = decode("32", "APR,V03,CX 327320261130 1,KMIA,PANC,N050.028,W113.507,34001, 545").unwrap();
-        assert!(close(p.latitude, 50.028) && close(p.longitude, -113.507));
+        assert!(close(p.latitude, 50.046_667) && close(p.longitude, -113.845)); // DDD.MMm
         assert!(decode("32", "APR,V09,CX 105 20261201 1,0-37.841,+144.784").is_none());
     }
 
