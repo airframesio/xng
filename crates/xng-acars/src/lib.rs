@@ -27,6 +27,8 @@ pub mod maintenance;
 pub mod media_adv;
 pub mod met;
 pub mod miam;
+pub mod miam_apps;
+pub mod lzma;
 pub mod military;
 pub mod min;
 pub mod ohma;
@@ -241,7 +243,8 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         // H1 carries ARINC 622, OHMA, or the #CFB maintenance family; #CFB
         // is recognized from the original text (the `#CFB` preamble is the
         // H1 `CF` sublabel, already stripped from `body`).
-        "H1" => arinc622::parse(body, downlink)
+        "H1" => h1_miam(body, downlink)
+            .or_else(|| arinc622::parse(body, downlink))
             .or_else(|| fans_text::parse(body).map(|f| AcarsApp::FansText(Box::new(f))))
             .or_else(|| military::parse(body).map(|m| AcarsApp::Military(Box::new(m))))
             .or_else(|| fpn::parse(body).map(AcarsApp::FlightPlan))
@@ -356,6 +359,36 @@ fn app_position(app: &AcarsApp) -> Option<position::Position> {
     }
 }
 
+/// MIAM single transfers sent on H1 in base 41 (`TBB0...`), optionally
+/// behind a `#T1B`/`#T2B` sublabel (taken off already on downlinks). A
+/// whole frame must pass its CRC and name a printable application, or it
+/// is not taken for MIAM at all.
+fn h1_miam(body: &str, downlink: bool) -> Option<AcarsApp> {
+    static FRAME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"^T[AB.\-][AB][0-9A-Z:()*+#]{4,15}/").unwrap()
+    });
+    let b = body.as_bytes();
+    let frame = if b.len() > 4 && b[0] == b'#' && b[1] == b'T' && b[2].is_ascii_digit() && b[3] == b'B' {
+        &body[4..]
+    } else {
+        body
+    };
+    if !FRAME.is_match(frame) {
+        return None;
+    }
+    let f = miam::parse(frame)?;
+    let miam::MiamFrame::SingleTransfer(p) = &f else { return None };
+    let app_id = p.app_id.as_deref().unwrap_or("");
+    if (p.complete && p.crc_ok == Some(false))
+        || app_id.is_empty()
+        || !app_id.bytes().all(|c| (b'!'..=b'~').contains(&c))
+    {
+        return None;
+    }
+    let inner = miam_inner(&f, downlink).map(Box::new);
+    Some(AcarsApp::Miam { frame: f, inner })
+}
+
 /// Decodes the ACARS message inside a MIAM single transfer: the whole text
 /// when the CRC matches, the text up to its last `/` when the PDU arrived
 /// cut short (the field after it may be cut), nothing otherwise.
@@ -422,10 +455,14 @@ pub fn summary(app: &AcarsApp) -> Option<String> {
         AcarsApp::Bizjet(b) => Some(b.summary()),
         AcarsApp::Miam { frame, inner } => Some(match frame {
             miam::MiamFrame::SingleTransfer(p) => format!(
-                "MIAM v{} {}{}{}{}{}",
+                "MIAM v{} {}{}{}{}{}{}",
                 p.version,
                 p.pdu_type,
                 p.app_id.as_deref().map(|a| format!(" app={a}")).unwrap_or_default(),
+                p.application
+                    .as_ref()
+                    .map(|a| format!(" {}", a.summary()))
+                    .unwrap_or_default(),
                 if p.compressed { format!(" ({} bytes inflated)", p.data_len) } else { String::new() },
                 if p.complete { "" } else { " incomplete" },
                 inner

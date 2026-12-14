@@ -1,0 +1,877 @@
+{
+  "description": "MIAM single transfers in base 41 on H1 and on label MA: LZMA bodies and application bodies (weather observations 0TU, winds 0PW, weather requests, OOOI 2OO, EFB JSON). Shared by acars-decoder-typescript (lib/utils/testdata), xng (crates/xng-acars/tests/fixtures) and microservice-event-digger (testdata); change all three together. Texts come from the decoder tests. raw and remaining are what acars-decoder-typescript gives (scripts/gen_parity_fixtures.ts writes them); the other decoders compare the fields they read.",
+  "cases": [
+    {
+      "name": "Label_MA 1",
+      "label": "MA",
+      "text": "T02!<<,:/k.E`;FOV@!'s.16q6R+p(RK,|D2ujNJhRah?_qrNftWiI-V,@*RQs,tn,FYN$/V1!gNIc6CO;$D,1:.4?dF952;>XP$\"B\"Ok-Fr'0^k?rP]3&UGoPX;\\<F`1mQ_(5_Z\\J01]+t9T9eu6ecjOlC7.H):6MAR4XuqGajJRp&=T3T7j1ipU;'tGF-f0nNn,XY\\/!!G&F*18E3l:kWakhBW\"b31<%oM6)jcY9:;p2\\5E'k3Yr1,d",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "F-HREV",
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 1575788322,
+        "departure_icao": "KSFO",
+        "arrival_icao": "LFPO",
+        "flight_number": "FBU711",
+        "software_version": "S0285,S0385,S0142S0185",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP035",
+          "serial": "000354",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 035"
+        }
+      },
+      "remaining": "TB000000,01,02/035,01,02,4000,00066,3,0,071/A10,06,58,40,+26535,+01198,045,+0493,321723,XXXXXX,--------,0423,+0573/A11,06,58,32,+26356,+01221,041,+0502,324326,XXXXXX,--------,0424,+0614"
+    },
+    {
+      "name": "Label_MA 2",
+      "label": "H1",
+      "sublabel": "DF",
+      "text": "A350,000354,1,1,TB000000/REP035,01,02;H01,035,01,02,4000,00066,.F-HREV,3,0,08,12,19,06,58,42,071/H02,KSFO LFPO,FBU711  ,S0285,S0385,S0142S0185/H03,  /A10,06,58,40,+26535,+01198,045,+0493,321723,XXXXXX,--------,0423,+0573/A11,06,58,32,+26356,+01221,041,+0502,324326,XXXXXX,--------,0424,+0614/:",
+      "decoder": "label-h1-airbus-acms",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "tail": "F-HREV",
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 1575788322,
+        "departure_icao": "KSFO",
+        "arrival_icao": "LFPO",
+        "flight_number": "FBU711",
+        "software_version": "S0285,S0385,S0142S0185",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP035",
+          "serial": "000354",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 035"
+        }
+      },
+      "remaining": "TB000000,01,02/035,01,02,4000,00066,3,0,071/A10,06,58,40,+26535,+01198,045,+0493,321723,XXXXXX,--------,0423,+0573/A11,06,58,32,+26356,+01221,041,+0502,324326,XXXXXX,--------,0424,+0614"
+    },
+    {
+      "name": "Label_MA 3",
+      "label": "MA",
+      "text": "T22!<<2>/k&_k6:\"c1!'s.16q0U2odKk@|D,eVtdm+WF(#Ll8Dja==EY8V4KISInKk%((%5&@p?Z\\NSZ9tj[Xr0rXqe`+A(J,f[fotFmHmS",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Unknown",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "ET-BAY"
+      },
+      "remaining": "A350,000243,1,1,T/incomplete"
+    },
+    {
+      "name": "Label_MA 4",
+      "label": "MA",
+      "text": "T20!<<,B/k&,Z:/=Hs!'iLt0/1h8|*KJNa__;Kes\"hV'&4]J&&&;\"X/O6%0d7TMg5=d7'gcZ:j\"2EiA7k`-`$]f/<L\\63L-&,<Pi[2<O9p^t+Khl*&\\e^,*%4:H<-9Lm>r>q-b^jGP>WX4Dk3IrQ:U4%?]H$4HCd0Z(^Yq+lXXR!=niT!#;:5UAQ`JU@Bfn/*)TSu?G=LuOlLaFSmkGi]eE[!o&j@iX^g0r)T9!Ye)k6aOmSf`8G)8,hS5Fq_trW*!!",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airline Defined Position Report",
+      "raw": {
+        "label": "80",
+        "tail": "EC-NOI",
+        "flight_number": "2501",
+        "day": 2,
+        "departure_icao": "LEMD",
+        "arrival_icao": "MMUN"
+      },
+      "remaining": "3D01 RMPSRV/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N/WCHRR 01/WCHRS --/WCHRC --/UMNR --/MAAS N/BUENAS NOCHES, ETA 0055Z Y NOS HAN PEDIDO UNA WCHR QUE AL PARECER NO TENIAMOS CONSTANCIA DE ELLA, POR SI PODEIS PEDIRLO A OPS CUN. MUCHAS GRACIAS"
+    },
+    {
+      "name": "Label_MA 5",
+      "label": "80",
+      "text": "3D01 RMPSRV 2501/02 LEMD/MMUN .EC-NOI\n/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N/WCHRR 01/WCHRS --/WCHRC --/UMNR --/MAAS N\nBUENAS NOCHES, ETA 0055Z Y NOS HAN PEDIDO UNA WCHR QUE AL PARECER NO TENIAMOS CONSTANCIA DE ELLA, POR SI PODEIS PEDIRLO A OPS CUN. MUCHAS GRACIAS",
+      "decoder": "label-80",
+      "level": "partial",
+      "description": "Airline Defined Position Report",
+      "raw": {
+        "flight_number": "2501",
+        "day": 2,
+        "departure_icao": "LEMD",
+        "arrival_icao": "MMUN",
+        "tail": "EC-NOI"
+      },
+      "remaining": "3D01 RMPSRV/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N/WCHRR 01/WCHRS --/WCHRC --/UMNR --/MAAS N/BUENAS NOCHES, ETA 0055Z Y NOS HAN PEDIDO UNA WCHR QUE AL PARECER NO TENIAMOS CONSTANCIA DE ELLA, POR SI PODEIS PEDIRLO A OPS CUN. MUCHAS GRACIAS"
+    },
+    {
+      "name": "Label_MA 6",
+      "label": "MA",
+      "text": "T.0&HDeF/kSD`2HWSQz[N>qp|",
+      "decoder": "label-ma",
+      "level": "full",
+      "description": "MIAM Acknowledgement",
+      "raw": {
+        "tail": "JA06XJ",
+        "sequence_response": 86
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_MA 7",
+      "label": "MA",
+      "text": "T.0&HDeF/jVEJ5tjckz'O\"1T|",
+      "decoder": "label-ma",
+      "level": "full",
+      "description": "MIAM Acknowledgement",
+      "raw": {
+        "tail": "A7-ALG",
+        "sequence_response": 16
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_MA 8",
+      "label": "MA",
+      "text": "T.0&HDeF/kSD`2HWSQ&-)\\1[N>qp|",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "MIAM Acknowledgement",
+      "raw": {
+        "tail": "JA06XJ",
+        "sequence_response": 86
+      },
+      "remaining": "result=nack"
+    },
+    {
+      "name": "Label_MA 9",
+      "label": "MA",
+      "text": "T.0&HDeF/kSD`2HWSRz[N>qp|",
+      "decoder": "label-ma",
+      "level": "full",
+      "description": "MIAM Acknowledgement",
+      "raw": {
+        "tail": "JA06XJ",
+        "sequence_response": 86
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_MA 10",
+      "label": "MA",
+      "text": "T.0&HDeG/kSD`2HWSQz[N>qp|",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "MIAM Acknowledgement",
+      "raw": {
+        "tail": "JA06XJ",
+        "sequence_response": 86
+      },
+      "remaining": "incomplete"
+    },
+    {
+      "name": "Label_MA 11",
+      "label": "MA",
+      "text": "T22!<<,(/l\"8X0NqZ+!'s.16q5u3#f$E?|78N:\\JhRU\\Ps)o3[uJW9In`*.&])8=LA-0/4,nQQ2XTUp[a@-fUc&ulQnEc]=PCC7*^PGTgf*7b_9gAa4dgi\\jN)b)KdZuU^j+5B\"dI]`U8PidMgolb8fO:20=bu[`_t9Mij\\.20Q'NfWAMrd[ai';`&4r;R+0c38bI(<</T/4LiO!qb`FJ?V++MVmS=+Hl3..f",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "N500ZZ",
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 1796709521,
+        "software_version": "S0385,S0685,CDAU041024",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP216",
+          "serial": "000123",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "FAILURE: TOO MUCH WASTE IN LEFT HAND TANK"
+        }
+      },
+      "remaining": "TB000000,81,01/216,81,01,2060,03728,3,0,010/A01,0,XXXXX,00600,X,1,0,1,011,011,1,1"
+    },
+    {
+      "name": "Label_MA 12",
+      "label": "H1",
+      "sublabel": "DF",
+      "text": "A350,000123,1,1,TB000000/REP216,81,01;H01,216,81,01,2060,03728,.N500ZZ,3,0,08,12,26,05,58,41,010/H02,---------,----------,S0385,S0685,CDAU041024/H03,FAILURE: TOO MUCH WASTE IN LEFT HAND TANK/A01,0,XXXXX,00600,X,1,0,1,011,011,1,1/:",
+      "decoder": "label-h1-airbus-acms",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "tail": "N500ZZ",
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 1796709521,
+        "software_version": "S0385,S0685,CDAU041024",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP216",
+          "serial": "000123",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "FAILURE: TOO MUCH WASTE IN LEFT HAND TANK"
+        }
+      },
+      "remaining": "TB000000,81,01/216,81,01,2060,03728,3,0,010/A01,0,XXXXX,00600,X,1,0,1,011,011,1,1"
+    },
+    {
+      "name": "Label_MA 13",
+      "label": "MA",
+      "text": "T12!<<+b/k.E`>$=3H!!,VF6q1]N)Tr*\\|5r1AP/2/b31c70B0e>%1<'i8m0JG1702b580K:d<0JP+40fqZT2D7g-/5&]):EW>#:e*/m/2o+10f1[C0JG%01,V'H0JG%32DR0H0JG%70eb:4/N#I@/2B%?/28h=/6FGZ/2Sn3/2/V40e>.@/3#R>1cHsF3%m;m",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "F-HZZA",
+        "departure_icao": "KMCO",
+        "arrival_icao": "LFPG",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP081",
+          "serial": "000456",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 081"
+        }
+      },
+      "remaining": "TB000000,01,01/A06/0,7,+143400,-259100,0626300,4100,-570,246,109,X,3,4,0,0,51,48,87,47,88"
+    },
+    {
+      "name": "Label_MA 14",
+      "label": "H1",
+      "sublabel": "DF",
+      "text": "A350,000456,1,1,TB000000/REP081,01,01;A06/NX,KMCO LFPG/0,7,+143400,-259100,0626300,4100,-570,246,109,X,3,4,0,0,51,48,87,47,88/:",
+      "decoder": "label-h1-airbus-acms",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "departure_icao": "KMCO",
+        "arrival_icao": "LFPG",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP081",
+          "serial": "000456",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 081"
+        }
+      },
+      "remaining": "TB000000,01,01/A06/0,7,+143400,-259100,0626300,4100,-570,246,109,X,3,4,0,0,51,48,87,47,88"
+    },
+    {
+      "name": "Label_MA 15",
+      "label": "MA",
+      "text": "T12!<<+b/hTIB9NkV6!!,VF6q1*^QbNM#|5r1AP/2/b30JYC70e>%1<'i8m0JG1702b580K:d<0JP+40fqZT2D7g-/65;480CQ$;FE/l/2o+10K:gB0JG%.1bq$F0JG%32DR0H0JG%61GCL6/Mf=>/2B(A/2/n=/6FGZ/2Jh2/2/V40e>.@/2oO>3&iHK2_R2l",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "B-LZZ",
+        "departure_icao": "VHHH",
+        "arrival_icao": "KORD",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP081",
+          "serial": "000022",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 081"
+        }
+      },
+      "remaining": "TB000000,01,01/A06/0,7,+082100,+428100,0626300,3300,-370,257,046,X,3,3,0,0,51,48,78,88,87"
+    },
+    {
+      "name": "Label_MA 16",
+      "label": "H1",
+      "sublabel": "DF",
+      "text": "A350,000022,1,1,TB000000/REP081,01,01;A06/NX,VHHH KORD/0,7,+082100,+428100,0626300,3300,-370,257,046,X,3,3,0,0,51,48,78,88,87/:",
+      "decoder": "label-h1-airbus-acms",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "departure_icao": "VHHH",
+        "arrival_icao": "KORD",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP081",
+          "serial": "000022",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 081"
+        }
+      },
+      "remaining": "TB000000,01,01/A06/0,7,+082100,+428100,0626300,3300,-370,257,046,X,3,3,0,0,51,48,78,88,87"
+    },
+    {
+      "name": "Label_MA 17",
+      "label": "MA",
+      "text": "T12!<<,=/jq9W>$>*(!'s.16q0k]Aiftm|SPQj-_CuDrQ0qoA,u.&6;eW-[*YJMYe.&3kYTWpP\\4&_X%/;A(IU15j4@+!',)kNgjClM@[3mO1GDhakT+#''RRT$!ep6Pl%K`a8(^jQ\"*^5,N#V908frUZ;[]8X6l>>k./AmS_]Z*iZ19%:4+[r:4a6",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "D-AZZZ",
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 1796709486,
+        "departure_icao": "KJFK",
+        "arrival_icao": "EDDM",
+        "flight_number": "DLH400",
+        "software_version": "S0385,S0685,A1ACC11003",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP002",
+          "serial": "000789",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 002"
+        }
+      },
+      "remaining": "TB000000,02,04/002,02,04,5000,00931,3,0,080/H03,S/incomplete"
+    },
+    {
+      "name": "Label_MA 18",
+      "label": "H1",
+      "sublabel": "DF",
+      "text": "A350,000789,1,1,TB000000/REP002,02,04;H01,002,02,04,5000,00931,.D-AZZZ,3,0,08,12,26,05,58,06,080/H02,KJFK EDDM,DLH400  ,S0385,S0685,A1ACC11003/",
+      "decoder": "label-h1-airbus-acms",
+      "level": "partial",
+      "description": "Airbus ACMS Report",
+      "raw": {
+        "tail": "D-AZZZ",
+        "month": 12,
+        "day": 8,
+        "message_timestamp": 1796709486,
+        "departure_icao": "KJFK",
+        "arrival_icao": "EDDM",
+        "flight_number": "DLH400",
+        "software_version": "S0385,S0685,A1ACC11003",
+        "maintenance": {
+          "family": "airbus_acms",
+          "report": "REP002",
+          "serial": "000789",
+          "aircraft_type": "A350",
+          "part": 1,
+          "parts": 1,
+          "name": "Airbus ACMS Report 002"
+        }
+      },
+      "remaining": "TB000000,02,04/002,02,04,5000,00931,3,0,080"
+    },
+    {
+      "name": "Label_MA 19",
+      "label": "MA",
+      "text": "T12!<<+F/l\"8X0NqWj!'s.16q1a_\\6/e3|*K7fH`#oHj>>Zml:]b^VArImsrYmk\\f4t!2dk'N7f;^3EUC9K[WZ+fk&JEW9",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Unknown",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "N500ZZ"
+      },
+      "remaining": "GOOD MORNING PLEASE ADVISE THE STATION/incomplete"
+    },
+    {
+      "name": "Label_MA 20",
+      "label": "MA",
+      "text": "T10!<<+H/l\"8X0NqWl!'jCAjb=WT|*R)nC_]T?jd8mCPC/Du30YnA;_MnA1,Y\\2]TCY[P`%#<@7B46>ia-P;.8/$gILt'b3t?=\"",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Unknown",
+      "raw": {
+        "label": "Q9",
+        "tail": "N500ZZ"
+      },
+      "remaining": "REQ/ONE WHEELCHAIR ON ARRIVAL/CATERING TOP UP FOR T/incomplete"
+    },
+    {
+      "name": "Label_MA 21",
+      "label": "Q9",
+      "text": "REQ/ONE WHEELCHAIR ON ARRIVAL/",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "REQ/ONE WHEELCHAIR ON ARRIVAL/"
+    },
+    {
+      "name": "Label_MA 22",
+      "label": "MA",
+      "text": "T10!Xeu.3&$+r|1INoO+Atp1;c6X=0K:dB0/,.(9LVZD025/@:*;/X6S2JF=q(fl9L2]%=YE-.66KDa9gqH9+AORg77/1m03:G<+AORk5u\\t%01Jr19H[(1",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Airline Defined Position Report",
+      "raw": {
+        "label": "80",
+        "flight_number": "0812",
+        "day": 2,
+        "departure_icao": "LEMD",
+        "arrival_icao": "MMUN",
+        "tail": "EC-ZZZ"
+      },
+      "remaining": "3D01 RMPSRV/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N"
+    },
+    {
+      "name": "Label_MA 23",
+      "label": "80",
+      "text": "3D01 RMPSRV 0812/02 LEMD/MMUN .EC-ZZZ\r\n/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N",
+      "decoder": "label-80",
+      "level": "partial",
+      "description": "Airline Defined Position Report",
+      "raw": {
+        "flight_number": "0812",
+        "day": 2,
+        "departure_icao": "LEMD",
+        "arrival_icao": "MMUN",
+        "tail": "EC-ZZZ"
+      },
+      "remaining": "3D01 RMPSRV/LAV Y/CAB Y/MEDA N/SEC N/WAS N/WAT N/FUEL N"
+    },
+    {
+      "name": "Label_MA 24",
+      "label": "MA",
+      "text": "T22!<<,(/l\"8X0NqZ-!'s.16q5u3;ORRc|78N:\\JhRU\\Ps)o3[uJW9In`*.&])8=LA-0/4,nQQ2XTUp[a@-fUc&ulQnEc]=PCC7*^PGTgf*7b_9gAa4dgi\\jN)b)KdZuU^j+5B\"dI]`U8PidMgolb8fO:20=bu[`_t9Mij\\.20Q'NfWAMrd[ai';`&4r;R+0c38bI(<</T/4LiO!qb`FJ?V++MVmS=+Hl3..f",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "Unknown",
+      "raw": {
+        "label": "H1",
+        "sublabel": "DF",
+        "tail": "N500ZZ"
+      },
+      "remaining": "A350,000123,1,1,TB000000/REP216,81,01;H01,216,81,01,2060,03728,.N500ZZ,3,0,08,12,26,05,58,41,010/H02,---------,----------,S0385,S0685,CDAU041024/H03,FAILURE: TOO MUCH WASTE IN LEFT HAND TANK/A01,0,XXXXX,00600,X,1,0,1,011,011,1,1/:/crc failed"
+    },
+    {
+      "name": "Label_MA 25",
+      "label": "MA",
+      "text": "bcbj$iu+_Cf.Ra>8PX(('6$)QBs@5W7eEFm/O!'Wa&iC_YACJBgI+OH6(oC\"TSN&",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "bcbj$iu+_Cf.Ra>8PX(('6$)QBs@5W7eEFm/O!'Wa&iC_YACJBgI+OH6(oC\"TSN&"
+    },
+    {
+      "name": "Label_MA 26",
+      "label": "MA",
+      "text": "T00!<<*J/l\",V1Ggrj!!?D%3Ee6p&i<X6|_^L%d",
+      "decoder": "label-ma",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "ZQ9Z42"
+      },
+      "remaining": "_^L%d/incomplete"
+    },
+    {
+      "name": "Label_H1_MIAM 1",
+      "label": "H1",
+      "text": "#T2BTBB0C:01X7EVD0YMYO/23:Q*KJLG1Y1TDJX*ER)1DTI6Q55HIF35BAB29NU*OIWZVEC91GJ*3J*ZGIIB0UKSGH9ESCMO8*H5K(V706A",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "Weather Report",
+      "raw": {
+        "miam_application": "0TU",
+        "day": 24,
+        "departure_icao": "ENGM",
+        "arrival_icao": "EDDM",
+        "weather_observations": [
+          {
+            "latitude": 58.78833,
+            "longitude": 10.3,
+            "day": 24,
+            "time": 64200,
+            "altitude": 33410,
+            "temperature": -54,
+            "windDirection": 259,
+            "windSpeed": 83
+          }
+        ],
+        "sublabel": "T2"
+      },
+      "remaining": "04EP/G XXXX 25 00 B03QR"
+    },
+    {
+      "name": "Label_H1_MIAM 2",
+      "label": "H1",
+      "text": "TBB0C:01X7EVD0YMYO/23:Q*KJLG1Y1TDJX*ER)1DTI6Q55HIF35BAB29NU*OIWZVEC91GJ*3J*ZGIIB0UKSGH9ESCMO8*H5K(V706A",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "Weather Report",
+      "raw": {
+        "miam_application": "0TU",
+        "day": 24,
+        "departure_icao": "ENGM",
+        "arrival_icao": "EDDM",
+        "weather_observations": [
+          {
+            "latitude": 58.78833,
+            "longitude": 10.3,
+            "day": 24,
+            "time": 64200,
+            "altitude": 33410,
+            "temperature": -54,
+            "windDirection": 259,
+            "windSpeed": 83
+          }
+        ]
+      },
+      "remaining": "04EP/G XXXX 25 00 B03QR"
+    },
+    {
+      "name": "Label_H1_MIAM 3",
+      "label": "H1",
+      "text": "TBB0DB01X7EVD3BX87/BYXXERTNK1(2YD:Y03UMTGTT:5PDNXVHDUA0RAIJEHW6:NZN1UT5LDS265HPEWQ6B)WAP6B05Q1:UF4*FF6KCK27ZN0MESV62KXXUP7C4(+7NK6P*E9)U)BK0LC0S6ODHZVAQSN7XMV9XNI(ELY):AJQBS54)RAWMEI74MK6G4(RR9KXZKP9::WBMIOTOO))2ZUNL22:PEL*KSB:*BX88DAM1PK5G)EPQFZBWT+I8J2MFW3K4TN",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "Weather Report",
+      "raw": {
+        "miam_application": "0TU",
+        "day": 13,
+        "departure_icao": "EDDM",
+        "arrival_icao": "EGLL",
+        "weather_observations": [
+          {
+            "latitude": 48.47,
+            "longitude": 7.945,
+            "day": 13,
+            "time": 33840,
+            "altitude": 37970,
+            "temperature": -63.3,
+            "windDirection": 284,
+            "windSpeed": 17
+          },
+          {
+            "latitude": 48.51167,
+            "longitude": 7.78,
+            "day": 13,
+            "time": 33900,
+            "altitude": 37970,
+            "temperature": -63,
+            "windDirection": 289,
+            "windSpeed": 20
+          },
+          {
+            "latitude": 48.55167,
+            "longitude": 7.615,
+            "day": 13,
+            "time": 33960,
+            "altitude": 37970,
+            "temperature": -62.8,
+            "windDirection": 287,
+            "windSpeed": 23
+          },
+          {
+            "latitude": 48.59,
+            "longitude": 7.455,
+            "day": 13,
+            "time": 34020,
+            "altitude": 37970,
+            "temperature": -62.5,
+            "windDirection": 291,
+            "windSpeed": 33
+          },
+          {
+            "latitude": 48.63,
+            "longitude": 7.29667,
+            "day": 13,
+            "time": 34080,
+            "altitude": 37970,
+            "temperature": -62.3,
+            "windDirection": 275,
+            "windSpeed": 20
+          },
+          {
+            "latitude": 48.67167,
+            "longitude": 7.13333,
+            "day": 13,
+            "time": 34140,
+            "altitude": 37710,
+            "temperature": -61.8,
+            "windDirection": 289,
+            "windSpeed": 25
+          }
+        ]
+      },
+      "remaining": "04EP/G XXXX 23 :: JGA-P/G XXXX 23 :: B8L;T/G XXXX 23 :: J8;KU/G XXXX 23 :: RGJ2R/G XXXX 23 :: I0FRV/G XXXX 23 10 9XM;T"
+    },
+    {
+      "name": "Label_H1_MIAM 4",
+      "label": "H1",
+      "text": "T-B0DJ00A7EVD3IX87/04EP21LSZHEDDFN47277E00829410350418P013256016GXXXX2000APA-P",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "Weather Report",
+      "raw": {
+        "miam_application": "0TU",
+        "day": 21,
+        "departure_icao": "LSZH",
+        "arrival_icao": "EDDF",
+        "weather_observations": [
+          {
+            "latitude": 47.46167,
+            "longitude": 8.49,
+            "day": 21,
+            "time": 38100,
+            "altitude": 4180,
+            "temperature": 1.3,
+            "windDirection": 256,
+            "windSpeed": 16
+          }
+        ]
+      },
+      "remaining": "04EP/G XXXX 20 00 APA-P"
+    },
+    {
+      "name": "Label_H1_MIAM 5",
+      "label": "H1",
+      "text": "TBB0CU00A7QWACK5)L/IUYEYGHS58Y+AMKAGJ58F5A5IKAFGJ8Y+9(SJ1K",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "2AC",
+        "miam_data": {
+          "apt": "EDDM",
+          "type": "A"
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_H1_MIAM 6",
+      "label": "H1",
+      "text": "TBB0CU03V7ERDGESW4/E6S035069)+H)+H)+H)Y83OAT)07I+ZHARX+ZVSN47:8)MI65YJ0W2VT):UGLQVC7O)2FD*MRCON*2F(F832SR9ZXRC+NS831C6N)2RVLXB*4153RFHBP)+GEX(000",
+      "decoder": "label-h1-miam",
+      "level": "full",
+      "description": "Pilot Weather Information",
+      "raw": {
+        "miam_application": "0PW",
+        "wind_data": [
+          {
+            "waypoint": {
+              "name": "ABCDE"
+            },
+            "flightLevel": 380,
+            "windDirection": 230,
+            "windSpeed": 28,
+            "temperature": {
+              "flightLevel": 380,
+              "degreesC": -50
+            }
+          },
+          {
+            "waypoint": {
+              "name": "ABCDE"
+            },
+            "flightLevel": 340,
+            "windDirection": 231,
+            "windSpeed": 30,
+            "temperature": {
+              "flightLevel": 340,
+              "degreesC": -44
+            }
+          },
+          {
+            "waypoint": {
+              "name": "ABCDE"
+            },
+            "flightLevel": 300,
+            "windDirection": 232,
+            "windSpeed": 31,
+            "temperature": {
+              "flightLevel": 300,
+              "degreesC": -36
+            }
+          }
+        ],
+        "descent_winds": [
+          {
+            "flightLevel": 100,
+            "windDirection": 24,
+            "windSpeed": 6
+          }
+        ]
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_H1_MIAM 7",
+      "label": "H1",
+      "text": "T-B0FL00A7ECDEZU(L/EGSS,EGNX,EGBB,",
+      "decoder": "label-h1-miam",
+      "level": "full",
+      "description": "Weather Request",
+      "raw": {
+        "miam_application": "0AW",
+        "weather_request": {
+          "kind": "METAR",
+          "stations": [
+            "EGSS",
+            "EGNX",
+            "EGBB"
+          ]
+        }
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_H1_MIAM 8",
+      "label": "H1",
+      "text": "TAB0EU01X7R5C2KAR3/H)M7J9TN:1(8YH4:+16ZZ8TYGU86GOLRMXU5IT9HFDSY0Z12SNUDJYW+)G(XS)Q1EY1F(H5NYK6A5A1D7F:OOJI4:SS+W6E(87XM(B2F2KRJ9L:IY1EL)EXV5X7GBPX1RG0CB:0OXPL0R(EFFDNE6:V1USAP4IZE0:OS7O7DJ3F:37JJK(SZ(0)",
+      "decoder": "label-h1-miam",
+      "level": "full",
+      "description": "Out/Off/On/In Report",
+      "raw": {
+        "miam_application": "2OO",
+        "flight_number": "LH906",
+        "departure_day": 3,
+        "departure_icao": "EDDF",
+        "scheduled_departure_time": 40200,
+        "out_time": 40740,
+        "off_time": 41580,
+        "on_time": 45660,
+        "in_time": 46020,
+        "out_fuel": 5200,
+        "in_fuel": 2580
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_H1_MIAM 9",
+      "label": "H1",
+      "text": "T.B0EC00A7EPAEN)Y8/",
+      "decoder": "label-h1-miam",
+      "level": "full",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "0NC"
+      },
+      "remaining": null
+    },
+    {
+      "name": "Label_H1_MIAM 10",
+      "label": "H1",
+      "text": "#T2BTBB0D300Q7L0C)*Q7*/1M01LYMUEOZWESHWH:EVH07ZW+IKKB2H)3*FAF19VYNI5WJW:KLQDP)I3GRPVASYLTT)UOM47(5U69(:L4Z2XWNZU354H7M5JPBM35Z4WQY+7KDL2*GKXFJ4LXB(QP15Z56QVWPUD70HDH2D",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "1TU",
+        "sublabel": "T2"
+      },
+      "remaining": "1M01LYMUEOZWESHWH:EVH07ZW+IKKB2H)3*FAF19VYNI5WJW:KLQDP)I3GRPVASYLTT)UOM47(5U69(:L4Z2XWNZU354H7M5JPBM35Z4WQY+7KDL2*GKXFJ4LXB(QP15Z56QVWPUD70HDH2D"
+    },
+    {
+      "name": "Label_H1_MIAM 11",
+      "label": "H1",
+      "text": "TBB0D300Q7L0C)*Q7*/1M01LYMUEOZWESHWH:EVH07ZW+IKKB2H)3*FAF19VYNI5WJW:KLQDP)I3GRPVASYLTT)UOM47(5U69(:L4Z2XWNZU354H7M5JPBM35Z4WQY+7KDL2*GKXFJ4LXB(QP15Z56QVWPUD70HDH2D",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "1TU"
+      },
+      "remaining": "1M01LYMUEOZWESHWH:EVH07ZW+IKKB2H)3*FAF19VYNI5WJW:KLQDP)I3GRPVASYLTT)UOM47(5U69(:L4Z2XWNZU354H7M5JPBM35Z4WQY+7KDL2*GKXFJ4LXB(QP15Z56QVWPUD70HDH2D"
+    },
+    {
+      "name": "Label_H1_MIAM 12",
+      "label": "H1",
+      "text": "TBB0D(00Q7KRC3SFYF/1M01LYAS*AR2)D4DY02*6M:(2HQ8TE2H(3*FB5A2I7C)VXX*YGUE0OG3LTEUS1CFML0F(0(J",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "1FO"
+      },
+      "remaining": "1M01LYAS*AR2)D4DY02*6M:(2HQ8TE2H(3*FB5A2I7C)VXX*YGUE0OG3LTEUS1CFML0F(0(J"
+    },
+    {
+      "name": "Label_H1_MIAM 13",
+      "label": "H1",
+      "text": "TAB0C)01X7EVC*DJK9/GTQTGDTNK2L5YFI:H5V7WFQANU96LJJXCPU*BGY)AVKU2OH*:SU:U1J+96)OXF:QPO(+VS9UOKS0T5P5C0IZALZ19KAQESSLXG547ZCTRUI5H7N2K:W9O6426HBCG5UWI5PZO:NZSBKZN6UN394XUI)H8Z(ZX3852)Q1+1YZEEUMT1(9Q)Q6(U+O:FL",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "0TU"
+      },
+      "remaining": "04EP21LGAVEDDFN38093E02354905021091M020293042GXXXX25::B8A-P\nN38127E02349305031318M053285041GXXXX25::B8A-P\nN38164E02343205041561M103277047GXXXX25::B83QR\nN38201E02337105051799M168278051GXXXX25::B8ZJQ\nN382/incomplete"
+    },
+    {
+      "name": "Label_H1_MIAM 14",
+      "label": "H1",
+      "text": "TAB0DT00Q7XKAJ)YTP/1M01LYQ2MJMX17TEXN1O3L0BDG(OVG2H)3*FA+0OF7Q992AK89AKSKP8BIG(PPJFO34YVZ26T80:VZ(I*KZXEC8I8I3A(ZL6VSPRVYD3OEMWT((JQ0G*:HZD8ACV76OELNV88QAAKW7L7YR(:JA3OXCZ8J7S60XUPEU8I(4:6NUQG)B0CK19U(*ILYO",
+      "decoder": "label-h1-miam",
+      "level": "partial",
+      "description": "MIAM Message",
+      "raw": {
+        "miam_application": "3TD"
+      },
+      "remaining": "1M01LYQ2MJMX17TEXN1O3L0BDG(OVG2H)3*FA+0OF7Q992AK89AKSKP8BIG(PPJFO34YVZ26T80:VZ(I*KZXEC8I8I3A(ZL6VSPRVYD3OEMWT((JQ0G*:HZD8ACV76OELNV88QAAKW7L7YR(:JA3OXCZ8J7S60XUPEU8I(4:6NUQG)B0CK19U(*ILYO/incomplete"
+    },
+    {
+      "name": "Label_H1_MIAM 15",
+      "label": "H1",
+      "text": "T-B0DJ00A7EVD3IX87/04EP21LSZHEDDFN47277E00829410350418P013256016GXXXX2000APA-Q",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "T-B0DJ00A7EVD3IX87/04EP21LSZHEDDFN47277E00829410350418P013256016GXXXX2000APA-Q"
+    },
+    {
+      "name": "Label_H1_MIAM 16",
+      "label": "H1",
+      "text": "T.B0EC02EMZ088JBE:/",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "T.B0EC02EMZ088JBE:/"
+    },
+    {
+      "name": "Label_H1_MIAM 17",
+      "label": "H1",
+      "text": "TBA AT GATE",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "TBA AT GATE"
+    },
+    {
+      "name": "Label_H1_MIAM 18",
+      "label": "H1",
+      "text": "TBB0 NOT A FRAME/",
+      "decoder": "none",
+      "level": "none",
+      "description": "Not Decoded",
+      "raw": {},
+      "remaining": "TBB0 NOT A FRAME/"
+    }
+  ]
+}
