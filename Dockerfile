@@ -81,13 +81,44 @@ RUN . /opt/xng-build-env && \
     cargo build --release --bin xng $CARGO_ARGS && \
     cp "$OUT" /usr/local/bin/xng
 
+# SoapySDR module for SDRplay RSPs (SoapySDRPlay3, MIT licence), built for
+# the image's architecture. It compiles against SDRplay's API headers and
+# library, fetched from sdrplay.com for this stage only: the image carries
+# none of SDRplay's files. A device downloads the API itself once its owner
+# accepts SDRplay's licence (XNG_SDRPLAY_LICENSE, packaging/docker/entrypoint.sh).
+FROM debian:bookworm-slim AS soapy-sdrplay
+ARG SDRPLAY_API_VERSION=3.15.2
+ARG SOAPY_SDRPLAY3_TAG=soapy-sdrplay3-0.5.3
+ARG SOAPY_SDRPLAY3_COMMIT=6cc31316b730503cee3e30906ff1975175a16400
+ARG SDRPLAY_API_URL=https://www.sdrplay.com/software/SDRplay_RSP_API-Linux-${SDRPLAY_API_VERSION}.run
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git g++ cmake make libsoapysdr-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN set -e; \
+    curl -fsSL --retry 3 -o api.run "$SDRPLAY_API_URL"; \
+    sh ./api.run --noexec --target api </dev/null >/dev/null 2>&1 \
+        || sh ./api.run --accept --noexec --target api </dev/null >/dev/null; \
+    lib="$(ls "api/$(dpkg --print-architecture)"/libsdrplay_api.so.* | head -n 1)"; \
+    git clone -q --depth 1 --branch "$SOAPY_SDRPLAY3_TAG" https://github.com/pothosware/SoapySDRPlay3 src; \
+    test "$(git -C src rev-parse HEAD)" = "$SOAPY_SDRPLAY3_COMMIT"; \
+    cmake -S src -B b -DCMAKE_BUILD_TYPE=Release \
+        -DLIBSDRPLAY_INCLUDE_DIRS=/build/api/inc -DLIBSDRPLAY_LIBRARIES="/build/$lib"; \
+    cmake --build b -j"$(nproc)"; \
+    mkdir -p /out; cp b/libsdrPlaySupport.so /out/
+
 FROM debian:bookworm-slim
 
+# curl fetches SDRplay's API on devices that accept its licence.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsoapysdr0.8 soapysdr-module-all ca-certificates \
+    libsoapysdr0.8 soapysdr-module-all ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/xng /usr/local/bin/xng
+# Off SoapySDR's search path until the entrypoint finds the SDRplay API.
+COPY --from=soapy-sdrplay /out/libsdrPlaySupport.so /usr/local/lib/xng/soapy-sdrplay/
+COPY packaging/docker/entrypoint.sh /usr/local/bin/xng-entrypoint
+COPY packaging/docker/xng-sdrplay-api /usr/local/bin/xng-sdrplay-api
 # The binary starts on this architecture with the libraries installed above.
 RUN xng --version
 
@@ -99,5 +130,5 @@ ENV XDG_CACHE_HOME=/var/cache
 ENV XNG_STATE_DIR=/var/cache/xng
 VOLUME /var/cache/xng
 
-ENTRYPOINT ["xng"]
+ENTRYPOINT ["xng-entrypoint"]
 CMD ["--version"]

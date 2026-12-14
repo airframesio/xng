@@ -1,0 +1,40 @@
+#!/bin/sh
+# Download SDRplay's API for Linux from sdrplay.com and keep the library
+# and service for this machine's architecture in DIR (the entrypoint runs
+# this when XNG_SDRPLAY_LICENSE=accept). Nothing of SDRplay's ships in the
+# image: each device fetches it from SDRplay.
+#
+# usage: xng-sdrplay-api DIR
+set -eu
+
+dir="$1"
+ver="${XNG_SDRPLAY_API_VERSION:-3.15.2}"
+url="${XNG_SDRPLAY_API_URL:-https://www.sdrplay.com/software/SDRplay_RSP_API-Linux-$ver.run}"
+arch="$(dpkg --print-architecture)"
+case "$arch" in
+    amd64|arm64|armhf) ;;
+    *) echo "xng-sdrplay-api: SDRplay has no API for $arch" >&2; exit 1 ;;
+esac
+
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+echo "xng: downloading the SDRplay API $ver from $url" >&2
+curl -fsSL --retry 3 --connect-timeout 20 -o "$tmp/api.run" "$url"
+# A makeself archive: unpack it without running SDRplay's installer (it
+# writes systemd units and udev rules for a desktop, not a container).
+# The licence was accepted through XNG_SDRPLAY_LICENSE.
+cd "$tmp"
+sh ./api.run --noexec --target x </dev/null >/dev/null 2>&1 \
+    || sh ./api.run --accept --noexec --target x </dev/null >/dev/null
+lib="$(ls x/"$arch"/libsdrplay_api.so.* 2>/dev/null | head -n 1)"
+if [ -z "$lib" ] || [ ! -f x/"$arch"/sdrplay_apiService ]; then
+    echo "xng-sdrplay-api: the download holds no $arch library and service" >&2
+    exit 1
+fi
+mkdir -p "$dir"
+cp "$lib" "$dir/"
+ln -sf "$(basename "$lib")" "$dir/libsdrplay_api.so.3"
+cp x/"$arch"/sdrplay_apiService "$dir/"
+chmod 755 "$dir/sdrplay_apiService"
+[ -f x/sdrplay_license.txt ] && cp x/sdrplay_license.txt "$dir/" || true
+echo "xng: SDRplay API $ver installed in $dir" >&2

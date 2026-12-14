@@ -105,6 +105,9 @@ pub fn resolve_tune_auto(
         None if sonde_wide(mode, tune, sdr) => SONDE_WIDE_RATE,
         None => plan_rate,
     };
+    // HackRF and SDRplay need wider captures than the plan's (aliasing,
+    // IF filter steps): see sdr_defaults.
+    let floor = crate::sdr_defaults::auto_rate_floor(sdr, mode, floor);
     let rate = match tune.sample_rate {
         Some(r) => r,
         None => {
@@ -117,7 +120,12 @@ pub fn resolve_tune_auto(
                     r as u64
                 );
             }
-            if r != plan_rate {
+            if r != plan_rate && r == floor && floor > plan_rate {
+                tracing::info!(
+                    "auto-tune: {} S/s for this radio (its filters need captures this wide)",
+                    r as u64
+                );
+            } else if r != plan_rate {
                 tracing::info!(
                     "auto-tune: {}",
                     crate::commands::scan::rate_change_reason(&caps, mode, r, plan_rate)
@@ -169,6 +177,23 @@ pub fn resolve_tune_auto(
             rate as u64
         );
         return Ok((mode, rate, center, channels));
+    }
+
+    // Iridium on a wide capture: one wideband burst hunter at the capture
+    // centre (a channel at zero offset), placed to hear the ring alert and
+    // as many duplex channels as fit.
+    if mode == xng_types::Mode::Iridium && tune.center_freq.is_none() {
+        let usable = crate::sdr_defaults::usable_width(sdr, rate);
+        if let Some(center) = crate::sdr_defaults::iridium_wide_center(rate, usable) {
+            let half = usable / 2.0;
+            tracing::info!(
+                "auto-tune: Iridium wideband over {:.3} to {:.3} MHz at {} S/s",
+                (center as f64 - half) / 1e6,
+                (center as f64 + half) / 1e6,
+                rate as u64
+            );
+            return Ok((mode, rate, center, vec![center]));
+        }
     }
 
     // Explicit center, channels from the plan: keep plan channels that
@@ -279,5 +304,48 @@ mod rate_tests {
         assert_eq!(choose_rate(&mini, Mode::Airband, floor(4.8)), 6_000_000.0);
         assert_eq!(choose_rate(&r2, Mode::Airband, floor(4.8)), 10_000_000.0);
         assert_eq!(choose_rate(&r2, Mode::Airband, floor(8.0)), 10_000_000.0);
+    }
+}
+
+#[cfg(test)]
+mod radio_default_tests {
+    use super::{resolve_tune_auto, Tune};
+
+    fn tune(mode: &str) -> Tune {
+        Tune {
+            mode: mode.into(),
+            sample_rate: None,
+            center_freq: None,
+            channels: Vec::new(),
+            receiver_pos: None,
+            filter_labels: Vec::new(),
+            exclude_labels: Vec::new(),
+            demod_effort: None,
+            max_ppm: None,
+        }
+    }
+
+    // No radio is attached, so the rate probe comes back empty and the
+    // floor decides, as it does when the driver can't be asked.
+    #[test]
+    fn iridium_on_a_hackrf_hunts_a_wide_capture() {
+        let (_, rate, center, channels) = resolve_tune_auto(&tune("iridium"), "driver=hackrf,serial=none").unwrap();
+        assert_eq!(rate, 10_000_000.0);
+        assert_eq!(center, 1_623_350_000);
+        assert_eq!(channels, vec![center]);
+    }
+
+    #[test]
+    fn hackrf_acars_runs_at_8_msps() {
+        let (_, rate, _, channels) = resolve_tune_auto(&tune("acars"), "driver=hackrf,serial=none").unwrap();
+        assert_eq!(rate, 8_000_000.0);
+        assert!(!channels.is_empty());
+    }
+
+    #[test]
+    fn rtl_iridium_keeps_the_plan() {
+        let (_, rate, _, channels) = resolve_tune_auto(&tune("iridium"), "driver=rtlsdr,serial=none").unwrap();
+        assert!(rate < 3_000_000.0);
+        assert!(channels.len() > 1 || rate < 6e6);
     }
 }

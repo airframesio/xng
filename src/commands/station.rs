@@ -423,7 +423,7 @@ pub fn build(
     st: &StationFile,
     console: crate::outputs::console::ConsoleFormat,
 ) -> anyhow::Result<Vec<(Box<dyn xng_sdr::IqSource>, crate::runtime::SessionConfig)>> {
-    use crate::sdr_open::open_sdr;
+    use crate::sdr_open::{open_sdr, open_sdr_for};
     use crate::tuning::{parse_receiver_pos, parse_tune, resolve_tune_auto};
     use xng_sdr::{FileIqSource, IqFormat};
 
@@ -624,7 +624,7 @@ pub fn build(
         let (source, sdr_info): (Box<dyn xng_sdr::IqSource>, Option<xng_types::SdrInfo>) =
             match (&sess.sdr, &sess.file) {
                 (Some(sdr), None) => {
-                    let (src, backend) = open_sdr(sdr, rate, center_hz, sess.gain)?;
+                    let (src, backend) = open_sdr_for(sdr, rate, center_hz, sess.gain, Some(mode))?;
                     let (src, radio) = crate::radio_stats::tap(src, sdr, backend);
                     let src = crate::radio_stats::meter(src, &radio, mode.as_str());
                     let info = xng_types::SdrInfo {
