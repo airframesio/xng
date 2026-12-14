@@ -825,6 +825,11 @@ impl AirbandMultiChannelDecoder {
     /// the bin edges still channelize. Shared decimation only helps when the
     /// channels sit in a narrow part of the capture.
     fn front(input_rate: f64, offsets: &[f64], passband: f64) -> Result<Front, String> {
+        // The banks snap a channel to its nearest bin modulo the capture, so
+        // one outside the capture would decode its alias instead.
+        if let Some(off) = offsets.iter().find(|o| o.abs() + passband > input_rate / 2.0) {
+            return Err(format!("channel offset {off} Hz is outside the {input_rate} S/s capture"));
+        }
         let crit_err = match ChannelizedDdc::new(input_rate, CHANNEL_RATE, offsets, passband) {
             Ok(c) => return Ok(Front::Channelized(c)),
             Err(e) => e,
@@ -1286,6 +1291,12 @@ mod tests {
         assert_eq!(txs, want, "{txs:?}");
         let start = collect(&per[11]).0[0].0 as f64 / CHANNEL_RATE;
         assert!((start - 0.5).abs() < 0.05, "{start}");
+    }
+
+    #[test]
+    fn channels_outside_the_capture_are_refused() {
+        let cfgs = vec![ChannelConfig::default(); 2];
+        assert!(AirbandMultiChannelDecoder::new(20e6, &[0.0, 10_001_000.0], cfgs).is_err());
     }
 
     #[test]
