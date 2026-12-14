@@ -291,7 +291,7 @@ Crate emits `AdsbFrame` and `MessageBody::ModeS` (df, icao, callsign,
 altitude, squawk, lat/lon, speed/track/vertical-rate, comm_b, adsb_status,
 raw bytes, level). The app serializes to **SBS-1 / BaseStation** CSV and
 **Beast** binary (`0x1a` framing, type '2'/'3', 6-byte MLAT counter, signal
-byte), plus the standard JSON / asf-2.0 feed.
+byte), plus the standard JSON output.
 
 **Per-frame signal quality (XM-1).** `to_message` fills `SignalQuality`
 `noise_db` (the demod's running power-EMA floor, `noise_dbfs`) and

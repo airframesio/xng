@@ -11,7 +11,7 @@
 //!
 //! # Optional per-mode Airframes feeding. Without it, `feed-airframes`
 //! # governs (ACARS-only, id verbatim). With it, each mode feeds its own
-//! # ingest in its native format under its own id; asf-2.0 is separate.
+//! # ingest in its native format under its own id.
 //! [outputs.airframes]
 //! enabled = true
 //! station-id = "XX-KSEA"   # base; auto-suffix derives XX-KSEA-ACARS, …
@@ -116,6 +116,8 @@ pub struct OutputsToml {
     /// Own-ship MMSI: emit an AIVDO position report for the station's own
     /// `receiver-pos` so chart plotters show the receiver (AIS-5c).
     pub own_ship_mmsi: Option<u32>,
+    /// Removed with asf-2.0: still read so old configs load, then ignored
+    /// with a warning.
     pub asf2_grpc: Option<String>,
     pub asf2_quic: Option<String>,
     #[serde(default)]
@@ -139,8 +141,8 @@ pub struct MapToml {
 }
 
 /// Per-mode Airframes feeding configuration. Each supported mode feeds its
-/// own ingest in that ingest's native wire format under its own station id;
-/// asf-2.0 (`asf2-grpc`/`asf2-quic`) is fed separately and is not affected.
+/// own ingest in that ingest's native wire format under its own station id,
+/// or its own stream on the feed gateway connection.
 #[derive(Deserialize, Debug, Default, Clone)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct AirframesToml {
@@ -456,14 +458,14 @@ pub fn build(
     } else {
         console
     };
+    if st.outputs.asf2_grpc.is_some() || st.outputs.asf2_quic.is_some() {
+        eprintln!("{}", crate::outputs::ASF2_REMOVED);
+    }
     let outputs = crate::runtime::OutputConfig {
         console,
         jsonl: st.outputs.jsonl.clone(),
         udp,
         hfdl,
-        asf2_grpc: st.outputs.asf2_grpc.clone(),
-        asf2_quic: st.outputs.asf2_quic.clone(),
-        asf2_quic_trust: crate::outputs::asf2_quic::TrustMode::SystemRoots,
         metrics: st.outputs.metrics.clone(),
         sbs: st.outputs.sbs.clone(),
         beast: st.outputs.beast.clone(),
@@ -763,9 +765,8 @@ pub fn build(
 /// block's `station-id`, `auto-suffix(base, mode)` when enabled, then the base
 /// (`[outputs.airframes].station-id` or the top-level `station-id`).
 ///
-/// asf-2.0 carries every mode separately under the canonical ident and is not
-/// represented here. Modes without a per-port ingest (STD-C, ADS-B, UAT, ...)
-/// are skipped (fed via asf-2.0 only).
+/// Modes without a per-port ingest (STD-C, SARSAT, ...) go through the feed
+/// gateway only, once it lists them; ADS-B and UAT are never fed.
 pub fn airframes_router(f: &StationFile) -> AirframesRouter {
     // Resolve the effective config, honoring the legacy `feed-airframes` bool
     // (ACARS-only, verbatim id) when no `[outputs.airframes]` block is given.
@@ -855,7 +856,7 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
                 gateway_only.push((Some(sdr_id), mode, station_id, Some(station_uuid)));
             } else if mode_cfg.is_some() {
                 tracing::info!(
-                    "airframes: {} has no public per-port ingest — fed via asf-2.0 only",
+                    "airframes: {} has no per-port ingest and is not fed",
                     mode.as_str()
                 );
             }
@@ -905,6 +906,22 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Configs written for the removed asf-2.0 outputs must still load.
+    #[test]
+    fn removed_asf2_keys_still_parse() {
+        let toml = r#"
+station-id = "XX-TEST"
+[outputs]
+asf2-grpc = "http://127.0.0.1:6001"
+asf2-quic = "ingest:6011"
+[[session]]
+sdr = "driver=rtlsdr"
+mode = "acars"
+"#;
+        let f: StationFile = toml::from_str(toml).unwrap();
+        assert!(f.outputs.asf2_grpc.is_some() && f.outputs.asf2_quic.is_some());
+    }
 
     #[test]
     fn parses_example_config() {

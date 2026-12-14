@@ -302,8 +302,8 @@ fn start_extern(req: &SessionRequest, format: &str, command: &str) -> anyhow::Re
     let argv = request::split_command(command)?;
     anyhow::ensure!(!argv.is_empty(), "Enter the decoder's command line");
     let station_ident = req.station_ident();
-    // `xng extern` feeds through asf-2.0 and UDP only; the per-mode Airframes
-    // router is not part of it, so its station-ID requirement doesn't apply.
+    // The per-mode Airframes router is not part of an `xng extern` session
+    // here, so its station-ID requirement doesn't apply.
     let mut req = req.clone();
     req.outputs.feed_airframes = false;
     let outputs = req.output_config(mode)?;
@@ -356,8 +356,6 @@ pub fn station_preview(path: &std::path::Path) -> anyhow::Result<StationPreview>
         ("feed-airframes", o.feed_airframes || o.airframes.as_ref().is_some_and(|a| a.enabled)),
         ("jsonl", o.jsonl.is_some()),
         ("udp", !o.udp.is_empty()),
-        ("asf2-grpc", o.asf2_grpc.is_some()),
-        ("asf2-quic", o.asf2_quic.is_some()),
         ("http", o.http.is_some()),
         ("metrics", o.metrics.is_some()),
         ("sbs", o.sbs.is_some()),

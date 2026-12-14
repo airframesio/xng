@@ -1,6 +1,5 @@
 //! Output sinks: subscribe to the message bus and deliver messages somewhere
-//! (console, JSONL files; Airframes asf-2.0 gRPC/QUIC and legacy JSON compat
-//! land in M3).
+//! (console, JSONL files, the Airframes feeds, network servers and so on).
 
 pub mod acarsdec_json;
 pub mod aiscatcher_json;
@@ -13,8 +12,6 @@ pub mod airband_web;
 pub mod airframes;
 pub mod airframes_quic;
 pub mod beast;
-pub mod asf2_grpc;
-pub mod asf2_quic;
 #[cfg(feature = "opus")]
 pub mod atc_feed;
 pub mod console;
@@ -25,6 +22,7 @@ pub mod gsmtap;
 pub mod dumphfdl_text;
 pub mod hfdl_output;
 pub mod statsd;
+pub mod tls_trust;
 pub mod http;
 pub mod iridium_toolkit_json;
 pub mod jaero_json;
@@ -41,3 +39,9 @@ pub mod station_link;
 pub mod station_uuid;
 pub mod video_web;
 pub mod zmq;
+
+/// Printed when a removed asf-2.0 option is still given (`--asf2-grpc`,
+/// `--asf2-quic`, their station-config keys): the run goes on without it.
+pub const ASF2_REMOVED: &str = "warning: asf-2.0 output was removed and is ignored \
+(--asf2-grpc / --asf2-quic, station keys asf2-grpc / asf2-quic). Airframes feeding \
+goes through the feed gateway: use --feed-airframes (see --airframes-transport).";

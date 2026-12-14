@@ -2,7 +2,7 @@
 //!
 //! Airband channels produce audio, which does not fit the message bus. The
 //! channel set ([`set::AirbandSet`]) still puts one message per transmission
-//! start/end on the bus (so console, JSONL, MQTT, ZMQ and asf-2.0 see the
+//! start/end on the bus (so console, JSONL, MQTT and ZMQ see the
 //! activity), and publishes the audio itself on the process-wide
 //! [`hub::AudioHub`]. Audio outputs (recordings, UDP PCM, the dashboard's
 //! live listening page, Icecast, the Airframes ATC feeder) subscribe there.

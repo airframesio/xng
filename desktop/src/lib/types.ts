@@ -61,10 +61,6 @@ export interface SessionRequest {
     jsonl: string | null;
     udp: string[];
     feedAirframes: boolean;
-    asf2Grpc: string | null;
-    asf2Quic: string | null;
-    asf2QuicCa: string | null;
-    asf2QuicInsecure: boolean;
     metrics: string | null;
     sbs: string | null;
     beast: string | null;
@@ -175,14 +171,7 @@ export type ToolRequest =
       tuneDwellSecs: number;
       rotateDwellSecs: number;
       showMessages: boolean;
-    }
-  | { kind: "ingest"; grpc: string | null; quic: string | null; quicCertOut: string | null };
-
-/** What `xng ingest` received by the time it was stopped. */
-export interface IngestReport {
-  feeders: number;
-  messages: number;
-}
+    };
 
 /** A decode setup worked out from what a tool heard. */
 export interface ProposedConfig {
@@ -239,7 +228,7 @@ export interface SurveyReport {
 
 export type ToolEvent =
   | { type: "line"; text: string }
-  | { type: "done"; report: ScanReport | SurveyReport | IngestReport; stopped: boolean }
+  | { type: "done"; report: ScanReport | SurveyReport; stopped: boolean }
   | { type: "failed"; message: string };
 
 export interface Backend {

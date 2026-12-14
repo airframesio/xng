@@ -1,7 +1,7 @@
 //! `xng wifi` — drone Remote ID from 802.11 frames: a pcap/pcapng capture
 //! (file or stdin) or a live monitor-mode interface. Frames are decoded by
 //! the Wi-Fi drone modes and published on the bus, so they reach every xng
-//! output (console, JSONL, the web dashboard's drone layer, asf-2.0).
+//! output (console, JSONL, the web dashboard's drone layer).
 //!
 //! The SDR route to the same decoders is `xng listen --mode rid-wifi`.
 

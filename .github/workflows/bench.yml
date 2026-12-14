@@ -22,7 +22,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Install dependencies
-        run: sudo apt install -y libsoapysdr-dev protobuf-compiler
+        run: sudo apt install -y libsoapysdr-dev
       - name: Build
         run: cargo build --release
       - name: Fetch off-air fixtures (release assets, sha256-checked)

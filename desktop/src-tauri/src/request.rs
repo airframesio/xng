@@ -100,10 +100,6 @@ pub struct OutputsRequest {
     pub jsonl: Option<String>,
     pub udp: Vec<String>,
     pub feed_airframes: bool,
-    pub asf2_grpc: Option<String>,
-    pub asf2_quic: Option<String>,
-    pub asf2_quic_ca: Option<String>,
-    pub asf2_quic_insecure: bool,
     pub metrics: Option<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
@@ -199,18 +195,6 @@ impl SessionRequest {
     /// — except the console, which the app replaces with its own views.
     pub fn output_config(&self, mode: xng_types::Mode) -> anyhow::Result<OutputConfig> {
         let o = &self.outputs;
-        let ca = nonempty(&o.asf2_quic_ca);
-        anyhow::ensure!(
-            !(o.asf2_quic_insecure && ca.is_some()),
-            "Choose either a trusted CA file or insecure mode for asf-2.0 QUIC, not both"
-        );
-        let quic_trust = if o.asf2_quic_insecure {
-            outputs::asf2_quic::TrustMode::Insecure
-        } else if let Some(ca) = ca {
-            outputs::asf2_quic::TrustMode::CaFile(PathBuf::from(ca))
-        } else {
-            outputs::asf2_quic::TrustMode::SystemRoots
-        };
         let ident = self.station_ident();
         if o.feed_airframes {
             anyhow::ensure!(
@@ -237,9 +221,6 @@ impl SessionRequest {
             jsonl: nonempty(&o.jsonl).map(PathBuf::from),
             udp: nonempty_list(&o.udp),
             hfdl: vec![],
-            asf2_grpc: nonempty(&o.asf2_grpc),
-            asf2_quic: nonempty(&o.asf2_quic),
-            asf2_quic_trust: quic_trust,
             metrics: nonempty(&o.metrics),
             sbs: nonempty(&o.sbs),
             beast: nonempty(&o.beast),
