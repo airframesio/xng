@@ -190,6 +190,7 @@ if [ -n "${XNG_CORPUS:-}" ] && [ -f "$ATCS_DIR/ATCSspec200.mp3" ] && command -v 
   && python3 -c "import numpy" 2>/dev/null; then
   tmp=$(mktemp -d)
   for rec in ATCSspec200:atcs_real_spec200 Atcssample1:atcs_real_sample1; do
+    [ -f "$ATCS_DIR/${rec%%:*}.mp3" ] || continue
     python3 bench/tools/fm_audio_to_cs8.py "$ATCS_DIR/${rec%%:*}.mp3" "$tmp/atcs.cs8"
     check "${rec##*:}" "$(count_crc "$tmp/atcs.cs8" cs8 atcs 24000 896887500 896887500)"
   done
