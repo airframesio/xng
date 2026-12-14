@@ -2333,6 +2333,22 @@ pub async fn run(
                     crate::outputs::airband_web::stream(sock, path).await;
                     return;
                 }
+                if path.starts_with("/airband/clip") {
+                    let (code, ctype, body) = crate::outputs::airband_web::clip(path);
+                    let reason = match code {
+                        200 => "OK",
+                        404 => "Not Found",
+                        _ => "Bad Request",
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\n\
+                         Cache-Control: private, max-age=3600\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = sock.write_all(head.as_bytes()).await;
+                    let _ = sock.write_all(&body).await;
+                    return;
+                }
                 if path.starts_with("/video/stream") {
                     crate::outputs::video_web::stream(sock, path).await;
                     return;

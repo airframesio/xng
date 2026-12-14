@@ -1,7 +1,9 @@
 //! The dashboard's airband pages: `/airband` (live channels, scanner,
 //! history, listening in the browser), `/api/airband` (state as JSON),
 //! `POST /api/airband/scan` (pin / lock out), and `/airband/stream?s=` (live
-//! 16 kHz s16le PCM of one stream, played by the page with Web Audio).
+//! 16 kHz s16le PCM of one stream, played by the page with Web Audio), and
+//! `/airband/clip?s=<freq>&tx=<n>` (a recent transmission as WAV, from the
+//! hub's in-memory clips).
 
 use crate::airband::config::parse_stream;
 use crate::airband::{hub, AudioEvent};
@@ -78,6 +80,26 @@ pub fn scan_control(path: &str) -> (u16, String) {
     }
 }
 
+/// `/airband/clip?s=<freq>&tx=<n>`: (status, content type, body). The body is
+/// a 16 kHz mono WAV while the hub still holds the transmission's audio.
+pub fn clip(path: &str) -> (u16, &'static str, Vec<u8>) {
+    let err = |code: u16, msg: &str| (code, "application/json", json!({"ok": false, "error": msg}).to_string().into_bytes());
+    let Some(Ok(stream)) = query(path, "s").map(parse_stream) else {
+        return err(400, "clip needs ?s=<freq>&tx=<n>");
+    };
+    let Some(Ok(tx)) = query(path, "tx").map(str::parse::<u64>) else {
+        return err(400, "clip needs ?s=<freq>&tx=<n>");
+    };
+    let Some(pcm) = hub().clip(stream, tx) else {
+        return err(404, "that transmission's audio is no longer kept");
+    };
+    let data = xng_mode_airband::codec::i16_le_bytes(&pcm);
+    let mut body = Vec::with_capacity(44 + data.len());
+    body.extend_from_slice(&xng_mode_airband::codec::wav_header(crate::airband::hub::AUDIO_RATE, data.len() as u32));
+    body.extend_from_slice(&data);
+    (200, "audio/wav", body)
+}
+
 /// Serve `/airband/stream?s=<freq|mix|scan>` on `sock` until the client
 /// goes away. Audio is sent only while the stream carries a transmission.
 pub async fn stream(mut sock: tokio::net::TcpStream, path: &str) {
@@ -142,5 +164,7 @@ mod tests {
         assert_eq!(query("/airband", "s"), None);
         assert!(serde_json::from_str::<Value>(&state_json()).is_ok());
         assert_eq!(scan_control("/api/airband/scan").0, 400);
+        assert_eq!(clip("/airband/clip?s=118.3").0, 400);
+        assert_eq!(clip("/airband/clip?s=118.3&tx=999999").0, 404);
     }
 }

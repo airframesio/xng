@@ -123,7 +123,7 @@ drifts more than 1.5 s behind the wall clock).
 | Recordings | `--record-dir`, `[outputs.airband] record-dir` | `<dir>/<label_MHz>/<date>/<HHMMSS>_<MHz>.wav` plus a JSON sidecar per transmission; `--record-format ogg` for Opus; `--record-min-ms` drops key-clicks, `--record-max-s` splits long ones; `--record-continuous` writes one file per channel per hour with silence between transmissions; `--record-streams` picks channels, `mix` or `scan` |
 | UDP PCM | `--audio-udp host:port[,stream=..][,raw]` | 16 kHz s16le; a 24-byte `XNGA` header (flags, frequency, capture time) unless `raw` |
 | Icecast | `--icecast icecast://user:pass@host:port/mount?stream=scan&bitrate=32000&name=..` | continuous Ogg/Opus with silence between transmissions; defaults to `scan` when the scanner is on, else `mix` |
-| Dashboard | `--http` | `/airband`: levels, squelch, scanner controls, history, listen in the browser |
+| Dashboard | `--http` | `/airband`: levels, squelch, scanner controls, history, listen in the browser; each history row replays that transmission (`/airband/clip?s=<freq>&tx=<n>`, WAV) from audio the hub keeps in memory: the last 300 transmissions or 32 MiB (about 17 minutes), whichever is less, 5 minutes at most per call. Nothing is written to disk for this; `--record-dir` is still the way to keep calls |
 | Prometheus | `--metrics` | `xng_airband_{level,noise,squelch}_dbfs`, `xng_airband_open`, `xng_airband_afc_hz`, `xng_airband_transmissions_total`, `xng_airband_airtime_seconds_total` per channel |
 | Airframes ATC | `--atc-feed`, `[outputs.airband.atc]` | below |
 | Transcripts | `--transcribe`, `--whisper-model`, `--whisper-url`, `[outputs.airband.transcribe]` | Whisper speech-to-text; below |

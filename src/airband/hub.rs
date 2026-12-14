@@ -17,6 +17,13 @@ pub const AUDIO_RATE: u32 = xng_mode_airband::CHANNEL_RATE as u32;
 const CAPACITY: usize = 4_096;
 /// Finished transmissions kept for the dashboard.
 const RECENT: usize = 300;
+/// Audio of recent transmissions kept in memory for replay on the dashboard:
+/// at most this many bytes of 16-bit PCM (32 MiB is about 17 minutes of
+/// calls at 16 kHz), and never more than the `RECENT` rows. The oldest clips
+/// go first.
+const CLIP_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+/// A clip keeps at most this much of one transmission (a stuck carrier).
+const CLIP_MAX_S: usize = 300;
 
 /// Which audio stream an event belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -188,6 +195,54 @@ pub struct TxRecord {
     pub noise_dbfs: f32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<String>,
+    /// The transmission's audio is still held for replay
+    /// (`/airband/clip?s=<freq>&tx=<tx>`). Filled in when the list is read.
+    #[serde(default)]
+    pub audio: bool,
+}
+
+/// Recorded audio of recent transmissions, for replay.
+#[derive(Default)]
+struct Clips {
+    /// Transmissions still open: (stream, tx) -> samples so far.
+    open: BTreeMap<(StreamId, u64), Vec<i16>>,
+    /// Finished clips, oldest first.
+    done: VecDeque<((StreamId, u64), Arc<[i16]>)>,
+    bytes: usize,
+}
+
+impl Clips {
+    fn push(&mut self, stream: StreamId, tx: u64, samples: &[f32]) {
+        let buf = self.open.entry((stream, tx)).or_default();
+        let room = (CLIP_MAX_S * AUDIO_RATE as usize).saturating_sub(buf.len());
+        let take = samples.len().min(room);
+        buf.extend(samples[..take].iter().map(|&v| (v.clamp(-1.0, 1.0) * 32767.0).round() as i16));
+    }
+
+    fn close(&mut self, stream: StreamId, tx: u64) {
+        let Some(buf) = self.open.remove(&(stream, tx)) else { return };
+        if buf.is_empty() {
+            return;
+        }
+        self.bytes += buf.len() * 2;
+        self.done.push_back(((stream, tx), buf.into()));
+        while self.bytes > CLIP_BUDGET_BYTES || self.done.len() > RECENT {
+            match self.done.pop_front() {
+                Some((_, c)) => self.bytes -= c.len() * 2,
+                None => break,
+            }
+        }
+        // A transmission whose Close never came (session torn down) must not
+        // hold memory forever.
+        while self.open.len() > 256 {
+            let k = *self.open.keys().next().unwrap();
+            self.open.remove(&k);
+        }
+    }
+
+    fn get(&self, stream: StreamId, tx: u64) -> Option<Arc<[i16]>> {
+        self.done.iter().rev().find(|(k, _)| *k == (stream, tx)).map(|(_, c)| c.clone())
+    }
 }
 
 pub struct AudioHub {
@@ -195,6 +250,7 @@ pub struct AudioHub {
     channels: Mutex<BTreeMap<u64, Arc<ChannelMeta>>>,
     status: Mutex<BTreeMap<u64, ChannelStatus>>,
     recent: Mutex<VecDeque<TxRecord>>,
+    clips: Mutex<Clips>,
     /// The scanner behind the `scan` stream, when enabled (for pin/lockout).
     pub(crate) scan: Mutex<Option<ScanState>>,
     mix: std::sync::atomic::AtomicBool,
@@ -216,6 +272,7 @@ pub fn hub() -> &'static AudioHub {
         channels: Mutex::new(BTreeMap::new()),
         status: Mutex::new(BTreeMap::new()),
         recent: Mutex::new(VecDeque::new()),
+        clips: Mutex::new(Clips::default()),
         scan: Mutex::new(None),
         mix: std::sync::atomic::AtomicBool::new(false),
     })
@@ -229,6 +286,7 @@ impl AudioHub {
         self.channels.lock().unwrap().clear();
         self.status.lock().unwrap().clear();
         self.recent.lock().unwrap().clear();
+        *self.clips.lock().unwrap() = Clips::default();
         *self.scan.lock().unwrap() = None;
         self.mix.store(false, std::sync::atomic::Ordering::Relaxed);
     }
@@ -264,7 +322,19 @@ impl AudioHub {
     }
 
     pub fn recent(&self) -> Vec<TxRecord> {
-        self.recent.lock().unwrap().iter().cloned().collect()
+        let mut out: Vec<TxRecord> = self.recent.lock().unwrap().iter().cloned().collect();
+        let held: std::collections::HashSet<(StreamId, u64)> =
+            self.clips.lock().unwrap().done.iter().map(|(k, _)| *k).collect();
+        for r in &mut out {
+            r.audio = held.contains(&(r.stream, r.tx));
+        }
+        out
+    }
+
+    /// The recorded audio (16 kHz mono PCM) of a recent transmission, while
+    /// it is still held.
+    pub fn clip(&self, stream: StreamId, tx: u64) -> Option<Arc<[i16]>> {
+        self.clips.lock().unwrap().get(stream, tx)
     }
 
     /// True once any airband channel exists (outputs use this to decide
@@ -280,8 +350,12 @@ impl AudioHub {
             AudioEvent::Status(s) => {
                 self.status.lock().unwrap().insert(s.freq_hz, (**s).clone());
             }
+            AudioEvent::Audio(f) if matches!(f.stream, StreamId::Channel(_)) => {
+                self.clips.lock().unwrap().push(f.stream, f.tx, &f.samples);
+            }
             AudioEvent::Close { stream, chan, tx, at, duration_s, peak_dbfs, noise_dbfs } => {
                 if matches!(stream, StreamId::Channel(_)) {
+                    self.clips.lock().unwrap().close(*stream, *tx);
                     let mut r = self.recent.lock().unwrap();
                     let start = *at - chrono::Duration::milliseconds((duration_s * 1_000.0) as i64);
                     r.push_back(TxRecord {
@@ -294,6 +368,7 @@ impl AudioHub {
                         peak_dbfs: *peak_dbfs,
                         noise_dbfs: *noise_dbfs,
                         transcript: None,
+                        audio: false,
                     });
                     while r.len() > RECENT {
                         r.pop_front();
@@ -316,5 +391,48 @@ impl AudioHub {
             _ => {}
         }
         let _ = self.tx.send(ev);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_keep_audio_until_the_budget() {
+        let mut c = Clips::default();
+        let a = StreamId::Channel(118_300_000);
+        c.push(a, 1, &[0.5; 160]);
+        c.push(a, 1, &[-0.5; 160]);
+        assert!(c.get(a, 1).is_none(), "an open transmission is not a clip yet");
+        c.close(a, 1);
+        let clip = c.get(a, 1).unwrap();
+        assert_eq!(clip.len(), 320);
+        assert_eq!(clip[0], 16_384);
+        assert_eq!(clip[319], -16_384);
+        // A close without audio keeps nothing.
+        c.close(a, 2);
+        assert!(c.get(a, 2).is_none());
+        // Past the budget the oldest clips go.
+        let big = vec![0.1f32; AUDIO_RATE as usize * 60];
+        for tx in 10..30 {
+            c.push(a, tx, &big);
+            c.close(a, tx);
+        }
+        assert!(c.bytes <= CLIP_BUDGET_BYTES);
+        assert!(c.get(a, 1).is_none());
+        assert!(c.get(a, 29).is_some());
+    }
+
+    #[test]
+    fn a_clip_is_capped() {
+        let mut c = Clips::default();
+        let a = StreamId::Channel(1);
+        let min = vec![0.0f32; AUDIO_RATE as usize * 60];
+        for _ in 0..7 {
+            c.push(a, 1, &min);
+        }
+        c.close(a, 1);
+        assert_eq!(c.get(a, 1).unwrap().len(), CLIP_MAX_S * AUDIO_RATE as usize);
     }
 }

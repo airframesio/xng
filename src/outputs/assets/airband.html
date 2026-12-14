@@ -52,6 +52,13 @@
   th, td { text-align: left; padding: 4px 10px; white-space: nowrap; border-bottom: 1px solid var(--line); }
   th { color: var(--muted); font-weight: 500; font-size: 11.5px; }
   td.num, th.num { text-align: right; }
+  tr.replaying td { background: rgba(158,206,106,.08); }
+  tr.replaying td:first-child { box-shadow: inset 3px 0 0 var(--live); }
+  td.act { text-align: right; }
+  td.act button { min-width: 34px; }
+  td.act button:disabled { opacity: .35; cursor: default; border-color: var(--line2); }
+  td.act a { color: var(--muted); text-decoration: none; font-size: 11px; margin-left: 6px; }
+  td.act a:hover { color: var(--accent); }
   .said { margin-top: 3px; font-style: italic; white-space: normal; max-width: 60ch; }
   .empty { color: var(--muted); padding: 30px; text-align: center; border: 1px dashed var(--line2); border-radius: 10px; }
   @media (max-width: 600px) { header { gap: 8px; } .grid, .streams { grid-template-columns: 1fr; } }
@@ -89,7 +96,8 @@ const pct = v => Math.max(0, Math.min(100, (v + 90) / 90 * 100));  // -90..0 dBF
 const dur = s => s >= 60 ? `${Math.floor(s / 60)}m${String(Math.round(s % 60)).padStart(2, '0')}s` : `${s.toFixed(1)}s`;
 
 let state = { channels: [], recent: [] };
-let playing = null;  // stream id string: "<hz>", "mix", "scan"
+let playing = null;  // stream id string: "<hz>", "mix", "scan", or "clip:<hz>:<tx>" for a replay
+let clip = null;     // { start, dur } of the replay in AudioContext time
 
 // ---- listening: fetch-streamed s16le at 16 kHz, scheduled with Web Audio ----
 let ctx = null, gainNode = null, abort = null, nextT = 0;
@@ -106,10 +114,7 @@ async function listen(s, label) {
   // Cancellation is installed before any await, so a stop (or another
   // listen) while the audio context resumes wins.
   const ac = new AbortController(); abort = ac;
-  if (!ctx) {
-    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
-    gainNode = ctx.createGain(); gainNode.connect(ctx.destination); setVol();
-  }
+  ensureCtx();
   await ctx.resume();
   if (abort !== ac) return;
   try {
@@ -139,8 +144,49 @@ async function listen(s, label) {
   // The stream ended on its own (server gone, error): leave the playing state.
   if (abort === ac) stop();
 }
+// ---- replay: one recorded transmission (WAV from the hub's recent clips) ----
+function ensureCtx() {
+  if (!ctx) {
+    ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+    gainNode = ctx.createGain(); gainNode.connect(ctx.destination); setVol();
+  }
+}
+async function replay(freq, tx, label) {
+  const id = `clip:${freq}:${tx}`;
+  if (playing === id) { stop(); return; }
+  stop();
+  playing = id;
+  $('playname').textContent = 'replay · ' + label;
+  $('playing').classList.add('show');
+  render();
+  const ac = new AbortController(); abort = ac;
+  ensureCtx();
+  await ctx.resume();
+  try {
+    const r = await fetch(`/airband/clip?s=${freq}&tx=${tx}`, { signal: ac.signal });
+    if (!r.ok) throw new Error(r.status === 404 ? 'audio no longer kept' : 'HTTP ' + r.status);
+    const buf = await ctx.decodeAudioData(await r.arrayBuffer());
+    if (abort !== ac) return;
+    const src = ctx.createBufferSource(); src.buffer = buf; src.connect(gainNode);
+    src.onended = () => { sources.delete(src); if (playing === id) stop(); };
+    sources.add(src);
+    clip = { start: ctx.currentTime + 0.05, dur: buf.duration };
+    src.start(clip.start);
+  } catch (e) {
+    if (e.name === 'AbortError') return;
+    console.warn('airband replay', e);
+    if (abort === ac) { stop(); $('summary').textContent = 'replay failed: ' + e.message; }
+  }
+}
+function clipProgress() {
+  if (!clip || !ctx) return '';
+  const t = Math.max(0, Math.min(clip.dur, ctx.currentTime - clip.start));
+  return `${t.toFixed(1)} / ${clip.dur.toFixed(1)}s`;
+}
+
 function stop() {
   if (abort) abort.abort();
+  clip = null;
   for (const src of sources) { try { src.stop(); } catch (e) {} }
   sources.clear();
   abort = null; playing = null; nextT = 0;
@@ -220,13 +266,20 @@ function draw() {
   $('streams').innerHTML = streams.join('');
 
   const rec = (state.recent || []).slice().sort((a, b) => b.start.localeCompare(a.start));
-  $('recent').innerHTML = rec.length ? rec.slice(0, 50).map(t => `<tr>
+  $('recent').innerHTML = rec.length ? rec.slice(0, 50).map(t => {
+    const id = `clip:${t.freq_hz}:${t.tx}`, on = playing === id;
+    const lbl = esc((t.label || mhz(t.freq_hz)) + ' ' + new Date(t.start).toLocaleTimeString()).replace(/'/g, '');
+    const btn = t.audio
+      ? `<button class="${on ? 'on' : ''}" title="${on ? 'stop' : 'play this transmission'}" onclick="replay(${t.freq_hz}, ${t.tx}, '${lbl}')">${on ? '■ ' + clipProgress() : '▶'}</button><a href="/airband/clip?s=${t.freq_hz}&tx=${t.tx}" download="${esc(mhz(t.freq_hz) + '_' + t.start.replace(/[:.]/g, '-'))}.wav" title="download WAV">wav</a>`
+      : `<button disabled title="this transmission's audio is no longer kept">▶</button>`;
+    return `<tr class="${on ? 'replaying' : ''}">
     <td>${new Date(t.start).toLocaleTimeString()}</td>
     <td>${esc(t.label || '')} <span class="sub">${mhz(t.freq_hz)}</span>${t.transcript ? `<div class="said" title="Whisper transcript">&ldquo;${esc(t.transcript)}&rdquo;</div>` : ''}</td>
     <td class="num">${dur(t.duration_s)}</td>
     <td class="num">${db(t.peak_dbfs)} dBFS</td>
     <td class="num">${isFinite(t.peak_dbfs) && isFinite(t.noise_dbfs) ? (t.peak_dbfs - t.noise_dbfs).toFixed(1) + ' dB' : '–'}</td>
-    <td><button title="listen to this channel live" onclick="listen('${t.freq_hz}', '${esc(t.label || mhz(t.freq_hz)).replace(/'/g, '')}')">▶</button></td></tr>`).join('') : '<tr><td colspan="6" class="sub">none yet</td></tr>';
+    <td class="act">${btn}</td></tr>`;
+  }).join('') : '<tr><td colspan="6" class="sub">none yet</td></tr>';
 }
 
 async function poll() {
