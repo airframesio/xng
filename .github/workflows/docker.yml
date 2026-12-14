@@ -23,6 +23,7 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - packaging/docker/**
       - .github/workflows/docker.yml
 
 permissions:

@@ -8,8 +8,13 @@
 pub struct SdrArgs {
     pub driver: Option<String>,
     pub serial: Option<String>,
-    /// `bias=1` — enable the antenna bias tee (native backends).
-    pub bias: bool,
+    /// `bias=1` / `bias=0`: antenna bias tee on or off. The native backends
+    /// and SoapySDR (HackRF, SDRplay, RTL-SDR, Airspy modules) all honor it;
+    /// `None` leaves the radio's own default (off).
+    pub bias: Option<bool>,
+    /// `bandwidth=FREQ`: analog baseband / IF filter width (SoapySDR), e.g.
+    /// `bandwidth=8M`. Unset: the driver's choice for the sample rate.
+    pub bandwidth_hz: Option<f64>,
     /// `backend=soapy` — skip native routing.
     pub force_soapy: bool,
     /// `antenna=NAME`: RX antenna port (SoapySDR).
@@ -34,7 +39,8 @@ impl SdrArgs {
         let mut out = Self {
             driver: None,
             serial: None,
-            bias: false,
+            bias: None,
+            bandwidth_hz: None,
             force_soapy: false,
             antenna: None,
             ppm: None,
@@ -50,8 +56,20 @@ impl SdrArgs {
             match k {
                 "driver" => out.driver = Some(v.to_owned()),
                 "serial" => out.serial = Some(v.to_owned()),
-                "bias" | "bias_tee" => {
-                    out.bias = matches!(v, "1" | "true" | "yes" | "");
+                "bias" | "bias_tee" | "biastee" => {
+                    match v.to_ascii_lowercase().as_str() {
+                        "1" | "true" | "yes" | "on" | "" => out.bias = Some(true),
+                        "0" | "false" | "no" | "off" => out.bias = Some(false),
+                        _ => out.errors.push(format!("{k}={v}: expected 1 or 0")),
+                    }
+                    continue; // applied by xng, not a SoapySDR device argument
+                }
+                "bandwidth" | "bw" => {
+                    match crate::freq::parse_hz(v) {
+                        Ok(hz) if hz > 0 => out.bandwidth_hz = Some(hz as f64),
+                        _ => out.errors.push(format!("{k}={v}: not a bandwidth (e.g. 8M)")),
+                    }
+                    continue;
                 }
                 "backend" => {
                     out.force_soapy = v == "soapy";
@@ -103,6 +121,7 @@ impl SdrArgs {
     /// True when any SoapySDR-only setup key was given.
     pub fn has_soapy_setup(&self) -> bool {
         self.antenna.is_some()
+            || self.bandwidth_hz.is_some()
             || self.ppm.is_some()
             || self.offset_hz != 0
             || !self.gain_elements.is_empty()
@@ -128,8 +147,21 @@ mod tests {
         let a = SdrArgs::parse("driver=airspy,serial=644064DC2B583BD3,bias=1");
         assert_eq!(a.driver.as_deref(), Some("airspy"));
         assert_eq!(a.serial.as_deref(), Some("644064DC2B583BD3"));
-        assert!(a.bias);
+        assert_eq!(a.bias, Some(true));
         assert!(!a.force_soapy);
+        assert_eq!(a.soapy, "driver=airspy,serial=644064DC2B583BD3");
+    }
+
+    #[test]
+    fn bias_and_bandwidth_are_read_and_not_forwarded() {
+        let a = SdrArgs::parse("driver=hackrf,serial=0000000000000000a06063c8234e6a5f,bias=0,bandwidth=8M");
+        assert_eq!(a.bias, Some(false));
+        assert_eq!(a.bandwidth_hz, Some(8_000_000.0));
+        assert_eq!(a.soapy, "driver=hackrf,serial=0000000000000000a06063c8234e6a5f");
+        assert!(a.has_soapy_setup());
+        assert_eq!(SdrArgs::parse("driver=sdrplay,bias_tee=on").bias, Some(true));
+        assert_eq!(SdrArgs::parse("driver=sdrplay").bias, None);
+        assert_eq!(SdrArgs::parse("driver=hackrf,bias=maybe,bw=wide").errors.len(), 2);
     }
 
     #[test]

@@ -120,8 +120,13 @@ second-class path — they get every xng output and the application layer.
 | RTL-SDR | `driver=rtlsdr` | SoapySDR | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B |
 | Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
-| SDRplay (RSP series) | `driver=sdrplay` | SoapySDR | The Soapy module wraps the proprietary API |
-| Anything else | per its Soapy module | SoapySDR | HackRF, LimeSDR, USRP, BladeRF, … |
+| SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
+| HackRF One / HackRF Pro | `driver=hackrf` | SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given |
+| Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
+
+`bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
+Mini backend (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
+`bandwidth=8M` sets a SoapySDR radio's analog filter.
 
 `--gain` is in dB everywhere, and omitting it selects hardware AGC. The
 native Airspy backends map dB sensibly onto the actual hardware controls
@@ -218,6 +223,14 @@ Multi-arch Docker images (amd64/arm64/armv7) are published per tag:
 ```bash
 docker run --rm ghcr.io/airframesio/xng:latest --version
 ```
+
+SDRplay radios in Docker: SDRplay's API is proprietary, so the image does
+not contain it. Set `XNG_SDRPLAY_LICENSE=accept` once you have read and
+accepted [SDRplay's license](https://www.sdrplay.com/api/); the container
+then downloads the API from sdrplay.com into `/var/cache/xng` (once),
+starts its service and opens RSPs as `driver=sdrplay`. The container needs
+the RSP's USB device (`--device /dev/bus/usb` or `-v /dev/bus/usb:/dev/bus/usb
+--device-cgroup-rule 'c 189:* rwm'`).
 
 The amd64 and arm64 images include local airband transcription; downloaded
 models are kept in the `/var/cache/xng` volume (`-v xng-models:/var/cache/xng`

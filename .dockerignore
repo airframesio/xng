@@ -10,6 +10,7 @@ desktop
 docs
 bench
 packaging
+!packaging/docker
 Dockerfile
 .dockerignore
 flake.nix
