@@ -186,6 +186,8 @@ pub struct AirspyIqSource {
     center_freq_hz: u64,
     stats: Arc<StreamStats>,
     reads: u64,
+    /// Loss counters (usb, chan, near-zero) at the last check.
+    warned: [u64; 3],
 }
 
 // The device handle is only touched from Drop; samples arrive via the channel.
@@ -279,7 +281,7 @@ impl AirspyIqSource {
         })?;
 
         std::mem::forget(guard);
-        Ok(Self { dev, _ctx: ctx, pump, sample_rate, center_freq_hz, stats, reads: 0 })
+        Ok(Self { dev, _ctx: ctx, pump, sample_rate, center_freq_hz, stats, reads: 0, warned: [0; 3] })
     }
 }
 
@@ -315,6 +317,23 @@ impl Drop for AirspyIqSource {
     }
 }
 
+/// The stream-health warning, when any loss counter grew since `last`:
+/// running totals, then what is new since the last check.
+fn new_losses(last: [u64; 3], now: [u64; 3], transfers: u64) -> Option<String> {
+    if now.iter().zip(&last).all(|(n, l)| n <= l) {
+        return None;
+    }
+    let [usb, chan, nz] = now;
+    let d = |i: usize| now[i].saturating_sub(last[i]);
+    Some(format!(
+        "airspy stream WARNING: usb_dropped={usb}, chan_dropped={chan}, near_zero={nz} over {transfers} transfers \
+         (new: +{}, +{}, +{})",
+        d(0),
+        d(1),
+        d(2)
+    ))
+}
+
 impl IqSource for AirspyIqSource {
     fn sample_rate(&self) -> f64 {
         self.sample_rate
@@ -335,20 +354,20 @@ impl IqSource for AirspyIqSource {
 
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
         self.reads += 1;
-        // Stream-health watchdog: warn (periodically) only if the device or
-        // pipeline is actually losing samples — silent when healthy.
+        // Stream-health watchdog: warn (periodically) only when the device
+        // or pipeline lost samples since the last check — silent when
+        // healthy, and silent again once a loss is over.
         if self.reads % 500 == 0 {
             let s = &self.stats;
-            let usb = s.usb_dropped.load(Ordering::Relaxed);
-            let chan = s.chan_dropped.load(Ordering::Relaxed);
-            let nz = s.near_zero.load(Ordering::Relaxed);
-            if usb > 0 || chan > 0 || nz > 0 {
-                eprintln!(
-                    "airspy stream WARNING: usb_dropped={usb}, chan_dropped={chan}, near_zero={nz} \
-                     over {} transfers",
-                    s.transfers.load(Ordering::Relaxed)
-                );
+            let now = [
+                s.usb_dropped.load(Ordering::Relaxed),
+                s.chan_dropped.load(Ordering::Relaxed),
+                s.near_zero.load(Ordering::Relaxed),
+            ];
+            if let Some(msg) = new_losses(self.warned, now, s.transfers.load(Ordering::Relaxed)) {
+                eprintln!("{msg}");
             }
+            self.warned = now;
         }
         self.pump.read(buf)
     }
@@ -357,6 +376,18 @@ impl IqSource for AirspyIqSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loss_warns_once_not_forever() {
+        assert_eq!(new_losses([0; 3], [0; 3], 500), None);
+        let w = new_losses([0; 3], [1_048_576, 0, 0], 1000).expect("new loss warns");
+        assert!(w.contains("usb_dropped=1048576") && w.contains("(new: +1048576, +0, +0)"), "{w}");
+        // Same totals at the next check: quiet.
+        assert_eq!(new_losses([1_048_576, 0, 0], [1_048_576, 0, 0], 1500), None);
+        // Any counter growing warns again, with only the new part as new.
+        let w = new_losses([1_048_576, 0, 0], [1_048_576, 2, 0], 2000).expect("chan loss warns");
+        assert!(w.contains("(new: +0, +2, +0)"), "{w}");
+    }
 
     #[test]
     fn linkage_and_enumeration_work_without_hardware() {
