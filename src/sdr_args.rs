@@ -22,7 +22,10 @@ pub struct SdrArgs {
     /// `ppm=N`: frequency correction in ppm (SoapySDR).
     pub ppm: Option<f64>,
     /// `offset=FREQ`: added to every tuned frequency, for an upconverter
-    /// (e.g. `offset=125M`; `offset=-125M` for a downconverter). SoapySDR.
+    /// (e.g. `offset=120M` for a SpyVerter, `offset=125M` for a Ham It Up;
+    /// `offset=-125M` for a downconverter). `upconverter=120M` and
+    /// `downconverter=1998M` say the same with the sign implied. All
+    /// backends, native Airspy included.
     pub offset_hz: i64,
     /// `gain.NAME=dB`: a named gain stage (e.g. `gain.IFGR=40`). SoapySDR.
     pub gain_elements: Vec<(String, f64)>,
@@ -86,14 +89,17 @@ impl SdrArgs {
                     }
                     continue;
                 }
-                "offset" => {
+                "offset" | "freq_offset" | "upconverter" | "downconverter" => {
                     let (neg, mag) = match v.strip_prefix('-') {
                         Some(m) => (true, m),
                         None => (false, v.strip_prefix('+').unwrap_or(v)),
                     };
+                    // A downconverter's LO is subtracted: downconverter=1998M
+                    // is offset=-1998M.
+                    let neg = neg != (k == "downconverter");
                     match crate::freq::parse_hz(mag) {
                         Ok(hz) => out.offset_hz = if neg { -(hz as i64) } else { hz as i64 },
-                        Err(_) => out.errors.push(format!("offset={v}: not a frequency (e.g. 125M)")),
+                        Err(_) => out.errors.push(format!("{k}={v}: not a frequency (e.g. 120M)")),
                     }
                     continue;
                 }
@@ -119,11 +125,11 @@ impl SdrArgs {
 
 impl SdrArgs {
     /// True when any SoapySDR-only setup key was given.
+    /// (`offset=` is not one: native backends apply it too.)
     pub fn has_soapy_setup(&self) -> bool {
         self.antenna.is_some()
             || self.bandwidth_hz.is_some()
             || self.ppm.is_some()
-            || self.offset_hz != 0
             || !self.gain_elements.is_empty()
             || !self.settings.is_empty()
     }
@@ -196,6 +202,19 @@ mod tests {
         assert_eq!(a.soapy, "driver=sdrplay,serial=12");
         assert_eq!(SdrArgs::parse("offset=-125000k").offset_hz, -125_000_000);
         assert!(!SdrArgs::parse("driver=rtlsdr").has_soapy_setup());
+    }
+
+    #[test]
+    fn converter_aliases_imply_the_sign() {
+        // SpyVerter on an RTL-SDR, as Airwaves OS writes it.
+        let a = SdrArgs::parse("driver=rtlsdr,serial=978uat,offset=120M");
+        assert_eq!(a.offset_hz, 120_000_000);
+        assert_eq!(a.soapy, "driver=rtlsdr,serial=978uat");
+        assert!(!a.has_soapy_setup(), "offset alone must not warn on native backends");
+        assert_eq!(SdrArgs::parse("upconverter=125M").offset_hz, 125_000_000);
+        assert_eq!(SdrArgs::parse("downconverter=1998M").offset_hz, -1_998_000_000);
+        assert_eq!(SdrArgs::parse("freq_offset=+120M").offset_hz, 120_000_000);
+        assert_eq!(SdrArgs::parse("upconverter=far").errors.len(), 1);
     }
 
     #[test]

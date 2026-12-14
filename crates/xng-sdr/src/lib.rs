@@ -54,3 +54,95 @@ pub trait IqSource: Send {
         Err(SdrError::Config("this source cannot retune".into()))
     }
 }
+
+/// Wraps a source behind a frequency converter (an upconverter such as a
+/// SpyVerter or Ham It Up for HF, or a downconverter): the radio is tuned
+/// to `wanted + offset_hz`, while callers keep seeing and asking for the
+/// wanted frequency. SoapySDR radios apply the offset themselves; this is
+/// for the native backends.
+pub struct OffsetSource<S> {
+    inner: S,
+    offset_hz: i64,
+}
+
+impl<S: IqSource> OffsetSource<S> {
+    pub fn new(inner: S, offset_hz: i64) -> Self {
+        Self { inner, offset_hz }
+    }
+
+    /// The hardware frequency for a wanted one.
+    pub fn tuned_hz(wanted_hz: u64, offset_hz: i64) -> Result<u64, SdrError> {
+        converter_tuned_hz(wanted_hz, offset_hz)
+    }
+}
+
+/// The frequency to tune the radio to so `wanted_hz` comes through a
+/// converter of `offset_hz` (see [`OffsetSource`]).
+pub fn converter_tuned_hz(wanted_hz: u64, offset_hz: i64) -> Result<u64, SdrError> {
+    let f = wanted_hz as i64 + offset_hz;
+    if f <= 0 {
+        return Err(SdrError::Config(format!(
+            "frequency offset {offset_hz} Hz puts the tuned frequency at {f} Hz"
+        )));
+    }
+    Ok(f as u64)
+}
+
+impl<S: IqSource> IqSource for OffsetSource<S> {
+    fn sample_rate(&self) -> f64 {
+        self.inner.sample_rate()
+    }
+
+    fn center_freq_hz(&self) -> u64 {
+        (self.inner.center_freq_hz() as i64 - self.offset_hz).max(0) as u64
+    }
+
+    fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+        self.inner.read(buf)
+    }
+
+    fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+        self.inner.retune(Self::tuned_hz(center_hz, self.offset_hz)?)
+    }
+}
+
+#[cfg(test)]
+mod offset_tests {
+    use super::*;
+
+    struct Fake {
+        center: u64,
+    }
+
+    impl IqSource for Fake {
+        fn sample_rate(&self) -> f64 {
+            1e6
+        }
+        fn center_freq_hz(&self) -> u64 {
+            self.center
+        }
+        fn read(&mut self, _buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            Ok(0)
+        }
+        fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
+            self.center = center_hz;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn upconverter_shifts_tuning_and_reports_the_wanted_frequency() {
+        // SpyVerter: HF 10 MHz arrives at 130 MHz.
+        let mut s = OffsetSource::new(Fake { center: 130_000_000 }, 120_000_000);
+        assert_eq!(s.center_freq_hz(), 10_000_000);
+        s.retune(13_270_000).unwrap();
+        assert_eq!(s.inner.center, 133_270_000);
+        assert_eq!(s.center_freq_hz(), 13_270_000);
+    }
+
+    #[test]
+    fn downconverter_offset_is_negative_and_never_below_zero() {
+        assert_eq!(OffsetSource::<Fake>::tuned_hz(2_400_000_000, -1_998_000_000).unwrap(), 402_000_000);
+        assert!(OffsetSource::<Fake>::tuned_hz(5_000_000, -125_000_000).is_err());
+    }
+}

@@ -31,7 +31,7 @@ pub fn open_sdr_for(
     #[cfg(any(feature = "airspy", feature = "airspyhf"))]
     if !args.force_soapy && matches!(args.driver.as_deref(), Some("airspy" | "airspyhf")) && args.has_soapy_setup() {
         tracing::warn!(
-            "--sdr antenna/ppm/offset/gain.*/set.* keys apply to SoapySDR devices only and are ignored by the native {} backend (add backend=soapy to use them)",
+            "--sdr antenna/ppm/gain.*/set.* keys apply to SoapySDR devices only and are ignored by the native {} backend (add backend=soapy to use them)",
             args.driver.as_deref().unwrap_or("")
         );
     }
@@ -41,13 +41,18 @@ pub fn open_sdr_for(
             {
                 let serial =
                     args.serial.as_deref().map(crate::sdr_args::parse_airspy_serial).transpose()?;
+                let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
                 let src = xng_sdr::airspy::AirspyIqSource::open(
                     serial,
                     sample_rate,
-                    center_hz,
+                    tuned,
                     gain,
                     args.bias.unwrap_or(false),
                 )?;
+                if args.offset_hz != 0 {
+                    log_offset(args.offset_hz, center_hz, tuned);
+                    return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "airspy"));
+                }
                 return Ok((Box::new(src), "airspy"));
             }
         }
@@ -56,19 +61,37 @@ pub fn open_sdr_for(
             {
                 let serial =
                     args.serial.as_deref().map(crate::sdr_args::parse_airspy_serial).transpose()?;
+                let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+                if tuned > u32::MAX as u64 {
+                    anyhow::bail!("airspyhf can't tune {tuned} Hz (offset={} Hz)", args.offset_hz);
+                }
                 let src = xng_sdr::airspyhf::AirspyHfIqSource::open(
                     serial,
                     sample_rate,
-                    center_hz,
+                    tuned,
                     gain,
                     args.bias.unwrap_or(false),
                 )?;
+                if args.offset_hz != 0 {
+                    log_offset(args.offset_hz, center_hz, tuned);
+                    return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "airspyhf"));
+                }
                 return Ok((Box::new(src), "airspyhf"));
             }
         }
         _ => {}
     }
     open_soapy(&args, sample_rate, center_hz, gain, mode)
+}
+
+/// Say where a frequency converter puts the radio, once at open.
+fn log_offset(offset_hz: i64, wanted_hz: u64, tuned_hz: u64) {
+    tracing::info!(
+        "frequency converter: offset {:+.3} MHz, {:.3} MHz is tuned at {:.3} MHz on the radio",
+        offset_hz as f64 / 1e6,
+        wanted_hz as f64 / 1e6,
+        tuned_hz as f64 / 1e6
+    );
 }
 
 /// SoapySDR setup for `args`, with the per-radio defaults of
@@ -139,6 +162,9 @@ fn open_soapy(
     mode: Option<xng_types::Mode>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
     let (tuning, gain) = soapy_tuning(args, sample_rate, gain, mode);
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, (center_hz as i64 + args.offset_hz).max(0) as u64);
+    }
     let src = xng_sdr::soapy::SoapyIqSource::open_with(&args.soapy, sample_rate, center_hz, gain, &tuning)?;
     Ok((Box::new(src), "soapysdr"))
 }
