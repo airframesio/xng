@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use squelch::{Squelch, SquelchMode, Transition};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
-use xng_dsp::{lowpass_taps, ChannelizedDdc, Ddc, Fir, SharedDdc};
+use xng_dsp::{lowpass_taps, ChannelizedDdc, Ddc, Fir, Oversample, SharedDdc};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// Audio and channel sample rate (Hz). Airband voice has no content above
@@ -808,19 +808,52 @@ impl AirbandMultiChannelDecoder {
         // alias in; each channel's own low-pass then sets the selectivity.
         // A narrower front lets a strong neighbour 8.33 kHz away fold back.
         let passband = FRONT_PASSBAND_HZ;
-        let front =
-            match ChannelizedDdc::new(input_rate, CHANNEL_RATE, offsets, passband) {
-                Ok(c) => Front::Channelized(c),
-                Err(chan_err) => Front::Shared(SharedDdc::new(input_rate, CHANNEL_RATE, offsets, passband).map_err(
-                    |shared_err| format!("channelizer rejected ({chan_err}); shared-decim also failed ({shared_err})"),
-                )?),
-            };
+        let front = Self::front(input_rate, offsets, passband)?;
         let chans = cfgs
             .into_iter()
             .map(|c| AirbandChannelDecoder::at_channel_rate(c, passband))
             .collect::<Result<Vec<_>, _>>()?;
         let bufs = offsets.iter().map(|_| Vec::new()).collect();
         Ok(Self { front, chans, bufs })
+    }
+
+    /// Pick the front end. The critically sampled bank is the cheapest, but
+    /// it stops at 256 bins no wider than 4x the channel rate (16.4 MS/s) and
+    /// needs every channel near a bin center. The 2x oversampled bank (the
+    /// ACARS and VDL2 front end) takes any bin count and any channel spacing,
+    /// so wide captures (20-80 MS/s on a FOBOS, say) and 8.33 kHz channels at
+    /// the bin edges still channelize. Shared decimation only helps when the
+    /// channels sit in a narrow part of the capture.
+    fn front(input_rate: f64, offsets: &[f64], passband: f64) -> Result<Front, String> {
+        // The banks snap a channel to its nearest bin modulo the capture, so
+        // one outside the capture would decode its alias instead.
+        if let Some(off) = offsets.iter().find(|o| o.abs() + passband > input_rate / 2.0) {
+            return Err(format!("channel offset {off} Hz is outside the {input_rate} S/s capture"));
+        }
+        let crit_err = match ChannelizedDdc::new(input_rate, CHANNEL_RATE, offsets, passband) {
+            Ok(c) => return Ok(Front::Channelized(c)),
+            Err(e) => e,
+        };
+        let twice_err =
+            match ChannelizedDdc::with_oversample(input_rate, CHANNEL_RATE, offsets, passband, Oversample::Twice) {
+                Ok(c) => return Ok(Front::Channelized(c)),
+                Err(e) => e,
+            };
+        SharedDdc::new(input_rate, CHANNEL_RATE, offsets, passband).map(Front::Shared).map_err(|shared_err| {
+            format!(
+                "channelizer rejected ({crit_err}); oversampled channelizer rejected ({twice_err}); \
+                 shared-decim also failed ({shared_err})"
+            )
+        })
+    }
+
+    /// The front end in use, for logs and benchmarks.
+    pub fn describe_front(&self) -> String {
+        match &self.front {
+            Front::Channelized(c) => format!("channelizer {}", c.describe()),
+            Front::Shared(_) => "shared decimation".into(),
+            Front::PerChannel => "single channel".into(),
+        }
     }
 
     pub fn num_channels(&self) -> usize {
@@ -1206,6 +1239,64 @@ mod tests {
         let n: usize =
             ev.iter().map(|e| if let AirbandEvent::Audio { samples, .. } = e { samples.len() } else { 0 }).sum();
         assert_eq!(n as u64, dec.position() / BLOCK_LEN as u64 * BLOCK_LEN as u64);
+    }
+
+    /// A FOBOS-style 20 MS/s capture with 8.33 kHz channels out to ±8 MHz:
+    /// past the critically sampled bank's 16.4 MS/s, so the oversampled bank
+    /// must take it, and calls on the outermost channels still come through.
+    #[test]
+    fn wide_capture_uses_the_oversampled_bank() {
+        const FS: f64 = 20_000_000.0;
+        let step = 25_000.0 / 3.0;
+        // 12 channels on the 8.33 kHz raster spread over ±8 MHz.
+        let offsets: Vec<f64> = (0..12).map(|i| ((-8.0e6 + 16.0e6 * i as f64 / 11.0) / step).round() * step).collect();
+        let cfgs = vec![ChannelConfig::default(); offsets.len()];
+        let mut m = AirbandMultiChannelDecoder::new(FS, &offsets, cfgs).unwrap();
+        let front = m.describe_front();
+        assert!(front.starts_with("channelizer") && front.contains("Twice"), "{front}");
+        // Calls on the first and last channel, generated in chunks so the
+        // test never holds the whole capture.
+        let (lo, hi) = (offsets[0], offsets[11]);
+        let mut noise = modulate::Noise::new(7);
+        let mut per: Vec<Vec<AirbandEvent>> = vec![Vec::new(); offsets.len()];
+        let n = FS as usize; // 1 s
+        let mut chunk = Vec::with_capacity(200_000);
+        let mut i = 0usize;
+        while i < n {
+            chunk.clear();
+            for j in i..(i + 200_000).min(n) {
+                let t = j as f64 / FS;
+                let mut x = noise.complex(1e-5);
+                for (off, start, end) in [(lo, 0.2, 0.6), (hi, 0.5, 0.9)] {
+                    if t >= start && t < end {
+                        let env = 0.05 * (1.0 + 0.8 * (TAU * 1_000.0 * t).sin());
+                        let ph = TAU * off * t;
+                        x += Complex::new((env * ph.cos()) as f32, (env * ph.sin()) as f32);
+                    }
+                }
+                chunk.push(x);
+            }
+            for (k, ev) in m.process(&chunk).into_iter().enumerate() {
+                per[k].extend(ev);
+            }
+            i += 200_000;
+        }
+        for (k, ev) in m.finish().into_iter().enumerate() {
+            per[k].extend(ev);
+        }
+        let txs: Vec<usize> = per.iter().map(|e| collect(e).0.len()).collect();
+        let mut want = vec![0; 12];
+        want[0] = 1;
+        want[11] = 1;
+        assert_eq!(txs, want, "{txs:?}");
+        let start = collect(&per[11]).0[0].0 as f64 / CHANNEL_RATE;
+        assert!((start - 0.5).abs() < 0.05, "{start}");
+    }
+
+    #[test]
+    fn channels_outside_the_capture_are_refused() {
+        let cfgs = vec![ChannelConfig::default(); 2];
+        assert!(AirbandMultiChannelDecoder::new(20e6, &[0.0, 10_001_000.0], cfgs).is_err());
     }
 
     #[test]
