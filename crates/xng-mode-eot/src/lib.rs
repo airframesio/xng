@@ -109,7 +109,7 @@ pub struct EotDecodedFrame {
     /// Parsed telemetry fields.
     pub frame: EotFrame,
     /// The 74 raw packet bits (sync + data + check), one byte per bit, after
-    /// any BCH repair, then the trailer bit.
+    /// any BCH repair, then the trailer bit when the demod could read it.
     pub packet_bits: Vec<u8>,
     /// Bits the BCH repair flipped.
     pub corrected: u32,

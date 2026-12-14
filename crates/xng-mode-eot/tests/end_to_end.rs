@@ -321,6 +321,24 @@ fn channel_decoder_reads_the_trailer_synth_iq() {
 }
 
 #[test]
+fn direct_and_repeater_copies_are_both_reported_synth_iq() {
+    // Off air a repeater resends a unit's packet 0.12-0.48 s after (or
+    // before) the unit's own copy. Same 74 bits, trailer 1 then 0.
+    let p = build_spec_packet(0, 0b11, 0, 61135, 88, 0, 0, 1, 0, 0, 0, 1, 0);
+    let (mut direct, mut relayed) = (p.clone(), p.clone());
+    direct.push(1);
+    relayed.push(0);
+    let mut audio = modulate::afsk_audio(&modulate::burst_bits(&direct), CHANNEL_RATE);
+    audio.extend(std::iter::repeat_n(0.0f32, (0.12 * CHANNEL_RATE) as usize));
+    audio.extend(modulate::afsk_audio(&modulate::burst_bits(&relayed), CHANNEL_RATE));
+    let iq = modulate::fm_modulate(&audio, CHANNEL_RATE, 0.0, 0.8);
+    let mut dec = EotChannelDecoder::new(CHANNEL_RATE, 0.0).expect("decoder");
+    let frames = dec.process(&iq);
+    let reps: Vec<_> = frames.iter().map(|f| f.frame.repeater).collect();
+    assert_eq!(reps, [Some(false), Some(true)]);
+}
+
+#[test]
 fn channel_decoder_recovers_with_carrier_offset_via_ddc_synth_iq() {
     // Off-center carrier in a wider capture: the DDC mixes it down and the
     // tone correlators ignore the discriminator DC from residual tuning error.

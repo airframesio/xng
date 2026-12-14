@@ -93,8 +93,16 @@ Entry points:
     over the last half bit, signed so that it is negative when it
     disagrees with the bit. One-bit repairs are exempt: off air, real
     single errors on confident bits are common.
-- The same packet again within 0.5 s is reported once. Identical packets
-  further apart (a real retransmission) are reported again.
+- The lanes of one burst finish within about a bit of each other. A
+  packet is held for two bits while they vote on its trailer, each lane
+  weighted by its trailer margin over the median margin of its 63 checked
+  bits. When no lane's margin agrees with its reading, the trailer is left
+  out (unknown).
+- The same packet again within 0.5 s is reported once if its trailer
+  matches too. A direct copy (trailer 1) and a repeater's copy (trailer 0)
+  of the same packet are both reported: off air they come 0.12-0.48 s
+  apart. An unknown trailer matches either. Identical packets further
+  apart (a real retransmission) are reported again.
 
 Measured on PyEOT's recording, FM-modulated (±3 kHz) with complex noise
 added, 40 seeds per level, carrier-to-noise in 12.5 kHz: 120/120 packets
@@ -139,10 +147,11 @@ after the check ends. `EotFrame.repeater` is `Some(trailer == 0)`, or
 `None` when the slice stops at 74 bits. Later revisions of the standard
 send 1 from an EOT unit and 0 from a repeater; the initial standard
 always sent 1. The
-bit has no check of its own, so it is reported as read. Duplicates are
-matched on the 74 checked bits, so a misread trailer cannot make a second
-packet. In a 13-minute off-air EOT recording (January 2024):
-- **Repeater traffic.** 285 of the 288 packets xng decodes read 0, from
+bit has no check of its own, so it is reported as the lanes vote it.
+Within one burst duplicates are matched on the 74 checked bits only, so a
+lane that misreads the trailer cannot make a second packet. In a
+13-minute off-air EOT recording (January 2024):
+- **Repeater traffic.** 285 of the 291 packets xng decodes read 0, from
   22 units. Those frames all carry one transmitter's marks: the same
   discriminator DC level and deviation, the same nonstandard bit-sync
   ending (`0100011001` then `101010`), and the same schedule of three
@@ -150,8 +159,11 @@ packet. In a 13-minute off-air EOT recording (January 2024):
 - **Direct traffic.** The one unit also heard directly has its own carrier
   offset and a plain 73-bit alternating bit sync, and reads 1 on its
   direct copies.
-- **Misreads.** Another decoder reads the trailer differently on 9 of
-  about 300 frames, all weak reads.
+- **Repeater frames that read 1.** Four frames with the repeater's marks
+  read 1 in every lane, and in another decoder too. They are reported as
+  read; the bit alone can't tell them from a direct copy.
+- **Misreads.** Another decoder reads the trailer differently on 2 of
+  the 291 packets, both weak reads on its side.
 
 ### Data-block field map
 
