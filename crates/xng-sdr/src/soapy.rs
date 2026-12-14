@@ -62,6 +62,28 @@ pub struct SoapyTuning {
     pub gain_elements: Vec<(String, f64)>,
     /// Driver settings (`key`, `value`), written after the device opens.
     pub settings: Vec<(String, String)>,
+    /// Antenna bias tee on or off; `None` leaves the driver default. Written
+    /// as the driver's own setting (see [`bias_setting_key`]).
+    pub bias: Option<bool>,
+    /// Analog baseband / IF filter width in Hz, set after the sample rate
+    /// (which on some drivers picks a filter of its own).
+    pub bandwidth_hz: Option<f64>,
+}
+
+/// The setting each SoapySDR module uses for its antenna bias tee, from the
+/// device's driver key (`HackRF`, `SDRplay`, `RTLSDR`, `Airspy`). `None` for
+/// modules without one.
+pub fn bias_setting_key(driver_key: &str) -> Option<&'static str> {
+    let k = driver_key.to_ascii_lowercase();
+    if k.contains("hackrf") {
+        Some("bias_tx") // SoapyHackRF: "Antenna port power control", RX too
+    } else if k.contains("sdrplay") {
+        Some("biasT_ctrl")
+    } else if k.contains("rtl") || k == "airspy" {
+        Some("biastee")
+    } else {
+        None
+    }
 }
 
 /// The frequency to tune the hardware to for a wanted center frequency.
@@ -113,12 +135,31 @@ impl SoapyIqSource {
             dev.write_setting(k.as_str(), v.as_str())
                 .map_err(|e| SdrError::Device(format!("setting {k}={v}: {e}")))?;
         }
+        if let Some(on) = tuning.bias {
+            let key = dev.driver_key().ok().and_then(|k| bias_setting_key(&k));
+            match key {
+                Some(key) => dev
+                    .write_setting(key, if on { "true" } else { "false" })
+                    .map_err(|e| SdrError::Device(format!("bias tee ({key}): {e}")))?,
+                None if on => {
+                    return Err(SdrError::Device(format!(
+                        "this radio ({}) has no bias tee xng knows how to switch",
+                        dev.driver_key().unwrap_or_default()
+                    )))
+                }
+                None => {}
+            }
+        }
         if let Some(a) = &tuning.antenna {
             dev.set_antenna(dir, 0, a.as_str())
                 .map_err(|e| SdrError::Device(format!("set_antenna {a}: {e}")))?;
         }
         dev.set_sample_rate(dir, 0, sample_rate)
             .map_err(|e| SdrError::Device(format!("set_sample_rate: {e}")))?;
+        if let Some(bw) = tuning.bandwidth_hz {
+            dev.set_bandwidth(dir, 0, bw)
+                .map_err(|e| SdrError::Device(format!("set_bandwidth {bw} Hz: {e}")))?;
+        }
         if let Some(ppm) = tuning.ppm {
             // SoapySDR's frequency correction is the "CORR" tuning component.
             dev.set_component_frequency(dir, 0, "CORR", ppm, ())
@@ -188,5 +229,20 @@ impl IqSource for SoapyIqSource {
             .map_err(|e| SdrError::Device(format!("set_frequency: {e}")))?;
         self.center_freq_hz = center_hz;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bias_setting_key;
+
+    #[test]
+    fn bias_keys_follow_the_soapy_module() {
+        assert_eq!(bias_setting_key("HackRF"), Some("bias_tx"));
+        assert_eq!(bias_setting_key("SDRplay"), Some("biasT_ctrl"));
+        assert_eq!(bias_setting_key("RTLSDR"), Some("biastee"));
+        assert_eq!(bias_setting_key("Airspy"), Some("biastee"));
+        assert_eq!(bias_setting_key("AirspyHF"), None);
+        assert_eq!(bias_setting_key("lime"), None);
     }
 }

@@ -5,7 +5,7 @@
 
 
 use clap::{Args, Parser, Subcommand};
-use xng::sdr_open::open_sdr;
+use xng::sdr_open::open_sdr_for;
 use xng::tuning::{self, parse_receiver_pos, parse_tune, resolve_tune_auto};
 use xng::{commands, freq, outputs, runtime, satmap, sdr_args, tui};
 use xng::outputs::console::ConsoleFormat;
@@ -1055,7 +1055,7 @@ fn main() -> anyhow::Result<()> {
                     })?;
                     Box::new(FileIqSource::open(&path, fmt, rate, center_hz)?)
                 }
-                None => open_sdr(&sdr, rate, center_hz, gain)?.0,
+                None => open_sdr_for(&sdr, rate, center_hz, gain, Some(mode))?.0,
             };
             tui::run(
                 source,
@@ -1299,7 +1299,7 @@ fn listen(
     outputs.airband = airband.outputs()?;
     let airband_session = airband.session()?;
     let serial = sdr_args::SdrArgs::parse(sdr).serial;
-    let (source, driver) = open_sdr(sdr, rate, center_hz, gain)?;
+    let (source, driver) = open_sdr_for(sdr, rate, center_hz, gain, Some(mode))?;
     let (source, radio) = xng::radio_stats::tap(source, sdr, driver);
     let source = xng::radio_stats::meter(source, &radio, mode.as_str());
     runtime::run_session(

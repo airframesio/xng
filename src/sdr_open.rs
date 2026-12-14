@@ -12,6 +12,18 @@ pub fn open_sdr(
     center_hz: u64,
     gain: Option<f64>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    open_sdr_for(sdr, sample_rate, center_hz, gain, None)
+}
+
+/// [`open_sdr`] for a session of a known mode, so radios without AGC (the
+/// HackRF) start at gains that suit it when none were given.
+pub fn open_sdr_for(
+    sdr: &str,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+    mode: Option<xng_types::Mode>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
     let args = crate::sdr_args::SdrArgs::parse(sdr);
     if let Some(e) = args.errors.first() {
         anyhow::bail!("--sdr {e}");
@@ -34,7 +46,7 @@ pub fn open_sdr(
                     sample_rate,
                     center_hz,
                     gain,
-                    args.bias,
+                    args.bias.unwrap_or(false),
                 )?;
                 return Ok((Box::new(src), "airspy"));
             }
@@ -49,14 +61,73 @@ pub fn open_sdr(
                     sample_rate,
                     center_hz,
                     gain,
-                    args.bias,
+                    args.bias.unwrap_or(false),
                 )?;
                 return Ok((Box::new(src), "airspyhf"));
             }
         }
         _ => {}
     }
-    open_soapy(&args, sample_rate, center_hz, gain)
+    open_soapy(&args, sample_rate, center_hz, gain, mode)
+}
+
+/// SoapySDR setup for `args`, with the per-radio defaults of
+/// [`crate::sdr_defaults`] filled in where the user set nothing. Returns the
+/// tuning and the overall gain to apply.
+#[cfg(feature = "soapy")]
+pub fn soapy_tuning(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    gain: Option<f64>,
+    mode: Option<xng_types::Mode>,
+) -> (xng_sdr::soapy::SoapyTuning, Option<f64>) {
+    use crate::sdr_defaults::{family, hackrf_filter_hz, hackrf_gains, Family};
+    let mut gain_elements = args.gain_elements.clone();
+    let mut bandwidth_hz = args.bandwidth_hz;
+    let mut gain = gain;
+    match family(args.driver.as_deref()) {
+        Family::HackRf => {
+            if bandwidth_hz.is_none() {
+                bandwidth_hz = Some(hackrf_filter_hz(sample_rate));
+            }
+            if gain.is_none() && gain_elements.is_empty() {
+                if let Some(stages) = hackrf_gains(mode, args.bias == Some(true)) {
+                    tracing::info!(
+                        "HackRF: no gain set, using AMP {} dB, LNA {} dB, VGA {} dB for {}",
+                        stages[0].1,
+                        stages[1].1,
+                        stages[2].1,
+                        mode.map(|m| m.as_str()).unwrap_or("this mode")
+                    );
+                    gain_elements = stages.iter().map(|(n, db)| (n.to_string(), *db)).collect();
+                }
+            }
+        }
+        Family::SdrPlay => {
+            // SoapySDRPlay3 has no overall gain: SoapySDR would split the
+            // number across IFGR and RFGR, which are gain *reductions*.
+            if let Some(g) = gain {
+                if gain_elements.is_empty() {
+                    tracing::warn!(
+                        "SDRplay: an overall gain ({g} dB) does not map onto an RSP; using AGC. \
+                         Set gain.IFGR (20-59 dB of IF gain reduction) and gain.RFGR (LNA state) instead"
+                    );
+                }
+                gain = None;
+            }
+        }
+        Family::Other => {}
+    }
+    let tuning = xng_sdr::soapy::SoapyTuning {
+        antenna: args.antenna.clone(),
+        ppm: args.ppm,
+        offset_hz: args.offset_hz,
+        gain_elements,
+        settings: args.settings.clone(),
+        bias: args.bias,
+        bandwidth_hz,
+    };
+    (tuning, gain)
 }
 
 #[cfg(feature = "soapy")]
@@ -65,14 +136,9 @@ fn open_soapy(
     sample_rate: f64,
     center_hz: u64,
     gain: Option<f64>,
+    mode: Option<xng_types::Mode>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
-    let tuning = xng_sdr::soapy::SoapyTuning {
-        antenna: args.antenna.clone(),
-        ppm: args.ppm,
-        offset_hz: args.offset_hz,
-        gain_elements: args.gain_elements.clone(),
-        settings: args.settings.clone(),
-    };
+    let (tuning, gain) = soapy_tuning(args, sample_rate, gain, mode);
     let src = xng_sdr::soapy::SoapyIqSource::open_with(&args.soapy, sample_rate, center_hz, gain, &tuning)?;
     Ok((Box::new(src), "soapysdr"))
 }
@@ -83,6 +149,7 @@ fn open_soapy(
     _sample_rate: f64,
     _center_hz: u64,
     _gain: Option<f64>,
+    _mode: Option<xng_types::Mode>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
     anyhow::bail!("built without SDR support; use --file or rebuild with --features soapy")
 }
@@ -121,4 +188,48 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
         }
     }
     RateCaps::Unknown
+}
+
+#[cfg(all(test, feature = "soapy"))]
+mod tests {
+    use super::soapy_tuning;
+    use crate::sdr_args::SdrArgs;
+    use xng_types::Mode;
+
+    #[test]
+    fn hackrf_without_gain_gets_mode_defaults_and_a_filter() {
+        let a = SdrArgs::parse("driver=hackrf");
+        let (t, g) = soapy_tuning(&a, 10e6, None, Some(Mode::Iridium));
+        assert_eq!(g, None);
+        assert_eq!(t.bandwidth_hz, Some(7e6));
+        assert_eq!(t.gain_elements[0], ("AMP".to_string(), 14.0));
+        // Anything the user set wins.
+        let a = SdrArgs::parse("driver=hackrf,gain.LNA=24,bandwidth=9M,bias=1");
+        let (t, _) = soapy_tuning(&a, 10e6, None, Some(Mode::Iridium));
+        assert_eq!(t.gain_elements, [("LNA".to_string(), 24.0)]);
+        assert_eq!(t.bandwidth_hz, Some(9e6));
+        assert_eq!(t.bias, Some(true));
+        let (t, g) = soapy_tuning(&SdrArgs::parse("driver=hackrf"), 10e6, Some(40.0), Some(Mode::Iridium));
+        assert!(t.gain_elements.is_empty());
+        assert_eq!(g, Some(40.0));
+    }
+
+    #[test]
+    fn sdrplay_overall_gain_falls_back_to_agc() {
+        let (t, g) = soapy_tuning(&SdrArgs::parse("driver=sdrplay"), 6e6, Some(40.0), Some(Mode::Vdl2));
+        assert_eq!(g, None);
+        assert!(t.gain_elements.is_empty());
+        assert_eq!(t.bandwidth_hz, None);
+        let (t, _) = soapy_tuning(&SdrArgs::parse("driver=sdrplay,gain.IFGR=40,gain.RFGR=3"), 6e6, None, None);
+        assert_eq!(t.gain_elements.len(), 2);
+    }
+
+    #[test]
+    fn other_radios_are_left_alone() {
+        let (t, g) = soapy_tuning(&SdrArgs::parse("driver=rtlsdr,bias=1"), 2.4e6, Some(40.0), Some(Mode::AcarsPoa));
+        assert_eq!(g, Some(40.0));
+        assert_eq!(t.bandwidth_hz, None);
+        assert!(t.gain_elements.is_empty());
+        assert_eq!(t.bias, Some(true));
+    }
 }
