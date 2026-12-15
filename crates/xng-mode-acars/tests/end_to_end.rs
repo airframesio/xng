@@ -589,3 +589,49 @@ fn squelch_does_not_change_what_decodes() {
     assert_eq!(gated[1], ["EQUIVALENCE TWO"]);
     assert_eq!(gated[2], ["EQUIVALENCE TRE"]);
 }
+
+/// A burst that ends just before the end of a finite capture: the fast
+/// convolution still holds its end in a partial block after `process`, and
+/// `finish` decodes it, as the channelizer does without one.
+#[test]
+fn finish_decodes_a_burst_at_end_of_stream() {
+    let fs = 2_400_000.0;
+    let offsets = [50_000.0, -75_000.0];
+    let burst = burst_iq(&downlink("END OF CAPTURE", "XG0009"), fs, offsets[1], 0.4);
+    // End the capture one sample short of a block, so the last hop (~5 ms,
+    // the frame's checksum and suffix) is still held when `process` returns.
+    let front = AcarsMultiChannelDecoder::new_fastconv(fs, &offsets).unwrap().describe_front();
+    let geom = |k: &str| -> usize {
+        let v = front.split(' ').find_map(|w| w.strip_prefix(k)).expect(&front);
+        v.parse().unwrap()
+    };
+    let hop = geom("N=") - geom("V=");
+    let lead = 100_000 + (hop - 1 + hop - (100_000 + burst.len()) % hop) % hop;
+    let mut iq = vec![Complex::new(0.0f32, 0.0f32); lead];
+    iq.extend(&burst);
+    assert_eq!(iq.len() % hop, hop - 1);
+    let mut noise = Noise(0x0dd_ba11_cafe_f00d);
+    for s in &mut iq {
+        *s += Complex::new(noise.next() * 0.01, noise.next() * 0.01);
+    }
+    let texts = |out: Vec<(usize, Vec<xng_mode_acars::frame::AcarsFrame>)>| -> Vec<String> {
+        out.into_iter()
+            .flat_map(|(i, fr)| fr.into_iter().map(move |f| format!("{i}:{}", f.text)))
+            .collect()
+    };
+    let run = |dec: &mut AcarsMultiChannelDecoder| -> Vec<String> {
+        iq.chunks(65_536).flat_map(|c| texts(dec.process(c))).collect()
+    };
+    let want = "1:END OF CAPTURE".to_string();
+
+    let mut fc = AcarsMultiChannelDecoder::new_fastconv(fs, &offsets).unwrap();
+    let mut got = run(&mut fc);
+    assert!(!got.contains(&want), "the burst's end was not held back; the test no longer covers finish");
+    got.extend(texts(fc.finish()));
+    assert_eq!(got, std::slice::from_ref(&want), "finish did not decode the burst at end of stream");
+
+    let mut ch =
+        AcarsMultiChannelDecoder::new_channelized_with_oversample(fs, &offsets, Oversample::Twice)
+            .unwrap();
+    assert_eq!(run(&mut ch), [want], "channelizer missed it too");
+}

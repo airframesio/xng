@@ -362,6 +362,19 @@ impl Front {
             Self::FastConv(f) => f.process(input, out),
         }
     }
+
+    /// End of stream: emit what the front end still holds. Only the fast
+    /// convolution holds whole blocks back; the filter banks' tails are a
+    /// filter delay, as for a single-channel `Ddc`. True when it emitted.
+    fn flush(&mut self, out: &mut [Vec<Complex<f32>>]) -> bool {
+        match self {
+            Self::FastConv(f) => {
+                f.flush(out);
+                true
+            }
+            Self::Channelized(_) | Self::Shared(_) => false,
+        }
+    }
 }
 
 /// Decodes SEVERAL VDL2 channels out of one wideband capture with a single
@@ -543,8 +556,22 @@ impl Vdl2MultiChannelDecoder {
     /// `(i, frames)` for every channel that produced any, in ascending `i`.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(usize, Vec<Vdl2Frame>)> {
         self.samples_seen += input.len() as u64;
-        let now = self.samples_seen as f64 / self.input_rate;
         self.front.process(input, &mut self.channel_bufs);
+        self.run_backs()
+    }
+
+    /// End of stream: decode what the front end still holds (the fast
+    /// convolution's last partial block). Same output as [`Self::process`].
+    pub fn finish(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
+        if self.front.flush(&mut self.channel_bufs) {
+            self.run_backs()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn run_backs(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
+        let now = self.samples_seen as f64 / self.input_rate;
         let mut out = Vec::new();
         for (i, (back, buf)) in self.backs.iter_mut().zip(&self.channel_bufs).enumerate() {
             let frames = back.process(buf, now);

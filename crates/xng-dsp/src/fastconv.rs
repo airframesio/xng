@@ -138,6 +138,10 @@ struct Channel {
     /// Residual offset left after snapping to `bin`, mixed at the output
     /// rate.
     nco: Option<Nco>,
+    /// The filter response re-centred on the residual offset, so the
+    /// passband is ±passband about the requested frequency rather than
+    /// about the bin (None on a bin: the shared response).
+    resp: Option<Vec<Complex<f32>>>,
 }
 
 /// Fast-convolution multi-channel downconverter with the same contract as
@@ -205,7 +209,8 @@ impl FastConvDdc {
                 "{taps} taps leave a {tw:.0} Hz transition, too wide for ±{passband_hz} Hz at {output_rate} S/s"
             ));
         }
-        let resp = response(&bh_lowpass(passband_hz / fs, taps), n, l);
+        let h = bh_lowpass(passband_hz / fs, taps);
+        let resp = response(&h, n, l, 0.0);
 
         let bin_hz = plan.bin_hz();
         let channels = offsets
@@ -213,9 +218,11 @@ impl FastConvDdc {
             .map(|&f| {
                 let bin = (f / bin_hz).round() as i64;
                 let resid = f - bin as f64 * bin_hz;
+                let off_bin = resid.abs() > 1e-6;
                 Channel {
                     bin,
-                    nco: (resid.abs() > 1e-6).then(|| Nco::new(resid, output_rate)),
+                    nco: off_bin.then(|| Nco::new(resid, output_rate)),
+                    resp: off_bin.then(|| response(&h, n, l, resid / bin_hz)),
                 }
             })
             .collect();
@@ -269,7 +276,32 @@ impl FastConvDdc {
     /// [`ChannelizedDdc::process`](crate::ChannelizedDdc::process)): `out`
     /// holds one vec per channel and is cleared first. Output comes a block
     /// hop at a time, so a short input may produce none.
-    pub fn process(&mut self, mut input: &[IqSample], out: &mut [Vec<IqSample>]) {
+    pub fn process(&mut self, input: &[IqSample], out: &mut [Vec<IqSample>]) {
+        self.clear_out(out);
+        self.push(input, out);
+    }
+
+    /// End of stream: pushes zeros past the last input sample, enough for
+    /// the filter's delay and to complete the block being filled, so every
+    /// input sample comes out (followed by up to a block of near-silence).
+    /// Same `out` contract as [`Self::process`]. Further input after a
+    /// flush continues from the padded stream.
+    pub fn flush(&mut self, out: &mut [Vec<IqSample>]) {
+        self.clear_out(out);
+        let (n, v) = (self.plan.n, self.plan.v);
+        // A causal filter's output for input sample t comes out at
+        // t + (taps − 1)/2.
+        let mut zeros = (self.taps - 1) / 2;
+        let held = self.buf.len() - v + zeros;
+        if !held.is_multiple_of(self.plan.hop()) {
+            zeros += self.plan.hop() - held % self.plan.hop();
+        }
+        debug_assert!(zeros < 2 * n);
+        let pad = vec![Complex::new(0.0, 0.0); zeros];
+        self.push(&pad, out);
+    }
+
+    fn clear_out(&self, out: &mut [Vec<IqSample>]) {
         assert_eq!(
             out.len(),
             self.channels.len(),
@@ -278,6 +310,10 @@ impl FastConvDdc {
         for o in out.iter_mut() {
             o.clear();
         }
+    }
+
+    /// Feed input, appending every completed block's outputs to `out`.
+    fn push(&mut self, mut input: &[IqSample], out: &mut [Vec<IqSample>]) {
         let n = self.plan.n;
         while !input.is_empty() {
             let take = (n - self.buf.len()).min(input.len());
@@ -310,7 +346,8 @@ impl FastConvDdc {
                 } else {
                     kk as i64 - l as i64
                 };
-                *zk = self.bins[(ch.bin + k).rem_euclid(n) as usize] * self.resp[kk];
+                let resp = ch.resp.as_ref().unwrap_or(&self.resp);
+                *zk = self.bins[(ch.bin + k).rem_euclid(n) as usize] * resp[kk];
             }
             self.ifft
                 .process_with_scratch(&mut self.z, &mut self.ifft_scratch);
@@ -348,9 +385,11 @@ fn bh_lowpass(cutoff: f64, n: usize) -> Vec<f64> {
 }
 
 /// `taps`' response at the `l` bins about DC of an `n`-point transform, FFT
-/// order. Causal (the filter's centring delay stays in): overlap-save's
-/// valid outputs are those whose whole filter span lies inside the block.
-fn response(taps: &[f64], n: usize, l: usize) -> Vec<Complex<f32>> {
+/// order, centred `shift` bins off DC (the taps modulated up by `shift`
+/// bins, still `taps.len()` long). Causal (the filter's centring delay stays
+/// in): overlap-save's valid outputs are those whose whole filter span lies
+/// inside the block.
+fn response(taps: &[f64], n: usize, l: usize, shift: f64) -> Vec<Complex<f32>> {
     let c = (taps.len() as f64 - 1.0) / 2.0;
     (0..l)
         .map(|kk| {
@@ -359,7 +398,7 @@ fn response(taps: &[f64], n: usize, l: usize) -> Vec<Complex<f32>> {
             } else {
                 kk as f64 - l as f64
             };
-            let w = std::f64::consts::TAU * k / n as f64;
+            let w = std::f64::consts::TAU * (k - shift) / n as f64;
             // Symmetric taps: Σ h[t]·e^{−jwt} = e^{−jwc} · Σ h[t]·cos(w(t − c)).
             let a: f64 = taps
                 .iter()
@@ -499,5 +538,64 @@ mod tests {
             1_013,
         );
         assert_eq!(a, b);
+    }
+
+    fn steady_power(d: &mut FastConvDdc, fs: f64, f: f64) -> f64 {
+        let y = &run(d, &tone(fs, f, (fs * 0.3) as usize), 65_536)[0];
+        let t = &y[y.len() / 2..];
+        t.iter().map(|v| v.norm_sqr() as f64).sum::<f64>() / t.len() as f64
+    }
+
+    /// A channel off the bin grid keeps its passband centred on the
+    /// requested frequency: −6 dB at both ±passband edges, not shifted by
+    /// the residual (the case from review: 1010 Hz at 1.2 MS/s snaps to a
+    /// 1050 Hz bin).
+    #[test]
+    fn off_bin_channel_passband_is_centred() {
+        let (fs, ch, pb) = (1.2e6, 1_010.0, 5_000.0);
+        let mk = || FastConvDdc::new(fs, 24_000.0, &[ch], pb).unwrap();
+        assert!(
+            mk().describe().contains("residual-nco=1"),
+            "{}",
+            mk().describe()
+        );
+        let p0 = steady_power(&mut mk(), fs, ch);
+        let lo = 10.0 * (steady_power(&mut mk(), fs, ch - pb) / p0).log10();
+        let hi = 10.0 * (steady_power(&mut mk(), fs, ch + pb) / p0).log10();
+        assert!((lo - hi).abs() < 0.05, "edges {lo:.2} / {hi:.2} dB");
+        assert!((lo + 6.02).abs() < 0.1, "edge {lo:.2} dB");
+    }
+
+    /// `flush` brings out the end of the stream: a tone in the last
+    /// millisecond, which `process` alone still holds back, comes out at
+    /// full energy.
+    #[test]
+    fn flush_emits_the_held_tail() {
+        let (fs, r) = (2.4e6, 24_000.0);
+        let mut d = FastConvDdc::new(fs, r, &[100_000.0], 5_000.0).unwrap();
+        let tail = (fs * 0.001) as usize;
+        let mut x = vec![Complex::new(0.0, 0.0); 1_000_003];
+        x.extend(tone(fs, 101_000.0, tail));
+        let mut got = run(&mut d, &x, 65_536).remove(0);
+        let energy = |y: &[IqSample]| y.iter().map(|v| v.norm_sqr() as f64).sum::<f64>();
+        let want = tail as f64 * r / fs;
+        assert!(
+            energy(&got) < 0.5 * want,
+            "process alone already emitted the tail"
+        );
+        let mut out = vec![Vec::new()];
+        d.flush(&mut out);
+        got.extend_from_slice(&out[0]);
+        let e = energy(&got);
+        assert!(
+            (e / want - 1.0).abs() < 0.05,
+            "tail energy {e:.2} vs {want:.2}"
+        );
+        // Every input sample is accounted for in the output count.
+        assert!(
+            got.len() as f64 >= x.len() as f64 * r / fs,
+            "{} outputs",
+            got.len()
+        );
     }
 }
