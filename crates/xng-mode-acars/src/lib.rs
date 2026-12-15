@@ -72,6 +72,12 @@ impl AcarsChannelDecoder {
         self.back.demod.hold_squelch_open(hold);
     }
 
+    /// Enable or disable burst-buffered fixed-clock timing retry on CRC
+    /// failures (default: enabled).
+    pub fn set_timing_retry(&mut self, enable: bool) {
+        self.back.timing_retry = enable;
+    }
+
     /// Smoothed channel envelope level in dBFS (rough RSSI for metadata).
     pub fn level_dbfs(&self) -> f32 {
         self.back.demod.level_dbfs()
@@ -98,6 +104,13 @@ impl AcarsChannelDecoder {
 /// inert.
 const INTERLOCK_BLOCK: usize = 1_024;
 
+/// Sub-bit phases (in samples, at 10 samples/bit) tried on CRC-failed bursts
+/// with a fixed clock (even phases first for quick 0.2-bit coverage, then odd).
+const RETRY_PHASES: [f64; 10] = [0.0, 2.0, 4.0, 6.0, 8.0, 1.0, 3.0, 5.0, 7.0, 9.0];
+/// Pre-key lead-in included before `sync_pos` when slicing the filtered ring
+/// buffer for fixed-clock retry (100 ms at 24 kHz).
+const RETRY_LEAD_IN: u64 = 2_400;
+
 /// Per-channel demod + deframe back end (the part downstream of the DDC),
 /// shared by both the single-channel and multi-channel decoders.
 struct ChannelBack {
@@ -106,6 +119,17 @@ struct ChannelBack {
     bit_buf: Vec<u8>,
     /// Tone reliability of each bit in `bit_buf`.
     soft_buf: Vec<f32>,
+    /// Filtered-stream sample index of each bit in `bit_buf`.
+    pos_buf: Vec<u64>,
+    /// Reusable scratch buffers for fixed-clock timing retry on failed bursts.
+    retry_iq: Vec<Complex<f32>>,
+    retry_bits: Vec<u8>,
+    retry_soft: Vec<f32>,
+    /// Filtered-stream end position of the most recent CRC-OK frame, preventing
+    /// retries from reaching back into an already-decoded burst.
+    last_ok_end: u64,
+    /// Enable burst-buffered fixed-clock timing retry on failed bursts.
+    timing_retry: bool,
     /// Squelch disabled for this channel (see
     /// [`AcarsMultiChannelDecoder::hold_squelch_open`]); keeps the per-chunk
     /// deframer interlock from clearing the hold underneath it.
@@ -119,8 +143,46 @@ impl ChannelBack {
             deframer: frame::Deframer::new(),
             bit_buf: Vec::new(),
             soft_buf: Vec::new(),
+            pos_buf: Vec::new(),
+            retry_iq: Vec::new(),
+            retry_bits: Vec::new(),
+            retry_soft: Vec::new(),
+            last_ok_end: 0,
+            timing_retry: true,
             hold: false,
         }
+    }
+
+    /// Re-demodulate `[start, end)` from the filtered-sample ring buffer with a
+    /// fixed 10-sample/bit clock across [`RETRY_PHASES`] (bypassing the noisy
+    /// FM-discriminator timing loop) and return the first CRC-OK frame found.
+    fn retry_fixed_clock(&mut self, sync_pos: u64, end_pos: u64) -> Option<frame::AcarsFrame> {
+        let win_start = sync_pos.saturating_sub(RETRY_LEAD_IN).max(self.last_ok_end);
+        let win_end = self.demod.filtered_pos().max(end_pos);
+        if win_end <= win_start + 500 {
+            return None;
+        }
+        self.demod.copy_filtered_window(win_start, win_end, &mut self.retry_iq);
+        if self.retry_iq.len() <= 500 {
+            return None;
+        }
+        for &phase in &RETRY_PHASES {
+            demod::MskDemod::demod_fixed_phase(
+                &self.retry_iq,
+                phase,
+                &mut self.retry_bits,
+                &mut self.retry_soft,
+            );
+            let mut def = frame::Deframer::new();
+            for (&b, &s) in self.retry_bits.iter().zip(&self.retry_soft) {
+                if let Some(f) = def.push_bit_soft(b, s) {
+                    if f.crc_ok {
+                        return Some(f);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Feed already-downconverted 24 kHz channel IQ; return completed frames.
@@ -133,10 +195,38 @@ impl ChannelBack {
         for block in channel.chunks(INTERLOCK_BLOCK) {
             self.bit_buf.clear();
             self.soft_buf.clear();
-            self.demod.process_soft(block, &mut self.bit_buf, Some(&mut self.soft_buf));
-            for (&bit, &soft) in self.bit_buf.iter().zip(&self.soft_buf) {
-                if let Some(f) = self.deframer.push_bit_soft(bit, soft) {
-                    frames.push(f);
+            self.pos_buf.clear();
+            self.demod.process_soft_tagged(
+                block,
+                &mut self.bit_buf,
+                &mut self.soft_buf,
+                &mut self.pos_buf,
+            );
+            for i in 0..self.bit_buf.len() {
+                let bit = self.bit_buf[i];
+                let soft = self.soft_buf[i];
+                let pos = self.pos_buf[i];
+                let emitted = self.deframer.push_bit_soft_pos(bit, soft, pos);
+                let failed = self.deframer.take_failed_window();
+                if let Some(f) = emitted {
+                    if f.crc_ok {
+                        self.last_ok_end = pos;
+                        frames.push(f);
+                    } else if let Some((s_pos, e_pos)) = failed.filter(|_| self.timing_retry) {
+                        if let Some(rf) = self.retry_fixed_clock(s_pos, e_pos) {
+                            self.last_ok_end = e_pos;
+                            frames.push(rf);
+                        } else {
+                            frames.push(f);
+                        }
+                    } else {
+                        frames.push(f);
+                    }
+                } else if let Some((s_pos, e_pos)) = failed.filter(|_| self.timing_retry) {
+                    if let Some(rf) = self.retry_fixed_clock(s_pos, e_pos) {
+                        self.last_ok_end = e_pos;
+                        frames.push(rf);
+                    }
                 }
             }
             // Mid-block at this boundary means the gate must stay open across

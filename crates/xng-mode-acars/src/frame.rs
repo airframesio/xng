@@ -125,6 +125,11 @@ pub struct Deframer {
     shelved: Option<Box<Deframer>>,
     /// False for a shelved block, which collects as if no sync had appeared.
     restart_on_sync: bool,
+    /// Filtered-stream sample position where the current sync matched.
+    sync_pos: u64,
+    /// Filtered-stream window `(sync_pos, end_pos)` of the most recent failed
+    /// or silently dropped block, consumed by [`Self::take_failed_window`].
+    failed_window: Option<(u64, u64)>,
 }
 
 impl Deframer {
@@ -140,6 +145,8 @@ impl Deframer {
             soft: Vec::new(),
             shelved: None,
             restart_on_sync: true,
+            sync_pos: 0,
+            failed_window: None,
         }
     }
 
@@ -173,6 +180,18 @@ impl Deframer {
     /// offset, so the old block is shelved, not dropped: it keeps collecting
     /// beside the restart, and whichever ends with a valid CRC first is kept.
     pub fn push_bit_soft(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
+        self.push_bit_soft_pos(bit, soft, 0)
+    }
+
+    /// Take the filtered-stream `(sync_pos, end_pos)` window of the most recent
+    /// CRC-failed, dropped, or runaway block (for burst-buffered timing retry).
+    pub(crate) fn take_failed_window(&mut self) -> Option<(u64, u64)> {
+        self.failed_window.take()
+    }
+
+    /// [`Self::push_bit_soft`] with the bit's filtered-stream sample position,
+    /// recorded in a failed block's window.
+    pub(crate) fn push_bit_soft_pos(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
         if self.shelved.is_none() && self.restart_on_sync && !self.parity_bad.is_empty() {
             if let State::Collect { .. } = self.state {
                 let w = ((self.shift >> 1) | ((bit as u32) << 23)) & SYNC_MASK;
@@ -183,17 +202,18 @@ impl Deframer {
                 }
             }
         }
-        let shelved_frame = match self.shelved.as_mut() {
+        let (shelved_frame, shelved_window) = match self.shelved.as_mut() {
             Some(old) => {
-                let f = old.step(bit, soft);
+                let f = old.step(bit, soft, pos);
+                let w = old.failed_window.take();
                 if !old.is_collecting() {
                     self.shelved = None;
                 }
-                f
+                (f, w)
             }
-            None => None,
+            None => (None, None),
         };
-        let frame = self.step(bit, soft);
+        let frame = self.step(bit, soft, pos);
         if let Some(f) = shelved_frame.filter(|f| f.crc_ok) {
             // The shelved block was real; the sync inside it was a bit error.
             self.state = State::Hunt;
@@ -202,20 +222,25 @@ impl Deframer {
         if frame.as_ref().is_some_and(|f| f.crc_ok) {
             self.shelved = None;
         }
+        // A shelved block that failed is retried like any other, unless the
+        // restart failed on the same bit.
+        if self.failed_window.is_none() {
+            self.failed_window = shelved_window;
+        }
         frame
     }
 
-    fn step(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
+    fn step(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
         self.shift = (self.shift >> 1) | ((bit as u32) << 23);
 
         match self.state {
             State::Hunt => {
                 let w = self.shift & SYNC_MASK;
                 if (w ^ SYNC_PATTERN).count_ones() <= SYNC_MAX_ERRORS {
-                    self.start_collect(0);
+                    self.start_collect(0, pos);
                 } else if (w ^ SYNC_PATTERN ^ SYNC_MASK).count_ones() <= SYNC_MAX_ERRORS {
                     // Differential polarity flipped: decode inverted.
-                    self.start_collect(1);
+                    self.start_collect(1, pos);
                 }
                 None
             }
@@ -225,11 +250,11 @@ impl Deframer {
                 if self.restart_on_sync && !self.parity_bad.is_empty() {
                     let w = self.shift & SYNC_MASK;
                     if w == SYNC_PATTERN {
-                        self.start_collect(0);
+                        self.start_collect(0, pos);
                         return None;
                     }
                     if w == SYNC_PATTERN ^ SYNC_MASK {
-                        self.start_collect(1);
+                        self.start_collect(1, pos);
                         return None;
                     }
                 }
@@ -269,6 +294,9 @@ impl Deframer {
                         self.state = State::Collect { suffix_seen: false, bcs_remaining: 0 };
                         return None;
                     }
+                    if pos > self.sync_pos {
+                        self.failed_window = Some((self.sync_pos, pos));
+                    }
                     self.state = State::Hunt;
                     return frame;
                 }
@@ -285,6 +313,9 @@ impl Deframer {
                     self.state = State::Collect { suffix_seen: true, bcs_remaining: 2 };
                 } else if self.chars.len() >= MAX_CHARS {
                     // Runaway (false sync or lost suffix): back to hunting.
+                    if pos > self.sync_pos {
+                        self.failed_window = Some((self.sync_pos, pos));
+                    }
                     self.state = State::Hunt;
                 }
                 None
@@ -292,7 +323,7 @@ impl Deframer {
         }
     }
 
-    fn start_collect(&mut self, invert: u8) {
+    fn start_collect(&mut self, invert: u8, sync_pos: u64) {
         self.state = State::Collect { suffix_seen: false, bcs_remaining: 0 };
         self.invert = invert;
         self.cur = 0;
@@ -300,6 +331,7 @@ impl Deframer {
         self.chars.clear();
         self.parity_bad.clear();
         self.soft.clear();
+        self.sync_pos = sync_pos;
     }
 
     fn finish(&mut self) -> Option<AcarsFrame> {
