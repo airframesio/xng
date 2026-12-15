@@ -52,8 +52,14 @@ const SYNC_MAX_ERRORS: u32 = 1;
 const HEADER_LEN: usize = 12;
 /// Header + STX + max text (220) + suffix, with margin.
 const MAX_CHARS: usize = 250;
-/// Most bad-parity characters the corrector will attempt to repair.
+/// Most bad-parity characters the brute-force parity search will repair.
 const MAX_CORRECTABLE: usize = 3;
+/// Most bad-parity characters the soft-decision Chase repair will attempt
+/// (2 least-reliable bits in `k-1` suspects + O(1) CRC syndrome for the last).
+const CHASE_MAX_SUSPECTS: usize = 8;
+/// Soft-reliability ceiling for Chase bit flips (clean coherent MSK bits sit
+/// around 5.0; genuinely uncertain decisions fall well below this).
+const CHASE_MAX_SOFT: f32 = 3.0;
 /// Frames that fail CRC with more parity errors than this are discarded as
 /// noise (tolerant sync makes false frame starts more common).
 const MAX_REPORTED_PARITY_ERRORS: usize = 8;
@@ -244,7 +250,25 @@ impl Deframer {
                         self.state = State::Collect { suffix_seen: true, bcs_remaining: 1 };
                         return None;
                     }
+                    let n = self.chars.len();
+                    let etx_bad_parity = n >= 3 && self.chars[n - 3].count_ones().is_multiple_of(2);
                     let frame = self.finish();
+                    if frame.as_ref().is_some_and(|f| f.crc_ok) {
+                        self.state = State::Hunt;
+                        return frame;
+                    }
+                    // A corrupted payload character can alias onto ETX/ETB and
+                    // end the block early; when that byte itself broke odd
+                    // parity and CRC failed, keep collecting for the real end.
+                    if etx_bad_parity && n + 3 < MAX_CHARS {
+                        for idx in (n - 2)..n {
+                            if self.chars[idx].count_ones().is_multiple_of(2) {
+                                self.parity_bad.push(idx);
+                            }
+                        }
+                        self.state = State::Collect { suffix_seen: false, bcs_remaining: 0 };
+                        return None;
+                    }
                     self.state = State::Hunt;
                     return frame;
                 }
@@ -294,6 +318,10 @@ impl Deframer {
                 parity_errors = 0;
                 crc_ok = true;
             } else if let Some(fixed) = correct_tone_errors(&mut chars, &self.soft, self.parity_bad.len()) {
+                fixed_bits = fixed;
+                parity_errors = 0;
+                crc_ok = true;
+            } else if let Some(fixed) = correct_soft_chase(&mut chars, &self.parity_bad, &self.soft) {
                 fixed_bits = fixed;
                 parity_errors = 0;
                 crc_ok = true;
@@ -499,6 +527,226 @@ fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> 
             invert(&mut trial, from, to);
         }
     }
+    None
+}
+
+/// Strict ARINC 618 structural validation used by soft-Chase repair to reject
+/// accidental CRC collisions on garbled blocks.
+fn valid_acars_structure(c: &[u8]) -> bool {
+    let n = c.len();
+    if n < HEADER_LEN + 3 {
+        return false;
+    }
+    if !c[..n - 2].iter().all(|o| o.count_ones() % 2 == 1) {
+        return false;
+    }
+    if !matches!(c[n - 3] & 0x7F, ETX | ETB) {
+        return false;
+    }
+    if n - 3 > HEADER_LEN {
+        if c[HEADER_LEN] & 0x7F != STX {
+            return false;
+        }
+        if c[HEADER_LEN + 1..n - 3].iter().any(|o| matches!(o & 0x7F, ETX | ETB)) {
+            return false;
+        }
+    }
+    // Mode character.
+    if !(0x20..=0x7E).contains(&(c[0] & 0x7F)) {
+        return false;
+    }
+    // Aircraft address, NUL-padded. (c[8], the acknowledgement, may be NAK.)
+    for &b in &c[1..8] {
+        let v = b & 0x7F;
+        if v != 0 && !(0x20..=0x7E).contains(&v) {
+            return false;
+        }
+    }
+    // Label; its second character may be DEL.
+    for &b in &c[9..11] {
+        let v = b & 0x7F;
+        if v != DEL && !(0x20..=0x7E).contains(&v) {
+            return false;
+        }
+    }
+    // Text: printable, plus CR, LF, tab and NUL.
+    if n - 3 > HEADER_LEN + 1 {
+        for &b in &c[HEADER_LEN + 1..n - 3] {
+            let v = b & 0x7F;
+            if !((0x20..=0x7E).contains(&v) || matches!(v, 0x0A | 0x0D | 0x09 | 0x00)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Soft-decision Chase repair guided by per-bit coherent MSK reliabilities and
+/// the O(1) CRC-16 syndrome table.
+///
+/// Covers three cases beyond [`correct_errors`]:
+/// 1. `4..=CHASE_MAX_SUSPECTS` bad-parity characters: tries the 2 least
+///    reliable bits (`soft <= CHASE_MAX_SOFT`) in `k - 1` suspects and uses
+///    [`fec::locate_single_bit_error`] for the final suspect (≤128 lookups).
+/// 2. `0` bad-parity characters with 2 bit flips inside the same body
+///    character (odd parity preserved): tries the least reliable body bits and
+///    requires the syndrome to land in the exact same byte.
+/// 3. `1..=2` bad-parity characters plus 1 bit flip in the parity-less 16-bit
+///    BCS: tries the least reliable BCS bits and resolves the remaining body
+///    suspect(s) via the syndrome table.
+fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Option<u32> {
+    let n = chars.len();
+    if n < HEADER_LEN + 3 || soft.len() != n * 8 || !soft.iter().all(|s| s.is_finite()) {
+        return None;
+    }
+
+    let k = suspects.len();
+    if (4..=CHASE_MAX_SUSPECTS).contains(&k) {
+        let mut sus_bits: Vec<(usize, [u8; 8], f32)> = Vec::with_capacity(k);
+        for &idx in suspects {
+            let mut order = [0u8, 1, 2, 3, 4, 5, 6, 7];
+            order.sort_by(|&a, &b| soft[idx * 8 + a as usize].total_cmp(&soft[idx * 8 + b as usize]));
+            let gap = soft[idx * 8 + order[2] as usize] - soft[idx * 8 + order[0] as usize];
+            sus_bits.push((idx, order, gap));
+        }
+        // Leave the most ambiguous suspect for the O(1) syndrome lookup (which
+        // checks all 8 of its bits at once).
+        sus_bits.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let last_idx = sus_bits[k - 1].0;
+        let fixed_sus = &sus_bits[..k - 1];
+
+        // Collect 1 or 2 candidate bits (<= CHASE_MAX_SOFT) per fixed suspect.
+        let mut cands: Vec<(usize, [u8; 2], usize)> = Vec::with_capacity(k - 1);
+        for &(idx, order, _) in fixed_sus {
+            if soft[idx * 8 + order[0] as usize] > CHASE_MAX_SOFT {
+                return None;
+            }
+            let len = if soft[idx * 8 + order[1] as usize] <= CHASE_MAX_SOFT { 2 } else { 1 };
+            cands.push((idx, [order[0], order[1]], len));
+        }
+
+        let mut trial = chars.to_vec();
+        let mut combo = [0usize; CHASE_MAX_SUSPECTS];
+        loop {
+            for (i, &(idx, bits, _)) in cands.iter().enumerate() {
+                trial[idx] ^= 1 << bits[combo[i]];
+            }
+            if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                if locus.dist_from_end < n {
+                    let idx = n - 1 - locus.dist_from_end;
+                    if idx == last_idx && soft[idx * 8 + locus.bit as usize] <= CHASE_MAX_SOFT {
+                        trial[idx] ^= 1 << locus.bit;
+                        if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
+                            chars.copy_from_slice(&trial);
+                            return Some(k as u32);
+                        }
+                        trial[idx] ^= 1 << locus.bit;
+                    }
+                }
+            }
+            for (i, &(idx, bits, _)) in cands.iter().enumerate() {
+                trial[idx] ^= 1 << bits[combo[i]];
+            }
+            let mut p = 0;
+            loop {
+                if p == cands.len() {
+                    return None;
+                }
+                combo[p] += 1;
+                if combo[p] < cands[p].2 {
+                    break;
+                }
+                combo[p] = 0;
+                p += 1;
+            }
+        }
+    }
+
+    let mut trial = chars.to_vec();
+    if suspects.is_empty() {
+        // Two bit flips in the same body character preserve odd parity.
+        let body_bits = (n - 2) * 8;
+        let mut order: Vec<usize> =
+            (0..body_bits).filter(|&i| soft[i] <= CHASE_MAX_SOFT).collect();
+        if order.len() < 2 {
+            return None;
+        }
+        let top = 24.min(order.len());
+        order.select_nth_unstable_by(top - 1, |&a, &b| soft[a].total_cmp(&soft[b]));
+        for &pos in &order[..top] {
+            let bi = pos / 8;
+            let bit = pos % 8;
+            trial[bi] ^= 1 << bit;
+            if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                if locus.dist_from_end < n {
+                    let bi2 = n - 1 - locus.dist_from_end;
+                    if bi2 == bi && soft[bi2 * 8 + locus.bit as usize] <= CHASE_MAX_SOFT {
+                        trial[bi2] ^= 1 << locus.bit;
+                        if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
+                            chars.copy_from_slice(&trial);
+                            return Some(2);
+                        }
+                        trial[bi2] ^= 1 << locus.bit;
+                    }
+                }
+            }
+            trial[bi] ^= 1 << bit;
+        }
+        return None;
+    }
+
+    if suspects.len() <= 2 {
+        // 1 bit error in the parity-less 16-bit BCS + 1 error per body suspect.
+        let bcs_start = (n - 2) * 8;
+        let mut bcs_order: Vec<usize> =
+            (0..16).filter(|&b| soft[bcs_start + b] <= CHASE_MAX_SOFT).collect();
+        bcs_order.sort_by(|&a, &b| soft[bcs_start + a].total_cmp(&soft[bcs_start + b]));
+        for &b in bcs_order.iter().take(8) {
+            let bi = (n - 2) + (b / 8);
+            let bit = b % 8;
+            trial[bi] ^= 1 << bit;
+            if suspects.len() == 1 {
+                let s0 = suspects[0];
+                if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                    if locus.dist_from_end < n
+                        && n - 1 - locus.dist_from_end == s0
+                        && soft[s0 * 8 + locus.bit as usize] <= CHASE_MAX_SOFT
+                    {
+                        trial[s0] ^= 1 << locus.bit;
+                        if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
+                            chars.copy_from_slice(&trial);
+                            return Some(2);
+                        }
+                        trial[s0] ^= 1 << locus.bit;
+                    }
+                }
+            } else {
+                let (s0, s1) = (suspects[0], suspects[1]);
+                let mut o0: Vec<u8> =
+                    (0..8u8).filter(|&bit0| soft[s0 * 8 + bit0 as usize] <= CHASE_MAX_SOFT).collect();
+                o0.sort_by(|&a, &b| soft[s0 * 8 + a as usize].total_cmp(&soft[s0 * 8 + b as usize]));
+                for &b0 in o0.iter().take(4) {
+                    trial[s0] ^= 1 << b0;
+                    if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                        if locus.dist_from_end < n
+                            && n - 1 - locus.dist_from_end == s1
+                            && soft[s1 * 8 + locus.bit as usize] <= CHASE_MAX_SOFT
+                        {
+                            trial[s1] ^= 1 << locus.bit;
+                            if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
+                                chars.copy_from_slice(&trial);
+                                return Some(3);
+                            }
+                            trial[s1] ^= 1 << locus.bit;
+                        }
+                    }
+                    trial[s0] ^= 1 << b0;
+                }
+            }
+            trial[bi] ^= 1 << bit;
+        }
+    }
+
     None
 }
 
@@ -900,5 +1148,105 @@ mod tests {
         println!("blocks {blocks}, tone fixed {tone_fixed}, tone wrong {tone_wrong}, search wrong {search_wrong}");
         assert!(blocks > 15_000 && tone_fixed > 0);
         assert_eq!(tone_wrong, 0);
+    }
+
+    #[test]
+    fn soft_chase_repairs_five_bad_parity_chars() {
+        let clean = frame_octets(&FrameSpec { text: "POSN41530W076562,REBBL,213000,360", ..downlink_spec() });
+        let mut octets = clean.clone();
+        let flips = [(2usize, 1u8), (7, 5), (15, 2), (24, 6), (33, 0)];
+        for &(byte, bit) in &flips {
+            octets[byte] ^= 1 << bit;
+        }
+        let data = bits_lsb_first(&octets);
+        let mut soft = vec![5.0f32; data.len()];
+        for &(byte, bit) in &flips {
+            soft[byte * 8 + bit as usize] = 0.2;
+            soft[byte * 8 + ((bit + 3) % 8) as usize] = 0.5;
+        }
+        let lead: Vec<u8> = [vec![1u8; 40], bits_lsb_first(&[SYN, SYN, SOH])].concat();
+        let mut d = Deframer::new();
+        for &b in &lead {
+            d.push_bit(b);
+        }
+        let frames: Vec<AcarsFrame> =
+            data.iter().zip(&soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].raw, clean);
+        assert_eq!(frames[0].fixed_bits, 5);
+    }
+
+    #[test]
+    fn soft_chase_repairs_two_errors_in_same_char_and_bcs_plus_body() {
+        let clean = frame_octets(&downlink_spec());
+        let lead: Vec<u8> = [vec![1u8; 40], bits_lsb_first(&[SYN, SYN, SOH])].concat();
+
+        // 1) Two errors in the same body char (odd parity preserved).
+        let mut octets = clean.clone();
+        let bi = HEADER_LEN + 3;
+        octets[bi] ^= (1 << 1) | (1 << 5);
+        let data = bits_lsb_first(&octets);
+        let mut soft = vec![5.0f32; data.len()];
+        soft[bi * 8 + 1] = 0.2;
+        soft[bi * 8 + 5] = 0.3;
+        let mut d = Deframer::new();
+        for &b in &lead {
+            d.push_bit(b);
+        }
+        let frames: Vec<AcarsFrame> =
+            data.iter().zip(&soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].raw, clean);
+        assert_eq!(frames[0].fixed_bits, 2);
+
+        // 2) One body error + one BCS error.
+        let mut octets2 = clean.clone();
+        let n = octets2.len();
+        octets2[3] ^= 1 << 4;
+        octets2[n - 1] ^= 1 << 2;
+        let data2 = bits_lsb_first(&octets2);
+        let mut soft2 = vec![5.0f32; data2.len()];
+        soft2[3 * 8 + 4] = 0.25;
+        soft2[(n - 1) * 8 + 2] = 0.2;
+        let mut d2 = Deframer::new();
+        for &b in &lead {
+            d2.push_bit(b);
+        }
+        let frames2: Vec<AcarsFrame> =
+            data2.iter().zip(&soft2).filter_map(|(&b, &s)| d2.push_bit_soft(b, s)).collect();
+        assert_eq!(frames2.len(), 1);
+        assert!(frames2[0].crc_ok);
+        assert_eq!(frames2[0].raw, clean);
+        assert_eq!(frames2[0].fixed_bits, 2);
+    }
+
+    #[test]
+    fn early_bad_parity_etx_continues_to_real_suffix() {
+        // Flip a payload byte into ETX (0x03) with even parity (0x03 has 2 ones):
+        // deframer must see CRC fail on the bad-parity ETX, keep collecting,
+        // and recover the full block at the real ETX.
+        let clean = frame_octets(&FrameSpec { text: "ABCDEFGHIJKL", ..downlink_spec() });
+        let mut octets = clean.clone();
+        // Turn the payload's 'C' (0x43, odd parity) into ETX (0x03, even
+        // parity) with one bit flip.
+        let c_idx = clean[HEADER_LEN + 1..clean.len() - 3]
+            .iter()
+            .position(|&b| (b & 0x7F) == b'C')
+            .unwrap()
+            + HEADER_LEN
+            + 1;
+        octets[c_idx] ^= 0x40;
+        assert_eq!(octets[c_idx] & 0x7F, ETX);
+        assert_eq!(octets[c_idx].count_ones() % 2, 0);
+
+        let mut bits = vec![1u8; 40];
+        bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&octets));
+        let frames = run(&bits);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].raw, clean);
     }
 }
