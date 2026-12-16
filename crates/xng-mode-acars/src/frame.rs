@@ -345,11 +345,24 @@ impl Deframer {
         let mut fixed_bits = 0u32;
         let mut crc_ok = acars_crc(&chars) == 0;
         if !crc_ok {
-            if let Some(fixed) = correct_errors(&mut chars, &self.parity_bad) {
+            // A repair is kept only if the repaired block is also well formed
+            // (see `valid_acars_structure`). A CRC match on a garbled block can
+            // be a miscorrection; one that leaves control bytes in the header
+            // or text almost always is. A rejected repair falls through to the
+            // next method, and if none holds the block is still reported, as
+            // a CRC failure.
+            let received = chars.clone();
+            if let Some(fixed) =
+                well_formed(correct_errors(&mut chars, &self.parity_bad), &mut chars, &received)
+            {
                 fixed_bits = fixed;
                 parity_errors = 0;
                 crc_ok = true;
-            } else if let Some(fixed) = correct_tone_errors(&mut chars, &self.soft, self.parity_bad.len()) {
+            } else if let Some(fixed) = well_formed(
+                correct_tone_errors(&mut chars, &self.soft, self.parity_bad.len()),
+                &mut chars,
+                &received,
+            ) {
                 fixed_bits = fixed;
                 parity_errors = 0;
                 crc_ok = true;
@@ -562,8 +575,24 @@ fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> 
     None
 }
 
-/// Strict ARINC 618 structural validation used by soft-Chase repair to reject
-/// accidental CRC collisions on garbled blocks.
+/// Keep a repair (`fixed` bits changed in `chars`) only if the repaired block
+/// passes [`valid_acars_structure`]; otherwise put `received` back.
+fn well_formed(fixed: Option<u32>, chars: &mut [u8], received: &[u8]) -> Option<u32> {
+    let fixed = fixed?;
+    if valid_acars_structure(chars) {
+        Some(fixed)
+    } else {
+        chars.copy_from_slice(received);
+        None
+    }
+}
+
+/// Structure check for repaired blocks: rejects CRC matches that a
+/// miscorrection left malformed. Looser than ARINC 618 where real traffic is:
+/// 618 allows no control characters in text, but maintenance downlinks (H1
+/// CFB/DFB reports) carry some, and CR, LF and tab are common everywhere. In
+/// 3.9 million CRC-clean off-air ACARS blocks, 0.01% fail this check; those
+/// are reported as CRC failures only if they also needed repair.
 fn valid_acars_structure(c: &[u8]) -> bool {
     let n = c.len();
     if n < HEADER_LEN + 3 {
@@ -1180,6 +1209,19 @@ mod tests {
         println!("blocks {blocks}, tone fixed {tone_fixed}, tone wrong {tone_wrong}, search wrong {search_wrong}");
         assert!(blocks > 15_000 && tone_fixed > 0);
         assert_eq!(tone_wrong, 0);
+    }
+
+    #[test]
+    fn structure_check_rejects_control_bytes_but_not_line_breaks() {
+        let ok = frame_octets(&FrameSpec { text: "LINE ONE\r\nLINE TWO\tEND", ..downlink_spec() });
+        assert!(valid_acars_structure(&ok));
+        let with_parity = |c: u8| if c.count_ones() % 2 == 0 { c | 0x80 } else { c };
+        let mut bad_mode = ok.clone();
+        bad_mode[0] = with_parity(0x13);
+        assert!(!valid_acars_structure(&bad_mode));
+        let mut bad_text = ok.clone();
+        bad_text[HEADER_LEN + 12] = with_parity(0x01);
+        assert!(!valid_acars_structure(&bad_text));
     }
 
     #[test]
