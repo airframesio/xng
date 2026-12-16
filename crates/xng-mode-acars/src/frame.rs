@@ -165,6 +165,22 @@ impl Deframer {
                 None
             }
             State::Collect { suffix_seen, bcs_remaining } => {
+                // A block can't hold SYN SYN SOH: its characters are text
+                // and a few other controls. An exact sync while the block
+                // being collected already fails parity means that block began
+                // on a false sync in noise and a real one starts here;
+                // staying on the false one would lose the real block.
+                if !self.parity_bad.is_empty() {
+                    let w = self.shift & SYNC_MASK;
+                    if w == SYNC_PATTERN {
+                        self.start_collect(0);
+                        return None;
+                    }
+                    if w == SYNC_PATTERN ^ SYNC_MASK {
+                        self.start_collect(1);
+                        return None;
+                    }
+                }
                 self.cur |= (bit ^ self.invert) << self.nbits;
                 self.soft.push(soft);
                 self.nbits += 1;
@@ -495,6 +511,23 @@ mod tests {
         assert_eq!(f.text, "TEST MESSAGE");
         assert_eq!(f.ack, None);
         assert!(!f.more_to_come);
+    }
+
+    #[test]
+    fn real_sync_ends_a_block_begun_on_a_false_one() {
+        // Noise that happens to look like SYN SYN SOH starts a block; the
+        // garbage after it fails parity, and the real burst (pre-key, sync,
+        // frame) arrives before any ETX would end it.
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&[0x41; 20]));
+        bits.extend(vec![1u8; 64]);
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+        let frames = run(&bits);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].text, "TEST MESSAGE");
     }
 
     #[test]
