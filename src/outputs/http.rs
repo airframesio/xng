@@ -2771,6 +2771,72 @@ mod tests {
         assert_eq!(c["classes_open"], json!([10, 11, 13, 14]));
     }
 
+    /// Offline replay: XNG_REPLAY=<capture.jsonl> cargo test --release --lib replay_capture -- --ignored --nocapture
+    /// Feeds every message through `update` in order; at each ground ring
+    /// alert, before feeding it, compares the dot the dashboard draws with the
+    /// cell the projector gives for that sat+beam at the alert's own time.
+    #[test]
+    #[ignore]
+    fn replay_capture() {
+        use std::io::{BufRead, Write};
+        let Ok(path) = std::env::var("XNG_REPLAY") else { return };
+        let out = std::env::var("XNG_REPLAY_OUT").unwrap_or_else(|_| "/dev/null".into());
+        let mut w = std::fs::File::create(out).unwrap();
+        let mut d = Dash::default();
+        let (mut n, mut pairs) = (0u64, 0u64);
+        for line in std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines() {
+            let Ok(m) = serde_json::from_str::<Message>(&line.unwrap()) else { continue };
+            n += 1;
+            if let MessageBody::Iridium { kind, details } = &m.body {
+                let g = |k: &str| details.get(k).and_then(Value::as_i64);
+                if let (true, Some(sat), Some(beam), Some(alt), Some(x), Some(y), Some(z)) = (
+                    kind == "ring-alert",
+                    g("sat"),
+                    g("beam"),
+                    details.get("alt_km").and_then(Value::as_f64),
+                    g("x"),
+                    g("y"),
+                    g("z"),
+                ) {
+                    if matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Footprint)
+                        && (1..=48).contains(&beam)
+                    {
+                        let t = m.timestamp.timestamp_millis() as f64 / 1000.0;
+                        let ecef = [x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0];
+                        let (dl, dn) = crate::beam::display_beam_centre(ecef);
+                        let cells = d.beams.project(t, SAT_EXPIRE_S as f64);
+                        if let Some(c) = cells.iter().find(|c| c.sat == sat as u64 && c.beam == beam as u8) {
+                            // the satellite's heading: north if the cell pattern's
+                            // beam 30 (forward) lies north of beam 47 (inner)
+                            let fwd = cells.iter().find(|q| q.sat == sat as u64 && q.beam == 30).map(|q| q.lat);
+                            let back = cells.iter().find(|q| q.sat == sat as u64 && q.beam == 46).map(|q| q.lat);
+                            let north = matches!((fwd, back), (Some(f), Some(b)) if f > b);
+                            let dn_km = (dl - c.lat) * 111.2;
+                            let de_km = (dn - c.lon) * 111.2 * c.lat.to_radians().cos();
+                            // the same cell projected 1 s and 2 s later (a live poll's lag)
+                            let later = |dt: f64| {
+                                d.beams
+                                    .project(t + dt, SAT_EXPIRE_S as f64)
+                                    .into_iter()
+                                    .find(|q| q.sat == sat as u64 && q.beam == beam as u8)
+                                    .map_or((f64::NAN, f64::NAN), |q| {
+                                        ((dl - q.lat) * 111.2, (dn - q.lon) * 111.2 * q.lat.to_radians().cos())
+                                    })
+                            };
+                            let (n1, e1) = later(1.0);
+                            let (n2, e2) = later(2.0);
+                            writeln!(w, "{t:.3}\t{sat}\t{beam}\t{}\t{dn_km:.2}\t{de_km:.2}\t{dl:.4}\t{dn:.4}\t{:.4}\t{:.4}\t{n1:.2}\t{e1:.2}\t{n2:.2}\t{e2:.2}",
+                                     if north { "N" } else { "S" }, c.lat, c.lon).unwrap();
+                            pairs += 1;
+                        }
+                    }
+                }
+            }
+            update(&mut d, &m);
+        }
+        eprintln!("replayed {n} messages, {pairs} dot/cell pairs");
+    }
+
     #[test]
     fn broadcast_position_records_track_a_satellite_without_ring_alerts() {
         let mut d = Dash::default();
