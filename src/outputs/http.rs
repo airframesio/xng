@@ -1558,7 +1558,7 @@ fn update(d: &mut Dash, m: &Message) {
                     _ => None,
                 };
                 if let Some(ecef) = ecef {
-                    d.beams.observe(sat, alt, ecef, beam as u8, m.timestamp.timestamp() as f64);
+                    d.beams.observe(sat, alt, ecef, beam as u8, m.timestamp.timestamp_millis() as f64 / 1000.0);
                 }
                 // Same altitude classifier the reconstructor uses, so a
                 // garbage decode (implausible altitude) never plants a
@@ -2001,7 +2001,12 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "iridium_rings": d.iridium_rings.values().collect::<Vec<_>>(),
         "iridium_devices": d.iridium_devices.values().collect::<Vec<_>>(),
         "iridium_terminals": d.iridium_terminals.values().collect::<Vec<_>>(),
-        "iridium_beam_cells": d.beams.project(now_s() as f64, SAT_EXPIRE_S as f64),
+        "iridium_beam_cells": d.beams.project(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64()),
+            SAT_EXPIRE_S as f64,
+        ),
         "messages": if include_messages {
             d.recent.iter().rev().take(RECENT_SENT).collect::<Vec<_>>()
         } else {

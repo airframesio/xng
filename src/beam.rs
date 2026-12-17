@@ -56,6 +56,9 @@ const FIT_OUTLIER_KM: f64 = 30.0;
 /// A beam counts as "active" (currently illuminating, drawn bright) if this
 /// satellite was seen on it within this many seconds.
 const ACTIVE_WINDOW_S: f64 = 30.0;
+/// The pattern is drawn where the satellite is now, carrying the fitted
+/// track forward from its last position report by at most this long (s).
+const MAX_EXTRAPOLATE_S: f64 = 60.0;
 /// Vertices per beam outline.
 const RING_POINTS: usize = 36;
 
@@ -409,9 +412,10 @@ struct Fix {
 }
 
 /// Least-squares straight line through the fixes (unit vectors vs time),
-/// evaluated at the newest fix: position (km) and velocity (km/s). None
-/// until the fixes span enough time to give a trustworthy heading.
-fn fit_track(fixes: &[Fix]) -> Option<(V3, V3, f64)> {
+/// evaluated at `t_eval` (None: the newest fix): position (km), velocity
+/// (km/s) and the newest fix's time. None until the fixes span enough time to
+/// give a trustworthy heading.
+fn fit_track(fixes: &[Fix], t_eval: Option<f64>) -> Option<(V3, V3, f64)> {
     let t_ref = fixes.last()?.t;
     let mut o: Vec<Fix> = fixes.iter().copied().filter(|f| t_ref - f.t <= FIT_WINDOW_S).collect();
     for _ in 0..2 {
@@ -439,7 +443,7 @@ fn fit_track(fixes: &[Fix]) -> Option<(V3, V3, f64)> {
         }
         let alt = o.iter().map(|f| f.alt).sum::<f64>() / n;
         let r = R_EARTH_KM + alt;
-        let p = at(t_ref);
+        let p = at(t_eval.map_or(t_ref, |t| t.clamp(t_ref, t_ref + MAX_EXTRAPOLATE_S)));
         let len = dot(p, p).sqrt();
         // d(p/|p|)/dt: the slope less its radial part.
         let u = mul(p, 1.0 / len);
@@ -524,10 +528,11 @@ impl BeamReconstructor {
     pub fn project(&self, now: f64, max_age: f64) -> Vec<Cell> {
         let mut out = Vec::new();
         for (&sat, t) in &self.tracks {
-            let Some((s, v, t_ref)) = fit_track(&t.fixes) else { continue };
+            let Some(&Fix { t: t_ref, .. }) = t.fixes.last() else { continue };
             if now - t_ref > max_age {
                 continue;
             }
+            let Some((s, v, _)) = fit_track(&t.fixes, Some(now)) else { continue };
             let body = Body::new(s, v);
             let sat_lon = lat_lon(s).1;
             for (i, b) in BEAMS.iter().enumerate() {
@@ -764,6 +769,26 @@ mod tests {
         r.observe(3, ALT, sat_at(10.0, 40.0, true, 940.0), 0, 940.0);
         r.observe(3, ALT, sat_at(10.0, 40.0, true, 1000.0), 0, 1000.0);
         assert!(r.project(1000.0, 120.0).is_empty(), "two fixes are not a fit");
+    }
+
+    #[test]
+    fn pattern_is_drawn_where_the_satellite_is_now() {
+        // Fixes end at t = 1000; asked for t = 1010 the pattern has moved on
+        // ~10 s of orbit (~74 km), matching a track that really got there.
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 8, true, 1000.0, 40.0);
+        let later = r.project(1010.0, 120.0);
+        let mut r2 = BeamReconstructor::new();
+        track(&mut r2, 8, true, 1010.0, 50.0);
+        let truth = r2.project(1010.0, 120.0);
+        let then = r.project(1000.0, 120.0);
+        for (a, b) in later.iter().zip(&truth) {
+            assert_eq!(a.beam, b.beam);
+            let d = ground_km(ecef(gc(a.lat), a.lon, R_EARTH_KM), ecef(gc(b.lat), b.lon, R_EARTH_KM));
+            assert!(d < 3.0, "beam {} off by {d} km", a.beam);
+        }
+        let moved = ground_km(ecef(gc(later[0].lat), later[0].lon, R_EARTH_KM), ecef(gc(then[0].lat), then[0].lon, R_EARTH_KM));
+        assert!((60.0..90.0).contains(&moved), "moved {moved} km in 10 s");
     }
 
     #[test]
