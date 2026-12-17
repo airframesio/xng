@@ -1547,14 +1547,17 @@ fn update(d: &mut Dash, m: &Message) {
             let sat = details.get("sat").and_then(Value::as_u64);
             if let (Some(lat), Some(lon), Some(alt), Some(sat)) = (lat, lon, alt, sat) {
                 let beam = details.get("beam").and_then(Value::as_u64).unwrap_or(0);
-                // Feed the 48-beam reconstructor with the raw ECEF position
+                // Feed the 48-beam projector with the raw ECEF position
                 // (details carry x/y/z in units of 4 km).
-                if let (Some(x), Some(y), Some(z)) = (
+                let ecef = match (
                     details.get("x").and_then(Value::as_i64),
                     details.get("y").and_then(Value::as_i64),
                     details.get("z").and_then(Value::as_i64),
                 ) {
-                    let ecef = [x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0];
+                    (Some(x), Some(y), Some(z)) => Some([x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0]),
+                    _ => None,
+                };
+                if let Some(ecef) = ecef {
                     d.beams.observe(sat, alt, ecef, beam as u8, m.timestamp.timestamp() as f64);
                 }
                 // Same altitude classifier the reconstructor uses, so a
@@ -1562,6 +1565,8 @@ fn update(d: &mut Dash, m: &Message) {
                 // phantom satellite marker or ground footprint.
                 match crate::beam::classify_altitude(alt) {
                     crate::beam::AltClass::Satellite => {
+                        // Map (geodetic) position; the decoded lat/lon is geocentric.
+                        let (lat, lon) = ecef.map_or((lat, lon), crate::beam::display_satellite);
                         let e = d.iridium_sats.entry(sat).or_insert_with(|| json!({}));
                         let o = e.as_object_mut().unwrap();
                         o.insert("sat".into(), json!(sat));
@@ -1576,6 +1581,7 @@ fn update(d: &mut Dash, m: &Message) {
                         push_trail(o, lat, lon); // satellite ground track
                     }
                     crate::beam::AltClass::Footprint => {
+                        let (lat, lon) = ecef.map_or((lat, lon), crate::beam::display_beam_centre);
                         let e =
                             d.iridium_rings.entry(format!("{sat}-{beam}")).or_insert_with(|| json!({}));
                         let o = e.as_object_mut().unwrap();
@@ -1600,6 +1606,17 @@ fn update(d: &mut Dash, m: &Message) {
                 details.get("lat").and_then(Value::as_f64),
                 details.get("lon").and_then(Value::as_f64),
             ) {
+                // Map (geodetic) position from the reported X/Y/Z (4 km units).
+                let (lat, lon) = match (
+                    details.get("x").and_then(Value::as_i64),
+                    details.get("y").and_then(Value::as_i64),
+                    details.get("z").and_then(Value::as_i64),
+                ) {
+                    (Some(x), Some(y), Some(z)) => {
+                        crate::beam::display_terminal([x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0])
+                    }
+                    _ => (lat, lon),
+                };
                 let key = format!("{lat:.2},{lon:.2}");
                 let e = d.iridium_devices.entry(key).or_insert_with(|| json!({}));
                 let o = e.as_object_mut().unwrap();

@@ -222,6 +222,57 @@ fn lat_lon(p: V3) -> (f64, f64) {
     (p[2].atan2((p[0] * p[0] + p[1] * p[1]).sqrt()).to_degrees(), p[1].atan2(p[0]).to_degrees())
 }
 
+/// WGS84 ellipsoid: semi-major axis (km) and first eccentricity squared.
+const WGS84_A_KM: f64 = 6378.137;
+const WGS84_E2: f64 = 6.694_379_990_14e-3;
+
+/// Geodetic latitude (degrees) of a point on the surface whose geocentric
+/// latitude is `lat_gc` (degrees): about 0.19 degrees poleward at 45.
+fn surface_geodetic(lat_gc: f64) -> f64 {
+    (lat_gc.to_radians().tan() / (1.0 - WGS84_E2)).atan().to_degrees()
+}
+
+/// WGS84 geodetic latitude and longitude (degrees) of an ECEF point (km).
+pub fn ecef_to_geodetic(p: [f64; 3]) -> (f64, f64) {
+    let r = (p[0] * p[0] + p[1] * p[1]).sqrt();
+    let mut lat = p[2].atan2(r * (1.0 - WGS84_E2));
+    for _ in 0..5 {
+        let n = WGS84_A_KM / (1.0 - WGS84_E2 * lat.sin().powi(2)).sqrt();
+        lat = (p[2] + WGS84_E2 * n * lat.sin()).atan2(r);
+    }
+    (lat.to_degrees(), p[1].atan2(p[0]).to_degrees())
+}
+
+// Map positions for the dashboard's Iridium layers. Ring alerts and terminal
+// reports carry Earth-fixed X/Y/Z, which the decoder turns into geocentric
+// latitude (atan2). A map wants geodetic latitude, about 0.19 degrees (21 km)
+// further from the equator at mid-latitudes, so these convert:
+// - a satellite's own position and a terminal's GPS-derived position are true
+//   Earth-fixed points: plain WGS84 conversion;
+// - a ground beam centre is encoded on the ellipsoid from a latitude the
+//   satellite works out on a sphere: read once as geodetic, that gives back
+//   the satellite's geocentric latitude for the centre (which matches the
+//   satellites' body-fixed beam pattern to ~8 km instead of ~29 km over three
+//   days of passes), and a second conversion makes it a map latitude;
+// - the projected pattern is computed in true Earth-fixed geometry, so its
+//   vertices convert once, like any surface point.
+
+/// Map position (degrees) of a satellite's own reported position.
+pub fn display_satellite(ecef: [f64; 3]) -> (f64, f64) {
+    ecef_to_geodetic(ecef)
+}
+
+/// Map position (degrees) of a terminal's reported position.
+pub fn display_terminal(ecef: [f64; 3]) -> (f64, f64) {
+    ecef_to_geodetic(ecef)
+}
+
+/// Map position (degrees) of a ring alert's ground beam centre.
+pub fn display_beam_centre(ecef: [f64; 3]) -> (f64, f64) {
+    let (lat, lon) = lat_lon(ecef);
+    (surface_geodetic(surface_geodetic(lat)), lon)
+}
+
 /// Great-circle distance (km) between two ECEF points on the ground sphere.
 fn ground_km(a: V3, b: V3) -> f64 {
     dot(unit(a), unit(b)).clamp(-1.0, 1.0).acos() * R_EARTH_KM
@@ -412,12 +463,12 @@ pub struct Cell {
     pub sat: u64,
     /// Beam number, 1..=48.
     pub beam: u8,
-    /// Beam centre (degrees, geocentric like the decoded ring alerts).
+    /// Beam centre (degrees, geodetic: a map position).
     pub lat: f64,
     pub lon: f64,
     /// Mean distance (m) from the centre to the outline.
     pub radius_m: f64,
-    /// Outline (lat, lon degrees), longitudes kept within 180° of the
+    /// Outline (geodetic lat, lon degrees), longitudes kept within 180° of the
     /// satellite so it draws across the date line.
     pub poly: Vec<(f64, f64)>,
     /// The filing's -4 dB main-lobe contour (lat, lon degrees), placed at the
@@ -489,12 +540,12 @@ impl BeamReconstructor {
                 let (lat, lon) = lat_lon(c);
                 let to_ll = |p: &V3| {
                     let (la, lo) = lat_lon(*p);
-                    (la, unwrap_lon(lo, sat_lon))
+                    (surface_geodetic(la), unwrap_lon(lo, sat_lon))
                 };
                 out.push(Cell {
                     sat,
                     beam,
-                    lat,
+                    lat: surface_geodetic(lat),
                     lon: unwrap_lon(lon, sat_lon),
                     radius_m: radius_km * 1000.0,
                     poly: pts.iter().map(to_ll).collect(),
@@ -561,6 +612,11 @@ mod tests {
 
     const ALT: f64 = 795.0;
 
+    /// A cell's map latitude back to geocentric, for distances on the sphere.
+    fn gc(lat_gd: f64) -> f64 {
+        (lat_gd.to_radians().tan() * (1.0 - WGS84_E2)).atan().to_degrees()
+    }
+
     fn ecef(lat_deg: f64, lon_deg: f64, r: f64) -> [f64; 3] {
         let (la, lo) = (lat_deg.to_radians(), lon_deg.to_radians());
         [r * la.cos() * lo.cos(), r * la.cos() * lo.sin(), r * la.sin()]
@@ -589,6 +645,26 @@ mod tests {
             r.observe(sat, ALT, sat_at(10.0, 40.0, northbound, t), 0, t);
             t += 5.0;
         }
+    }
+
+    #[test]
+    fn display_latitudes() {
+        // WGS84 round trip: a point at geodetic 41 N, 795 km up.
+        let (phi, h) = (41.0f64.to_radians(), 795.0);
+        let n = WGS84_A_KM / (1.0 - WGS84_E2 * phi.sin().powi(2)).sqrt();
+        let p = [(n + h) * phi.cos(), 0.0, (n * (1.0 - WGS84_E2) + h) * phi.sin()];
+        assert!((display_satellite(p).0 - 41.0).abs() < 1e-6);
+        // Geocentric reading sits ~0.19 deg equatorward at 41 N.
+        assert!((lat_lon(p).0 - 41.0) < -0.15);
+        // A ground beam centre moves twice the surface correction.
+        let g = ecef(41.0, 11.0, 6369.0);
+        let (la, lo) = display_beam_centre(g);
+        assert!((lo - 11.0).abs() < 1e-9);
+        let once = surface_geodetic(41.0) - 41.0;
+        assert!((once - 0.19).abs() < 0.01, "surface correction {once}");
+        assert!((la - 41.0 - 2.0 * once).abs() < 0.01, "beam centre {la}");
+        // Poles and equator are fixed points.
+        assert!((surface_geodetic(0.0)).abs() < 1e-12 && (surface_geodetic(90.0) - 90.0).abs() < 1e-9);
     }
 
     #[test]
@@ -626,8 +702,8 @@ mod tests {
         let mut r = BeamReconstructor::new();
         track(&mut r, 12, true, 1000.0, 40.0);
         for c in r.project(1000.0, 120.0) {
-            let cen = ecef(c.lat, c.lon, R_EARTH_KM);
-            let pts: Vec<V3> = c.fcc.iter().map(|&(la, lo)| ecef(la, lo, R_EARTH_KM)).collect();
+            let cen = ecef(gc(c.lat), c.lon, R_EARTH_KM);
+            let pts: Vec<V3> = c.fcc.iter().map(|&(la, lo)| ecef(gc(la), lo, R_EARTH_KM)).collect();
             let m = unit(pts.iter().fold([0.0; 3], |a, &p| add(a, p)));
             let mean_r = pts.iter().map(|&p| ground_km(m, p)).sum::<f64>() / pts.len() as f64;
             assert!(ground_km(m, cen) < mean_r, "beam {}: centre outside its contour", c.beam);
@@ -656,9 +732,9 @@ mod tests {
             let s = sat_at(10.0, 40.0, north, 1000.0);
             let (slat, _) = lat_lon(s);
             let c = r.project(1000.0, 120.0).into_iter().find(|c| c.beam == 30).unwrap();
-            let d = ground_km(s, ecef(c.lat, c.lon, R_EARTH_KM));
+            let d = ground_km(s, ecef(gc(c.lat), c.lon, R_EARTH_KM));
             assert!((600.0..720.0).contains(&d), "beam 30 at {d} km");
-            assert_eq!(c.lat > slat, north, "beam 30 lat {} vs sat {slat}", c.lat);
+            assert_eq!(gc(c.lat) > slat, north, "beam 30 lat {} vs sat {slat}", c.lat);
         }
     }
 
@@ -673,7 +749,7 @@ mod tests {
             .project(1000.0, 120.0)
             .iter()
             .filter(|c| BEAMS[c.beam as usize - 1][0] > 50.0)
-            .map(|c| c.poly.iter().map(|&(la, lo)| ground_km(s, ecef(la, lo, R_EARTH_KM))).fold(0.0, f64::max))
+            .map(|c| c.poly.iter().map(|&(la, lo)| ground_km(s, ecef(gc(la), lo, R_EARTH_KM))).fold(0.0, f64::max))
             .fold(0.0, f64::max);
         let horizon = (R_EARTH_KM / (R_EARTH_KM + ALT)).acos() * R_EARTH_KM;
         assert!(reach > 2230.0 && reach <= horizon + 1.0, "reach {reach}, horizon {horizon}");
