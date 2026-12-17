@@ -15,6 +15,12 @@ pub struct IridiumFrame {
     pub raw_bits: Vec<u8>,
 }
 
+/// Sign-extend an `n`-bit two's-complement field.
+fn signed(v: u32, n: u32) -> i32 {
+    let v = v as i32;
+    if v >= 1 << (n - 1) { v - (1 << n) } else { v }
+}
+
 fn field(bits: &[u8], range: std::ops::Range<usize>) -> u32 {
     bits[range].iter().fold(0u32, |v, &b| (v << 1) | b as u32)
 }
@@ -264,22 +270,43 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
             }
         }
     }
-    // Remaining blocks: channel assignments (skip the all-"111"+0 filler).
+    // Remaining blocks: typed 42-bit records (skip the all-"111"+0 filler).
+    // Bits 0..2 are the record type (9523 firmware). Only type 0 is a
+    // channel grant; type 5 advertises two DBCCH (PTT) channels; others are
+    // surfaced raw. Uplink/downlink follow the FCC sense (uplink = terminal
+    // to satellite); the 9523 grant parser puts the downlink sub-band first.
     let mut assignments = Vec::new();
     for b in &blocks[next..] {
         let is_filler = b[0] == 1 && b[1] == 1 && b[2] == 1 && b[3..].iter().all(|&v| v == 0);
         if is_filler {
             continue;
         }
-        assignments.push(json!({
-            "random_id": field(b, 3..11),
-            "timeslot": 1 + field(b, 11..13),
-            "uplink_sub_band": field(b, 13..18),
-            "downlink_sub_band": field(b, 18..23),
-            "access": 1 + field(b, 23..26),
-            "dtoa": field(b, 26..34),
-            "dfoa": field(b, 34..40),
-        }));
+        assignments.push(match field(b, 0..3) {
+            0 => json!({
+                "type": 0,
+                "random_id": field(b, 3..11),
+                "timeslot": 1 + field(b, 11..13),
+                "downlink_sub_band": field(b, 13..18),
+                "uplink_sub_band": field(b, 18..23),
+                "channel": field(b, 23..26),
+                // Timing advance (units of 16, per the firmware) and Doppler
+                // correction, both signed.
+                "dtoa": signed(field(b, 26..34), 8),
+                "dfoa": signed(field(b, 34..40), 6),
+            }),
+            5 => {
+                let ch = |o: usize| {
+                    json!({
+                        "timeslot": 1 + field(b, o..o + 2),
+                        "sub_band": field(b, o + 2..o + 7),
+                        "channel": field(b, o + 7..o + 10),
+                        "service": 1 + field(b, o + 10..o + 14),
+                    })
+                };
+                json!({"type": 5, "dbcch": [ch(3), ch(21)]})
+            }
+            t => json!({"type": t, "raw": bits_hex(&b[3..])}),
+        });
     }
     if !assignments.is_empty() {
         d.insert("assignments".into(), json!(assignments));
@@ -331,17 +358,54 @@ mod bc_tests {
         // No descriptor/info fields for a non-zero bc_type.
         assert!(d.get("sat").is_none());
         assert!(d.get("info_type").is_none());
-        // The single non-filler block is surfaced as a channel assignment,
-        // with the exact fields the toolkit decoded.
+        // The single non-filler block is a type-7 record (bits 0..2 = 111):
+        // not a channel grant, so it is surfaced raw. (Older toolkit builds
+        // printed it as `[111 Rid:001 ...]`; current ones only parse type 0.)
         let a = d["assignments"].as_array().unwrap();
         assert_eq!(a.len(), 1);
-        assert_eq!(a[0]["random_id"], 1);
-        assert_eq!(a[0]["timeslot"], 1);
-        assert_eq!(a[0]["uplink_sub_band"], 3);
-        assert_eq!(a[0]["downlink_sub_band"], 22);
-        assert_eq!(a[0]["access"], 6);
-        assert_eq!(a[0]["dtoa"], 212);
-        assert_eq!(a[0]["dfoa"], 17);
+        assert_eq!(a[0]["type"], 7);
+        assert!(a[0].get("random_id").is_none());
+        assert!(a[0]["raw"].is_string());
+    }
+
+    #[test]
+    fn type_0_record_is_a_grant_in_firmware_field_order() {
+        // ASG's payload with type 000: Rid 1, ts 1, then bits 13..17 = 3
+        // (downlink, per the 9523 grant parser), 18..22 = 22 (uplink),
+        // channel 5, dtoa 212 = -44 and dfoa 17 as signed fields.
+        let grant = format!("000{}", &ASG[3..]);
+        let data = bits(&format!("{grant}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}"));
+        let d = parse_bc(1, &data, 0, &[]).details;
+        let a = &d["assignments"][0];
+        assert_eq!(a["type"], 0);
+        assert_eq!(a["random_id"], 1);
+        assert_eq!(a["timeslot"], 1);
+        assert_eq!(a["downlink_sub_band"], 3);
+        assert_eq!(a["uplink_sub_band"], 22);
+        assert_eq!(a["channel"], 5);
+        assert_eq!(a["dtoa"], -44);
+        assert_eq!(a["dfoa"], 17);
+        // dfoa is 6-bit signed: 63 reads -1.
+        let mut g = grant.into_bytes();
+        for b in &mut g[34..40] {
+            *b = b'1';
+        }
+        let g = String::from_utf8(g).unwrap();
+        let d = parse_bc(1, &bits(&format!("{g}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        assert_eq!(d["assignments"][0]["dfoa"], -1);
+    }
+
+    #[test]
+    fn type_5_record_carries_two_dbcch_channels() {
+        // type 101; A: slot 2, sub-band 18, channel 4, service 3;
+        // B (bit 21): slot 1, sub-band 30, channel 7, service 16.
+        let rec = concat!("101", "01", "10010", "100", "0010", "0000", "00", "11110", "111", "1111", "0000000");
+        assert_eq!(rec.len(), 42);
+        let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let r = &d["assignments"][0];
+        assert_eq!(r["type"], 5);
+        assert_eq!(r["dbcch"][0], serde_json::json!({"timeslot": 2, "sub_band": 18, "channel": 4, "service": 3}));
+        assert_eq!(r["dbcch"][1], serde_json::json!({"timeslot": 1, "sub_band": 30, "channel": 7, "service": 16}));
     }
 
     #[test]

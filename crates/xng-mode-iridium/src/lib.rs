@@ -539,19 +539,35 @@ fn lcw_descriptor(lcw2: u32, lcw3: u32) -> serde_json::Value {
         2 => (
             "hndof",
             match lcw_code {
-                // Handoff candidate: the toolkit splits lcw3 into an 11-bit and
-                // a 10-bit field (formatted "%03x,%03x"); surface both rather
-                // than dropping the 21-bit payload.
-                12 => serde_json::json!({
-                    "code": "handoff_cand",
-                    "cand_a": f(0, 11),
-                    "cand_b": f(11, 21),
-                }),
+                // Handoff candidate: one entry of the handoff candidate list
+                // (the layout Iridium's Pilot/OpenPort firmware parses, 9 bits
+                // further in): list index, neighbour beam (63 = empty slot)
+                // and the BCCH sub-band to scan for it. The toolkit prints the
+                // same 21 bits as two hex fields; `raw` keeps them.
+                12 => {
+                    let beam = f(5, 11);
+                    let mut c = serde_json::json!({
+                        "code": "handoff_cand",
+                        "raw": format!("{:06x}", f(0, 21)),
+                        "index": f(2, 5),
+                        "inter_sv": f(1, 2),
+                        "empty": beam == 63,
+                    });
+                    if beam != 63 {
+                        c["beam"] = beam.into();
+                        c["slot_flag"] = f(11, 12).into();
+                        c["bcch_sub_band"] = f(12, 17).into();
+                        c["location"] = f(17, 21).into();
+                    }
+                    c
+                }
+                // Handoff response/command: sub-bands in the grant order (the
+                // downlink first), then the carrier within the sub-band.
                 3 => serde_json::json!({
                     "code": "handoff_resp",
                     "cand": if f(2,3) == 1 { "S" } else { "P" },
                     "denied": f(3,4), "ref": f(4,5), "slot": 1 + f(6,8),
-                    "sband_up": f(8,13), "sband_dn": f(13,18), "access": 1 + f(18,21),
+                    "downlink_sub_band": f(8,13), "uplink_sub_band": f(13,18), "channel": f(18,21),
                 }),
                 15 => serde_json::json!("<silent>"),
                 c => serde_json::json!(format!("rsrvd({c})")),
