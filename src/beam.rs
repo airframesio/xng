@@ -1,105 +1,117 @@
-//! Iridium 48-beam pattern reconstruction and geographic projection
-//! (the live-map equivalent of iridium-toolkit's `beam-plotter.py`).
+//! Iridium 48-beam pattern, projected under each tracked satellite.
 //!
-//! Every Iridium satellite carries the same fixed 48-spot-beam pattern.
-//! Ring-alert frames give us either the satellite's own geocentric ECEF
-//! position (high altitude) or a single beam's ground footprint (low
-//! altitude). By de-rotating an observed footprint into the satellite's
-//! local frame — undoing the satellite's longitude, latitude, and orbital
-//! inclination, the inclination signed by the direction of travel — we
-//! recover that beam's fixed offset from nadir. Accumulated over many
-//! observations this reconstructs the whole pattern, which we can then
-//! re-project onto the ground beneath any tracked satellite to draw all
-//! 48 cells (including beams not currently being observed).
+//! Every Iridium NEXT satellite carries the same 48 beams, fixed to its
+//! inertially aligned body. Rather than learning the pattern station by
+//! station, this module draws it from a measured table: 157,891 ring alerts
+//! from all 66 satellites over three days (2026-11-17 to 11-20, both
+//! directions), pairing ground ring alerts (beam centres) with orbital ones
+//! (the satellite) on a fitted track. The layout is three rings of 6 / 12 /
+//! 30 beams, about 23 / 42 / 57 degrees off nadir, and matches Figure A of
+//! FCC filing SAT-MOD-20131227-00148 Exhibit A beam for beam (off-nadir
+//! within 1.6 degrees rms). The older 3 / 9 / 15 / 21 tier model is the
+//! Block 1 layout, retired in 2019.
 //!
-//! North- and south-bound passes mirror the pattern, so they are kept in
-//! separate patterns and projected with the matching direction.
+//! Each beam is drawn as a cone from the satellite, cast onto the Earth and
+//! cut only at the horizon: an ellipse in the satellite's view angles with
+//! three half-widths (toward nadir, away from nadir, across) that cover the
+//! beam's service cell. Outer cones stretch on the ground as the real beams
+//! do, so the petals end a little past the edge of service, as Iridium's own
+//! drawings show them.
+//!
+//! The body heading comes from a straight-line fit through the satellite's
+//! own position reports over up to 90 s (at least 20 s apart): fixes a second
+//! or two apart give headings 5-20 degrees off. The beam azimuths are
+//! measured from the inertial heading (Earth-fixed velocity plus the Earth's
+//! rotation), which is the frame the pattern is fixed in: the ground-track
+//! heading leaves the pattern turned about 3 degrees, one way northbound and
+//! the other southbound.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-/// Ground footprints sit on this sphere (km); the toolkit uses 6371.
+/// Ground footprints sit on this sphere (km), as in the table's fit.
 const R_EARTH_KM: f64 = 6371.0;
-/// Iridium orbital inclination (deg) — the de-rotation angle.
-const INC0_DEG: f64 = 84.0;
-/// A satellite's high-altitude fix is "current" for a footprint within
-/// this many seconds (matches beam-plotter's staleness gate).
-const FRESH_S: f64 = 10.0;
-/// Re-derive travel direction from two high fixes up to this far apart. A
-/// visible pass is monotonic in latitude, and ring-alerts can be sparse, so
-/// this is much wider than the footprint freshness gate — the sign of the
-/// z change between fixes a minute or two apart is still unambiguous.
-const DIR_RECOMPUTE_S: f64 = 120.0;
-/// A satellite's travel direction is stable across a whole pass, so once
-/// established it is kept (sticky) across high-fix gaps up to this long
-/// rather than reset to unknown on every gap — which otherwise leaves most
-/// sparsely-seen satellites at direction 0, recording no footprints and
-/// projecting nothing. Reset after this (a later sighting is a new pass,
-/// possibly the opposite direction).
-const DIR_STICKY_S: f64 = 600.0;
+/// Earth rotation rate (rad/s), for the inertial heading.
+const OMEGA_EARTH: f64 = 7.292_115_9e-5;
 /// Altitude bands (km above the surface) that tell a satellite's own
 /// position report from a ground beam footprint, and reject decodes whose
 /// altitude is physically impossible. A BCH false-pass can yield a garbage
 /// position; on the live map one bad satellite fix both plants a phantom
-/// marker and corrupts every footprint de-rotated against it for the next
-/// few seconds, so altitudes outside these bands are dropped. Operational
-/// Iridium flies at ~780 km; footprints sit on the ground.
+/// marker and bends the fitted track, so altitudes outside these bands are
+/// dropped. Operational Iridium flies at ~780 km; footprints sit on the ground.
 const SAT_ALT_MIN_KM: f64 = 600.0;
 const SAT_ALT_MAX_KM: f64 = 1100.0;
 const GROUND_ALT_MIN_KM: f64 = -150.0;
 const GROUND_ALT_MAX_KM: f64 = 200.0;
-/// Footprints a beam needs before it is confident enough to project: a
-/// lone observation can sit far off through a stale satellite fix or a
-/// mis-judged travel direction, so singletons are accumulated but not yet
-/// drawn.
-const MIN_OBS: u32 = 2;
-/// Iridium's 48 beams are a fixed **4-tier concentric pattern** — 3 Main
-/// Mission Antennas, each painting a 16-beam sector (1+3+5+7), so the tiers
-/// hold 3 / 9 / 15 / 21 beams from the inner ring outward (structure per the
-/// MathWorks Satellite Communications Toolbox Iridium model, FCC filings).
-const TIER_COUNT: [usize; 4] = [3, 9, 15, 21];
-/// Each tier's ground radius from nadir (km), from the off-nadir boresight
-/// angles (~11° / 24° / 42° / 59°) projected from 780 km onto the Earth
-/// sphere. The three inner tiers match the ~1480 km extent the station
-/// actually decodes; the outer tier is stretched to the documented
-/// full-coverage footprint (~2250 km radius / ~4500 km diameter per the
-/// MathWorks toolbox model, FCC filings, and published Iridium coverage),
-/// not the decoded extent. The station only demodulates the stronger
-/// mid-footprint beams, so the faint limb beams (~59-62° off-nadir, near
-/// the 62.97° horizon limb) illuminate the ground but rarely decode here —
-/// they belong on the map as modelled coverage even when unheard. The outer
-/// band is wide because oblique projection radially elongates limb beams.
-const TIER_RADIUS_KM: [f64; 4] = [152.0, 351.0, 744.0, 1680.0];
-/// Radial band boundaries between tiers (km), midway between tier radii, with
-/// the outer edge at the documented ~2250 km footprint extent. Used to size
-/// each beam's radial extent so adjacent tiers tile.
-const TIER_BOUND_KM: [f64; 5] = [0.0, 251.0, 547.0, 1109.0, 2250.0];
-/// Each beam is sized ~√2 larger than its half-cell so the ellipse covers the
-/// whole cell including the corners where cells meet (an inscribed ellipse
-/// would leave corner gaps). Real Iridium beams overlap this much — usable
-/// coverage runs well past the −3 dB contour — so coverage is contiguous and
-/// gap-free.
-const BEAM_OVERLAP_F: f64 = 1.5;
+/// Track fit: fixes from the last this many seconds...
+const FIT_WINDOW_S: f64 = 90.0;
+/// ...spanning at least this long, and at least this many of them.
+const MIN_SPAN_S: f64 = 20.0;
+const MIN_FIXES: usize = 3;
+/// A fix further than this from the fitted track (km) is a bad decode; it is
+/// dropped and the track refitted.
+const FIT_OUTLIER_KM: f64 = 30.0;
 /// A beam counts as "active" (currently illuminating, drawn bright) if this
-/// satellite was seen on it within this many seconds; older beams stay in
-/// the pattern but render muted.
+/// satellite was seen on it within this many seconds.
 const ACTIVE_WINDOW_S: f64 = 30.0;
-/// Maximum RMS scatter (km) of a beam's footprint observations about their
-/// satellite-frame mean before the average is judged polluted and the beam is
-/// drawn as not-yet-decoded (gap-fill) rather than at a wrong measured position.
-/// A real beam's observations cluster within roughly a cell radius; an outlier
-/// (direction-fold pollution) scatters far wider.
-const MAX_SPREAD_KM: f64 = 600.0;
-/// Which concentric tier a measured offset at this nadir radius (km) belongs to,
-/// for sizing its drawn footprint. Saturates at the outer tier.
-fn tier_for_radius(r: f64) -> usize {
-    for t in 0..TIER_COUNT.len() {
-        if r < TIER_BOUND_KM[t + 1] {
-            return t;
-        }
-    }
-    TIER_COUNT.len() - 1
-}
+/// Vertices per beam outline.
+const RING_POINTS: usize = 36;
+
+/// Beam table, beam 1 first: off-nadir angle, azimuth clockwise from the
+/// body's forward axis, then half-widths toward nadir / away / across, all in
+/// degrees. Positions are the 3-day measurement; half-widths are an ellipse
+/// covering the beam's service cell out to 8.2 degrees elevation.
+#[rustfmt::skip]
+static BEAMS: [[f64; 5]; 48] = [
+    [57.1,200.4,8.4,5.2,11.4], // 1
+    [57.0,223.7,12.5,5.3,10.9], // 2
+    [57.3,259.9,8.9,4.9,11.3], // 3
+    [57.1,211.8,9.1,5.2,11.5], // 4
+    [57.4,272.0,9.1,4.9,11.6], // 5
+    [57.1,284.3,12.6,5.1,10.6], // 6
+    [57.1,296.5,11.1,5.1,11.8], // 7
+    [44.9,205.4,11.5,7.3,13.6], // 8
+    [57.3,188.4,9.7,5.0,11.9], // 9
+    [56.8,235.3,10.9,5.4,12.4], // 10
+    [56.9,248.4,10.2,5.3,12.1], // 11
+    [44.4,266.1,12.9,7.8,14.5], // 12
+    [40.3,182.8,14.3,9.5,12.9], // 13
+    [39.2,241.6,12.2,10.0,13.1], // 14
+    [22.5,268.7,23.1,12.0,21.9], // 15
+    [25.8,213.3,21.5,12.0,16.7], // 16
+    [57.1,319.4,9.3,5.2,11.2], // 17
+    [56.7,343.2,12.4,5.5,11.3], // 18
+    [56.8,20.7,9.5,5.4,11.9], // 19
+    [57.5,331.2,8.0,4.8,11.7], // 20
+    [56.9,32.3,9.2,5.4,11.8], // 21
+    [56.7,44.2,12.8,5.5,12.0], // 22
+    [56.3,56.4,11.6,6.0,12.2], // 23
+    [44.8,326.7,12.8,7.4,14.3], // 24
+    [57.1,307.8,10.3,5.1,11.0], // 25
+    [56.5,355.4,11.2,5.8,12.7], // 26
+    [57.0,8.3,10.7,5.3,12.0], // 27
+    [43.1,26.9,11.8,7.9,13.9], // 28
+    [39.2,302.2,13.1,9.8,13.7], // 29
+    [38.5,1.9,13.2,10.3,13.1], // 30
+    [23.2,34.7,23.0,12.3,17.3], // 31
+    [22.9,328.5,22.7,11.8,22.1], // 32
+    [57.3,81.2,9.2,5.0,11.8], // 33
+    [57.2,104.5,12.2,5.0,10.9], // 34
+    [57.5,140.3,10.3,4.8,11.2], // 35
+    [57.4,92.6,8.3,4.9,11.3], // 36
+    [57.7,151.6,7.6,4.6,11.1], // 37
+    [57.4,163.1,12.2,4.9,10.9], // 38
+    [57.0,175.5,11.1,5.2,12.2], // 39
+    [44.6,87.9,12.3,7.7,14.0], // 40
+    [56.7,68.8,10.2,5.6,12.4], // 41
+    [57.2,116.7,10.7,5.0,11.2], // 42
+    [57.4,128.5,10.7,4.9,11.5], // 43
+    [44.9,148.8,12.5,7.3,14.3], // 44
+    [38.4,64.1,12.0,10.1,13.5], // 45
+    [40.1,122.4,12.9,9.7,13.1], // 46
+    [24.2,147.3,22.9,11.1,19.4], // 47
+    [23.6,90.4,23.1,11.6,23.4], // 48
+];
 
 /// How an IRA altitude reading is interpreted.
 pub enum AltClass {
@@ -112,8 +124,8 @@ pub enum AltClass {
 }
 
 /// Classify an IRA altitude (km above the surface) into satellite /
-/// footprint / implausible. Shared by the reconstructor and the dashboard
-/// so the map and the pattern agree on what is real.
+/// footprint / implausible. Shared by the projector and the dashboard so
+/// the map and the pattern agree on what is real.
 pub fn classify_altitude(alt_km: f64) -> AltClass {
     if (SAT_ALT_MIN_KM..=SAT_ALT_MAX_KM).contains(&alt_km) {
         AltClass::Satellite
@@ -124,41 +136,39 @@ pub fn classify_altitude(alt_km: f64) -> AltClass {
     }
 }
 
-fn inc_rad(north: i8) -> f64 {
-    if north < 0 {
-        -(180.0 - (90.0 - INC0_DEG)).to_radians()
-    } else {
-        -(90.0 - INC0_DEG).to_radians()
-    }
+type V3 = [f64; 3];
+
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn mul(a: V3, s: f64) -> V3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: V3, b: V3) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn unit(a: V3) -> V3 {
+    mul(a, 1.0 / dot(a, a).sqrt())
 }
 
-// Elementary rotations matching beam-plotter's sign conventions.
-fn rot_z(x: f64, y: f64, z: f64, a: f64) -> [f64; 3] {
-    let (s, c) = a.sin_cos();
-    [x * c - y * s, x * s + y * c, z]
-}
-fn rot_y(x: f64, y: f64, z: f64, a: f64) -> [f64; 3] {
-    let (s, c) = a.sin_cos();
-    [x * c - z * s, y, x * s + z * c]
-}
-fn rot_x(x: f64, y: f64, z: f64, a: f64) -> [f64; 3] {
-    let (s, c) = a.sin_cos();
-    [x, y * c - z * s, y * s + z * c]
+/// Geocentric latitude and longitude (degrees) of an ECEF point, the same
+/// conversion the ring-alert decoder uses, so the pattern and the decoded
+/// beam centres share one frame.
+fn lat_lon(p: V3) -> (f64, f64) {
+    (p[2].atan2((p[0] * p[0] + p[1] * p[1]).sqrt()).to_degrees(), p[1].atan2(p[0]).to_degrees())
 }
 
-fn lat_lon(p: [f64; 3]) -> (f64, f64) {
-    (p[2].atan2((p[0] * p[0] + p[1] * p[1]).sqrt()), p[1].atan2(p[0]))
+/// Great-circle distance (km) between two ECEF points on the ground sphere.
+fn ground_km(a: V3, b: V3) -> f64 {
+    dot(unit(a), unit(b)).clamp(-1.0, 1.0).acos() * R_EARTH_KM
 }
 
 /// Shift a longitude (degrees) into the same ±180° window as a reference
-/// longitude. A footprint that crosses the ±180° antimeridian otherwise has
-/// some vertices at +179° and some at -179°; Leaflet draws vector polygons at
-/// their literal coordinates without wrapping, so that 358° jump renders the
-/// cell the long way across the whole map instead of across the seam. Keeping
-/// every cell vertex within 180° of the satellite sub-point makes the pattern
-/// one continuous coordinate cluster (e.g. a cell west of the date line reads
-/// as -185° next to a satellite at -152°), which Leaflet draws correctly over
-/// the wrapped basemap.
+/// longitude, so a footprint that crosses the antimeridian stays one
+/// continuous coordinate cluster for Leaflet instead of spanning the map.
 fn unwrap_lon(lon_deg: f64, ref_deg: f64) -> f64 {
     let mut l = lon_deg;
     while l - ref_deg > 180.0 {
@@ -170,153 +180,179 @@ fn unwrap_lon(lon_deg: f64, ref_deg: f64) -> f64 {
     l
 }
 
-/// A tier's beam footprint as (radial semi-axis, azimuthal semi-axis) in km.
-/// Radial = half the tier's radial band (so tiers tile inward/outward);
-/// azimuthal = half the chord to the adjacent beam in the same tier. Outer
-/// tiers come out radially elongated, matching the real oblique projection.
-fn tier_axes(tier: usize) -> (f64, f64) {
-    let r = TIER_RADIUS_KM[tier];
-    let radial = (r - TIER_BOUND_KM[tier]).max(TIER_BOUND_KM[tier + 1] - r);
-    // Azimuthal half-width taken at the tier's OUTER edge — the widest part of
-    // the wedge-shaped cell — so the ellipse covers the outer corners where
-    // azimuthally-adjacent beams would otherwise leave a gap.
-    let azim = TIER_BOUND_KM[tier + 1] * (std::f64::consts::PI / TIER_COUNT[tier] as f64).sin();
-    (radial * BEAM_OVERLAP_F, azim * BEAM_OVERLAP_F)
+/// The satellite's body axes at one instant: position (km), then unit
+/// vectors for nadir, forward (the inertial heading) and right.
+struct Body {
+    s: V3,
+    nadir: V3,
+    fwd: V3,
+    right: V3,
 }
 
-/// Build a beam's elliptical ground footprint (boundary lat/lon in degrees)
-/// for a beam centred at satellite-frame offset (cross, along): an ellipse
-/// with semi-major `a_rad` along the radial direction (nadir→beam) and
-/// semi-minor `b_az` across it, re-projected to ECEF then lat/lon.
-fn ellipse_poly(sat: [f64; 3], north: i8, cross: f64, along: f64, a_rad: f64, b_az: f64) -> Vec<(f64, f64)> {
-    let rmag = (cross * cross + along * along).sqrt().max(1.0);
-    let (urc, ura) = (cross / rmag, along / rmag); // radial unit (cross, along)
-    let (utc, uta) = (-ura, urc); // azimuthal unit (perpendicular)
-    (0..18)
-        .map(|p| {
-            let (s, c) = (std::f64::consts::TAU * p as f64 / 18.0).sin_cos();
-            let dc = a_rad * c * urc + b_az * s * utc;
-            let da = a_rad * c * ura + b_az * s * uta;
-            let (lat, lon) = lat_lon(to_ecef(sat, cross + dc, along + da, north));
-            (lat.to_degrees(), lon.to_degrees())
-        })
-        .collect()
-}
-
-/// De-rotate an ECEF footprint (km) into the satellite frame; returns the
-/// beam's (cross-track, along-track) offset in km.
-fn to_sat_frame(sat: [f64; 3], fp: [f64; 3], north: i8) -> (f64, f64) {
-    let (lat, lon) = lat_lon(sat);
-    let inc = inc_rad(north);
-    let p = rot_z(fp[0], fp[1], fp[2], -lon);
-    let p = rot_y(p[0], p[1], p[2], -lat);
-    let p = rot_x(p[0], p[1], p[2], -inc);
-    (p[1], p[2])
-}
-
-/// Re-rotate a satellite-frame beam offset (km) back to ECEF (km) for a
-/// satellite at `sat` travelling `north`. The footprint is on the ground
-/// sphere, so the radial component is recovered from the offset.
-fn to_ecef(sat: [f64; 3], y: f64, z: f64, north: i8) -> [f64; 3] {
-    let (lat, lon) = lat_lon(sat);
-    let inc = inc_rad(north);
-    let x = (R_EARTH_KM * R_EARTH_KM - y * y - z * z).max(0.0).sqrt();
-    let p = rot_x(x, y, z, inc);
-    let p = rot_y(p[0], p[1], p[2], lat);
-    rot_z(p[0], p[1], p[2], lon)
-}
-
-/// One direction's accumulated 48-beam pattern: per beam, the running sums
-/// needed for both the mean offset and its spread (so a cell can be drawn
-/// at its actual reconstructed extent, as iridium-toolkit's beam-plotter
-/// sizes each cell by the scatter of its observations).
-#[derive(Default, Serialize, Deserialize)]
-struct Pattern {
-    /// beam id (1..=48) -> (sum_cross, sum_along, sum_sq_radial, count),
-    /// where sum_sq_radial accumulates cross²+along² for the variance.
-    cells: HashMap<u8, (f64, f64, f64, u32)>,
-}
-
-impl Pattern {
-    fn add(&mut self, beam: u8, cross: f64, along: f64) {
-        let e = self.cells.entry(beam).or_insert((0.0, 0.0, 0.0, 0));
-        e.0 += cross;
-        e.1 += along;
-        e.2 += cross * cross + along * along;
-        e.3 += 1;
+impl Body {
+    /// From an Earth-fixed position (km) and velocity (km/s).
+    fn new(s: V3, v: V3) -> Self {
+        let up = unit(s);
+        let vi = [v[0] - OMEGA_EARTH * s[1], v[1] + OMEGA_EARTH * s[0], v[2]];
+        let east = unit(cross([0.0, 0.0, 1.0], up));
+        let north = cross(up, east);
+        let h = dot(vi, east).atan2(dot(vi, north));
+        let (sh, ch) = h.sin_cos();
+        Body {
+            s,
+            nadir: mul(up, -1.0),
+            fwd: add(mul(north, ch), mul(east, sh)),
+            right: add(mul(north, -sh), mul(east, ch)),
+        }
     }
-    /// Mean (cross, along) offset for a beam, once it has at least `min`
-    /// observations (confidence gate). The drawn footprint radius is derived
-    /// in `project` from the spacing to neighbouring beams (actual coverage),
-    /// not from this scatter, so the cell tiles the footprint as a real beam
-    /// does rather than collapsing to the reconstruction's tightness.
-    fn mean(&self, beam: u8, min: u32) -> Option<(f64, f64)> {
-        let &(sx, sy, _sq, n) = self.cells.get(&beam).filter(|c| c.3 >= min)?;
-        let n = n as f64;
-        let (mx, my) = (sx / n, sy / n);
-        Some((mx, my))
+
+    /// Unit look direction at `eta` degrees off nadir, azimuth `az` degrees
+    /// clockwise from forward.
+    fn dir(&self, eta: f64, az: f64) -> V3 {
+        let (se, ce) = eta.to_radians().sin_cos();
+        let (sa, ca) = az.to_radians().sin_cos();
+        add(mul(self.nadir, ce), add(mul(self.fwd, se * ca), mul(self.right, se * sa)))
     }
-    /// RMS scatter (km) of a beam's footprint observations about their mean, in
-    /// the satellite frame. All observations of one beam should land at the same
-    /// satellite-relative offset, so a large scatter flags a polluted average
-    /// (e.g. a mis-detected fly direction folding the along-track sign on some
-    /// passes) — those beams are dropped rather than drawn at a wrong position.
-    fn spread_km(&self, beam: u8) -> Option<f64> {
-        let &(sx, sy, sq, n) = self.cells.get(&beam)?;
-        if n == 0 {
+
+    /// Where a look direction meets the ground sphere, if it does.
+    fn hit(&self, d: V3) -> Option<V3> {
+        let b = dot(self.s, d);
+        let q = b * b - (dot(self.s, self.s) - R_EARTH_KM * R_EARTH_KM);
+        if q < 0.0 {
             return None;
         }
-        let n = n as f64;
-        let var = (sq / n - (sx / n).powi(2) - (sy / n).powi(2)).max(0.0);
-        Some(var.sqrt())
+        let t = -b - q.sqrt();
+        (t > 0.0).then(|| add(self.s, mul(d, t)))
+    }
+
+    /// One beam's centre and outline on the ground (ECEF, km). The outline is
+    /// an elliptical cone about the beam axis; a ray that misses the Earth is
+    /// pulled back toward the axis until it lands on the horizon.
+    fn beam(&self, b: &[f64; 5]) -> Option<(V3, Vec<V3>)> {
+        let [eta, az, w_in, w_out, w_across] = *b;
+        let centre = self.hit(self.dir(eta, az))?;
+        let axis = self.dir(eta, az);
+        let radial = self.dir(eta + 90.0, az);
+        let (sa, ca) = az.to_radians().sin_cos();
+        let across = add(mul(self.fwd, -sa), mul(self.right, ca));
+        let ray = |ph: f64, m: f64| {
+            let (s, c) = ph.sin_cos();
+            let dr = if c >= 0.0 { w_out } else { w_in } * c * m;
+            let dt = w_across * s * m;
+            unit(add(axis, add(mul(radial, dr.to_radians().tan()), mul(across, dt.to_radians().tan()))))
+        };
+        let mut pts = Vec::with_capacity(RING_POINTS + 1);
+        for i in 0..=RING_POINTS {
+            let ph = std::f64::consts::TAU * i as f64 / RING_POINTS as f64;
+            let p = self.hit(ray(ph, 1.0)).or_else(|| {
+                let (mut lo, mut hi, mut best) = (0.0, 1.0, None);
+                for _ in 0..16 {
+                    let m = (lo + hi) / 2.0;
+                    match self.hit(ray(ph, m)) {
+                        Some(q) => {
+                            lo = m;
+                            best = Some(q);
+                        }
+                        None => hi = m,
+                    }
+                }
+                best
+            });
+            pts.extend(p);
+        }
+        Some((centre, pts))
     }
 }
 
-/// Tracks each satellite's latest high-altitude fix and travel direction,
-/// plus when each of its beams was last seen illuminating the ground (so a
-/// projected cell can be marked active vs merely reconstructed).
+/// One satellite position report: time (s), ECEF unit vector, altitude (km).
+#[derive(Clone, Copy)]
+struct Fix {
+    t: f64,
+    u: V3,
+    alt: f64,
+}
+
+/// Least-squares straight line through the fixes (unit vectors vs time),
+/// evaluated at the newest fix: position (km) and velocity (km/s). None
+/// until the fixes span enough time to give a trustworthy heading.
+fn fit_track(fixes: &[Fix]) -> Option<(V3, V3, f64)> {
+    let t_ref = fixes.last()?.t;
+    let mut o: Vec<Fix> = fixes.iter().copied().filter(|f| t_ref - f.t <= FIT_WINDOW_S).collect();
+    for _ in 0..2 {
+        if o.len() < MIN_FIXES || o.last()?.t - o[0].t < MIN_SPAN_S {
+            return None;
+        }
+        let n = o.len() as f64;
+        let mt = o.iter().map(|f| f.t).sum::<f64>() / n;
+        let stt: f64 = o.iter().map(|f| (f.t - mt).powi(2)).sum();
+        let mut a = [0.0; 3];
+        let mut b = [0.0; 3];
+        for k in 0..3 {
+            let mv = o.iter().map(|f| f.u[k]).sum::<f64>() / n;
+            b[k] = o.iter().map(|f| (f.t - mt) * (f.u[k] - mv)).sum::<f64>() / stt;
+            a[k] = mv;
+        }
+        let at = |t: f64| add(a, mul(b, t - mt));
+        let worst = o
+            .iter()
+            .map(|f| ground_km(at(f.t), f.u))
+            .fold(0.0, f64::max);
+        if worst > FIT_OUTLIER_KM {
+            o.retain(|f| ground_km(at(f.t), f.u) <= FIT_OUTLIER_KM);
+            continue;
+        }
+        let alt = o.iter().map(|f| f.alt).sum::<f64>() / n;
+        let r = R_EARTH_KM + alt;
+        let p = at(t_ref);
+        let len = dot(p, p).sqrt();
+        // d(p/|p|)/dt: the slope less its radial part.
+        let u = mul(p, 1.0 / len);
+        let du = mul(add(b, mul(u, -dot(b, u))), 1.0 / len);
+        return Some((mul(u, r), mul(du, r), t_ref));
+    }
+    None
+}
+
+/// Per satellite: its recent position reports and when each of its beams
+/// was last heard here.
+#[derive(Default)]
 struct SatTrack {
-    pos: [f64; 3],
-    z_prev: f64,
-    north: i8,
-    time: f64,
-    /// beam id -> last footprint time observed for THIS satellite (drives the
-    /// active/idle state; the beam's *position* comes from the accumulated
-    /// per-beam mean in the direction pattern, not from one footprint).
+    fixes: Vec<Fix>,
     seen_beams: HashMap<u8, f64>,
 }
 
-/// One projected beam cell, with the reconstructed footprint radius (m) so
-/// the map can draw each beam at its actual extent. `active` is true when
-/// this satellite was seen illuminating this beam within ACTIVE_WINDOW_S
-/// (so the map can brighten live beams and mute the rest of the pattern).
+/// One projected beam cell.
 #[derive(Serialize)]
 pub struct Cell {
     pub sat: u64,
-    /// Decoded beam id (1..=48), or 0 for a not-yet-decoded canonical slot.
+    /// Beam number, 1..=48.
     pub beam: u8,
+    /// Beam centre (degrees, geocentric like the decoded ring alerts).
     pub lat: f64,
     pub lon: f64,
-    /// Representative radius (m) — mean of the elliptical axes — kept for the
-    /// coverage-footprint disc and the spot-beam markers that reuse it.
+    /// Mean distance (m) from the centre to the outline.
     pub radius_m: f64,
-    /// Elliptical footprint boundary (lat, lon degrees), radially elongated
-    /// per the oblique projection so beams tile contiguously.
+    /// Outline (lat, lon degrees), longitudes kept within 180° of the
+    /// satellite so it draws across the date line.
     pub poly: Vec<(f64, f64)>,
+    /// This satellite was heard on this beam within ACTIVE_WINDOW_S.
     pub active: bool,
-    /// True when this station has actually decoded a beam at this slot; false
-    /// for a modelled (not-yet-decoded) slot, drawn faint.
+    /// This station has heard this beam number from some satellite.
     pub decoded: bool,
 }
 
-/// Live reconstructor: fed every ring-alert frame, accumulates the pattern,
-/// and projects it under the currently tracked satellites.
+/// On-disk form: the beam numbers this station has heard.
+#[derive(Default, Serialize, Deserialize)]
+struct Saved {
+    heard: BTreeSet<u8>,
+}
+
+/// Live projector: fed every ring-alert frame, it tracks each satellite and
+/// draws the 48-beam table under it.
 #[derive(Default)]
 pub struct BeamReconstructor {
-    north: Pattern,
-    south: Pattern,
-    #[allow(clippy::type_complexity)]
     tracks: HashMap<u64, SatTrack>,
+    heard: BTreeSet<u8>,
 }
 
 impl BeamReconstructor {
@@ -325,241 +361,110 @@ impl BeamReconstructor {
     }
 
     /// Feed one ring-alert: the satellite id, its decoded altitude (km),
-    /// raw ECEF position (km), beam id, and time (s). High-altitude frames
-    /// update the satellite track; low-altitude frames (a beam footprint)
-    /// are de-rotated into the matching-direction pattern.
+    /// raw ECEF position (km), beam id, and time (s).
     pub fn observe(&mut self, sat: u64, alt_km: f64, ecef: [f64; 3], beam: u8, time: f64) {
         match classify_altitude(alt_km) {
             AltClass::Satellite => {
-                let north = match self.tracks.get(&sat) {
-                    // Any prior fix within the recompute window gives a
-                    // reliable heading: across a visible pass the satellite
-                    // moves monotonically in latitude, so the sign of the
-                    // geocentric-z change is unambiguous even for fixes a
-                    // minute or two apart. Requiring two fixes <10 s apart
-                    // (beam-plotter's gate) was too strict for the sparse
-                    // ring-alert rate here, leaving most satellites with no
-                    // direction (and therefore projecting no pattern).
-                    Some(t) if time - t.time < DIR_RECOMPUTE_S => {
-                        let dz = ecef[2] - t.z_prev;
-                        if dz > 0.0 {
-                            1
-                        } else if dz < 0.0 {
-                            -1
-                        } else {
-                            t.north
-                        }
-                    }
-                    // Short gap: keep the last known direction (sticky).
-                    Some(t) if time - t.time < DIR_STICKY_S => t.north,
-                    // First fix or a long gap (likely a new pass): unknown.
-                    _ => 0,
-                };
-                // Preserve the per-beam observation history across fixes.
-                let e = self.tracks.entry(sat).or_insert_with(|| SatTrack {
-                    pos: ecef,
-                    z_prev: ecef[2],
-                    north,
-                    time,
-                    seen_beams: HashMap::new(),
-                });
-                e.pos = ecef;
-                e.z_prev = ecef[2];
-                e.north = north;
-                e.time = time;
+                let tr = self.tracks.entry(sat).or_default();
+                let f = Fix { t: time, u: unit(ecef), alt: alt_km };
+                let at = tr.fixes.partition_point(|g| g.t <= time);
+                tr.fixes.insert(at, f);
+                let newest = tr.fixes.last().map_or(time, |g| g.t);
+                tr.fixes.retain(|g| newest - g.t <= 2.0 * FIT_WINDOW_S);
             }
-            AltClass::Footprint => {
-                // Read what we need from the track, then borrow the pattern.
-                let (north, pos) = match self.tracks.get(&sat) {
-                    Some(t) if t.north != 0 && time - t.time < FRESH_S => (t.north, t.pos),
-                    _ => return,
-                };
-                let (cross, along) = to_sat_frame(pos, ecef, north);
-                if let Some(t) = self.tracks.get_mut(&sat) {
-                    t.seen_beams.insert(beam, time); // mark this beam active
-                }
-                let pat = if north < 0 { &mut self.south } else { &mut self.north };
-                pat.add(beam, cross, along);
+            AltClass::Footprint if (1..=48).contains(&beam) => {
+                self.heard.insert(beam);
+                self.tracks.entry(sat).or_default().seen_beams.insert(beam, time);
             }
-            AltClass::Implausible => {}
+            _ => {}
         }
     }
 
-    /// Project the full 48-beam pattern under every satellite whose track is
-    /// current. Beams we have decoded render at their measured positions; the
-    /// rest of the canonical 4-tier layout fills in as not-yet-decoded slots,
-    /// so the map shows the whole intended pattern, gap-free, plus exactly
-    /// what's been heard. Each beam is an elliptical footprint sized from its
-    /// tier so neighbours overlap into contiguous coverage.
+    /// The 48-beam pattern under every satellite whose track is current and
+    /// fitted well enough to give a heading.
     pub fn project(&self, now: f64, max_age: f64) -> Vec<Cell> {
-        let two_pi = std::f64::consts::TAU;
-        // The 48 canonical slot centres (cross, along) for a given azimuth
-        // phase, tier by tier (a small per-tier stagger breaks ring alignment).
-        let slots_at = |phase: f64| -> Vec<(usize, f64, f64)> {
-            let mut v = Vec::with_capacity(48);
-            for (tier, &n) in TIER_COUNT.iter().enumerate() {
-                let r = TIER_RADIUS_KM[tier];
-                let off = phase + tier as f64 * 0.35;
-                for k in 0..n {
-                    let psi = off + k as f64 * two_pi / n as f64;
-                    v.push((tier, r * psi.sin(), r * psi.cos()));
-                }
-            }
-            v
-        };
-
         let mut out = Vec::new();
         for (&sat, t) in &self.tracks {
-            if t.north == 0 || now - t.time > max_age {
+            let Some((s, v, t_ref)) = fit_track(&t.fixes) else { continue };
+            if now - t_ref > max_age {
                 continue;
             }
-            let pat = if t.north < 0 { &self.south } else { &self.north };
-            // Confident, low-scatter beam means for this direction (cross,
-            // along) in km. A beam needs MIN_OBS observations AND a tight
-            // scatter (≤ MAX_SPREAD_KM); a polluted average is dropped so the
-            // slot falls back to a not-yet-decoded gap-fill rather than drawing
-            // at a wrong measured position.
-            let means: Vec<(u8, f64, f64)> = (1..=48u8)
-                .filter_map(|b| {
-                    let (c, a) = pat.mean(b, MIN_OBS)?;
-                    if pat.spread_km(b).is_some_and(|s| s > MAX_SPREAD_KM) {
-                        return None;
-                    }
-                    Some((b, c, a))
-                })
-                .collect();
-
-            // Fit the canonical pattern's azimuth phase to the decoded beams
-            // (coarse search), so the modelled slots line up with what we've
-            // actually heard and the not-yet-decoded slots land in the gaps.
-            let mut phase = 0.0;
-            if !means.is_empty() {
-                let mut best = f64::INFINITY;
-                for s in 0..120 {
-                    let p = two_pi * s as f64 / 120.0;
-                    let slots = slots_at(p);
-                    let cost: f64 = means
-                        .iter()
-                        .map(|&(_, c, a)| {
-                            slots
-                                .iter()
-                                .map(|&(_, sc, sa)| (c - sc).powi(2) + (a - sa).powi(2))
-                                .fold(f64::INFINITY, f64::min)
-                                .sqrt()
-                        })
-                        .sum();
-                    if cost < best {
-                        best = cost;
-                        phase = p;
-                    }
+            let body = Body::new(s, v);
+            let sat_lon = lat_lon(s).1;
+            for (i, b) in BEAMS.iter().enumerate() {
+                let beam = (i + 1) as u8;
+                let Some((c, pts)) = body.beam(b) else { continue };
+                if pts.len() < 3 {
+                    continue;
                 }
-            }
-
-            // Emit one cell per canonical slot, so the footprint always tiles to
-            // 48 gap-free. Each measured beam snaps to its nearest slot — but is
-            // drawn at its ACTUAL measured offset (the real honeycomb geometry,
-            // which sits on the decoded ring-alerts and tracks the satellite as
-            // it moves), with its tier sized from that offset's radius. Slots no
-            // measured beam claims are drawn at the idealized model position as
-            // not-yet-decoded gap-fill.
-            let slots = slots_at(phase);
-            let mut slot_beam = vec![0u8; slots.len()];
-            let mut slot_pos: Vec<Option<(f64, f64)>> = vec![None; slots.len()];
-            for &(b, c, a) in &means {
-                let mut bi = 0usize;
-                let mut bd = f64::INFINITY;
-                for (i, &(_, sc, sa)) in slots.iter().enumerate() {
-                    let d = (c - sc).powi(2) + (a - sa).powi(2);
-                    if d < bd {
-                        bd = d;
-                        bi = i;
-                    }
-                }
-                slot_beam[bi] = b;
-                slot_pos[bi] = Some((c, a));
-            }
-            // Antimeridian reference: every cell of this satellite is unwrapped
-            // to within 180° of its sub-point so date-line-crossing footprints
-            // render across the seam, not across the whole map.
-            let sat_lon = lat_lon(t.pos).1.to_degrees();
-            for (i, &(slot_tier, sc, sa)) in slots.iter().enumerate() {
-                let beam_id = slot_beam[i];
-                let decoded = beam_id != 0;
-                let active = decoded
-                    && t.seen_beams.get(&beam_id).is_some_and(|&ts| now - ts < ACTIVE_WINDOW_S);
-                // Decoded → measured offset (tier from its real radius);
-                // modelled gap-fill → the canonical slot.
-                let (cx, ay) = slot_pos[i].unwrap_or((sc, sa));
-                let tier = if decoded {
-                    tier_for_radius((cx * cx + ay * ay).sqrt())
-                } else {
-                    slot_tier
-                };
-                let (a_rad, b_az) = tier_axes(tier);
-                let (lat, lon) = lat_lon(to_ecef(t.pos, cx, ay, t.north));
-                let poly = ellipse_poly(t.pos, t.north, cx, ay, a_rad, b_az)
-                    .into_iter()
-                    .map(|(la, lo)| (la, unwrap_lon(lo, sat_lon)))
-                    .collect();
+                let radius_km = pts.iter().map(|&p| ground_km(c, p)).sum::<f64>() / pts.len() as f64;
+                let (lat, lon) = lat_lon(c);
                 out.push(Cell {
                     sat,
-                    beam: beam_id,
-                    lat: lat.to_degrees(),
-                    lon: unwrap_lon(lon.to_degrees(), sat_lon),
-                    radius_m: (a_rad + b_az) / 2.0 * 1000.0,
-                    poly,
-                    active,
-                    decoded,
+                    beam,
+                    lat,
+                    lon: unwrap_lon(lon, sat_lon),
+                    radius_m: radius_km * 1000.0,
+                    poly: pts
+                        .iter()
+                        .map(|&p| {
+                            let (la, lo) = lat_lon(p);
+                            (la, unwrap_lon(lo, sat_lon))
+                        })
+                        .collect(),
+                    active: t.seen_beams.get(&beam).is_some_and(|&ts| now - ts < ACTIVE_WINDOW_S),
+                    decoded: self.heard.contains(&beam),
                 });
             }
         }
         out
     }
 
-    /// Default on-disk location for the accumulated pattern.
+    /// Default on-disk location for the heard-beam list.
     pub fn default_path() -> std::path::PathBuf {
-        std::env::temp_dir().join("xng_beampattern.json")
+        std::env::temp_dir().join("xng_beamheard.json")
     }
 
-    /// Load the accumulated patterns from disk (tracks start empty); an
-    /// absent or unreadable file yields an empty reconstructor.
+    /// Load the heard-beam list (tracks start empty). With no list yet, seed
+    /// it from the beams the older learned pattern (xng_beampattern.json
+    /// beside it) had recorded, which this build leaves untouched.
     pub fn load(path: &std::path::Path) -> Self {
         let mut s = Self::default();
-        if let Ok(txt) = std::fs::read_to_string(path) {
+        if let Some(saved) = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<Saved>(&t).ok())
+        {
+            s.heard = saved.heard;
+        } else if let Ok(txt) = std::fs::read_to_string(path.with_file_name("xng_beampattern.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
-                if let Some(n) = v.get("north").cloned().and_then(|x| serde_json::from_value(x).ok()) {
-                    s.north = n;
-                }
-                if let Some(so) = v.get("south").cloned().and_then(|x| serde_json::from_value(x).ok()) {
-                    s.south = so;
+                for dir in ["north", "south"] {
+                    if let Some(cells) = v.pointer(&format!("/{dir}/cells")).and_then(|c| c.as_object()) {
+                        s.heard.extend(cells.keys().filter_map(|k| k.parse::<u8>().ok()).filter(|b| (1..=48).contains(b)));
+                    }
                 }
             }
         }
         s
     }
 
-    /// Persist the accumulated patterns (best-effort). Two safeguards keep a
-    /// hard-won pattern from being lost across restarts: never overwrite the
-    /// file with an empty pattern (a cold start or a failed load would
-    /// otherwise clobber good data on the next checkpoint), and write
-    /// atomically via a temp file + rename so a process killed mid-write
-    /// cannot truncate the live file.
+    /// Persist the heard-beam list (best-effort): never with an empty list,
+    /// and atomically via a temp file + rename.
     pub fn save(&self, path: &std::path::Path) {
-        if self.beams_known() == 0 {
+        if self.heard.is_empty() {
             return;
         }
-        let v = serde_json::json!({ "north": &self.north, "south": &self.south });
+        let v = Saved { heard: self.heard.clone() };
         let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, v.to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
+        if let Ok(txt) = serde_json::to_string(&v) {
+            if std::fs::write(&tmp, txt).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
         }
     }
 
-    /// Number of distinct beams reconstructed (either direction).
+    /// Number of distinct beams heard here.
     pub fn beams_known(&self) -> usize {
-        let mut s: std::collections::HashSet<u8> = self.north.cells.keys().copied().collect();
-        s.extend(self.south.cells.keys());
-        s.len()
+        self.heard.len()
     }
 }
 
@@ -567,248 +472,199 @@ impl BeamReconstructor {
 mod tests {
     use super::*;
 
+    const ALT: f64 = 795.0;
+
     fn ecef(lat_deg: f64, lon_deg: f64, r: f64) -> [f64; 3] {
         let (la, lo) = (lat_deg.to_radians(), lon_deg.to_radians());
         [r * la.cos() * lo.cos(), r * la.cos() * lo.sin(), r * la.sin()]
     }
 
-    #[test]
-    fn sat_frame_round_trips() {
-        // A footprint on the ground, de-rotated into the sat frame and back
-        // (same satellite + direction) must return to its lat/lon.
-        let sat = ecef(40.0, -120.0, R_EARTH_KM + 780.0);
-        let fp = ecef(41.5, -118.5, R_EARTH_KM);
-        for north in [1i8, -1] {
-            let (cross, along) = to_sat_frame(sat, fp, north);
-            let back = to_ecef(sat, cross, along, north);
-            let (lat, lon) = lat_lon(back);
-            assert!((lat.to_degrees() - 41.5).abs() < 0.05, "lat {} (n={north})", lat.to_degrees());
-            assert!((lon.to_degrees() - (-118.5)).abs() < 0.05, "lon {} (n={north})", lon.to_degrees());
+    /// A satellite on a circular 86.4-degree orbit, ascending node at `node`
+    /// degrees east, at argument of latitude `u0` (deg) at t = 1000 s. Earth
+    /// rotation is included, so the positions are Earth-fixed.
+    fn sat_at(node: f64, u0: f64, northbound: bool, t: f64) -> [f64; 3] {
+        let r = R_EARTH_KM + ALT;
+        let n = (398_600.4418 / r.powi(3)).sqrt();
+        let dt = t - 1000.0; // the fixtures sit at u0 around t = 1000 s
+        let u = u0.to_radians() + if northbound { n * dt } else { -n * dt };
+        let i = 86.4f64.to_radians();
+        let (su, cu) = u.sin_cos();
+        let o = node.to_radians() - OMEGA_EARTH * t;
+        let (so, co) = o.sin_cos();
+        let (x, y, z) = (r * cu, r * su * i.cos(), r * su * i.sin());
+        [x * co - y * so, x * so + y * co, z]
+    }
+
+    /// Feed a satellite `span` seconds of fixes, one every 5 s, ending at t1.
+    fn track(r: &mut BeamReconstructor, sat: u64, northbound: bool, t1: f64, span: f64) {
+        let mut t = t1 - span;
+        while t <= t1 + 1e-9 {
+            r.observe(sat, ALT, sat_at(10.0, 40.0, northbound, t), 0, t);
+            t += 5.0;
         }
     }
 
     #[test]
-    fn nadir_beam_projects_under_satellite() {
-        // A footprint directly below the satellite (same lat/lon, on the
-        // ground) has ~zero offset and projects back under the satellite.
-        let sat = ecef(35.0, 10.0, R_EARTH_KM + 780.0);
-        let fp = ecef(35.0, 10.0, R_EARTH_KM);
-        let (cross, along) = to_sat_frame(sat, fp, 1);
-        assert!(cross.abs() < 1.0 && along.abs() < 1.0, "nadir offset ({cross},{along})");
-        // Project under a *different* satellite: cell lands under it.
-        let sat2 = ecef(-20.0, 150.0, R_EARTH_KM + 780.0);
-        let e = to_ecef(sat2, cross, along, 1);
-        let (lat, lon) = lat_lon(e);
-        assert!((lat.to_degrees() - (-20.0)).abs() < 0.5, "lat {}", lat.to_degrees());
-        assert!((lon.to_degrees() - 150.0).abs() < 0.5, "lon {}", lon.to_degrees());
-    }
-
-    #[test]
-    fn reconstruct_and_project() {
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        // Track satellite 5 northbound (two rising high fixes), then two
-        // footprints for beam 12 (one is below the confidence gate).
-        r.observe(5, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(5, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        r.observe(5, 16.0, ecef(41.5, -119.0, R_EARTH_KM), 12, t0 + 2.0);
-        // A single observation is held back (MIN_OBS gate).
-        assert!(r.project(t0 + 3.0, 60.0).iter().all(|c| c.beam != 12));
-        r.observe(5, 16.0, ecef(41.5, -119.0, R_EARTH_KM), 12, t0 + 3.0);
-        assert_eq!(r.beams_known(), 1);
-        let cells = r.project(t0 + 4.0, 60.0);
-        let c = cells.iter().find(|c| c.beam == 12).expect("beam 12 projected");
-        // Beam 12 snaps to its nearest canonical slot (the fit aligns that slot
-        // to the observation), so it lands near — not exactly on — the measured
-        // footprint, offset by the tier-radius snap.
-        assert!((c.lat - 41.5).abs() < 1.0, "lat {}", c.lat);
-        assert!((c.lon - (-119.0)).abs() < 1.0, "lon {}", c.lon);
-    }
-
-    #[test]
-    fn pattern_survives_save_load_round_trip() {
-        // Accumulate a beam, persist, reload — the means must survive so a
-        // restart does not discard the hard-won pattern.
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(7, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(7, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        r.observe(7, 16.0, ecef(41.5, -119.0, R_EARTH_KM), 12, t0 + 2.0);
-        r.observe(7, 16.0, ecef(41.5, -119.0, R_EARTH_KM), 12, t0 + 3.0);
-        assert_eq!(r.beams_known(), 1);
-        let path = std::env::temp_dir().join("xng_beampattern_test.json");
-        r.save(&path);
-        let r2 = BeamReconstructor::load(&path);
-        let _ = std::fs::remove_file(&path);
-        assert_eq!(r2.beams_known(), 1, "reloaded pattern lost its beam");
-        // And it projects under a fresh directional track.
-        let mut r2 = r2;
-        r2.observe(7, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 100.0);
-        r2.observe(7, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 101.0);
-        let cells = r2.project(t0 + 102.0, 60.0);
-        assert!(cells.iter().any(|c| c.beam == 12), "reloaded beam did not project");
-    }
-
-    #[test]
-    fn direction_acquired_from_sparse_fixes() {
-        // Two high fixes 60 s apart (never <10 s apart) must still establish
-        // a heading, so a sparsely-seen satellite projects its pattern.
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(8, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(8, 780.0, ecef(46.0, -121.0, R_EARTH_KM + 780.0), 0, t0 + 60.0);
-        // Footprints close to the latest fix get recorded → beam known.
-        r.observe(8, 16.0, ecef(46.5, -120.0, R_EARTH_KM), 9, t0 + 62.0);
-        r.observe(8, 16.0, ecef(46.5, -120.0, R_EARTH_KM), 9, t0 + 63.0);
-        assert_eq!(r.beams_known(), 1, "sparse fixes still establish direction");
-        assert!(
-            r.project(t0 + 64.0, 600.0).iter().any(|c| c.beam == 9),
-            "pattern projects for a sparsely-fixed satellite",
-        );
-    }
-
-    #[test]
-    fn full_pattern_fills_undecoded_slots() {
-        // The canonical 4-tier model projects all 48 beams: the decoded ones
-        // solid at their measured positions, the rest as faint not-yet-decoded
-        // slots — so the map always shows the whole intended pattern.
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(5, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(5, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        r.observe(5, 16.0, ecef(41.2, -116.0, R_EARTH_KM), 20, t0 + 2.0);
-        r.observe(5, 16.0, ecef(41.2, -116.0, R_EARTH_KM), 20, t0 + 3.0);
-        let cells = r.project(t0 + 4.0, 60.0);
-        // Exactly the 48-beam pattern (one cell per canonical slot).
-        assert_eq!(cells.len(), 48, "full 48-beam pattern");
-        assert!(cells.iter().any(|c| c.decoded && c.beam == 20), "decoded beam is solid");
-        assert!(cells.iter().any(|c| !c.decoded && c.beam == 0), "undecoded slots fill the rest");
-        assert!(cells.iter().all(|c| c.poly.len() >= 8), "every beam has a footprint polygon");
-    }
-
-    #[test]
-    fn direction_is_sticky_across_short_gaps() {
-        // Establish northbound direction, then a high fix after a gap longer
-        // than FRESH_S but shorter than DIR_STICKY_S: the direction must
-        // persist (not reset to 0), so a following footprint still records.
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(3, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(3, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        // Gap of 60 s (> FRESH_S 10, < DIR_STICKY_S 600): direction sticky.
-        let t1 = t0 + 61.0;
-        r.observe(3, 780.0, ecef(50.0, -120.0, R_EARTH_KM + 780.0), 0, t1);
-        r.observe(3, 16.0, ecef(50.5, -119.0, R_EARTH_KM), 9, t1 + 1.0);
-        r.observe(3, 16.0, ecef(50.5, -119.0, R_EARTH_KM), 9, t1 + 2.0);
-        assert_eq!(r.beams_known(), 1, "footprint recorded via sticky direction");
-        // A long gap (> DIR_STICKY_S) resets direction to unknown: a lone
-        // high fix after it cannot record a footprint.
-        let t2 = t1 + 700.0;
-        r.observe(3, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t2);
-        r.observe(3, 16.0, ecef(40.5, -119.0, R_EARTH_KM), 14, t2 + 1.0);
-        assert_eq!(r.beams_known(), 1, "no new beam after a direction reset");
-    }
-
-    #[test]
-    fn active_flag_reflects_recent_footprint() {
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(2, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(2, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        r.observe(2, 16.0, ecef(41.5, -119.0, R_EARTH_KM), 7, t0 + 2.0);
-        r.observe(2, 16.0, ecef(41.5, -119.0, R_EARTH_KM), 7, t0 + 3.0);
-        // Seen ~1 s ago → active.
-        let c = r.project(t0 + 4.0, 600.0).into_iter().find(|c| c.beam == 7).expect("beam 7");
-        assert!(c.active, "recently-seen beam must be active");
-        // Long past the active window but track still current → still in the
-        // pattern, but muted (inactive).
-        let c = r.project(t0 + 50.0, 600.0).into_iter().find(|c| c.beam == 7).expect("still present");
-        assert!(!c.active, "beam not seen for >30 s must be muted");
-    }
-
-    #[test]
-    fn beam_footprint_sized_by_tier() {
-        // Footprints are sized by concentric tier: an outer beam (spaced and
-        // projected wider) gets a larger footprint than an inner beam.
-        let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(1, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(1, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        // Inner beam (~84 km from nadir) and an outer beam (~1170 km east).
-        r.observe(1, 16.0, ecef(41.0, -119.0, R_EARTH_KM), 5, t0 + 2.0);
-        r.observe(1, 16.0, ecef(41.0, -119.0, R_EARTH_KM), 5, t0 + 3.0);
-        r.observe(1, 16.0, ecef(41.0, -106.0, R_EARTH_KM), 6, t0 + 4.0);
-        r.observe(1, 16.0, ecef(41.0, -106.0, R_EARTH_KM), 6, t0 + 5.0);
-        let cells = r.project(t0 + 6.0, 60.0);
-        let inner = cells.iter().find(|c| c.beam == 5).expect("inner beam");
-        let outer = cells.iter().find(|c| c.beam == 6).expect("outer beam");
-        assert!(
-            outer.radius_m > inner.radius_m,
-            "outer-tier beam larger: {} vs {}",
-            outer.radius_m,
-            inner.radius_m
-        );
-        for c in [inner, outer] {
-            // Upper bound covers the stretched outer tier (~680 km half-axis):
-            // limb beams are radially elongated to reach the documented ~2250 km
-            // footprint edge.
-            assert!(
-                (80_000.0..=700_000.0).contains(&c.radius_m),
-                "plausible footprint, got {}",
-                c.radius_m
-            );
+    fn table_is_the_6_12_30_layout() {
+        let ring = |b: &[f64; 5]| if b[0] < 30.0 { 0 } else if b[0] < 50.0 { 1 } else { 2 };
+        let mut n = [0; 3];
+        for b in &BEAMS {
+            n[ring(b)] += 1;
+        }
+        assert_eq!(n, [6, 12, 30]);
+        // Panel position p = (beam-1)%16+1: inner p15-16, middle p8,12-14.
+        for (i, b) in BEAMS.iter().enumerate() {
+            let p = i % 16 + 1;
+            let want = if p >= 15 { 0 } else if p == 8 || (12..=14).contains(&p) { 1 } else { 2 };
+            assert_eq!(ring(b), want, "beam {}", i + 1);
         }
     }
 
     #[test]
-    fn unwrap_lon_keeps_polys_continuous_across_antimeridian() {
-        // unwrap_lon shifts a longitude into the reference's ±180° window.
-        assert!((unwrap_lon(175.0, -178.0) - (-185.0)).abs() < 1e-9, "west-of-dateline vertex → -185");
-        assert!((unwrap_lon(-178.0, 175.0) - 182.0).abs() < 1e-9, "east reference pulls vertex to +182");
-        assert!((unwrap_lon(-120.0, -121.0) - (-120.0)).abs() < 1e-9, "normal lon unchanged");
-
-        // A satellite on the date line projects a footprint that crosses ±180°.
-        // Every cell polygon must stay numerically continuous (no ~360° jump
-        // between consecutive vertices) so Leaflet draws it across the seam, and
-        // the western beams must read past -180° rather than folding to +175°.
+    fn projects_all_48_beams_numbered() {
         let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(11, 780.0, ecef(40.0, -178.0, R_EARTH_KM + 780.0), 0, t0);
-        r.observe(11, 780.0, ecef(41.0, -178.0, R_EARTH_KM + 780.0), 0, t0 + 1.0);
-        let cells = r.project(t0 + 2.0, 60.0);
-        assert!(!cells.is_empty(), "date-line satellite still projects");
-        let mut crossed = false;
-        for c in &cells {
-            for w in c.poly.windows(2) {
-                assert!(
-                    (w[0].1 - w[1].1).abs() < 180.0,
-                    "poly continuous, jump {} (sat {} beam {})",
-                    (w[0].1 - w[1].1).abs(),
-                    c.sat,
-                    c.beam
-                );
-            }
-            if c.poly.iter().any(|v| v.1 < -180.0) {
-                crossed = true;
-            }
+        track(&mut r, 5, true, 1000.0, 40.0);
+        let cells = r.project(1001.0, 120.0);
+        assert_eq!(cells.len(), 48);
+        let ids: BTreeSet<u8> = cells.iter().map(|c| c.beam).collect();
+        assert_eq!(ids, (1..=48).collect());
+        assert!(cells.iter().all(|c| c.poly.len() >= 30));
+    }
+
+    #[test]
+    fn beam_30_lies_ahead_and_follows_direction() {
+        // Beam 30 is 38.5 degrees off nadir, 1.9 degrees right of forward:
+        // ~650 km ahead of the satellite, north when northbound and south
+        // when southbound.
+        for north in [true, false] {
+            let mut r = BeamReconstructor::new();
+            track(&mut r, 7, north, 1000.0, 40.0);
+            let s = sat_at(10.0, 40.0, north, 1000.0);
+            let (slat, _) = lat_lon(s);
+            let c = r.project(1000.0, 120.0).into_iter().find(|c| c.beam == 30).unwrap();
+            let d = ground_km(s, ecef(c.lat, c.lon, R_EARTH_KM));
+            assert!((600.0..720.0).contains(&d), "beam 30 at {d} km");
+            assert_eq!(c.lat > slat, north, "beam 30 lat {} vs sat {slat}", c.lat);
         }
-        assert!(crossed, "western beams unwrap past -180 instead of folding to +175");
+    }
+
+    #[test]
+    fn outer_petals_end_past_the_service_edge() {
+        // The service edge (8.2 degrees elevation) is ~2,230 km from nadir;
+        // outer petals reach a little past it, and stop at the horizon.
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 9, true, 1000.0, 40.0);
+        let s = sat_at(10.0, 40.0, true, 1000.0);
+        let reach = r
+            .project(1000.0, 120.0)
+            .iter()
+            .filter(|c| BEAMS[c.beam as usize - 1][0] > 50.0)
+            .map(|c| c.poly.iter().map(|&(la, lo)| ground_km(s, ecef(la, lo, R_EARTH_KM))).fold(0.0, f64::max))
+            .fold(0.0, f64::max);
+        let horizon = (R_EARTH_KM / (R_EARTH_KM + ALT)).acos() * R_EARTH_KM;
+        assert!(reach > 2230.0 && reach <= horizon + 1.0, "reach {reach}, horizon {horizon}");
+    }
+
+    #[test]
+    fn short_or_sparse_track_draws_nothing() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 3, true, 1000.0, 10.0); // 10 s span: heading untrustworthy
+        assert!(r.project(1000.0, 120.0).is_empty());
+        let mut r = BeamReconstructor::new();
+        r.observe(3, ALT, sat_at(10.0, 40.0, true, 940.0), 0, 940.0);
+        r.observe(3, ALT, sat_at(10.0, 40.0, true, 1000.0), 0, 1000.0);
+        assert!(r.project(1000.0, 120.0).is_empty(), "two fixes are not a fit");
+    }
+
+    #[test]
+    fn stale_track_is_dropped() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 4, true, 1000.0, 40.0);
+        assert!(!r.project(1100.0, 120.0).is_empty());
+        assert!(r.project(1200.0, 120.0).is_empty());
+    }
+
+    #[test]
+    fn bad_fix_is_rejected_by_the_fit() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 6, true, 1000.0, 40.0);
+        let good: Vec<(u8, f64, f64)> = r.project(1000.0, 120.0).iter().map(|c| (c.beam, c.lat, c.lon)).collect();
+        // A plausible-altitude decode 800 km off the track.
+        r.observe(6, ALT, ecef(30.0, -60.0, R_EARTH_KM + ALT), 0, 990.0);
+        for c in r.project(1000.0, 120.0) {
+            let &(_, la, lo) = good.iter().find(|g| g.0 == c.beam).unwrap();
+            assert!((c.lat - la).abs() < 0.01 && (c.lon - lo).abs() < 0.01, "beam {} moved", c.beam);
+        }
+    }
+
+    #[test]
+    fn heard_and_active_flags() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 2, true, 1000.0, 40.0);
+        r.observe(2, 12.0, ecef(41.0, 11.0, R_EARTH_KM), 7, 1000.0);
+        let c = r.project(1001.0, 120.0);
+        let b7 = c.iter().find(|c| c.beam == 7).unwrap();
+        assert!(b7.active && b7.decoded);
+        let b8 = c.iter().find(|c| c.beam == 8).unwrap();
+        assert!(!b8.active && !b8.decoded);
+        // Past the active window: still heard, no longer lit.
+        r.observe(2, ALT, sat_at(10.0, 40.0, true, 1040.0), 0, 1040.0);
+        let b7 = r.project(1040.0, 120.0).into_iter().find(|c| c.beam == 7).unwrap();
+        assert!(!b7.active && b7.decoded);
+        // Another satellite's beam 7 is heard here too, but not active.
+        track(&mut r, 3, false, 1040.0, 40.0);
+        let o7 = r.project(1040.0, 120.0).into_iter().find(|c| c.sat == 3 && c.beam == 7).unwrap();
+        assert!(!o7.active && o7.decoded);
     }
 
     #[test]
     fn rejects_implausible_altitude() {
-        // A BCH false-pass yields a garbage position at an impossible
-        // altitude. It must neither create a satellite track nor be taken
-        // as a footprint, so it cannot corrupt the pattern.
         let mut r = BeamReconstructor::new();
-        let t0 = 1000.0;
-        r.observe(9, 3836.0, ecef(47.0, -52.0, R_EARTH_KM + 3836.0), 21, t0);
-        assert!(r.project(t0 + 1.0, 60.0).is_empty(), "no track from a bad fix");
-        // A real northbound satellite, then a garbage "footprint" at 1900 km
-        // (outside the ground band) must be ignored.
-        r.observe(9, 780.0, ecef(40.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 2.0);
-        r.observe(9, 780.0, ecef(41.0, -120.0, R_EARTH_KM + 780.0), 0, t0 + 3.0);
-        r.observe(9, 1900.0, ecef(41.5, -119.0, R_EARTH_KM + 1900.0), 7, t0 + 4.0);
-        assert_eq!(r.beams_known(), 0, "implausible footprint not recorded");
+        r.observe(9, 3836.0, ecef(47.0, -52.0, R_EARTH_KM + 3836.0), 21, 1000.0);
+        r.observe(9, 1900.0, ecef(41.5, -119.0, R_EARTH_KM + 1900.0), 7, 1001.0);
+        assert_eq!(r.beams_known(), 0);
+        assert!(r.project(1002.0, 120.0).is_empty());
+    }
+
+    #[test]
+    fn heard_list_survives_save_load_and_seeds_from_the_old_pattern() {
+        let dir = std::env::temp_dir().join(format!("xng-beam-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("xng_beamheard.json");
+        // Seed from an old learned pattern (keys are beam numbers).
+        std::fs::write(
+            dir.join("xng_beampattern.json"),
+            r#"{"north":{"cells":{"12":[1,2,3,4],"0":[1,2,3,4]}},"south":{"cells":{"30":[1,2,3,4]}}}"#,
+        )
+        .unwrap();
+        let mut r = BeamReconstructor::load(&path);
+        assert_eq!(r.beams_known(), 2, "beams 12 and 30, not 0");
+        r.observe(1, 12.0, ecef(41.0, 11.0, R_EARTH_KM), 44, 1.0);
+        r.save(&path);
+        let r2 = BeamReconstructor::load(&path);
+        assert_eq!(r2.heard.iter().copied().collect::<Vec<_>>(), vec![12, 30, 44]);
+        // An empty list never overwrites a saved one.
+        BeamReconstructor::new().save(&path);
+        assert_eq!(BeamReconstructor::load(&path).beams_known(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unwrap_lon_keeps_polys_continuous_across_antimeridian() {
+        assert!((unwrap_lon(175.0, -178.0) - (-185.0)).abs() < 1e-9);
+        assert!((unwrap_lon(-178.0, 175.0) - 182.0).abs() < 1e-9);
+        let mut r = BeamReconstructor::new();
+        let mut t = 960.0;
+        while t <= 1000.0 {
+            r.observe(11, ALT, sat_at(179.5, 40.0, true, t), 0, t);
+            t += 5.0;
+        }
+        let cells = r.project(1000.0, 120.0);
+        assert_eq!(cells.len(), 48);
+        for c in &cells {
+            for w in c.poly.windows(2) {
+                assert!((w[0].1 - w[1].1).abs() < 180.0, "beam {} jumps", c.beam);
+            }
+        }
     }
 }

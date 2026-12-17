@@ -2488,10 +2488,10 @@ function syncIridium(s) {
     const heading = (tr && tr.length > 1)
       ? (tr[tr.length - 1][0] >= tr[0][0] ? 'northbound ↑' : 'southbound ↓')
       : null;
-    const note = bs.seen
-      ? '<div class="note">A single ground station decodes only the beams that sweep ' +
-        'over it. Faint cells are the rest of the satellite’s 48-beam pattern, ' +
-        'not yet decoded from here.</div>'
+    const note = (bs.seen || bs.est)
+      ? '<div class="note">All 48 beams at their measured positions (3 days of ring ' +
+        'alerts; FCC Exhibit A layout). Faint dashed cells are beams this station ' +
+        'has not heard yet.</div>'
       : '';
     const popup = entityPopup('', label, [
       ['satellite', sat.name ? escapeHtml(sat.name) : null],
@@ -2500,7 +2500,7 @@ function syncIridium(s) {
       ['position', `${sat.lat.toFixed(2)}, ${sat.lon.toFixed(2)}`],
       ['altitude', sat.alt != null ? `${sat.alt} km` : null],
       ['heading', heading],
-      ['beams', bs.seen ? `${bs.seen} of 48 decoded${bs.est ? ` · ${bs.est} modelled` : ''}` : null],
+      ['beams', (bs.seen || bs.est) ? `${bs.seen} of ${bs.seen + bs.est} heard here` : null],
       ['seen', `${fmtAge(s.now - sat.seen)} ago`],
     ]) + note;
     let e = satMarkers.get(sat.sat);
@@ -2566,12 +2566,11 @@ function syncIridium(s) {
     if (spotLink === k) spotLink = null;
   }
 
-  // Beam pattern: the full 48-beam canonical pattern (4 concentric tiers)
-  // under each tracked satellite, each beam an elliptical footprint polygon
-  // sized per tier so neighbours overlap into contiguous coverage. Decoded
-  // beams render solid at their measured positions — bright when currently
-  // active, muted otherwise; not-yet-decoded slots render faint dashed grey,
-  // so the whole intended pattern shows plus exactly what's been heard.
+  // Beam pattern: the measured 48-beam table (rings of 6 / 12 / 30) under
+  // each tracked satellite, each beam a cone from the satellite cast onto
+  // the ground and cut at the horizon. Beams this satellite lit within ~30 s
+  // render in their colour; beams this station has heard render solid grey;
+  // beams never heard here render faint dashed grey.
   // Polygons are cheap, so rebuild them each tick rather than diff.
   cellByBeam.clear();
   for (const m of patternMarkers.values()) patternLayer.removeLayer(m);
@@ -2594,10 +2593,10 @@ function syncIridium(s) {
     const m = L.polygon(c.poly, style); // added to the layer by applyPatternFilter
     m._base = style; m._sat = c.sat;
     m.bindPopup(c.active ? `sat ${c.sat} · beam ${c.beam} · active`
-      : c.decoded ? `sat ${c.sat} · beam ${c.beam} · decoded`
-      : `sat ${c.sat} · beam not yet decoded (modelled)`, { offset: [0, -4] });
+      : c.decoded ? `sat ${c.sat} · beam ${c.beam} · heard here`
+      : `sat ${c.sat} · beam ${c.beam} · not heard here yet`, { offset: [0, -4] });
     patternMarkers.set(c.sat + '-' + i, m);
-    if (c.decoded) cellByBeam.set(c.sat + '-' + c.beam, m);
+    cellByBeam.set(c.sat + '-' + c.beam, m);
   });
   applyPatternFilter(); // show only the selected satellite's cells (or all if toggled)
   renderLink();
