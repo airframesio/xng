@@ -61,6 +61,14 @@ const ACTIVE_WINDOW_S: f64 = 30.0;
 const MAX_EXTRAPOLATE_S: f64 = 60.0;
 /// Vertices per beam outline.
 const RING_POINTS: usize = 36;
+/// A beam's access state (IBC sv_blocking + acquisition classes) holds this
+/// long after its last broadcast frame heard here, then counts as unknown.
+const ACCESS_HOLD_S: f64 = 60.0;
+/// Consecutive frames that must agree before a beam's shown access state
+/// changes, so one bad decode never greys out a beam.
+const ACCESS_DEBOUNCE: u8 = 2;
+/// All 16 acquisition classes open (the normal state).
+pub const ACQ_ALL_OPEN: u16 = 0xFFFF;
 
 /// Beam table, beam 1 first: off-nadir angle, azimuth clockwise from the
 /// body's forward axis, then half-widths toward nadir / away / across, all in
@@ -459,6 +467,39 @@ fn fit_track(fixes: &[Fix], t_eval: Option<f64>) -> Option<(V3, V3, f64)> {
 struct SatTrack {
     fixes: Vec<Fix>,
     seen_beams: HashMap<u8, f64>,
+    access: HashMap<u8, Access>,
+}
+
+/// One beam's access control as its broadcast (IBC) frames carry it:
+/// sv_blocking closes the beam to new connections; the acquisition-class
+/// mask (class c open when bit c is set) closes chosen user classes.
+struct Access {
+    shown: (bool, u16),
+    candidate: (bool, u16),
+    agree: u8,
+    last: f64,
+}
+
+impl Access {
+    fn new() -> Self {
+        Self { shown: (false, ACQ_ALL_OPEN), candidate: (false, ACQ_ALL_OPEN), agree: 0, last: f64::NEG_INFINITY }
+    }
+
+    fn update(&mut self, state: (bool, u16), time: f64) {
+        self.last = self.last.max(time);
+        if state == self.shown {
+            self.agree = 0;
+        } else if state == self.candidate && self.agree > 0 {
+            self.agree += 1;
+        } else {
+            self.candidate = state;
+            self.agree = 1;
+        }
+        if self.agree >= ACCESS_DEBOUNCE {
+            self.shown = state;
+            self.agree = 0;
+        }
+    }
 }
 
 /// One projected beam cell.
@@ -482,6 +523,13 @@ pub struct Cell {
     pub active: bool,
     /// This station has heard this beam number from some satellite.
     pub decoded: bool,
+    /// The satellite broadcasts SV blocking on this beam: it stays on but
+    /// takes no new connections.
+    pub blocked: bool,
+    /// Acquisition classes still open (0..=15) when the beam closes some;
+    /// absent when all are open or the beam's broadcast isn't heard.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classes_open: Option<Vec<u8>>,
 }
 
 /// On-disk form: the beam numbers this station has heard.
@@ -523,6 +571,15 @@ impl BeamReconstructor {
         }
     }
 
+    /// Feed one broadcast (IBC) frame's access fields for a satellite's beam.
+    pub fn access(&mut self, sat: u64, beam: u8, sv_blocking: bool, acq_classes: u16, time: f64) {
+        if !(1..=48).contains(&beam) {
+            return;
+        }
+        let tr = self.tracks.entry(sat).or_default();
+        tr.access.entry(beam).or_insert_with(Access::new).update((sv_blocking, acq_classes), time);
+    }
+
     /// The 48-beam pattern under every satellite whose track is current and
     /// fitted well enough to give a heading.
     pub fn project(&self, now: f64, max_age: f64) -> Vec<Cell> {
@@ -537,6 +594,7 @@ impl BeamReconstructor {
             let sat_lon = lat_lon(s).1;
             for (i, b) in BEAMS.iter().enumerate() {
                 let beam = (i + 1) as u8;
+                let access = t.access.get(&beam).filter(|a| now - a.last <= ACCESS_HOLD_S).map(|a| a.shown);
                 let Some((c, pts)) = body.beam(b) else { continue };
                 if pts.len() < 3 {
                     continue;
@@ -557,6 +615,10 @@ impl BeamReconstructor {
                     fcc: body.fcc_contour(i).iter().map(to_ll).collect(),
                     active: t.seen_beams.get(&beam).is_some_and(|&ts| now - ts < ACTIVE_WINDOW_S),
                     decoded: self.heard.contains(&beam),
+                    blocked: access.is_some_and(|a| a.0),
+                    classes_open: access
+                        .filter(|a| a.1 != ACQ_ALL_OPEN)
+                        .map(|a| (0..16u8).filter(|c| a.1 >> c & 1 == 1).collect()),
                 });
             }
         }
@@ -881,5 +943,47 @@ mod tests {
                 assert!((w[0].1 - w[1].1).abs() < 180.0, "beam {} jumps", c.beam);
             }
         }
+    }
+
+    #[test]
+    fn access_flags_need_two_frames_and_expire() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 7, true, 1000.0, 60.0);
+        let cell = |r: &BeamReconstructor, now: f64, b: u8| {
+            r.project(now, 120.0).into_iter().find(|c| c.sat == 7 && c.beam == b).unwrap()
+        };
+        // One blocking frame is not enough (a bad decode must not grey it out).
+        r.access(7, 40, true, ACQ_ALL_OPEN, 1000.0);
+        assert!(!cell(&r, 1001.0, 40).blocked);
+        r.access(7, 40, true, ACQ_ALL_OPEN, 1000.2);
+        let c = cell(&r, 1001.0, 40);
+        assert!(c.blocked);
+        assert!(c.classes_open.is_none());
+        assert!(!cell(&r, 1001.0, 41).blocked, "other beams untouched");
+        // An odd open frame inside a blocking run doesn't clear it.
+        r.access(7, 40, false, ACQ_ALL_OPEN, 1000.4);
+        r.access(7, 40, true, ACQ_ALL_OPEN, 1000.6);
+        assert!(cell(&r, 1001.0, 40).blocked);
+        // Unheard for longer than the hold: unknown, drawn as normal.
+        assert!(!cell(&r, 1000.6 + ACCESS_HOLD_S + 1.0, 40).blocked);
+        // Two open frames reopen it.
+        r.access(7, 40, false, ACQ_ALL_OPEN, 1001.0);
+        r.access(7, 40, false, ACQ_ALL_OPEN, 1001.2);
+        assert!(!cell(&r, 1002.0, 40).blocked);
+    }
+
+    #[test]
+    fn closed_classes_list_the_open_ones() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 7, true, 1000.0, 60.0);
+        // iridium-toolkit prints aq_cl:0110110000000000 (class 15 first).
+        let mask = u16::from_str_radix("0110110000000000", 2).unwrap();
+        r.access(7, 3, false, mask, 1000.0);
+        r.access(7, 3, false, mask, 1000.2);
+        let c = r.project(1001.0, 120.0).into_iter().find(|c| c.sat == 7 && c.beam == 3).unwrap();
+        assert!(!c.blocked);
+        assert_eq!(c.classes_open, Some(vec![10, 11, 13, 14]));
+        r.access(7, 0, true, 0, 1000.0); // beam 0 is not a beam
+        r.access(7, 49, true, 0, 1000.0);
     }
 }

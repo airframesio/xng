@@ -1535,6 +1535,19 @@ fn update(d: &mut Dash, m: &Message) {
                 merge_aircraft(d, &mode, AcIds { icao, flight, reg }, c, pos);
             }
         }
+        // Iridium broadcast (IBC) frames say whether each beam takes new
+        // connections (sv_blocking) and which user classes may acquire it;
+        // the beam map greys out restricted beams.
+        MessageBody::Iridium { kind, details } if kind == "broadcast" => {
+            let get = |k: &str| details.get(k).and_then(Value::as_u64);
+            if let (Some(sat), Some(beam), Some(blk), Some(cls)) =
+                (get("sat"), get("beam"), get("sv_blocking"), get("acq_classes"))
+            {
+                if let (Ok(beam), Ok(cls)) = (u8::try_from(beam), u16::try_from(cls)) {
+                    d.beams.access(sat, beam, blk != 0, cls, m.timestamp.timestamp_millis() as f64 / 1000.0);
+                }
+            }
+        }
         // Iridium ring alerts carry the broadcasting satellite's geocentric
         // position; split into satellite positions (high altitude) and
         // targeted ground beam footprints (low altitude) for the map.
@@ -2669,6 +2682,42 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn broadcast_sv_blocking_greys_out_that_beam() {
+        let mut d = Dash::default();
+        // A northbound satellite: orbital ring alerts over the last 50 s.
+        let now = chrono::Utc::now();
+        for k in 0..=10 {
+            let (lat, lon, r) = ((35.0 + 0.0663 * (5 * k) as f64).to_radians(), (10.0f64).to_radians(), 6371.0 + 795.0);
+            let mut m = iridium(
+                "ring-alert",
+                json!({"sat": 7, "beam": 0, "alt_km": 795.0, "lat": lat.to_degrees(), "lon": lon.to_degrees(),
+                       "x": (r * lat.cos() * lon.cos() / 4.0).round() as i64,
+                       "y": (r * lat.cos() * lon.sin() / 4.0).round() as i64, "z": (r * lat.sin() / 4.0).round() as i64}),
+            );
+            m.timestamp = now - chrono::Duration::seconds(50 - 5 * k);
+            update(&mut d, &m);
+        }
+        let ibc = |blk: u8, cls: u32| {
+            iridium("broadcast", json!({"bc_type": 0, "sat": 7, "beam": 40, "sv_blocking": blk, "acq_classes": cls}))
+        };
+        let cell = |d: &mut Dash, b: u64| {
+            let snap = snapshot_value(d, false);
+            snap["iridium_beam_cells"].as_array().unwrap().iter().find(|c| c["sat"] == 7 && c["beam"] == b).unwrap().clone()
+        };
+        update(&mut d, &ibc(1, 65535));
+        assert_eq!(cell(&mut d, 40)["blocked"], false, "one frame is not enough");
+        update(&mut d, &ibc(1, 65535));
+        assert_eq!(cell(&mut d, 40)["blocked"], true);
+        assert_eq!(cell(&mut d, 41)["blocked"], false);
+        assert!(cell(&mut d, 41).get("classes_open").is_none());
+        update(&mut d, &ibc(0, 0x6C00));
+        update(&mut d, &ibc(0, 0x6C00));
+        let c = cell(&mut d, 40);
+        assert_eq!(c["blocked"], false);
+        assert_eq!(c["classes_open"], json!([10, 11, 13, 14]));
     }
 
     #[test]

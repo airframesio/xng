@@ -2094,6 +2094,9 @@ let patternForcing = false;
 // placed at the measured centre.
 let beamModel = localStorage.getItem('xng.beamModel') === 'fcc' ? 'fcc' : 'cells';
 let lastIridiumState = null;
+// Beams a satellite closes (IBC sv_blocking: on, but no new connections; or
+// some acquisition classes closed) are greyed out; this hides them instead.
+let hideClosedBeams = localStorage.getItem('xng.hideClosedBeams') === '1';
 
 // Build the layer control ONCE, after the first snapshot, with only the
 // overlays relevant to the modes that are actually running (or already
@@ -2132,13 +2135,22 @@ function buildLayerControl(s) {
       d.style.cssText = 'background:#16161e;color:#c8ccd4;padding:4px 6px;font:12px ui-monospace,monospace';
       d.innerHTML = 'Beam shape <select style="background:#16161e;color:#c8ccd4;border:1px solid #2a2f41;font:inherit">' +
         '<option value="cells">Service cells</option>' +
-        '<option value="fcc">RF main lobe (FCC -4 dB)</option></select>';
+        '<option value="fcc">RF main lobe (FCC -4 dB)</option></select>' +
+        '<br><label title="Beams the satellite broadcasts as closed to new connections are greyed out; tick to hide them">' +
+        '<input type="checkbox" style="vertical-align:middle"> Hide closed beams</label>';
       L.DomEvent.disableClickPropagation(d);
       const sel = d.querySelector('select');
       sel.value = beamModel;
       sel.addEventListener('change', () => {
         beamModel = sel.value;
         localStorage.setItem('xng.beamModel', beamModel);
+        if (lastIridiumState) syncIridium(lastIridiumState);
+      });
+      const hide = d.querySelector('input');
+      hide.checked = hideClosedBeams;
+      hide.addEventListener('change', () => {
+        hideClosedBeams = hide.checked;
+        localStorage.setItem('xng.hideClosedBeams', hideClosedBeams ? '1' : '0');
         if (lastIridiumState) syncIridium(lastIridiumState);
       });
       return d;
@@ -2497,8 +2509,9 @@ function syncIridium(s) {
   // Tally decoded vs modelled beams per satellite for the detail card.
   const beamStats = new Map();
   for (const c of (s.iridium_beam_cells || [])) {
-    const st = beamStats.get(c.sat) || { seen: 0, est: 0 };
+    const st = beamStats.get(c.sat) || { seen: 0, est: 0, blocked: 0, limited: 0 };
     if (c.decoded) st.seen++; else st.est++;
+    if (c.blocked) st.blocked++; else if (c.classes_open) st.limited++;
     beamStats.set(c.sat, st);
   }
   const seenSat = new Set();
@@ -2515,7 +2528,9 @@ function syncIridium(s) {
     const note = (bs.seen || bs.est)
       ? '<div class="note">All 48 beams at their measured positions (3 days of ring ' +
         'alerts; FCC Exhibit A layout). Faint dashed cells are beams this station ' +
-        'has not heard yet.</div>'
+        'has not heard yet. Grey dotted cells are beams the satellite broadcasts as ' +
+        'closed to new connections (SV blocking); amber dashed ones are open to some ' +
+        'user classes only.</div>'
       : '';
     const popup = entityPopup('', label, [
       ['satellite', sat.name ? escapeHtml(sat.name) : null],
@@ -2525,6 +2540,8 @@ function syncIridium(s) {
       ['altitude', sat.alt != null ? `${sat.alt} km` : null],
       ['heading', heading],
       ['beams', (bs.seen || bs.est) ? `${bs.seen} of ${bs.seen + bs.est} heard here` : null],
+      ['closed', bs.blocked ? `${bs.blocked} beam${bs.blocked > 1 ? 's' : ''} closed to new connections` : null],
+      ['restricted', bs.limited ? `${bs.limited} beam${bs.limited > 1 ? 's' : ''} open to some classes only` : null],
       ['seen', `${fmtAge(s.now - sat.seen)} ago`],
     ]) + note;
     let e = satMarkers.get(sat.sat);
@@ -2606,8 +2623,16 @@ function syncIridium(s) {
     // reads in its beam colour; a merely-DECODED beam is a solid, accented grey;
     // a not-yet-decoded canonical slot is a light, muted, dashed grey — the
     // modelled footprint.
+    // A beam the satellite closes overrides the tiers: it is greyed out
+    // (or hidden, if asked) whether or not it was lit here.
+    const closed = c.blocked || !!c.classes_open;
+    if (closed && hideClosedBeams) return;
     let style;
-    if (c.active) {
+    if (c.blocked) {
+      style = { color: '#8a8a8a', fillColor: '#5a5a5a', weight: c.active ? 2 : 1, opacity: 0.7, fillOpacity: 0.28, dashArray: '1 4' };
+    } else if (c.classes_open) {
+      style = { color: '#d8a040', fillColor: '#d8a040', weight: c.active ? 2 : 1, opacity: 0.7, fillOpacity: 0.08, dashArray: '6 4' };
+    } else if (c.active) {
       const col = beamColor(c.beam);
       style = { color: col, fillColor: col, weight: 2, opacity: 0.95, fillOpacity: 0.32, dashArray: null };
     } else if (c.decoded) {
@@ -2617,9 +2642,10 @@ function syncIridium(s) {
     }
     const m = L.polygon(poly, style); // added to the layer by applyPatternFilter
     m._base = style; m._sat = c.sat;
-    m.bindPopup(c.active ? `sat ${c.sat} · beam ${c.beam} · active`
-      : c.decoded ? `sat ${c.sat} · beam ${c.beam} · heard here`
-      : `sat ${c.sat} · beam ${c.beam} · not heard here yet`, { offset: [0, -4] });
+    const heard = c.active ? 'active' : c.decoded ? 'heard here' : 'not heard here yet';
+    const access = c.blocked ? '<br>closed to new connections (SV blocking)'
+      : c.classes_open ? `<br>open to acquisition classes ${c.classes_open.join(', ')} only` : '';
+    m.bindPopup(`sat ${c.sat} · beam ${c.beam} · ${heard}${access}`, { offset: [0, -4] });
     patternMarkers.set(c.sat + '-' + i, m);
     cellByBeam.set(c.sat + '-' + c.beam, m);
   });
