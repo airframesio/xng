@@ -2089,6 +2089,11 @@ const deviceLayer = L.layerGroup();
 // a pin reveals a pattern) so it isn't mistaken for a user toggle.
 let patternShowAll = localStorage.getItem('xng.patternLayer') === '1';
 let patternForcing = false;
+// Beam outline: 'cells' = the service cell each beam covers (a cone from the
+// measured table); 'fcc' = its RF main lobe, the FCC filing's -4 dB contour
+// placed at the measured centre.
+let beamModel = localStorage.getItem('xng.beamModel') === 'fcc' ? 'fcc' : 'cells';
+let lastIridiumState = null;
 
 // Build the layer control ONCE, after the first snapshot, with only the
 // overlays relevant to the modes that are actually running (or already
@@ -2121,6 +2126,24 @@ function buildLayerControl(s) {
     if (localStorage.getItem('xng.ringLayer') !== '0') ringLayer.addTo(map);
     if (localStorage.getItem('xng.deviceLayer') !== '0') deviceLayer.addTo(map);
     if (patternShowAll) patternLayer.addTo(map);
+    const pick = L.control({ position: 'topright' });
+    pick.onAdd = () => {
+      const d = L.DomUtil.create('div', 'leaflet-bar');
+      d.style.cssText = 'background:#16161e;color:#c8ccd4;padding:4px 6px;font:12px ui-monospace,monospace';
+      d.innerHTML = 'Beam shape <select style="background:#16161e;color:#c8ccd4;border:1px solid #2a2f41;font:inherit">' +
+        '<option value="cells">Service cells</option>' +
+        '<option value="fcc">RF main lobe (FCC -4 dB)</option></select>';
+      L.DomEvent.disableClickPropagation(d);
+      const sel = d.querySelector('select');
+      sel.value = beamModel;
+      sel.addEventListener('change', () => {
+        beamModel = sel.value;
+        localStorage.setItem('xng.beamModel', beamModel);
+        if (lastIridiumState) syncIridium(lastIridiumState);
+      });
+      return d;
+    };
+    pick.addTo(map);
   }
   overlays['<i class="lyr-ic">〰</i>Show All Trails'] = trailLayer;
   if (showAllTrails) trailLayer.addTo(map);
@@ -2470,6 +2493,7 @@ const satIcon = () => L.divIcon({ className: '', html:
 // are managed in their own layer groups, independent of the main marker
 // cull, and never contribute to the auto-fit bounds.
 function syncIridium(s) {
+  lastIridiumState = s;
   // Tally decoded vs modelled beams per satellite for the detail card.
   const beamStats = new Map();
   for (const c of (s.iridium_beam_cells || [])) {
@@ -2576,7 +2600,8 @@ function syncIridium(s) {
   for (const m of patternMarkers.values()) patternLayer.removeLayer(m);
   patternMarkers.clear();
   (s.iridium_beam_cells || []).forEach((c, i) => {
-    if (!c.poly || c.poly.length < 3) return;
+    const poly = beamModel === 'fcc' && c.fcc && c.fcc.length > 2 ? c.fcc : c.poly;
+    if (!poly || poly.length < 3) return;
     // Three tiers. An ACTIVE beam (a spot beam swept this station within ~30 s)
     // reads in its beam colour; a merely-DECODED beam is a solid, accented grey;
     // a not-yet-decoded canonical slot is a light, muted, dashed grey — the
@@ -2590,7 +2615,7 @@ function syncIridium(s) {
     } else {
       style = { color: '#586079', fillColor: '#586079', weight: 1, opacity: 0.09, fillOpacity: 0.005, dashArray: '2 5' };
     }
-    const m = L.polygon(c.poly, style); // added to the layer by applyPatternFilter
+    const m = L.polygon(poly, style); // added to the layer by applyPatternFilter
     m._base = style; m._sat = c.sat;
     m.bindPopup(c.active ? `sat ${c.sat} · beam ${c.beam} · active`
       : c.decoded ? `sat ${c.sat} · beam ${c.beam} · heard here`
