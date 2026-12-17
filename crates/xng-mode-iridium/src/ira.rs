@@ -292,11 +292,50 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
                 "uplink_sub_band": field(b, 13..18),
                 "downlink_sub_band": field(b, 18..23),
                 "channel": field(b, 23..26),
-                // Timing advance (units of 16, per the firmware) and Doppler
-                // correction, both signed.
-                "dtoa": signed(field(b, 26..34), 8),
-                "dfoa": signed(field(b, 34..40), 6),
-            }),
+            })
+            .as_object()
+            .cloned()
+            .map(|mut g| {
+                // Two layouts share the first 26 bits; the terminal picks one
+                // by the request it sent (Certus CX 2.4.5, FUN_800012f4):
+                // Block-1: timing int8 26..33, frequency int6 34..39 (195.3 Hz),
+                // 40..41 unused; NEXT: timing int9 26..34 (x10), frequency int7
+                // 35..41 (100 Hz). Bits 40..41 set mean NEXT. Clear, it is
+                // Block-1 or a NEXT grant whose frequency is a multiple of 4.
+                if field(b, 40..42) != 0 {
+                    let dfoa = signed(field(b, 35..42), 7);
+                    g.insert("layout".into(), json!("next"));
+                    g.insert("dtoa".into(), json!(signed(field(b, 26..35), 9)));
+                    g.insert("dfoa".into(), json!(dfoa));
+                    g.insert("dfoa_hz".into(), json!(dfoa * 100));
+                } else {
+                    let dfoa = signed(field(b, 34..40), 6);
+                    g.insert("layout".into(), json!("block1_or_next"));
+                    g.insert("dtoa".into(), json!(signed(field(b, 26..34), 8)));
+                    g.insert("dfoa".into(), json!(dfoa));
+                    g.insert("dfoa_hz".into(), json!((dfoa as f64 * 195.3125 * 10.0).round() / 10.0));
+                }
+                serde_json::Value::Object(g)
+            })
+            .unwrap(),
+            // Type 3: sync response (Certus FUN_800012f4): the random id, then
+            // timing int10 24..33 (x8) and frequency int8 34..41 (48.83 Hz).
+            // Bits 11..23 are zero in most records; `mid` keeps them otherwise.
+            3 => {
+                let freq = signed(field(b, 34..42), 8);
+                let mut r = json!({
+                    "type": 3,
+                    "kind": "sync_response",
+                    "random_id": field(b, 3..11),
+                    "dtoa": signed(field(b, 24..34), 10),
+                    "dfoa": freq,
+                    "dfoa_hz": (freq as f64 * 48.828125 * 10.0).round() / 10.0,
+                });
+                if field(b, 11..24) != 0 {
+                    r["mid"] = json!(bits_hex(&b[11..24]));
+                }
+                r
+            }
             5 => {
                 let ch = |o: usize| {
                     json!({
@@ -304,6 +343,8 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
                         "sub_band": field(b, o + 2..o + 7),
                         "channel": field(b, o + 7..o + 10),
                         "service": 1 + field(b, o + 10..o + 14),
+                        // The Certus firmware names channel types PuCH#1..#16.
+                        "service_name": format!("PuCH#{}", 1 + field(b, o + 10..o + 14)),
                     })
                 };
                 json!({"type": 5, "dbcch": [ch(3), ch(21)]})
@@ -420,8 +461,10 @@ mod bc_tests {
         assert_eq!(a["uplink_sub_band"], 3);
         assert_eq!(a["downlink_sub_band"], 22);
         assert_eq!(a["channel"], 5);
+        assert_eq!(a["layout"], "block1_or_next");
         assert_eq!(a["dtoa"], -44);
         assert_eq!(a["dfoa"], 17);
+        assert_eq!(a["dfoa_hz"], 3320.3);
         // dfoa is 6-bit signed: 63 reads -1.
         let mut g = grant.into_bytes();
         for b in &mut g[34..40] {
@@ -433,6 +476,35 @@ mod bc_tests {
     }
 
     #[test]
+    fn grant_with_bits_40_41_set_uses_the_next_layout() {
+        // Same grant, bits 40..41 = 10: timing int9 26..34 = 110101000 (-88),
+        // frequency int7 35..41 = 1000110 (-58, x100 Hz).
+        let grant = format!("000{}10", &ASG[3..40]);
+        let d = parse_bc(1, &bits(&format!("{grant}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let a = &d["assignments"][0];
+        assert_eq!(a["layout"], "next");
+        assert_eq!(a["uplink_sub_band"], 3);
+        assert_eq!(a["dtoa"], -88);
+        assert_eq!(a["dfoa"], -58);
+        assert_eq!(a["dfoa_hz"], -5800);
+    }
+
+    #[test]
+    fn type_3_record_is_a_sync_response() {
+        // 011, id 154, 13 zero bits, timing -37 (int10), frequency -5 (int8).
+        let rec = "011100110100000000000000111101101111111011";
+        let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let r = &d["assignments"][0];
+        assert_eq!(r["type"], 3);
+        assert_eq!(r["kind"], "sync_response");
+        assert_eq!(r["random_id"], 154);
+        assert_eq!(r["dtoa"], -37);
+        assert_eq!(r["dfoa"], -5);
+        assert_eq!(r["dfoa_hz"], -244.1);
+        assert!(r.get("mid").is_none());
+    }
+
+    #[test]
     fn type_5_record_carries_two_dbcch_channels() {
         // type 101; A: slot 2, sub-band 18, channel 4, service 3;
         // B (bit 21): slot 1, sub-band 30, channel 7, service 16.
@@ -441,8 +513,8 @@ mod bc_tests {
         let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
         let r = &d["assignments"][0];
         assert_eq!(r["type"], 5);
-        assert_eq!(r["dbcch"][0], serde_json::json!({"timeslot": 2, "sub_band": 18, "channel": 4, "service": 3}));
-        assert_eq!(r["dbcch"][1], serde_json::json!({"timeslot": 1, "sub_band": 30, "channel": 7, "service": 16}));
+        assert_eq!(r["dbcch"][0], serde_json::json!({"timeslot": 2, "sub_band": 18, "channel": 4, "service": 3, "service_name": "PuCH#3"}));
+        assert_eq!(r["dbcch"][1], serde_json::json!({"timeslot": 1, "sub_band": 30, "channel": 7, "service": 16, "service_name": "PuCH#16"}));
     }
 
     #[test]

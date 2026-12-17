@@ -118,18 +118,19 @@ fn offair_u3_lcw_handoff() {
     assert_eq!(f.details["lcw"]["type"], "hndof");
     // iridium-parser.py: LCW(3,T:hndof,C:handoff_cand,34c,120,...). The
     // toolkit prints the 21 bits as 0x34c / 0x120; they are one handoff
-    // candidate list entry: 0 1 101 001100 0 10010 0000 = inter-SV flag 1,
+    // candidate list entry: 0 1 101 001100 0 10010 0000 = bit 1 set,
     // index 5, beam 12, slot flag 0, BCCH sub-band 18, location 0.
     let code = &f.details["lcw"]["code"];
     assert_eq!(code["code"], "handoff_cand");
     assert_eq!(code["raw"], format!("{:06x}", (0x34c << 10) | 0x120));
-    assert_eq!(code["inter_sv"], 1);
+    assert_eq!(code["bit1"], 1);
     assert_eq!(code["index"], 5);
     assert_eq!(code["empty"], false);
     assert_eq!(code["beam"], 12);
     assert_eq!(code["slot_flag"], 0);
     assert_eq!(code["bcch_sub_band"], 18);
     assert_eq!(code["location"], 0);
+    assert_eq!(code["location_name"], "Same_SV");
     // iridium-parser.py decoded this one as IU3 (RS did not correct).
     assert_eq!(f.details["u3_type"], "IU3");
 }
