@@ -11,7 +11,7 @@ authors.workspace = true
 default = []
 # SoapySDR-backed device capture. Requires libSoapySDR development files.
 # SoapySDR is the multi-vendor path (and the only path for SDRplay).
-soapy = ["dep:soapysdr"]
+soapy = ["dep:soapysdr", "dep:tracing"]
 # Native Airspy R2/Mini capture via libairspy (no SoapyAirspy module needed).
 airspy = []
 # Native Airspy HF+ / Discovery capture via libairspyhf.
@@ -21,6 +21,7 @@ airspyhf = []
 num-complex.workspace = true
 thiserror.workspace = true
 soapysdr = { version = "0.4", optional = true }
+tracing = { workspace = true, optional = true }
 
 [build-dependencies]
 pkg-config = "0.3"
