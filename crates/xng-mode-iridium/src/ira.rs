@@ -272,9 +272,12 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
     }
     // Remaining blocks: typed 42-bit records (skip the all-"111"+0 filler).
     // Bits 0..2 are the record type (9523 firmware). Only type 0 is a
-    // channel grant; type 5 advertises two DBCCH (PTT) channels; others are
-    // surfaced raw. Uplink/downlink follow the FCC sense (uplink = terminal
-    // to satellite); the 9523 grant parser puts the downlink sub-band first.
+    // channel grant; type 5 advertises two DBCCH (PTT) channels; type 7
+    // carries the satellite's position. Uplink/downlink follow the FCC sense
+    // (uplink = terminal to satellite). The 9523 grant handler
+    // (FUN_7004bcfc) passes bits 13..17 to the synthesizer's transmit slot and
+    // 18..22 to its receive slot (the slot BCCH and ring-alert reception use),
+    // so the uplink sub-band comes first, as the toolkit labels it.
     let mut assignments = Vec::new();
     for b in &blocks[next..] {
         let is_filler = b[0] == 1 && b[1] == 1 && b[2] == 1 && b[3..].iter().all(|&v| v == 0);
@@ -286,8 +289,8 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
                 "type": 0,
                 "random_id": field(b, 3..11),
                 "timeslot": 1 + field(b, 11..13),
-                "downlink_sub_band": field(b, 13..18),
-                "uplink_sub_band": field(b, 18..23),
+                "uplink_sub_band": field(b, 13..18),
+                "downlink_sub_band": field(b, 18..23),
                 "channel": field(b, 23..26),
                 // Timing advance (units of 16, per the firmware) and Doppler
                 // correction, both signed.
@@ -405,7 +408,7 @@ mod bc_tests {
     #[test]
     fn type_0_record_is_a_grant_in_firmware_field_order() {
         // ASG's payload with type 000: Rid 1, ts 1, then bits 13..17 = 3
-        // (downlink, per the 9523 grant parser), 18..22 = 22 (uplink),
+        // (uplink: the 9523's transmit synthesizer), 18..22 = 22 (downlink),
         // channel 5, dtoa 212 = -44 and dfoa 17 as signed fields.
         let grant = format!("000{}", &ASG[3..]);
         let data = bits(&format!("{grant}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}"));
@@ -414,8 +417,8 @@ mod bc_tests {
         assert_eq!(a["type"], 0);
         assert_eq!(a["random_id"], 1);
         assert_eq!(a["timeslot"], 1);
-        assert_eq!(a["downlink_sub_band"], 3);
-        assert_eq!(a["uplink_sub_band"], 22);
+        assert_eq!(a["uplink_sub_band"], 3);
+        assert_eq!(a["downlink_sub_band"], 22);
         assert_eq!(a["channel"], 5);
         assert_eq!(a["dtoa"], -44);
         assert_eq!(a["dfoa"], 17);

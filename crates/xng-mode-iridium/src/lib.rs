@@ -561,13 +561,14 @@ fn lcw_descriptor(lcw2: u32, lcw3: u32) -> serde_json::Value {
                     }
                     c
                 }
-                // Handoff response/command: sub-bands in the grant order (the
-                // downlink first), then the carrier within the sub-band.
+                // Handoff response/command: uplink then downlink sub-band, then
+                // the carrier within the sub-band (Pilot FUN_00039bc0 feeds
+                // the first to the transmit synthesizer, the second to receive).
                 3 => serde_json::json!({
                     "code": "handoff_resp",
                     "cand": if f(2,3) == 1 { "S" } else { "P" },
                     "denied": f(3,4), "ref": f(4,5), "slot": 1 + f(6,8),
-                    "downlink_sub_band": f(8,13), "uplink_sub_band": f(13,18), "channel": f(18,21),
+                    "uplink_sub_band": f(8,13), "downlink_sub_band": f(13,18), "channel": f(18,21),
                 }),
                 15 => serde_json::json!("<silent>"),
                 c => serde_json::json!(format!("rsrvd({c})")),
