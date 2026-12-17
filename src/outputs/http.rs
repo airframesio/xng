@@ -1571,7 +1571,19 @@ fn update(d: &mut Dash, m: &Message) {
                     _ => None,
                 };
                 if let Some(ecef) = ecef {
-                    d.beams.observe(sat, alt, ecef, beam as u8, m.timestamp.timestamp_millis() as f64 / 1000.0);
+                    let t = m.timestamp.timestamp_millis() as f64 / 1000.0;
+                    d.beams.observe(sat, alt, ecef, beam as u8, t);
+                    // RAI 0 (no next ring alert) or no broadcast sub-band: the
+                    // beam is draining, about to be switched off (9523 firmware:
+                    // not acquirable). Seen as this beam's final ring alert.
+                    if let (Some(rai), Ok(b)) =
+                        (details.get("ra_interval").and_then(Value::as_u64), u8::try_from(beam))
+                    {
+                        let no_bcch = details.get("bc_sub_band").and_then(Value::as_u64) == Some(0);
+                        if !matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Implausible) {
+                            d.beams.ring_interval(sat, b, if no_bcch { 0 } else { rai }, t);
+                        }
+                    }
                 }
                 // Same altitude classifier the reconstructor uses, so a
                 // garbage decode (implausible altitude) never plants a
@@ -2718,6 +2730,40 @@ mod tests {
         let c = cell(&mut d, 40);
         assert_eq!(c["blocked"], false);
         assert_eq!(c["classes_open"], json!([10, 11, 13, 14]));
+    }
+
+    #[test]
+    fn final_ring_alert_marks_the_beam_switched_off() {
+        let mut d = Dash::default();
+        let now = chrono::Utc::now();
+        let ira = |lat: f64, alt: f64, beam: u64, rai: u64, sb: u64, ago: i64| {
+            let (la, lo, r) = (lat.to_radians(), (10.0f64).to_radians(), 6355.0 + alt);
+            let mut m = iridium(
+                "ring-alert",
+                json!({"sat": 7, "beam": beam, "alt_km": alt, "lat": lat, "lon": 10.0, "ra_interval": rai,
+                       "bc_sub_band": sb, "x": (r * la.cos() * lo.cos() / 4.0).round() as i64,
+                       "y": (r * la.cos() * lo.sin() / 4.0).round() as i64, "z": (r * la.sin() / 4.0).round() as i64}),
+            );
+            m.timestamp = now - chrono::Duration::seconds(ago);
+            m
+        };
+        for k in 0..=10 {
+            update(&mut d, &ira(35.0 + 0.0663 * (5 * k) as f64, 795.0, 1, 48, 20, 50 - 5 * k));
+        }
+        let off = |d: &mut Dash, b: u64| {
+            let snap = snapshot_value(d, false);
+            snap["iridium_beam_cells"].as_array().unwrap().iter().find(|c| c["sat"] == 7 && c["beam"] == b).unwrap()
+                ["off_for_s"]
+                .as_f64()
+        };
+        assert_eq!(off(&mut d, 5), None);
+        update(&mut d, &ira(45.0, 10.0, 5, 0, 20, 3)); // final ring alert on beam 5
+        assert!(off(&mut d, 5).is_some_and(|s| (2.0..5.0).contains(&s)));
+        update(&mut d, &ira(44.0, 10.0, 6, 48, 0, 1)); // no broadcast sub-band: draining too
+        assert!(off(&mut d, 6).is_some());
+        assert_eq!(off(&mut d, 7), None);
+        update(&mut d, &ira(45.0, 10.0, 5, 48, 20, 0)); // heard again
+        assert_eq!(off(&mut d, 5), None);
     }
 
     #[test]

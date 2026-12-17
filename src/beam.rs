@@ -67,6 +67,10 @@ const ACCESS_HOLD_S: f64 = 60.0;
 /// Consecutive frames that must agree before a beam's shown access state
 /// changes, so one bad decode never greys out a beam.
 const ACCESS_DEBOUNCE: u8 = 2;
+/// How long a beam stays marked switched off after its final ring alert
+/// (RAI 0) unless it is heard again sooner: longer than a pass over the
+/// station, short enough that the satellite's next orbit starts clean.
+const OFF_HOLD_S: f64 = 900.0;
 /// All 16 acquisition classes open (the normal state).
 pub const ACQ_ALL_OPEN: u16 = 0xFFFF;
 
@@ -468,6 +472,8 @@ struct SatTrack {
     fixes: Vec<Fix>,
     seen_beams: HashMap<u8, f64>,
     access: HashMap<u8, Access>,
+    /// Beams whose final ring alert (RAI 0) was heard, with its time.
+    switched_off: HashMap<u8, f64>,
 }
 
 /// One beam's access control as its broadcast (IBC) frames carry it:
@@ -530,6 +536,10 @@ pub struct Cell {
     /// absent when all are open or the beam's broadcast isn't heard.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub classes_open: Option<Vec<u8>>,
+    /// Seconds since this beam's final ring alert (RAI 0, "no next ring
+    /// alert"): the satellite is switching it off. Absent when it isn't.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_for_s: Option<f64>,
 }
 
 /// On-disk form: the beam numbers this station has heard.
@@ -568,6 +578,22 @@ impl BeamReconstructor {
                 self.tracks.entry(sat).or_default().seen_beams.insert(beam, time);
             }
             _ => {}
+        }
+    }
+
+    /// Feed a ring alert's interval (frames to the next ring alert). 0 is a
+    /// beam's final ring alert before the satellite switches it off (within
+    /// ~30 s its broadcast goes blocked, then silent); any other value means
+    /// the beam is on.
+    pub fn ring_interval(&mut self, sat: u64, beam: u8, interval: u64, time: f64) {
+        if !(1..=48).contains(&beam) {
+            return;
+        }
+        let off = &mut self.tracks.entry(sat).or_default().switched_off;
+        if interval == 0 {
+            off.insert(beam, time);
+        } else if off.get(&beam).is_some_and(|&t| time > t) {
+            off.remove(&beam);
         }
     }
 
@@ -619,6 +645,11 @@ impl BeamReconstructor {
                     classes_open: access
                         .filter(|a| a.1 != ACQ_ALL_OPEN)
                         .map(|a| (0..16u8).filter(|c| a.1 >> c & 1 == 1).collect()),
+                    off_for_s: t
+                        .switched_off
+                        .get(&beam)
+                        .map(|&ts| (now - ts).max(0.0))
+                        .filter(|&age| age <= OFF_HOLD_S),
                 });
             }
         }
@@ -985,5 +1016,26 @@ mod tests {
         assert_eq!(c.classes_open, Some(vec![10, 11, 13, 14]));
         r.access(7, 0, true, 0, 1000.0); // beam 0 is not a beam
         r.access(7, 49, true, 0, 1000.0);
+    }
+
+    #[test]
+    fn final_ring_alert_marks_the_beam_off_until_heard_again() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 7, true, 1000.0, 60.0);
+        let cell = |r: &BeamReconstructor, now: f64, b: u8| {
+            r.project(now, 1000.0).into_iter().find(|c| c.sat == 7 && c.beam == b).unwrap()
+        };
+        r.ring_interval(7, 5, 48, 990.0);
+        assert!(cell(&r, 1000.0, 5).off_for_s.is_none());
+        r.ring_interval(7, 5, 0, 995.0);
+        assert_eq!(cell(&r, 1000.0, 5).off_for_s, Some(5.0));
+        assert!(cell(&r, 1000.0, 6).off_for_s.is_none(), "other beams untouched");
+        assert!(cell(&r, 995.0 + OFF_HOLD_S + 1.0, 5).off_for_s.is_none(), "expires");
+        // A late, older alert doesn't clear it; a newer one does.
+        r.ring_interval(7, 5, 48, 994.0);
+        assert!(cell(&r, 1000.0, 5).off_for_s.is_some());
+        r.ring_interval(7, 5, 48, 996.0);
+        assert!(cell(&r, 1000.0, 5).off_for_s.is_none());
+        r.ring_interval(7, 0, 0, 996.0); // beam 0: junk decode, ignored
     }
 }

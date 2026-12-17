@@ -2136,8 +2136,8 @@ function buildLayerControl(s) {
       d.innerHTML = 'Beam shape <select style="background:#16161e;color:#c8ccd4;border:1px solid #2a2f41;font:inherit">' +
         '<option value="cells">Service cells</option>' +
         '<option value="fcc">RF main lobe (FCC -4 dB)</option></select>' +
-        '<br><label title="Beams the satellite broadcasts as closed to new connections are greyed out; tick to hide them">' +
-        '<input type="checkbox" style="vertical-align:middle"> Hide closed beams</label>';
+        '<br><label title="Beams the satellite is switching off or broadcasts as closed to new connections are greyed out; tick to hide them">' +
+        '<input type="checkbox" style="vertical-align:middle"> Hide closed and switched-off beams</label>';
       L.DomEvent.disableClickPropagation(d);
       const sel = d.querySelector('select');
       sel.value = beamModel;
@@ -2509,9 +2509,10 @@ function syncIridium(s) {
   // Tally decoded vs modelled beams per satellite for the detail card.
   const beamStats = new Map();
   for (const c of (s.iridium_beam_cells || [])) {
-    const st = beamStats.get(c.sat) || { seen: 0, est: 0, blocked: 0, limited: 0 };
+    const st = beamStats.get(c.sat) || { seen: 0, est: 0, off: 0, blocked: 0, limited: 0 };
     if (c.decoded) st.seen++; else st.est++;
-    if (c.blocked) st.blocked++; else if (c.classes_open) st.limited++;
+    if (c.off_for_s != null) st.off++;
+    else if (c.blocked) st.blocked++; else if (c.classes_open) st.limited++;
     beamStats.set(c.sat, st);
   }
   const seenSat = new Set();
@@ -2528,7 +2529,8 @@ function syncIridium(s) {
     const note = (bs.seen || bs.est)
       ? '<div class="note">All 48 beams at their measured positions (3 days of ring ' +
         'alerts; FCC Exhibit A layout). Faint dashed cells are beams this station ' +
-        'has not heard yet. Grey dotted cells are beams the satellite broadcasts as ' +
+        'has not heard yet. Dark crossed-out cells are beams the satellite is switching ' +
+        'off (their final ring alert said no next alert). Grey dotted cells are beams the satellite broadcasts as ' +
         'closed to new connections (SV blocking); amber dashed ones are open to some ' +
         'user classes only.</div>'
       : '';
@@ -2540,6 +2542,7 @@ function syncIridium(s) {
       ['altitude', sat.alt != null ? `${sat.alt} km` : null],
       ['heading', heading],
       ['beams', (bs.seen || bs.est) ? `${bs.seen} of ${bs.seen + bs.est} heard here` : null],
+      ['switched off', bs.off ? `${bs.off} beam${bs.off > 1 ? 's' : ''}` : null],
       ['closed', bs.blocked ? `${bs.blocked} beam${bs.blocked > 1 ? 's' : ''} closed to new connections` : null],
       ['restricted', bs.limited ? `${bs.limited} beam${bs.limited > 1 ? 's' : ''} open to some classes only` : null],
       ['seen', `${fmtAge(s.now - sat.seen)} ago`],
@@ -2625,10 +2628,13 @@ function syncIridium(s) {
     // modelled footprint.
     // A beam the satellite closes overrides the tiers: it is greyed out
     // (or hidden, if asked) whether or not it was lit here.
-    const closed = c.blocked || !!c.classes_open;
+    const off = c.off_for_s != null;
+    const closed = off || c.blocked || !!c.classes_open;
     if (closed && hideClosedBeams) return;
     let style;
-    if (c.blocked) {
+    if (off) {
+      style = { color: '#6a6a6a', fillColor: '#000000', weight: 1, opacity: 0.55, fillOpacity: 0.35, dashArray: '8 4 2 4' };
+    } else if (c.blocked) {
       style = { color: '#8a8a8a', fillColor: '#5a5a5a', weight: c.active ? 2 : 1, opacity: 0.7, fillOpacity: 0.28, dashArray: '1 4' };
     } else if (c.classes_open) {
       style = { color: '#d8a040', fillColor: '#d8a040', weight: c.active ? 2 : 1, opacity: 0.7, fillOpacity: 0.08, dashArray: '6 4' };
@@ -2643,7 +2649,8 @@ function syncIridium(s) {
     const m = L.polygon(poly, style); // added to the layer by applyPatternFilter
     m._base = style; m._sat = c.sat;
     const heard = c.active ? 'active' : c.decoded ? 'heard here' : 'not heard here yet';
-    const access = c.blocked ? '<br>closed to new connections (SV blocking)'
+    const access = off ? `<br>switched off (final ring alert ${fmtAge(Math.round(c.off_for_s))} ago)`
+      : c.blocked ? '<br>closed to new connections (SV blocking)'
       : c.classes_open ? `<br>open to acquisition classes ${c.classes_open.join(', ')} only` : '';
     m.bindPopup(`sat ${c.sat} · beam ${c.beam} · ${heard}${access}`, { offset: [0, -4] });
     patternMarkers.set(c.sat + '-' + i, m);
