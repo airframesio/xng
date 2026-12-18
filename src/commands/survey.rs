@@ -145,6 +145,9 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
             "--tune-gain sweeps the gain in dB, but the --sdr string sets the Airspy gain ({g}), which would override every step: drop one"
         );
     }
+    if let (Some(g), Some(db)) = (&device_gain, opts.gain) {
+        say!(rep, "note: the --sdr string sets the Airspy gain ({g}); --gain {db} dB is ignored");
+    }
     let rate = match opts.sample_rate {
         Some(r) => r,
         None => {
@@ -177,10 +180,7 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
             mode: mode.as_str().to_string(),
             duration_secs: 0.0,
             sample_rate: rate,
-            gain: match opts.gain {
-                Some(g) => format!("{g} dB (fixed)"),
-                None => "hardware AGC".to_string(),
-            },
+            gain: gain_label(device_gain.as_deref(), opts.gain),
             sweep: Vec::new(),
             channels: Vec::new(),
             advice: Vec::new(),
@@ -219,19 +219,13 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
             }
             Err(e) => {
                 say!(rep, "gain sweep did not complete ({e}); continuing");
-                match opts.gain {
-                    Some(g) => (Some(g), format!("{g} dB (fixed)")),
-                    None => (None, "hardware AGC".to_string()),
-                }
+                (opts.gain, gain_label(None, opts.gain))
             }
         }
-    } else if let Some(g) = device_gain {
-        (None, format!("{g} (device string)"))
     } else {
-        match opts.gain {
-            Some(g) => (Some(g), format!("{g} dB (fixed)")),
-            None => (None, "hardware AGC".to_string()),
-        }
+        // The device string's gain wins over --gain in dB.
+        let db = if device_gain.is_some() { None } else { opts.gain };
+        (db, gain_label(device_gain.as_deref(), opts.gain))
     };
 
     // ── Survey loop: rotate capture windows until the time is spent ────
@@ -327,7 +321,9 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
     }
     print_table(rep, &results);
 
-    let advice = advise(opts.gain.is_none() && !opts.tune_gain, &results);
+    // AGC only when nothing set the gain: not --gain, the sweep, or the
+    // device string (whose gain also rules out the --tune-gain advice).
+    let advice = advise(opts.gain.is_none() && device_gain.is_none() && !opts.tune_gain, &results);
     if !advice.is_empty() {
         say!(rep, "\nsuggestions:");
         for a in &advice {
@@ -681,6 +677,16 @@ fn print_table(rep: &Reporter, results: &[SurveyChannel]) {
 }
 
 /// Reception advice from the final statistics. Pure so it's testable.
+/// How the report states the gain used: the device string's Airspy gain
+/// wins over `--gain` in dB, and neither means hardware AGC.
+fn gain_label(device_gain: Option<&str>, gain_db: Option<f64>) -> String {
+    match (device_gain, gain_db) {
+        (Some(g), _) => format!("{g} (device string)"),
+        (None, Some(db)) => format!("{db} dB (fixed)"),
+        (None, None) => "hardware AGC".to_string(),
+    }
+}
+
 fn advise(used_agc: bool, results: &[SurveyChannel]) -> Vec<String> {
     let mut advice = Vec::new();
     if results.is_empty() {
@@ -759,6 +765,14 @@ fn proposed_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_device_string_gain_is_what_the_report_states() {
+        assert_eq!(gain_label(Some("sensitivity 18"), Some(30.0)), "sensitivity 18 (device string)");
+        assert_eq!(gain_label(Some("sensitivity 18"), None), "sensitivity 18 (device string)");
+        assert_eq!(gain_label(None, Some(30.0)), "30 dB (fixed)");
+        assert_eq!(gain_label(None, None), "hardware AGC");
+    }
 
     #[test]
     fn survey_visits_the_ais_a_b_window_first() {
