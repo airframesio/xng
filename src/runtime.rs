@@ -2114,6 +2114,8 @@ pub(crate) fn decode_loop(
     let base = SharedProvenance { station, app: AppInfo::xng(), sdr };
     let mut out: Vec<ChannelOut> = Vec::new();
     let mut consecutive_errors: u32 = 0;
+    // A read error that ends the session, returned after the flush below.
+    let mut fatal: Option<anyhow::Error> = None;
     let mut dedup = DedupFilter::new();
     let mut ais_gate = AisGate::default();
 
@@ -2129,7 +2131,8 @@ pub(crate) fn decode_loop(
                 // on live streams; only give up if they persist.
                 consecutive_errors += 1;
                 if consecutive_errors >= 10 {
-                    return Err(anyhow::anyhow!("giving up after {consecutive_errors} consecutive read errors: {e}"));
+                    fatal = Some(anyhow::anyhow!("giving up after {consecutive_errors} consecutive read errors: {e}"));
+                    break;
                 }
                 tracing::warn!("{radio}: read error ({consecutive_errors}/10): {e}");
                 continue;
@@ -2204,16 +2207,21 @@ pub(crate) fn decode_loop(
             }
         }
     }
-    // End of stream or stop: flush decoders that hold results back.
+    // End of stream, stop or a failed source: flush decoders that hold
+    // results back (what they hold came from reads that succeeded).
     for group in &mut groups {
         out.clear();
         group.dec.finish(&group.freqs, group.base_index, &base, &mut out);
+        // The same accounting as a chunk's frames, so the live counters
+        // match the session totals. A channel that flushed nothing keeps its
+        // last live row (another session may share that frequency's row).
         for (k, co) in out.drain(..).enumerate() {
             let row = &mut stats[group.base_index + k];
             row.1 += co.seen;
             row.2 += co.ok;
             let (seen, ok) = (row.1, row.2);
-            if let Some((state, _, _)) = &live {
+            let flushed = co.seen > 0;
+            if let (true, Some((state, _, _))) = (flushed, &live) {
                 let fec: u64 =
                     co.msgs.iter().map(|m| m.decode.fec_corrected.unwrap_or(0) as u64).sum();
                 state.record_fec(co.freq, fec);
@@ -2224,10 +2232,13 @@ pub(crate) fn decode_loop(
                     &ais_filter, &mut ais_gate, &live, &bus,
                 );
             }
-            if let Some((state, _, _)) = &live {
+            if let (true, Some((state, _, _))) = (flushed, &live) {
                 state.record_channel(co.freq, seen, ok, co.level);
             }
         }
+    }
+    if let Some(e) = fatal {
+        return Err(e);
     }
     Ok(stats)
 }
