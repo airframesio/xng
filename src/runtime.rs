@@ -2050,7 +2050,8 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
                 }
             }
         });
-        let stats = decode.await??;
+        // A fatal read error still flushed held frames: drain the outputs before returning it.
+        let stats = decode.await?;
 
         drop(bus); // close the channel so outputs drain and exit
         for t in output_tasks {
@@ -2058,6 +2059,7 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
                 tracing::warn!("output error: {e}");
             }
         }
+        let stats = stats?;
 
         let voice = cfg.mode == Mode::Airband;
         for (freq, count, crc_ok) in &stats {
