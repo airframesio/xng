@@ -2090,9 +2090,13 @@ const deviceLayer = L.layerGroup();
 let patternShowAll = localStorage.getItem('xng.patternLayer') === '1';
 let patternForcing = false;
 // Beam outline: 'cells' = the service cell each beam covers (a cone from the
-// measured table); 'fcc' = its RF main lobe, the FCC filing's -4 dB contour
-// placed at the measured centre.
-let beamModel = localStorage.getItem('xng.beamModel') === 'fcc' ? 'fcc' : 'cells';
+// measured table); 'fcc' = its RF reach, the FCC filing's -10 dB contour
+// placed at the measured centre (what a weak-signal station can hear; the
+// beams overlap and leave no gaps); 'fcc4' = the filing's -4 dB main lobe
+// (gaps open where three beams meet).
+const BEAM_MODELS = ['cells', 'fcc', 'fcc4'];
+let beamModel = BEAM_MODELS.includes(localStorage.getItem('xng.beamModel'))
+  ? localStorage.getItem('xng.beamModel') : 'cells';
 let lastIridiumState = null;
 // Beams a satellite closes (IBC sv_blocking: on, but no new connections; or
 // some acquisition classes closed) are greyed out; this hides them instead.
@@ -2135,7 +2139,8 @@ function buildLayerControl(s) {
       d.style.cssText = 'background:#16161e;color:#c8ccd4;padding:4px 6px;font:12px ui-monospace,monospace';
       d.innerHTML = 'Beam shape <select style="background:#16161e;color:#c8ccd4;border:1px solid #2a2f41;font:inherit">' +
         '<option value="cells">Service cells</option>' +
-        '<option value="fcc">RF main lobe (FCC -4 dB)</option></select>' +
+        '<option value="fcc">RF reach (FCC -10 dB)</option>' +
+        '<option value="fcc4">RF main lobe (FCC -4 dB)</option></select>' +
         '<br><label title="Beams the satellite is switching off or broadcasts as closed to new connections are greyed out; tick to hide them">' +
         '<input type="checkbox" style="vertical-align:middle"> Hide closed and switched-off beams</label>';
       L.DomEvent.disableClickPropagation(d);
@@ -2620,7 +2625,8 @@ function syncIridium(s) {
   for (const m of patternMarkers.values()) patternLayer.removeLayer(m);
   patternMarkers.clear();
   (s.iridium_beam_cells || []).forEach((c, i) => {
-    const poly = beamModel === 'fcc' && c.fcc && c.fcc.length > 2 ? c.fcc : c.poly;
+    const rf = beamModel === 'fcc' ? c.fcc10 : beamModel === 'fcc4' ? c.fcc : null;
+    const poly = rf && rf.length > 2 ? rf : c.poly;
     if (!poly || poly.length < 3) return;
     // Three tiers. An ACTIVE beam (a spot beam swept this station within ~30 s)
     // reads in its beam colour; a merely-DECODED beam is a solid, accented grey;
