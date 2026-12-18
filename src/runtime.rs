@@ -2036,16 +2036,33 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
                 }
             }
         });
-        // A fatal read error still flushed held frames: drain the outputs before returning it.
         let stats = decode.await?;
 
         drop(bus); // close the channel so outputs drain and exit
-        for t in output_tasks {
-            if let Err(e) = t.await? {
-                tracing::warn!("output error: {e}");
+        let stats = match stats {
+            Ok(stats) => {
+                for t in output_tasks {
+                    if let Err(e) = t.await? {
+                        tracing::warn!("output error: {e}");
+                    }
+                }
+                stats
             }
-        }
-        let stats = stats?;
+            Err(e) => {
+                // A fatal read error still flushed held frames: give the outputs a bounded drain, then stop the
+                // listeners (TCP, HTTP) that never finish on their own, so the error returns.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                for t in output_tasks {
+                    let abort = t.abort_handle();
+                    match tokio::time::timeout_at(deadline, t).await {
+                        Ok(Ok(Err(oe))) => tracing::warn!("output error: {oe}"),
+                        Err(_) => abort.abort(),
+                        _ => {}
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         let voice = cfg.mode == Mode::Airband;
         for (freq, count, crc_ok) in &stats {
