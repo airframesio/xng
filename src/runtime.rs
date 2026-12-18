@@ -1421,6 +1421,14 @@ impl ModeChannel {
     }
 }
 
+/// One channel's VDL2 frames as its `ChannelOut`.
+fn vdl2_channel_out(frames: &[xng_mode_vdl2::Vdl2Frame], freq: u64, level: f32, prov: &Provenance) -> ChannelOut {
+    let seen = frames.len() as u64;
+    let ok = frames.iter().filter(|f| f.acars.as_ref().map(|a| a.crc_ok).unwrap_or(true)).count() as u64;
+    let msgs = frames.iter().map(|f| xng_mode_vdl2::to_message(f, freq, level, prov.clone())).collect();
+    ChannelOut { freq, level, msgs, seen, ok }
+}
+
 /// Wideband Iridium frames as messages: each burst's offset from the capture
 /// centre and the signal level when its burst finished.
 fn iridium_wide_messages(
@@ -1442,6 +1450,27 @@ impl ModeChannel {
     /// and an ident still being keyed, a sonde frame cut short, a navaid's
     /// last partial report interval.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        // VDL2: a timing retry, or a burst cut off, still waiting on samples.
+        if let Self::Vdl2(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, dec.channel_rate());
+            let frames = dec.finish();
+            out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(), &prov));
+            return;
+        }
+        if let Self::Vdl2Shared(dec) = self {
+            // One row per channel, in order: rows map to channels by position.
+            let mut decoded = dec.finish().into_iter().peekable();
+            for (k, &freq) in freqs.iter().enumerate() {
+                let frames = match decoded.peek() {
+                    Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
+                    _ => Vec::new(),
+                };
+                let prov = base.for_channel(base_index + k, freq, dec.channel_rate());
+                out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(k), &prov));
+            }
+            return;
+        }
         if let Self::IridiumWide(dec) = self {
             // Bursts still demodulating on the worker pool at end of stream.
             let freq = freqs[0];

@@ -236,8 +236,19 @@ impl ChannelBack {
             }
             None => channel,
         };
+        let bursts = self.demod.process(selected, &self.rs);
+        self.frames(bursts, now)
+    }
+
+    /// End of input: the bursts the demod still holds ([`demod::Vdl2Demod::finish`]).
+    fn finish(&mut self, now: f64) -> Vec<Vdl2Frame> {
+        let bursts = self.demod.finish(&self.rs);
+        self.frames(bursts, now)
+    }
+
+    fn frames(&mut self, bursts: Vec<demod::Burst>, now: f64) -> Vec<Vdl2Frame> {
         let mut out = Vec::new();
-        for burst in self.demod.process(selected, &self.rs) {
+        for burst in bursts {
             for frame in burst.frames {
                 let mut f = self.frames.decode_frame(frame, now);
                 f.rs_corrected = burst.rs_corrected;
@@ -297,6 +308,12 @@ impl Vdl2ChannelDecoder {
             None => input,
         };
         self.back.process(channel, now)
+    }
+
+    /// End of input: decode what the demod still holds. Call once, after
+    /// the last `process`.
+    pub fn finish(&mut self) -> Vec<Vdl2Frame> {
+        self.back.finish(self.samples_seen as f64 / self.input_rate)
     }
 
     pub fn level_dbfs(&self) -> f32 {
@@ -526,6 +543,20 @@ impl Vdl2MultiChannelDecoder {
         let mut out = Vec::new();
         for (i, (back, buf)) in self.backs.iter_mut().zip(&self.channel_bufs).enumerate() {
             let frames = back.process(buf, now);
+            if !frames.is_empty() {
+                out.push((i, frames));
+            }
+        }
+        out
+    }
+
+    /// End of input: decode what each channel's demod still holds, as
+    /// `process` returns frames. Call once, after the last `process`.
+    pub fn finish(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
+        let now = self.samples_seen as f64 / self.input_rate;
+        let mut out = Vec::new();
+        for (i, back) in self.backs.iter_mut().enumerate() {
+            let frames = back.finish(now);
             if !frames.is_empty() {
                 out.push((i, frames));
             }

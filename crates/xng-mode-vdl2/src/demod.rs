@@ -293,6 +293,9 @@ struct Collecting {
     /// Outcome of Pass 0 so final failure attribution and rewind semantics
     /// reflect Pass 0 rather than whichever shifted pass ran last.
     pass0_fail: Pass0Fail,
+    /// Pass 0's collection when it failed RS and `VDL2_DUMP_BITS` is set,
+    /// carried through the retries so the RS-failure dump shows that pass.
+    rs_dump: Option<Box<RsDump>>,
     /// Descrambled bits collected so far.
     bits: Vec<u8>,
     /// Per-symbol decision confidence: |phase residual| at the π/4 grid
@@ -316,6 +319,14 @@ struct Collecting {
     /// what the gate saw when it accepted this candidate, not whatever it
     /// has drifted to since.
     lock_noise: f32,
+}
+
+/// The collection that failed RS on Pass 0, kept for the `VDL2_DUMP_BITS`
+/// dump while later passes reuse the live buffers.
+struct RsDump {
+    needed: usize,
+    bits: Vec<u8>,
+    conf: Vec<f32>,
 }
 
 /// Why a `Collect` ended without a decoded burst.
@@ -723,6 +734,7 @@ impl Vdl2Demod {
             beta,
             pass,
             pass0_fail,
+            rs_dump: None,
             bits: std::mem::take(&mut self.spare.0),
             conf: std::mem::take(&mut self.spare.1),
             scr: Scrambler::new(),
@@ -738,7 +750,7 @@ impl Vdl2Demod {
     /// then timing-shifted DF-DD passes when `self.retime` is enabled).
     /// Once every pass has failed, or the next pass's start lies outside the
     /// buffer, the burst is given up through [`Self::finalize_failure`].
-    fn next_pass(&mut self, c: Collecting, cur_fail: Pass0Fail) {
+    fn next_pass(&mut self, mut c: Collecting, cur_fail: Pass0Fail) {
         let max_pass = if self.retime { PASSES.len() - 1 } else { 1 };
         let pass0_fail = if c.pass == 0 { cur_fail } else { c.pass0_fail };
         let next = c.pass + 1;
@@ -747,12 +759,24 @@ impl Vdl2Demod {
             self.finalize_failure(c, cur_fail);
             return;
         }
+        // Recycling clears Pass 0's buffers: keep them for the dump.
+        let rs_dump = if c.pass == 0 {
+            match (cur_fail, c.needed, &self.dump_dir) {
+                (Pass0Fail::Rs, Some(needed), Some(_)) => {
+                    Some(Box::new(RsDump { needed, bits: c.bits.clone(), conf: c.conf.clone() }))
+                }
+                _ => None,
+            }
+        } else {
+            c.rs_dump.take()
+        };
         self.recycle(c);
         if self.debug {
             eprintln!("RETRY pass={next} uw={uw}");
         }
         // The sample was checked above, so this cannot come back empty.
-        if let Some(col) = self.start_collect(uw, cfo, next, pass0_fail) {
+        if let Some(mut col) = self.start_collect(uw, cfo, next, pass0_fail) {
+            col.rs_dump = rs_dump;
             self.state = State::Collect(col);
         } else {
             self.state = State::Hunt;
@@ -797,21 +821,15 @@ impl Vdl2Demod {
                     eprintln!("RSFAIL uw={}", c.uw_start);
                 }
                 if let Some(dir) = &self.dump_dir {
-                    if let Some(n) = c.needed {
-                        let tl_bits = n.saturating_sub(HEADER_BITS);
-                        use std::sync::atomic::AtomicU32;
-                        static N: AtomicU32 = AtomicU32::new(0);
-                        let k = N.fetch_add(1, AOrd::Relaxed);
-                        let _ = std::fs::write(
-                            format!("{dir}/rx_tl{tl_bits}_{k}_at{}.bits", c.uw_start as u64),
-                            &c.bits[HEADER_BITS..n.min(c.bits.len())],
-                        );
-                        let conf_txt: String =
-                            c.conf.iter().map(|v| format!("{v:.3}\n")).collect();
-                        let _ = std::fs::write(
-                            format!("{dir}/rx_tl{tl_bits}_{k}_at{}.conf", c.uw_start as u64),
-                            conf_txt,
-                        );
+                    // The pass that failed RS: Pass 0, kept aside if
+                    // later passes ran.
+                    let failed = match c.rs_dump.as_deref() {
+                        Some(d) => Some((d.needed, &d.bits, &d.conf)),
+                        None if c.pass == 0 => c.needed.map(|n| (n, &c.bits, &c.conf)),
+                        None => None,
+                    };
+                    if let Some((n, bits, conf)) = failed {
+                        dump_rs_fail(dir, c.uw_start, n, bits, conf);
                     }
                 }
                 STAT_RS_FAIL.fetch_add(1, AOrd::Relaxed);
@@ -835,6 +853,36 @@ impl Vdl2Demod {
         self.spare = (bits, conf);
     }
 
+    /// End of input: a collection still waiting for samples (a retry pass,
+    /// or a burst the input cut off) is given up, and the samples behind it
+    /// are hunted, so a complete burst there is not lost. Call once, after
+    /// the last `process`; a live stream never ends this way.
+    pub fn finish(&mut self, rs: &ReedSolomon) -> Vec<Burst> {
+        let mut out = Vec::new();
+        loop {
+            out.extend(self.run(rs));
+            let State::Collect(c) = std::mem::replace(&mut self.state, State::Hunt) else {
+                break;
+            };
+            // Still the hunt's position past the UW's trigger.
+            let hunt_cursor = self.cursor;
+            let uw = c.uw_start;
+            if c.pass == 0 {
+                // Cut off on its first pass: no outcome to count.
+                self.recycle(*c);
+            } else {
+                // Pass 0 failed; account for it as if every pass had.
+                self.finalize_failure(*c, Pass0Fail::None);
+            }
+            // Skip this UW if it is found again, and never step back: the
+            // samples before `hunt_cursor` have been hunted, so each round
+            // moves forward and the loop ends.
+            self.last_rs_fail = uw;
+            self.cursor = self.cursor.max(hunt_cursor);
+        }
+        out
+    }
+
     pub fn process(&mut self, input: &[Complex<f32>], rs: &ReedSolomon) -> Vec<Burst> {
         self.buf.extend_from_slice(input);
         for x in input {
@@ -852,6 +900,33 @@ impl Vdl2Demod {
         if let Some(f) = self.floor.value {
             self.noise = self.noise.min(f * FLOOR_CEILING_RATIO);
         }
+        let out = self.run(rs);
+
+        // Drop consumed samples (keep a tail behind the active position).
+        // While collecting, retain everything back to the UW that started
+        // the collection: if the header was a false decode with a bogus
+        // length, the RS failure rewinds the hunt to uw_start + 1, and
+        // any real burst inside the consumed span must still be in the
+        // buffer. Worst case (max TL ≈ 6240 symbols) this holds ~150 KB
+        // of samples at the 50 kHz channel rate.
+        let active = match self.startup {
+            Startup::Watching { from, .. } => self.active().min(from),
+            Startup::Seeding | Startup::Settled => self.active(),
+        };
+        let keep_from = (active - self.start_abs - 4.0 * self.sps).max(0.0) as usize;
+        if keep_from > 0 && keep_from <= self.buf.len() {
+            self.buf.drain(..keep_from);
+            self.start_abs += keep_from as f64;
+        }
+        if settled {
+            // Release the startup retention's capacity once.
+            self.buf.shrink_to_fit();
+        }
+        out
+    }
+
+    /// Hunt and collect over the samples held until more are needed.
+    fn run(&mut self, rs: &ReedSolomon) -> Vec<Burst> {
         let mut out = Vec::new();
 
         loop {
@@ -961,27 +1036,6 @@ impl Vdl2Demod {
                 },
             }
         }
-
-        // Drop consumed samples (keep a tail behind the active position).
-        // While collecting, retain everything back to the UW that started
-        // the collection: if the header was a false decode with a bogus
-        // length, the RS failure rewinds the hunt to uw_start + 1, and
-        // any real burst inside the consumed span must still be in the
-        // buffer. Worst case (max TL ≈ 6240 symbols) this holds ~150 KB
-        // of samples at the 50 kHz channel rate.
-        let active = match self.startup {
-            Startup::Watching { from, .. } => self.active().min(from),
-            Startup::Seeding | Startup::Settled => self.active(),
-        };
-        let keep_from = (active - self.start_abs - 4.0 * self.sps).max(0.0) as usize;
-        if keep_from > 0 && keep_from <= self.buf.len() {
-            self.buf.drain(..keep_from);
-            self.start_abs += keep_from as f64;
-        }
-        if settled {
-            // Release the startup retention's capacity once.
-            self.buf.shrink_to_fit();
-        }
         out
     }
 
@@ -1025,6 +1079,21 @@ impl Vdl2Demod {
     }
 }
 
+/// Write the `VDL2_DUMP_BITS` files of a burst that failed RS: its data bits
+/// (after the header) and per-symbol decision confidences.
+fn dump_rs_fail(dir: &str, uw_start: f64, n: usize, bits: &[u8], conf: &[f32]) {
+    use std::sync::atomic::AtomicU32;
+    static N: AtomicU32 = AtomicU32::new(0);
+    let tl_bits = n.saturating_sub(HEADER_BITS);
+    let k = N.fetch_add(1, AOrd::Relaxed);
+    let _ = std::fs::write(
+        format!("{dir}/rx_tl{tl_bits}_{k}_at{}.bits", uw_start as u64),
+        &bits[HEADER_BITS..n.min(bits.len())],
+    );
+    let conf_txt: String = conf.iter().map(|v| format!("{v:.3}\n")).collect();
+    let _ = std::fs::write(format!("{dir}/rx_tl{tl_bits}_{k}_at{}.conf", uw_start as u64), conf_txt);
+}
+
 /// EVM-derived SNR (dB) from the per-symbol phase-decision residuals (radians)
 /// accumulated during a burst: `snr ≈ 1 / EVM²`, with `EVM² = mean(residual²)`
 /// (small-angle PSK). A pure quality metric — higher means cleaner symbols.
@@ -1034,4 +1103,132 @@ fn evm_snr_db(residuals: &[f32]) -> f32 {
     }
     let evm2 = residuals.iter().map(|r| r * r).sum::<f32>() / residuals.len() as f32;
     -10.0 * evm2.max(1e-9).log10()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avlc::{encode_address, AddressType};
+    use crate::modulate::burst_iq_shaped;
+
+    const RATE: f64 = 50_000.0;
+
+    fn frames(tag: u8) -> Vec<Vec<u8>> {
+        let mut f = Vec::new();
+        f.extend(encode_address(AddressType::GroundIcao, 0x10A234, false, false));
+        f.extend(encode_address(AddressType::Aircraft, 0x800F5C, true, true));
+        f.push(0x01);
+        f.extend((0..120usize).map(|i| (i * 37 + tag as usize) as u8));
+        vec![f]
+    }
+
+    fn rng(mut seed: u64) -> impl FnMut() -> f32 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f32 / u64::MAX as f32) * 2.0 - 1.0
+        }
+    }
+
+    /// Low-level noise over `iq`, so the noise floor is not zero.
+    fn add_noise(iq: &mut [Complex<f32>], seed: u64) {
+        let mut r = rng(seed);
+        for s in iq {
+            *s += Complex::new(r() * 0.005, r() * 0.005);
+        }
+    }
+
+    /// A burst whose middle 30% is replaced by random phases at full power:
+    /// its header decodes and no pass gets through RS.
+    fn wrecked_burst(tag: u8) -> Vec<Complex<f32>> {
+        let mut b = burst_iq_shaped(&frames(tag), RATE, 0.0, 0.5);
+        let (lo, hi) = (b.len() * 4 / 10, b.len() * 7 / 10);
+        let mut r = rng(0x5eed);
+        for s in &mut b[lo..hi] {
+            *s = Complex::from_polar(0.5, r() * PI);
+        }
+        b
+    }
+
+    /// A demod holding `iq` with the noise floor `process` would seed from
+    /// it, for driving the hunt and collection by hand.
+    fn holding(iq: &[Complex<f32>]) -> Vdl2Demod {
+        let mut d = Vdl2Demod::new(RATE);
+        d.floor.push(iq);
+        if let Some(seed) = d.floor.seed.take() {
+            d.noise = d.noise.max(seed);
+        }
+        d.buf = iq.to_vec();
+        d
+    }
+
+    #[test]
+    fn rs_fail_dump_holds_the_pass_that_failed_rs() {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(wrecked_burst(11));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 5_000]);
+        add_noise(&mut iq, 1);
+        let rs = interleave::vdl2_rs();
+
+        // Pass 0 by hand: what the dump must hold.
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None).unwrap();
+        assert!(matches!(d.collect(&mut c), Some(Ok(()))));
+        let n = c.needed.unwrap();
+        let tl = n - HEADER_BITS;
+        assert!(
+            interleave::deinterleave_soft(&c.bits[HEADER_BITS..n], &c.conf, HEADER_BITS, tl, &rs).is_none(),
+            "pass 0 must fail RS for this test"
+        );
+        let want = c.bits[HEADER_BITS..n].to_vec();
+
+        let dir = std::env::temp_dir().join(format!("vdl2-rsdump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Vdl2Demod::new(RATE);
+        d.dump_dir = Some(dir.to_str().unwrap().to_string());
+        assert!(d.process(&iq, &rs).is_empty());
+        let dumps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "bits"))
+            .collect();
+        let got = dumps.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dumps.len(), 1, "one RS-failure dump: {dumps:?}");
+        let name = dumps[0].file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.starts_with(&format!("rx_tl{tl}_")), "{name}");
+        assert!(got[0] == want, "the dump must hold pass 0's bits, not a later pass's");
+    }
+
+    #[test]
+    fn finish_hunts_past_a_retry_the_input_ended_inside() {
+        // Burst A fails; B follows it closely; the input ends soon after B.
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(wrecked_burst(11));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 40]);
+        let b_frames = frames(23);
+        iq.extend(burst_iq_shaped(&b_frames, RATE, 0.0, 0.5));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 100]);
+        add_noise(&mut iq, 2);
+        let rs = interleave::vdl2_rs();
+
+        // A retry of A that took a header length running past the input
+        // (power stays up through B, so the dropout gate does not end it).
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW of A");
+        let mut c = d.start_collect(uw, theta, 2, Pass0Fail::Rs).unwrap();
+        c.needed = Some(HEADER_BITS + 3 * iq.len());
+        d.state = State::Collect(c);
+
+        assert!(d.process(&[], &rs).is_empty(), "the retry waits for samples");
+        assert!(matches!(d.state, State::Collect(_)));
+        let got = d.finish(&rs);
+        let truth = avlc::build(&b_frames);
+        assert!(got.iter().any(|b| b.bits == truth), "B decoded at end of input");
+        assert!(matches!(d.state, State::Hunt));
+        assert!(d.finish(&rs).is_empty(), "nothing left on a second finish");
+    }
 }
