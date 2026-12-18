@@ -2222,15 +2222,26 @@ pub(crate) fn decode_loop(
     for group in &mut groups {
         out.clear();
         group.dec.finish(&group.freqs, group.base_index, &base, &mut out);
+        // The same accounting as a chunk's frames, so the live counters
+        // match the session totals.
         for (k, co) in out.drain(..).enumerate() {
             let row = &mut stats[group.base_index + k];
             row.1 += co.seen;
             row.2 += co.ok;
+            let (seen, ok) = (row.1, row.2);
+            if let Some((state, _, _)) = &live {
+                let fec: u64 =
+                    co.msgs.iter().map(|m| m.decode.fec_corrected.unwrap_or(0) as u64).sum();
+                state.record_fec(co.freq, fec);
+            }
             for msg in co.msgs {
                 publish_msg(
                     msg, co.freq, &mut dedup, reasm.as_deref_mut(), &label_filter,
                     &ais_filter, &mut ais_gate, &live, &bus,
                 );
+            }
+            if let Some((state, _, _)) = &live {
+                state.record_channel(co.freq, seen, ok, co.level);
             }
         }
     }

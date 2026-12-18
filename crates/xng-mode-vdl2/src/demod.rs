@@ -714,13 +714,15 @@ impl Vdl2Demod {
     }
 
     /// A collection from the UW at `uw_pos` with preamble-fit carrier
-    /// rotation `theta`, using `PASSES[pass]`.
+    /// rotation `theta`, using `PASSES[pass]`. `lock_noise` is the noise
+    /// floor when the burst was locked: a retry keeps Pass 0's.
     fn start_collect(
         &mut self,
         uw_pos: f64,
         theta: f32,
         pass: usize,
         pass0_fail: Pass0Fail,
+        lock_noise: f32,
     ) -> Option<Box<Collecting>> {
         let (shift, beta) = PASSES[pass];
         let last_uw = uw_pos + (15.0 + shift) * self.sps;
@@ -742,7 +744,7 @@ impl Vdl2Demod {
             dropout_energy: 0.0,
             dropout_syms: 0,
             dropout_low_run: 0,
-            lock_noise: self.noise,
+            lock_noise,
         }))
     }
 
@@ -754,7 +756,7 @@ impl Vdl2Demod {
         let max_pass = if self.retime { PASSES.len() - 1 } else { 1 };
         let pass0_fail = if c.pass == 0 { cur_fail } else { c.pass0_fail };
         let next = c.pass + 1;
-        let (uw, cfo) = (c.uw_start, c.cfo);
+        let (uw, cfo, lock_noise) = (c.uw_start, c.cfo, c.lock_noise);
         if c.pass >= max_pass || self.sample(uw + (15.0 + PASSES[next].0) * self.sps).is_none() {
             self.finalize_failure(c, cur_fail);
             return;
@@ -775,7 +777,7 @@ impl Vdl2Demod {
             eprintln!("RETRY pass={next} uw={uw}");
         }
         // The sample was checked above, so this cannot come back empty.
-        if let Some(mut col) = self.start_collect(uw, cfo, next, pass0_fail) {
+        if let Some(mut col) = self.start_collect(uw, cfo, next, pass0_fail, lock_noise) {
             col.rs_dump = rs_dump;
             self.state = State::Collect(col);
         } else {
@@ -938,7 +940,7 @@ impl Vdl2Demod {
                         self.set_cursor(uw_pos + 17.0 * self.sps);
                     }
                     Some((uw_pos, theta)) => {
-                        if let Some(col) = self.start_collect(uw_pos, theta, 0, Pass0Fail::None) {
+                        if let Some(col) = self.start_collect(uw_pos, theta, 0, Pass0Fail::None, self.noise) {
                             self.state = State::Collect(col);
                         } else {
                             // The UW fit just read these samples, so this
@@ -1174,7 +1176,7 @@ mod tests {
         // Pass 0 by hand: what the dump must hold.
         let mut d = holding(&iq);
         let (uw, theta) = d.hunt().expect("UW");
-        let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None).unwrap();
+        let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
         assert!(matches!(d.collect(&mut c), Some(Ok(()))));
         let n = c.needed.unwrap();
         let tl = n - HEADER_BITS;
@@ -1204,6 +1206,25 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_keeps_the_lock_time_noise_floor() {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(wrecked_burst(11));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 5_000]);
+        add_noise(&mut iq, 3);
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
+        let lock = c.lock_noise;
+        // The floor rises while Pass 0 runs (e.g. the startup seed).
+        d.noise = lock * 1000.0;
+        d.next_pass(*c, Pass0Fail::Rs);
+        match &d.state {
+            State::Collect(r) => assert_eq!((r.pass, r.lock_noise), (1, lock)),
+            State::Hunt => panic!("expected a retry"),
+        }
+    }
+
+    #[test]
     fn finish_hunts_past_a_retry_the_input_ended_inside() {
         // Burst A fails; B follows it closely; the input ends soon after B.
         let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
@@ -1219,7 +1240,7 @@ mod tests {
         // (power stays up through B, so the dropout gate does not end it).
         let mut d = holding(&iq);
         let (uw, theta) = d.hunt().expect("UW of A");
-        let mut c = d.start_collect(uw, theta, 2, Pass0Fail::Rs).unwrap();
+        let mut c = d.start_collect(uw, theta, 2, Pass0Fail::Rs, d.noise).unwrap();
         c.needed = Some(HEADER_BITS + 3 * iq.len());
         d.state = State::Collect(c);
 
