@@ -268,6 +268,8 @@ enum Pass0Fail {
     Dropout,
     Fcs,
     Rs,
+    /// The input ended inside Pass 0 (see [`Vdl2Demod::finish`]).
+    Truncated,
 }
 
 struct Collecting {
@@ -818,6 +820,11 @@ impl Vdl2Demod {
                 self.last_rs_fail = c.uw_start;
                 self.set_cursor(c.uw_start + 1.0);
             }
+            Pass0Fail::Truncated => {
+                // No outcome to count. Skip this UW if it is found again; the
+                // hunt goes on from where it stood.
+                self.last_rs_fail = c.uw_start;
+            }
             Pass0Fail::Rs | Pass0Fail::None => {
                 if self.debug {
                     eprintln!("RSFAIL uw={}", c.uw_start);
@@ -855,10 +862,12 @@ impl Vdl2Demod {
         self.spare = (bits, conf);
     }
 
-    /// End of input: a collection still waiting for samples (a retry pass,
-    /// or a burst the input cut off) is given up, and the samples behind it
-    /// are hunted, so a complete burst there is not lost. Call once, after
-    /// the last `process`; a live stream never ends this way.
+    /// End of input: a pass still waiting for samples (its header declared
+    /// more than the input holds) counts as failed, and the burst's remaining
+    /// passes run over the samples held: a later pass may read a header that
+    /// fits. Once a burst is decoded or given up, the samples behind it are
+    /// hunted, so a complete burst there is not lost. Call once, after the
+    /// last `process`; a live stream never ends this way.
     pub fn finish(&mut self, rs: &ReedSolomon) -> Vec<Burst> {
         let mut out = Vec::new();
         loop {
@@ -866,21 +875,9 @@ impl Vdl2Demod {
             let State::Collect(c) = std::mem::replace(&mut self.state, State::Hunt) else {
                 break;
             };
-            // Still the hunt's position past the UW's trigger.
-            let hunt_cursor = self.cursor;
-            let uw = c.uw_start;
-            if c.pass == 0 {
-                // Cut off on its first pass: no outcome to count.
-                self.recycle(*c);
-            } else {
-                // Pass 0 failed; account for it as if every pass had.
-                self.finalize_failure(*c, Pass0Fail::None);
-            }
-            // Skip this UW if it is found again, and never step back: the
-            // samples before `hunt_cursor` have been hunted, so each round
-            // moves forward and the loop ends.
-            self.last_rs_fail = uw;
-            self.cursor = self.cursor.max(hunt_cursor);
+            // Each round ends a pass, and a burst has at most `PASSES.len()`,
+            // so the loop ends.
+            self.next_pass(*c, Pass0Fail::Truncated);
         }
         out
     }
@@ -1086,7 +1083,8 @@ impl Vdl2Demod {
 fn dump_rs_fail(dir: &str, uw_start: f64, n: usize, bits: &[u8], conf: &[f32]) {
     use std::sync::atomic::AtomicU32;
     static N: AtomicU32 = AtomicU32::new(0);
-    let tl_bits = n.saturating_sub(HEADER_BITS);
+    // The header's transmission length (`n` also counts the RS check bits).
+    let tl_bits = bits[..HEADER_BITS].try_into().ok().and_then(header::decode).unwrap_or(0);
     let k = N.fetch_add(1, AOrd::Relaxed);
     let _ = std::fs::write(
         format!("{dir}/rx_tl{tl_bits}_{k}_at{}.bits", uw_start as u64),
@@ -1179,7 +1177,9 @@ mod tests {
         let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
         assert!(matches!(d.collect(&mut c), Some(Ok(()))));
         let n = c.needed.unwrap();
-        let tl = n - HEADER_BITS;
+        let hdr: [u8; HEADER_BITS] = c.bits[..HEADER_BITS].try_into().unwrap();
+        let tl = header::decode(&hdr).unwrap() as usize;
+        assert!(n > HEADER_BITS + tl, "n also counts the RS check bits");
         assert!(
             interleave::deinterleave_soft(&c.bits[HEADER_BITS..n], &c.conf, HEADER_BITS, tl, &rs).is_none(),
             "pass 0 must fail RS for this test"
@@ -1222,6 +1222,30 @@ mod tests {
             State::Collect(r) => assert_eq!((r.pass, r.lock_noise), (1, lock)),
             State::Hunt => panic!("expected a retry"),
         }
+    }
+
+    #[test]
+    fn finish_runs_the_remaining_passes_over_a_burst_the_input_ended_inside() {
+        // A clean burst, but the pass under way read a header longer than
+        // the input: a later pass reads the right one and decodes it.
+        let a_frames = frames(31);
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(burst_iq_shaped(&a_frames, RATE, 0.0, 0.5));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 200]);
+        add_noise(&mut iq, 4);
+        let rs = interleave::vdl2_rs();
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let mut c = d.start_collect(uw, theta, 1, Pass0Fail::Header, d.noise).unwrap();
+        c.needed = Some(HEADER_BITS + 3 * iq.len());
+        d.state = State::Collect(c);
+        // Past the UW, so a re-hunt cannot find the burst again: only its
+        // remaining passes can decode it.
+        d.cursor = uw + 17.0 * d.sps;
+
+        assert!(d.process(&[], &rs).is_empty());
+        let got = d.finish(&rs);
+        assert!(got.iter().any(|b| b.bits == avlc::build(&a_frames)), "a later pass decodes it");
     }
 
     #[test]
