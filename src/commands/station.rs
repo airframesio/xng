@@ -670,11 +670,7 @@ pub fn build(
         for &i in group {
             let mode: xng_types::Mode =
                 tunes[i].mode.parse().map_err(|e: String| anyhow::anyhow!("{label}: {e}"))?;
-            let channels = tunes[i]
-                .channels
-                .iter()
-                .map(|c| crate::freq::parse_hz(c))
-                .collect::<anyhow::Result<Vec<u64>>>()?;
+            let channels = crate::tuning::parse_channels(&tunes[i].channels)?;
             members.push(crate::shared_capture::Member { mode, auto: channels.is_empty(), channels });
         }
         // One gain for the radio.

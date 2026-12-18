@@ -7,7 +7,7 @@
 use clap::{Args, Parser, Subcommand};
 use xng::sdr_open::open_sdr_for;
 use xng::tuning::{self, parse_receiver_pos, parse_tune, resolve_tune_auto};
-use xng::{commands, freq, outputs, runtime, satmap, sdr_args, tui};
+use xng::{commands, outputs, runtime, satmap, sdr_args, tui};
 use xng::outputs::console::ConsoleFormat;
 use std::path::PathBuf;
 use xng_sdr::{FileIqSource, IqFormat};
@@ -1000,10 +1000,7 @@ fn main() -> anyhow::Result<()> {
             out,
         } => {
             let mode: xng_types::Mode = mode.parse().map_err(|e: String| anyhow::anyhow!(e))?;
-            let channels = channels
-                .iter()
-                .map(|c| freq::parse_hz(c))
-                .collect::<anyhow::Result<Vec<u64>>>()?;
+            let channels = tuning::parse_channels(&channels)?;
             commands::survey::run(commands::survey::SurveyOpts {
                 sdr,
                 gain,
