@@ -135,6 +135,13 @@ fn same_frame(a: &frame::AcarsFrame, b: &frame::AcarsFrame) -> bool {
         && a.more_to_come == b.more_to_come
 }
 
+/// A live CRC-valid frame is the block the retry already reported only if it
+/// is the same message and synced where the retry recovered it; a repeat of
+/// the message from a block synced elsewhere is a transmission of its own.
+fn is_retry_copy(retry: &(frame::AcarsFrame, u64), live: &frame::AcarsFrame, live_sync: u64) -> bool {
+    same_frame(&retry.0, live) && live_sync.abs_diff(retry.1) <= RETRY_SYNC_SLACK
+}
+
 /// Per-channel demod + deframe back end (the part downstream of the DDC),
 /// shared by both the single-channel and multi-channel decoders.
 struct ChannelBack {
@@ -152,10 +159,10 @@ struct ChannelBack {
     /// Filtered-stream end position of the most recent CRC-OK frame, preventing
     /// retries from reaching back into an already-decoded burst.
     last_ok_end: u64,
-    /// The last frame the timing retry recovered, with the failed block's
-    /// `(sync_pos, end_pos)`: the main path may still finish that same block
-    /// (a shelved collector, say) and must not report it twice.
-    last_retry: Option<(frame::AcarsFrame, u64, u64)>,
+    /// The last frame the timing retry recovered, with the sync it was
+    /// recovered at: the main path may still finish that same block (a
+    /// shelved collector, say) and must not report it twice.
+    last_retry: Option<(frame::AcarsFrame, u64)>,
     /// Enable burst-buffered fixed-clock timing retry on failed bursts.
     timing_retry: bool,
     /// Squelch disabled for this channel (see
@@ -198,16 +205,17 @@ impl ChannelBack {
     /// window starts after the recovered block, and a CRC-valid copy of it
     /// that the live path completes later is suppressed (see `last_retry`).
     fn retry_window(&mut self, sync_pos: u64, end_pos: u64) -> Option<frame::AcarsFrame> {
-        let (rf, rec_end) = self.retry_fixed_clock(sync_pos, end_pos)?;
+        let (rf, rec_sync, rec_end) = self.retry_fixed_clock(sync_pos, end_pos)?;
         self.last_ok_end = rec_end;
-        self.last_retry = Some((rf.clone(), sync_pos, rec_end));
+        self.last_retry = Some((rf.clone(), rec_sync));
         Some(rf)
     }
 
     /// Re-demodulate a failed block's window at fixed clock phases. Returns
-    /// the recovered frame and the filtered-stream position where it ended
-    /// (which can be well before `end_pos`, e.g. after a runaway).
-    fn retry_fixed_clock(&mut self, sync_pos: u64, end_pos: u64) -> Option<(frame::AcarsFrame, u64)> {
+    /// the recovered frame and the filtered-stream positions of its sync and
+    /// of where it ended (which can be well before `end_pos`, e.g. after a
+    /// runaway).
+    fn retry_fixed_clock(&mut self, sync_pos: u64, end_pos: u64) -> Option<(frame::AcarsFrame, u64, u64)> {
         let win_start = sync_pos.saturating_sub(RETRY_LEAD_IN).max(self.last_ok_end);
         let win_end = self.demod.filtered_pos().max(end_pos);
         if win_end <= win_start + RETRY_MIN_SAMPLES as u64 {
@@ -234,7 +242,7 @@ impl ChannelBack {
                     continue;
                 }
                 if seen.iter().any(|(p, g)| *p != pi && same_frame(g, &f)) {
-                    return Some((f, pos));
+                    return Some((f, def.emitted_sync_pos(), pos));
                 }
                 seen.push((pi, f));
             }
@@ -277,9 +285,7 @@ impl ChannelBack {
                         // The retry already reported this block (a later,
                         // retransmitted copy starts after it and is kept).
                         let sync = self.deframer.emitted_sync_pos();
-                        if self.last_retry.take().is_some_and(|(r, s, e)| {
-                            same_frame(&r, &f) && sync + RETRY_SYNC_SLACK >= s && sync <= e
-                        }) {
+                        if self.last_retry.take().is_some_and(|r| is_retry_copy(&r, &f, sync)) {
                             continue;
                         }
                         frames.push(f);
@@ -594,5 +600,43 @@ pub fn to_message(
         },
         raw: Some(f.raw.clone()),
         source,
+    }
+}
+
+#[cfg(test)]
+mod retry_copy_tests {
+    use super::*;
+
+    fn msg(text: &str) -> frame::AcarsFrame {
+        frame::AcarsFrame {
+            mode: '2',
+            tail: Some("N471XG".into()),
+            ack: None,
+            label: "Q0".into(),
+            block_id: Some('5'),
+            downlink: true,
+            msg_num: Some("M01A".into()),
+            flight: Some("XG0042".into()),
+            text: text.into(),
+            more_to_come: false,
+            crc_ok: true,
+            parity_errors: 0,
+            fixed_bits: 0,
+            raw: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn only_a_live_frame_synced_where_the_retry_recovered_it_is_a_copy() {
+        let retry = (msg("HELLO"), 10_000);
+        // The same block, a few bits off between the two timing paths.
+        assert!(is_retry_copy(&retry, &msg("HELLO"), 10_000 + RETRY_SYNC_SLACK));
+        assert!(is_retry_copy(&retry, &msg("HELLO"), 10_000 - RETRY_SYNC_SLACK));
+        // The same message from a block synced elsewhere, even one that
+        // starts before the recovered block ended, is its own transmission.
+        assert!(!is_retry_copy(&retry, &msg("HELLO"), 10_000 + RETRY_SYNC_SLACK + 1));
+        assert!(!is_retry_copy(&retry, &msg("HELLO"), 10_000 + 2_000));
+        // A different message at the same sync isn't a copy either.
+        assert!(!is_retry_copy(&retry, &msg("WORLD"), 10_000));
     }
 }

@@ -294,6 +294,17 @@ impl Deframer {
             self.emitted_sync = shelved_sync;
             return Some(f);
         }
+        if let Some(f) = frame.as_ref().filter(|f| !f.crc_ok && self.shelved.is_some()) {
+            // A failure that ends while the shelf is still open is newer than
+            // the shelved block: it waits behind it with its window, so
+            // failures come out oldest first (and go if the shelf is valid).
+            let w = self.failed_window.take().unwrap_or((self.sync_pos, pos));
+            self.behind_shelf.push((f.clone(), w));
+            if self.failed_window.is_none() {
+                self.failed_window = shelved_window;
+            }
+            return None;
+        }
         if frame.is_some() {
             self.emitted_sync = self.sync_pos;
         }
@@ -1223,6 +1234,47 @@ mod tests {
         assert!(frames.iter().any(|f| f.crc_ok && f.text == "TEST MESSAGE"), "{frames:?}");
         let held: Vec<_> = orphans.iter().map(|f| f.text.as_str()).collect();
         assert_eq!(held, ["ABCDE", "WXY"], "{orphans:?}");
+    }
+
+    #[test]
+    fn a_failure_ending_under_an_open_shelf_comes_out_after_the_older_ones() {
+        // As above, but C fails CRC (two flipped bits keep its parity) and
+        // A's shelf runs on until it runs away. A and B came first.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut c = frame_octets(&FrameSpec { text: "QRSTUVWX", ..downlink_spec() });
+        let at = c.iter().position(|o| o & 0x7F == b'T').unwrap();
+        c[at] ^= 0x03;
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("ABCDEFGH", 'F')));
+        bits.extend([1, 0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("WXYZ1234", 'Z')));
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        let c_sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&c));
+        bits.extend(vec![1u8; MAX_CHARS * 8 + 64]);
+
+        let mut d = Deframer::new();
+        let mut out = Vec::new();
+        for (pos, &b) in bits.iter().enumerate() {
+            let f = d.push_bit_soft_pos(b, f32::INFINITY, pos as u64);
+            // A channel reports orphans ahead of the step's own frame.
+            while let Some((o, w)) = d.take_orphan_window() {
+                out.push((o, Some(w)));
+            }
+            out.extend(f.map(|f| (f, None)));
+        }
+        let texts: Vec<_> = out.iter().map(|(f, _)| f.text.as_str()).collect();
+        assert_eq!(texts.first(), Some(&"ABCDE"), "{texts:?}");
+        assert_eq!(texts.get(1), Some(&"WXY"), "{texts:?}");
+        let c_out = out.iter().position(|(f, _)| f.text.starts_with("QRS")).expect("C is reported");
+        assert!(c_out >= 2, "{texts:?}");
+        // C keeps its own window for the retry.
+        assert_eq!(out[c_out].1.map(|w| w.0), Some(c_sync), "{out:?}");
+        assert!(out.iter().all(|(f, _)| !f.crc_ok), "{texts:?}");
     }
 
     #[test]
