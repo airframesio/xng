@@ -257,6 +257,7 @@ impl AirframesToml {
             ("ais", &self.ais, Mode::Ais),
             ("aero", &self.aero, Mode::AeroL),
             ("iridium", &self.iridium, Mode::Iridium),
+            ("sonde", &self.sonde, Mode::Sonde),
         ];
         for (name, block, mode) in blocks {
             let Some(targets) = block.as_ref().and_then(|b| b.targets.as_ref()) else {
@@ -1222,6 +1223,22 @@ mode = "vdl2"
         let r = airframes_router(&f);
         let target = r.resolve(xng_types::Mode::Vdl2, Some("rtl-vdl2")).expect("VDL2 routed");
         assert_eq!(target.port, 5552);
+    }
+
+    #[test]
+    fn sonde_targets_are_checked_like_the_other_modes() {
+        let toml = r#"
+station-id = "XX-KHVN"
+[outputs.airframes]
+[outputs.airframes.sonde]
+targets = ["http://192.168.1.20:5573"]
+[[session]]
+sdr = "rtl-sonde"
+mode = "sonde"
+"#;
+        let f: StationFile = toml::from_str(toml).unwrap();
+        let e = f.outputs.airframes.as_ref().unwrap().check().unwrap_err();
+        assert!(e.contains("[outputs.airframes.sonde]") && e.contains("not http"), "{e}");
     }
 
     #[test]
