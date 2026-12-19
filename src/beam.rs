@@ -791,10 +791,11 @@ impl BeamReconstructor {
         std::env::temp_dir().join("xng_beamheard.json")
     }
 
-    /// Load the heard-beam list (tracks start empty). With no list yet, seed
-    /// it from the beams the older learned pattern (xng_beampattern.json
-    /// beside it) had confirmed, with at least [`MIN_HEARD`] footprints; this
-    /// build leaves that file untouched.
+    /// Load the heard-beam list (tracks start empty), joined with the beams
+    /// the older learned pattern (xng_beampattern.json beside it) had
+    /// confirmed, with at least [`MIN_HEARD`] footprints. Both are read every
+    /// time, so beams an older build learns during a rollback still count
+    /// after the next upgrade; this build leaves that file untouched.
     pub fn load(path: &std::path::Path) -> Self {
         let mut s = Self::default();
         if let Some(saved) = std::fs::read_to_string(path)
@@ -802,7 +803,8 @@ impl BeamReconstructor {
             .and_then(|t| serde_json::from_str::<Saved>(&t).ok())
         {
             s.heard = saved.heard;
-        } else if let Ok(txt) = std::fs::read_to_string(path.with_file_name("xng_beampattern.json")) {
+        }
+        if let Ok(txt) = std::fs::read_to_string(path.with_file_name("xng_beampattern.json")) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                 for dir in ["north", "south"] {
                     if let Some(cells) = v.pointer(&format!("/{dir}/cells")).and_then(|c| c.as_object()) {
@@ -1108,6 +1110,15 @@ mod tests {
         // An empty list never overwrites a saved one.
         BeamReconstructor::new().save(&path);
         assert_eq!(BeamReconstructor::load(&path).beams_known(), 3);
+        // A rolled-back build learns beam 7 into the old pattern: the next
+        // load still sees it beside the saved list.
+        std::fs::write(
+            dir.join("xng_beampattern.json"),
+            r#"{"north":{"cells":{"12":[1,2,3,4],"7":[1,2,3,3]}},"south":{"cells":{"30":[1,2,3,2]}}}"#,
+        )
+        .unwrap();
+        let r3 = BeamReconstructor::load(&path);
+        assert_eq!(r3.heard.iter().copied().collect::<Vec<_>>(), vec![7, 12, 30, 44]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
