@@ -214,6 +214,13 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
             }
         }
         drop(rx);
+        // A Ctrl-C while the outputs drain quits, if one of them cannot.
+        tokio::spawn(async {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                eprintln!("forced quit");
+                std::process::exit(130);
+            }
+        });
         finish_outputs(bus, tasks).await;
         let stopped = stop.load(Ordering::Relaxed);
         if stopped {

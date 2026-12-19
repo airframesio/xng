@@ -343,14 +343,8 @@ pub fn run(
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
         let stop = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
-        });
+        // A second Ctrl-C quits if an output cannot drain.
+        crate::runtime::spawn_interrupt_handler(stop.clone(), "extern");
         let count = if command.is_empty() {
             tracing::info!("reading external decoder JSON from stdin");
             pump_lines(tokio::io::stdin(), format, &station, &bus, &stop).await?
