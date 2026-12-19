@@ -141,6 +141,13 @@ pub struct Deframer {
     /// Blocks held back that way and then lost behind a restart, oldest
     /// first, each with its window (see [`Self::take_orphan`]).
     orphans: VecDeque<(AcarsFrame, (u64, u64))>,
+    /// Failures a restart replaced while a shelf was open, newer than the
+    /// shelved block: released after the shelf's own outcome, or dropped if
+    /// the shelf ends valid (they started on syncs inside a real block).
+    behind_shelf: Vec<(AcarsFrame, (u64, u64))>,
+    /// Collections started so far, so a restart is told from a completion
+    /// without relying on positions (public callers pass none).
+    starts: u64,
 }
 
 impl Deframer {
@@ -161,6 +168,8 @@ impl Deframer {
             emitted_sync: 0,
             withheld: None,
             orphans: VecDeque::new(),
+            behind_shelf: Vec::new(),
+            starts: 0,
         }
     }
 
@@ -241,6 +250,7 @@ impl Deframer {
                 if w == SYNC_PATTERN || w == SYNC_PATTERN ^ SYNC_MASK {
                     let mut old = self.clone();
                     old.restart_on_sync = false;
+                    old.orphans.clear();
                     self.shelved = Some(Box::new(old));
                 }
             }
@@ -253,20 +263,27 @@ impl Deframer {
                 let sync = old.sync_pos;
                 if !old.is_collecting() {
                     self.shelved = None;
+                    let valid = f.as_ref().is_some_and(|f| f.crc_ok);
                     // Ended without a valid CRC past a block it held back:
                     // that block is the failure to report and retry.
-                    if let Some(h) = held.filter(|_| !f.as_ref().is_some_and(|f| f.crc_ok)) {
+                    if let Some(h) = held.filter(|_| !valid) {
                         self.orphans.push_back(h);
                         w = None;
                     }
+                    self.release_behind_shelf(valid);
                 }
                 (f, w, sync)
             }
             None => (None, None, 0),
         };
+        let starts = self.starts;
         let frame = self.step(bit, soft, pos);
-        if let Some(h) = held_unshelved {
-            if self.withheld.is_none() && self.is_collecting() && self.sync_pos == pos {
+        if let Some(h) = held_unshelved.filter(|_| self.starts != starts) {
+            // Restarted on a new sync: the held block was heard, after the
+            // shelved one if that is still open.
+            if self.shelved.is_some() {
+                self.behind_shelf.push(h);
+            } else {
                 self.orphans.push_back(h);
             }
         }
@@ -282,8 +299,11 @@ impl Deframer {
         }
         if frame.as_ref().is_some_and(|f| f.crc_ok) {
             // A failure the shelf was holding back is still a block heard.
-            if let Some(h) = self.shelved.take().and_then(|mut old| old.withheld.take()) {
-                self.orphans.push_back(h);
+            if let Some(mut old) = self.shelved.take() {
+                if let Some(h) = old.withheld.take() {
+                    self.orphans.push_back(h);
+                }
+                self.release_behind_shelf(false);
             }
         }
         // A shelved block that failed is retried like any other, unless the
@@ -292,6 +312,16 @@ impl Deframer {
             self.failed_window = shelved_window;
         }
         frame
+    }
+
+    /// The shelf has ended: what waited behind it follows its outcome into
+    /// the orphans, unless the shelved block was valid.
+    fn release_behind_shelf(&mut self, shelf_valid: bool) {
+        if shelf_valid {
+            self.behind_shelf.clear();
+        } else {
+            self.orphans.extend(self.behind_shelf.drain(..));
+        }
     }
 
     fn step(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
@@ -410,6 +440,7 @@ impl Deframer {
         self.soft.clear();
         self.sync_pos = sync_pos;
         self.withheld = None;
+        self.starts += 1;
     }
 
     fn finish(&mut self) -> Option<AcarsFrame> {
@@ -1152,6 +1183,80 @@ mod tests {
             orphans.iter().any(|(f, w)| !f.crc_ok && f.text == "WXY" && *w == (b_sync, b_end)),
             "{orphans:?}"
         );
+    }
+
+    /// A block cut at a bad-parity ETX after `upto`, with junk where its
+    /// block check would be: the deframer holds it back as a failure.
+    fn held_block(text: &str, upto: char) -> Vec<u8> {
+        let mut o = frame_octets(&FrameSpec { text, ..downlink_spec() });
+        let at = o.iter().position(|c| c & 0x7F == upto as u8).unwrap();
+        o.truncate(at);
+        o.push(ETX);
+        o.extend([0x31, 0x32]);
+        o
+    }
+
+    #[test]
+    fn held_failures_come_out_oldest_first_across_a_shelf() {
+        // A is held at a bad-parity terminator and shelved by a sync inside
+        // it; B, started there, is held too and lost to a third sync while
+        // A's shelf is open. A is the older block, so it comes out first.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("ABCDEFGH", 'F')));
+        bits.extend([1, 0, 1]); // off A's character boundary
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("WXYZ1234", 'Z')));
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+        bits.extend(vec![1u8; 16]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            orphans.extend(d.take_orphan());
+        }
+        assert!(frames.iter().any(|f| f.crc_ok && f.text == "TEST MESSAGE"), "{frames:?}");
+        let held: Vec<_> = orphans.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(held, ["ABCDE", "WXY"], "{orphans:?}");
+    }
+
+    #[test]
+    fn a_held_block_repaired_under_a_shelf_is_not_reported_through_the_public_api() {
+        // A fails parity and a sync inside it starts B (A is shelved). B
+        // hits an early bad-parity ETX (held), then repairs at its real one.
+        // The public calls carry no positions: B is one valid frame, and
+        // its held partial is not a block heard.
+        let clean = frame_octets(&FrameSpec { text: "ABCDEFGHIJKL", ..downlink_spec() });
+        let mut b = clean.clone();
+        let c_idx = b.iter().skip(HEADER_LEN + 1).position(|&c| c & 0x7F == b'C').unwrap()
+            + HEADER_LEN
+            + 1;
+        b[c_idx] ^= 0x40;
+        assert_eq!(b[c_idx], ETX);
+        let mut a = frame_octets(&FrameSpec { text: "MNOPQRSTUVWX", ..downlink_spec() });
+        a[3] ^= 0x80;
+
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&a[..8]));
+        bits.extend([1, 0, 1]);
+        bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&b));
+        bits.extend(vec![1u8; 16]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for &bit in &bits {
+            frames.extend(d.push_bit_soft(bit, f32::INFINITY));
+            orphans.extend(d.take_orphan());
+        }
+        assert!(frames.iter().any(|f| f.crc_ok && f.raw == clean), "{frames:?}");
+        assert!(orphans.is_empty(), "{orphans:?}");
     }
 
     #[test]
