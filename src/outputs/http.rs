@@ -1563,15 +1563,19 @@ fn update(d: &mut Dash, m: &Message) {
             // Type-7 records carry the broadcasting satellite's ECEF position
             // (4 km units, as in ring alerts): a fix in every IBC frame.
             if let Some(sat) = get("sat") {
+                // The first record whose position is a plausible satellite
+                // (altitude on the ring alert's 6355 km convention): a
+                // garbled one ahead of it must not hide a good one.
                 let pos = details.get("assignments").and_then(Value::as_array).and_then(|a| {
-                    a.iter().find(|r| r["type"] == 7 && r["subtype"] == 4).and_then(|r| {
-                        Some([r["x"].as_i64()? as f64 * 4.0, r["y"].as_i64()? as f64 * 4.0, r["z"].as_i64()? as f64 * 4.0])
+                    a.iter().filter(|r| r["type"] == 7 && r["subtype"] == 4).find_map(|r| {
+                        let ecef =
+                            [r["x"].as_i64()? as f64 * 4.0, r["y"].as_i64()? as f64 * 4.0, r["z"].as_i64()? as f64 * 4.0];
+                        let alt = (ecef[0] * ecef[0] + ecef[1] * ecef[1] + ecef[2] * ecef[2]).sqrt() - 6355.0;
+                        matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Satellite).then_some((ecef, alt))
                     })
                 });
-                if let Some(ecef) = pos {
-                    // Altitude on the ring alert's 6355 km convention.
-                    let alt = (ecef[0] * ecef[0] + ecef[1] * ecef[1] + ecef[2] * ecef[2]).sqrt() - 6355.0;
-                    if matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Satellite) {
+                if let Some((ecef, alt)) = pos {
+                    {
                         d.beams.observe(sat, alt, ecef, 0, m.timestamp.timestamp_millis() as f64 / 1000.0);
                         let (lat, lon) = crate::beam::display_satellite(ecef);
                         let e = d.iridium_sats.entry(sat).or_insert_with(|| json!({}));
@@ -2781,10 +2785,18 @@ mod tests {
         use std::io::{BufRead, Write};
         let Ok(path) = std::env::var("XNG_REPLAY") else { return };
         let out = std::env::var("XNG_REPLAY_OUT").unwrap_or_else(|_| "/dev/null".into());
+        // Open the capture first, and never write the report over it.
+        let input = std::fs::File::open(&path).unwrap();
+        let same = |a: &str, b: &str| {
+            matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+        };
+        assert!(!same(&path, &out), "XNG_REPLAY_OUT names the capture itself: {out}");
         let mut w = std::fs::File::create(out).unwrap();
+        // East-west difference in degrees, the short way round.
+        let dlon = |a: f64, b: f64| (a - b + 540.0).rem_euclid(360.0) - 180.0;
         let mut d = Dash::default();
         let (mut n, mut pairs) = (0u64, 0u64);
-        for line in std::io::BufReader::new(std::fs::File::open(path).unwrap()).lines() {
+        for line in std::io::BufReader::new(input).lines() {
             let Ok(m) = serde_json::from_str::<Message>(&line.unwrap()) else { continue };
             n += 1;
             if let MessageBody::Iridium { kind, details } = &m.body {
@@ -2812,7 +2824,7 @@ mod tests {
                             let back = cells.iter().find(|q| q.sat == sat as u64 && q.beam == 46).map(|q| q.lat);
                             let north = matches!((fwd, back), (Some(f), Some(b)) if f > b);
                             let dn_km = (dl - c.lat) * 111.2;
-                            let de_km = (dn - c.lon) * 111.2 * c.lat.to_radians().cos();
+                            let de_km = dlon(dn, c.lon) * 111.2 * c.lat.to_radians().cos();
                             // the same cell projected 1 s and 2 s later (a live poll's lag)
                             let later = |dt: f64| {
                                 d.beams
@@ -2820,7 +2832,7 @@ mod tests {
                                     .into_iter()
                                     .find(|q| q.sat == sat as u64 && q.beam == beam as u8)
                                     .map_or((f64::NAN, f64::NAN), |q| {
-                                        ((dl - q.lat) * 111.2, (dn - q.lon) * 111.2 * q.lat.to_radians().cos())
+                                        ((dl - q.lat) * 111.2, dlon(dn, q.lon) * 111.2 * q.lat.to_radians().cos())
                                     })
                             };
                             let (n1, e1) = later(1.0);
@@ -2844,7 +2856,12 @@ mod tests {
         // IBC frames only: a northbound satellite's type-7 position, 2 per s.
         for k in 0..=100 {
             let (lat, lon, r) = ((35.0 + 0.0663 * k as f64 * 0.5).to_radians(), (10.0f64).to_radians(), 6355.0 + 795.0);
-            let rec = |_: u8| {
+            // The first record is garbled to (0, 0, 0): the good one after it
+            // must still be used.
+            let rec = |i: u8| {
+                if i == 0 {
+                    return json!({"type": 7, "subtype": 4, "x": 0, "y": 0, "z": 0});
+                }
                 json!({"type": 7, "subtype": 4, "x": (r * lat.cos() * lon.cos() / 4.0).round() as i64,
                        "y": (r * lat.cos() * lon.sin() / 4.0).round() as i64, "z": (r * lat.sin() / 4.0).round() as i64})
             };
