@@ -26,6 +26,15 @@ pub(crate) struct SamplePump {
 }
 
 impl SamplePump {
+    /// Throw away every sample already queued or half-read (after a retune,
+    /// say), without waiting for more.
+    #[cfg_attr(not(feature = "hackrf"), allow(dead_code))] // the HackRF backend's retune
+    pub(crate) fn discard_queued(&mut self) {
+        self.pending.clear();
+        self.pos = 0;
+        while self.rx.try_recv().is_ok() {}
+    }
+
     pub(crate) fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
         if self.pos >= self.pending.len() {
             self.pending = match self.rx.recv_timeout(Duration::from_secs(2)) {
@@ -41,5 +50,24 @@ impl SamplePump {
         buf[..n].copy_from_slice(&self.pending[self.pos..self.pos + n]);
         self.pos += n;
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discard_queued_drops_old_samples_and_keeps_new_ones() {
+        let (tx, mut pump) = sample_channel();
+        let old = |v: f32| vec![Complex::new(v, 0.0); 4];
+        tx.send(old(1.0)).unwrap();
+        tx.send(old(2.0)).unwrap();
+        let mut buf = [Complex::new(0.0f32, 0.0); 2];
+        assert_eq!(pump.read(&mut buf).unwrap(), 2); // half of the first
+        pump.discard_queued();
+        tx.send(old(3.0)).unwrap();
+        assert_eq!(pump.read(&mut buf).unwrap(), 2);
+        assert_eq!(buf[0].re, 3.0, "only samples sent after the discard");
     }
 }

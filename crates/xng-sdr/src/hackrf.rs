@@ -110,6 +110,10 @@ pub const VGA_MAX_DB: u32 = 62;
 pub const VGA_STEP_DB: u32 = 2;
 /// How often `read` asks the firmware for its shortfall count.
 const HEALTH_POLL: Duration = Duration::from_secs(1);
+/// Transfers libhackrf keeps queued on the USB bus (`TRANSFER_COUNT`), plus
+/// one completing while the retune's control request runs: what can still
+/// carry the old frequency's samples after a retune.
+const IN_FLIGHT_TRANSFERS: u64 = 5;
 
 /// libhackrf's version and release strings (linkage smoke test; works
 /// without hardware).
@@ -231,6 +235,12 @@ struct StreamStats {
     transfers: AtomicU64,
     /// Samples dropped this side: transfers that found the channel full.
     chan_dropped: AtomicU64,
+    /// Transfers still to throw away after a retune (old-frequency samples).
+    skip: AtomicU64,
+    /// Firmware shortfalls since the stream started and the longest one
+    /// (bytes), kept by the poll thread.
+    shortfalls: AtomicU64,
+    longest_shortfall: AtomicU64,
 }
 
 struct StreamCtx {
@@ -244,6 +254,15 @@ unsafe extern "C" fn rx_callback(transfer: *mut ffi::Transfer) -> c_int {
     let n = (t.valid_length.max(0) as usize) / 2;
     if n == 0 {
         return 0;
+    }
+    // A transfer captured before a retune: discard it, not a loss.
+    let skip = &ctx.stats.skip;
+    let mut k = skip.load(Ordering::Relaxed);
+    while k > 0 {
+        match skip.compare_exchange_weak(k, k - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return 0,
+            Err(now) => k = now,
+        }
     }
     let raw = std::slice::from_raw_parts(t.buffer as *const i8, n * 2);
     let mut out = Vec::with_capacity(n);
@@ -278,18 +297,45 @@ pub struct HackrfIqSource {
     center_freq_hz: u64,
     ppm: f64,
     stats: Arc<StreamStats>,
-    /// Firmware shortfalls at open (the counter is not reset by a new stream).
-    shortfalls_base: Option<u32>,
-    shortfalls: u64,
-    longest_shortfall_bytes: u32,
-    last_poll: Instant,
+    /// The firmware poll thread (see [`poll_thread`]); stopped and joined in
+    /// Drop, before the device closes.
+    poller: Option<(Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>,
+    last_check: Instant,
     /// Loss counters `[shortfalls, chan_dropped]` at the last warning check.
     warned: [u64; 2],
 }
 
-// The device handle is used from the owning thread only (control requests
-// from `read`/`retune`, teardown in Drop); samples arrive via the channel.
+// The device handle is used by the owning thread (`retune`, teardown in
+// Drop) and by the poll thread for its status requests, which libusb
+// serialises; samples arrive via the channel.
 unsafe impl Send for HackrfIqSource {}
+
+/// Device handle for the poll thread.
+struct DevPtr(*mut ffi::Device);
+unsafe impl Send for DevPtr {}
+
+/// Once a second, read the firmware's shortfall counter (USB buffer found
+/// full, samples discarded on the device) into `stats`, until `stop`. On its
+/// own thread: libhackrf's status request has no timeout, so a device that
+/// stops answering must not hold up `read`, whose own 2 s timeout reports
+/// the stall. A failed request is skipped until the next second.
+fn poll_thread(dev: DevPtr, stats: Arc<StreamStats>, stop: Arc<std::sync::atomic::AtomicBool>) {
+    let mut base: Option<u32> = None;
+    while !stop.load(Ordering::Relaxed) {
+        let mut st = ffi::M0State::default();
+        if unsafe { ffi::hackrf_get_m0_state(dev.0, &mut st) } == ffi::HACKRF_SUCCESS {
+            // The counter is not reset by a new stream: count from the first read.
+            let b = *base.get_or_insert(st.num_shortfalls);
+            stats.shortfalls.store(st.num_shortfalls.wrapping_sub(b) as u64, Ordering::Relaxed);
+            stats.longest_shortfall.fetch_max(st.longest_shortfall as u64, Ordering::Relaxed);
+        }
+        // Sleep in short steps so Drop needn't wait out a whole second.
+        let until = Instant::now() + HEALTH_POLL;
+        while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
 
 impl HackrfIqSource {
     /// Open (optionally by serial), configure, tune and start streaming.
@@ -299,6 +345,9 @@ impl HackrfIqSource {
                 "hackrf tunes 1 MHz .. 7.25 GHz; {} Hz is outside",
                 cfg.center_freq_hz
             )));
+        }
+        if !cfg.sample_rate.is_finite() || cfg.sample_rate <= 0.0 {
+            return Err(SdrError::Config(format!("hackrf sample rate {} is not a rate", cfg.sample_rate)));
         }
         if !cfg.ppm.is_finite() || cfg.ppm.abs() > 200.0 {
             return Err(SdrError::Config(format!("hackrf ppm {} is out of range (+/-200)", cfg.ppm)));
@@ -341,7 +390,16 @@ impl HackrfIqSource {
         })?;
         std::mem::forget(guard);
 
-        let mut src = Self {
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let poller = {
+            let (d, st, sp) = (DevPtr(dev), stats.clone(), stop.clone());
+            std::thread::Builder::new()
+                .name("hackrf-health".into())
+                .spawn(move || poll_thread(d, st, sp))
+                .ok()
+                .map(|h| (stop, h))
+        };
+        Ok(Self {
             dev,
             _ctx: ctx,
             pump,
@@ -349,14 +407,10 @@ impl HackrfIqSource {
             center_freq_hz: cfg.center_freq_hz,
             ppm: cfg.ppm,
             stats,
-            shortfalls_base: None,
-            shortfalls: 0,
-            longest_shortfall_bytes: 0,
-            last_poll: Instant::now(),
+            poller,
+            last_check: Instant::now(),
             warned: [0; 2],
-        };
-        src.poll_firmware();
-        Ok(src)
+        })
     }
 
     /// The baseband filter libhackrf will pick for a requested width.
@@ -364,19 +418,6 @@ impl HackrfIqSource {
         unsafe { ffi::hackrf_compute_baseband_filter_bw(bandwidth_hz.max(0.0) as u32) }
     }
 
-    /// Read the firmware's shortfall counter (USB buffer found full, samples
-    /// discarded on the device). Errors are ignored: a stats read must never
-    /// stop a stream.
-    fn poll_firmware(&mut self) {
-        let mut st = ffi::M0State::default();
-        if unsafe { ffi::hackrf_get_m0_state(self.dev, &mut st) } != ffi::HACKRF_SUCCESS {
-            return;
-        }
-        let base = *self.shortfalls_base.get_or_insert(st.num_shortfalls);
-        self.shortfalls = st.num_shortfalls.wrapping_sub(base) as u64;
-        self.longest_shortfall_bytes = self.longest_shortfall_bytes.max(st.longest_shortfall);
-        self.last_poll = Instant::now();
-    }
 }
 
 fn scopeguard(dev: *mut ffi::Device) -> impl Drop {
@@ -406,6 +447,10 @@ fn new_losses(last: [u64; 2], now: [u64; 2], transfers: u64, longest: u32) -> Op
 
 impl Drop for HackrfIqSource {
     fn drop(&mut self) {
+        if let Some((stop, h)) = self.poller.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = h.join();
+        }
         unsafe {
             ffi::hackrf_stop_rx(self.dev);
             ffi::hackrf_close(self.dev);
@@ -427,20 +472,29 @@ impl IqSource for HackrfIqSource {
             return Err(SdrError::Config(format!("hackrf tunes 1 MHz .. 7.25 GHz; {center_hz} Hz is outside")));
         }
         let tuned = corrected(center_hz as f64, self.ppm).round() as u64;
-        check("set_freq", unsafe { ffi::hackrf_set_freq(self.dev, tuned) })?;
+        // Samples from before the retune must not pass as the new
+        // frequency's: skip what is still on the bus, then drop what is
+        // already queued. (The radio's PLL settling is the caller's to allow.)
+        self.stats.skip.store(IN_FLIGHT_TRANSFERS, Ordering::Relaxed);
+        if let Err(e) = check("set_freq", unsafe { ffi::hackrf_set_freq(self.dev, tuned) }) {
+            self.stats.skip.store(0, Ordering::Relaxed);
+            return Err(e);
+        }
+        self.pump.discard_queued();
         self.center_freq_hz = center_hz;
         Ok(())
     }
 
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
-        // Stream-health watchdog, once a second with the firmware poll: warn
-        // only when the device or the pipeline lost samples since the last
-        // check, silent when healthy.
-        if self.last_poll.elapsed() >= HEALTH_POLL {
-            self.poll_firmware();
-            let now = [self.shortfalls, self.stats.chan_dropped.load(Ordering::Relaxed)];
-            let transfers = self.stats.transfers.load(Ordering::Relaxed);
-            if let Some(msg) = new_losses(self.warned, now, transfers, self.longest_shortfall_bytes) {
+        // Stream-health watchdog, once a second from the poll thread's
+        // counters: warn only when the device or the pipeline lost samples
+        // since the last check, silent when healthy.
+        if self.last_check.elapsed() >= HEALTH_POLL {
+            self.last_check = Instant::now();
+            let s = &self.stats;
+            let now = [s.shortfalls.load(Ordering::Relaxed), s.chan_dropped.load(Ordering::Relaxed)];
+            let longest = s.longest_shortfall.load(Ordering::Relaxed) as u32;
+            if let Some(msg) = new_losses(self.warned, now, s.transfers.load(Ordering::Relaxed), longest) {
                 eprintln!("{msg}");
             }
             self.warned = now;
