@@ -5,10 +5,26 @@
 //! text and a CRC-16 over the text: polynomial 0x8005, MSB first, initial
 //! value 0xFFFF, the result bit-reversed and sent little-endian.
 //!
-//! The text is comma-separated: id, (unknown), frame counter,
-//! `YYMMDDhhmmss` (UTC), battery mV, latitude, longitude, altitude (m above
-//! mean sea level), heading (°), speed (m/s), (unknown), two raw
-//! temperature readings and a raw humidity reading, padded with NULs.
+//! The text is comma-separated, padded with NULs:
+//!
+//! | field | value |
+//! |---|---|
+//! | 0 | id |
+//! | 1 | unknown (always 3 in the recording) |
+//! | 2 | frame counter |
+//! | 3 | `YYMMDDhhmmss` (UTC) |
+//! | 4 | battery mV |
+//! | 5, 6, 7 | latitude, longitude, altitude (m above mean sea level) |
+//! | 8, 9 | heading (°), speed (m/s) |
+//! | 10 | satellites used (ra-firmware) |
+//! | 11, 12 | two raw temperature readings (thermistor kΩ) |
+//! | 13 | raw humidity reading |
+//! | 14, 15, 16 | satellites used per GNSS system: they add up to field 10 in every frame of the recording; which system is which is not known |
+//! | 17 | "inner temperature" in ra-firmware; 0 throughout the recording |
+//!
+//! No decoder converts the humidity reading (auto_rx, rs1729 and ra-firmware
+//! leave it raw), and the only recording is from the ground, so there is
+//! nothing to calibrate it against: it is reported raw.
 
 use crate::fsk::{bits_from_str, hamming_to_pattern, SymbolSlicer};
 use crate::report::{GpsFix, SondeReport};
@@ -58,6 +74,12 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
     let text = std::str::from_utf8(&text[..end]).ok()?;
     let fields: Vec<&str> = text.split(',').map(str::trim).collect();
     let num = |i: usize| fields.get(i).and_then(|s| s.parse::<f64>().ok());
+    let sats = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|s| s.parse::<u32>().ok())
+            .filter(|&n| n < 64)
+    };
     let id = fields.first().filter(|s| !s.is_empty())?.to_string();
     let dt = fields
         .get(3)
@@ -81,6 +103,7 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
             alt_m: alt,
             speed_ms: num(9),
             course_deg: num(8),
+            num_sv: sats(10),
             alt_ref: Some("msl"),
             ..Default::default()
         }),
@@ -92,6 +115,7 @@ pub fn decode(f: &[u8]) -> Option<SondeReport> {
         extra: Some(json!({
             "raw_temp": [num(11), num(12)],
             "raw_humidity": num(13),
+            "sats_by_system": ([14, 15, 16].map(sats)),
         })),
         crc_ok: true,
         raw: f[..FRAME_LEN].to_vec(),
