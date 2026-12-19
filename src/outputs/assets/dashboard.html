@@ -2657,7 +2657,9 @@ function syncIridium(s) {
     const heard = c.active ? 'active' : c.decoded ? 'heard here' : 'not heard here yet';
     const access = off ? `<br>switched off (final ring alert ${fmtAge(Math.round(c.off_for_s))} ago)`
       : c.blocked ? '<br>closed to new connections (SV blocking)'
-      : c.classes_open ? `<br>open to acquisition classes ${c.classes_open.join(', ')} only` : '';
+      : c.classes_open ? (c.classes_open.length
+        ? `<br>open to acquisition classes ${c.classes_open.join(', ')} only`
+        : '<br>closed to every acquisition class') : '';
     m.bindPopup(`sat ${c.sat} · beam ${c.beam} · ${heard}${access}`, { offset: [0, -4] });
     patternMarkers.set(c.sat + '-' + i, m);
     cellByBeam.set(c.sat + '-' + c.beam, m);

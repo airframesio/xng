@@ -70,6 +70,9 @@ const ACCESS_HOLD_S: f64 = 60.0;
 /// Consecutive frames that must agree before a beam's shown access state
 /// changes, so one bad decode never greys out a beam.
 const ACCESS_DEBOUNCE: u8 = 2;
+/// Footprints a beam number needs before this station counts it as heard,
+/// the confidence gate the older learned pattern used (`MIN_OBS`).
+const MIN_HEARD: u32 = 2;
 /// How long a beam stays marked switched off after its final ring alert
 /// (RAI 0) unless it is heard again sooner: longer than a pass over the
 /// station, short enough that the satellite's next orbit starts clean.
@@ -367,6 +370,33 @@ fn unwrap_lon(lon_deg: f64, ref_deg: f64) -> f64 {
     l
 }
 
+/// A closed outline on the map (geodetic lat, lon degrees). The first vertex
+/// is placed within 180 degrees of the satellite and each one after it
+/// within 180 of the one before, so the ring stays continuous across the
+/// date line. An outline around a pole then ends a full turn from where it
+/// began; it is closed along the pole, so it fills the cap it covers.
+fn outline(pts: &[V3], sat_lon: f64) -> Vec<(f64, f64)> {
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(pts.len() + 2);
+    let mut prev = sat_lon;
+    for p in pts {
+        let (la, lo) = lat_lon(*p);
+        prev = unwrap_lon(lo, prev);
+        out.push((surface_geodetic(la), prev));
+    }
+    if let (Some(&(_, first)), Some(&(_, last))) = (out.first(), out.last()) {
+        let wrap = unwrap_lon(first, last) - first;
+        if wrap.abs() > 180.0 {
+            // Back from the last vertex to the first one's longitude plus a
+            // full turn: the ring encircles a pole.
+            let pole = if out.iter().map(|q| q.0).sum::<f64>() >= 0.0 { 90.0 } else { -90.0 };
+            let end = first + wrap;
+            out.push((pole, end));
+            out.push((pole, first));
+        }
+    }
+    out
+}
+
 /// The satellite's body axes at one instant: position (km), then unit
 /// vectors for nadir, forward (the inertial heading) and right.
 struct Body {
@@ -483,16 +513,22 @@ struct Fix {
 }
 
 /// Least-squares straight line through the fixes (unit vectors vs time),
-/// evaluated at `t_eval` (None: the newest fix): position (km), velocity
-/// (km/s) and the newest fix's time. None until the fixes span enough time to
-/// give a trustworthy heading.
+/// evaluated at `t_eval` (None: the newest fix kept): position (km), velocity
+/// (km/s) and the newest fix the fit kept. None until the fixes span enough
+/// time to give a trustworthy heading.
+///
+/// A fix further than [`FIT_OUTLIER_KM`] from the line is a bad decode. The
+/// worst one goes and the line is refitted, one at a time: a single bad fix
+/// pulls the first line towards itself, so cutting everything past the
+/// limit at once could take good fixes with it.
 fn fit_track(fixes: &[Fix], t_eval: Option<f64>) -> Option<(V3, V3, f64)> {
-    let t_ref = fixes.last()?.t;
-    let mut o: Vec<Fix> = fixes.iter().copied().filter(|f| t_ref - f.t <= FIT_WINDOW_S).collect();
-    for _ in 0..2 {
+    let newest = fixes.last()?.t;
+    let mut o: Vec<Fix> = fixes.iter().copied().filter(|f| newest - f.t <= FIT_WINDOW_S).collect();
+    loop {
         if o.len() < MIN_FIXES || o.last()?.t - o[0].t < MIN_SPAN_S {
             return None;
         }
+        let t_ref = o.last()?.t;
         let n = o.len() as f64;
         let mt = o.iter().map(|f| f.t).sum::<f64>() / n;
         let stt: f64 = o.iter().map(|f| (f.t - mt).powi(2)).sum();
@@ -504,12 +540,13 @@ fn fit_track(fixes: &[Fix], t_eval: Option<f64>) -> Option<(V3, V3, f64)> {
             a[k] = mv;
         }
         let at = |t: f64| add(a, mul(b, t - mt));
-        let worst = o
+        let (wi, worst) = o
             .iter()
-            .map(|f| ground_km(at(f.t), f.u))
-            .fold(0.0, f64::max);
+            .enumerate()
+            .map(|(i, f)| (i, ground_km(at(f.t), f.u)))
+            .fold((0, 0.0), |m, x| if x.1 > m.1 { x } else { m });
         if worst > FIT_OUTLIER_KM {
-            o.retain(|f| ground_km(at(f.t), f.u) <= FIT_OUTLIER_KM);
+            o.remove(wi);
             continue;
         }
         let alt = o.iter().map(|f| f.alt).sum::<f64>() / n;
@@ -521,7 +558,6 @@ fn fit_track(fixes: &[Fix], t_eval: Option<f64>) -> Option<(V3, V3, f64)> {
         let du = mul(add(b, mul(u, -dot(b, u))), 1.0 / len);
         return Some((mul(u, r), mul(du, r), t_ref));
     }
-    None
 }
 
 /// Per satellite: its recent position reports and when each of its beams
@@ -533,6 +569,9 @@ struct SatTrack {
     access: HashMap<u8, Access>,
     /// Beams whose final ring alert (RAI 0) was heard, with its time.
     switched_off: HashMap<u8, f64>,
+    /// When each beam last sent a ring alert saying it stays on, so a final
+    /// alert delivered late doesn't switch a reopened beam off again.
+    last_on: HashMap<u8, f64>,
 }
 
 /// One beam's access control as its broadcast (IBC) frames carry it:
@@ -551,6 +590,11 @@ impl Access {
     }
 
     fn update(&mut self, state: (bool, u16), time: f64) {
+        // Past the hold, the old state is no longer shown: start afresh, so
+        // one frame can't lean on a debounce from before the gap.
+        if time - self.last > ACCESS_HOLD_S {
+            *self = Self::new();
+        }
         self.last = self.last.max(time);
         if state == self.shown {
             self.agree = 0;
@@ -616,6 +660,8 @@ struct Saved {
 pub struct BeamReconstructor {
     tracks: HashMap<u64, SatTrack>,
     heard: BTreeSet<u8>,
+    /// Footprints per beam number not yet [`MIN_HEARD`].
+    footprints: HashMap<u8, u32>,
 }
 
 impl BeamReconstructor {
@@ -642,7 +688,14 @@ impl BeamReconstructor {
                 tr.fixes.retain(|g| newest - g.t <= 2.0 * FIT_WINDOW_S);
             }
             AltClass::Footprint if (1..=48).contains(&beam) => {
-                self.heard.insert(beam);
+                if !self.heard.contains(&beam) {
+                    let n = self.footprints.entry(beam).or_insert(0);
+                    *n += 1;
+                    if *n >= MIN_HEARD {
+                        self.footprints.remove(&beam);
+                        self.heard.insert(beam);
+                    }
+                }
                 self.tracks.entry(sat).or_default().seen_beams.insert(beam, time);
             }
             _ => {}
@@ -657,11 +710,18 @@ impl BeamReconstructor {
         if !(1..=48).contains(&beam) {
             return;
         }
-        let off = &mut self.tracks.entry(sat).or_default().switched_off;
+        let tr = self.tracks.entry(sat).or_default();
         if interval == 0 {
-            off.insert(beam, time);
-        } else if off.get(&beam).is_some_and(|&t| time > t) {
-            off.remove(&beam);
+            if tr.last_on.get(&beam).is_none_or(|&on| time > on) {
+                let t = tr.switched_off.entry(beam).or_insert(time);
+                *t = t.max(time);
+            }
+        } else {
+            let on = tr.last_on.entry(beam).or_insert(time);
+            *on = on.max(time);
+            if tr.switched_off.get(&beam).is_some_and(|&t| time > t) {
+                tr.switched_off.remove(&beam);
+            }
         }
     }
 
@@ -683,7 +743,11 @@ impl BeamReconstructor {
             if now - t_ref > max_age {
                 continue;
             }
-            let Some((s, v, _)) = fit_track(&t.fixes, Some(now)) else { continue };
+            let Some((s, v, kept)) = fit_track(&t.fixes, Some(now)) else { continue };
+            // Age by the newest fix the fit kept, not a rejected one.
+            if now - kept > max_age {
+                continue;
+            }
             let body = Body::new(s, v);
             let sat_lon = lat_lon(s).1;
             for (i, b) in BEAMS.iter().enumerate() {
@@ -695,19 +759,16 @@ impl BeamReconstructor {
                 }
                 let radius_km = pts.iter().map(|&p| ground_km(c, p)).sum::<f64>() / pts.len() as f64;
                 let (lat, lon) = lat_lon(c);
-                let to_ll = |p: &V3| {
-                    let (la, lo) = lat_lon(*p);
-                    (surface_geodetic(la), unwrap_lon(lo, sat_lon))
-                };
+                let to_ll = |pts: &[V3]| outline(pts, sat_lon);
                 out.push(Cell {
                     sat,
                     beam,
                     lat: surface_geodetic(lat),
                     lon: unwrap_lon(lon, sat_lon),
                     radius_m: radius_km * 1000.0,
-                    poly: pts.iter().map(to_ll).collect(),
-                    fcc: body.fcc_contour(i, &FCC_M4[i].1).iter().map(to_ll).collect(),
-                    fcc10: body.fcc_contour(i, &FCC_M10[i]).iter().map(to_ll).collect(),
+                    poly: to_ll(&pts),
+                    fcc: to_ll(&body.fcc_contour(i, &FCC_M4[i].1)),
+                    fcc10: to_ll(&body.fcc_contour(i, &FCC_M10[i])),
                     active: t.seen_beams.get(&beam).is_some_and(|&ts| now - ts < ACTIVE_WINDOW_S),
                     decoded: self.heard.contains(&beam),
                     blocked: access.is_some_and(|a| a.0),
@@ -732,7 +793,8 @@ impl BeamReconstructor {
 
     /// Load the heard-beam list (tracks start empty). With no list yet, seed
     /// it from the beams the older learned pattern (xng_beampattern.json
-    /// beside it) had recorded, which this build leaves untouched.
+    /// beside it) had confirmed, with at least [`MIN_HEARD`] footprints; this
+    /// build leaves that file untouched.
     pub fn load(path: &std::path::Path) -> Self {
         let mut s = Self::default();
         if let Some(saved) = std::fs::read_to_string(path)
@@ -744,7 +806,14 @@ impl BeamReconstructor {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&txt) {
                 for dir in ["north", "south"] {
                     if let Some(cells) = v.pointer(&format!("/{dir}/cells")).and_then(|c| c.as_object()) {
-                        s.heard.extend(cells.keys().filter_map(|k| k.parse::<u8>().ok()).filter(|b| (1..=48).contains(b)));
+                        // cells: beam -> [sum_cross, sum_along, sum_sq, count]
+                        s.heard.extend(
+                            cells
+                                .iter()
+                                .filter(|(_, c)| c.get(3).and_then(|n| n.as_u64()).is_some_and(|n| n >= MIN_HEARD as u64))
+                                .filter_map(|(k, _)| k.parse::<u8>().ok())
+                                .filter(|b| (1..=48).contains(b)),
+                        );
                     }
                 }
             }
@@ -989,6 +1058,10 @@ mod tests {
     fn heard_and_active_flags() {
         let mut r = BeamReconstructor::new();
         track(&mut r, 2, true, 1000.0, 40.0);
+        // One footprint lights the beam but doesn't yet count it as heard.
+        r.observe(2, 12.0, ecef(41.0, 11.0, R_EARTH_KM), 7, 999.0);
+        let b7 = r.project(1001.0, 120.0).into_iter().find(|c| c.beam == 7).unwrap();
+        assert!(b7.active && !b7.decoded);
         r.observe(2, 12.0, ecef(41.0, 11.0, R_EARTH_KM), 7, 1000.0);
         let c = r.project(1001.0, 120.0);
         let b7 = c.iter().find(|c| c.beam == 7).unwrap();
@@ -1022,12 +1095,13 @@ mod tests {
         // Seed from an old learned pattern (keys are beam numbers).
         std::fs::write(
             dir.join("xng_beampattern.json"),
-            r#"{"north":{"cells":{"12":[1,2,3,4],"0":[1,2,3,4]}},"south":{"cells":{"30":[1,2,3,4]}}}"#,
+            r#"{"north":{"cells":{"12":[1,2,3,4],"0":[1,2,3,4],"20":[1,2,3,1]}},"south":{"cells":{"30":[1,2,3,2]}}}"#,
         )
         .unwrap();
         let mut r = BeamReconstructor::load(&path);
-        assert_eq!(r.beams_known(), 2, "beams 12 and 30, not 0");
+        assert_eq!(r.beams_known(), 2, "beams 12 and 30: not 0, and not 20, seen only once");
         r.observe(1, 12.0, ecef(41.0, 11.0, R_EARTH_KM), 44, 1.0);
+        r.observe(1, 12.0, ecef(41.0, 11.0, R_EARTH_KM), 44, 2.0);
         r.save(&path);
         let r2 = BeamReconstructor::load(&path);
         assert_eq!(r2.heard.iter().copied().collect::<Vec<_>>(), vec![12, 30, 44]);
@@ -1081,6 +1155,89 @@ mod tests {
         r.access(7, 40, false, ACQ_ALL_OPEN, 1001.0);
         r.access(7, 40, false, ACQ_ALL_OPEN, 1001.2);
         assert!(!cell(&r, 1002.0, 40).blocked);
+    }
+
+    #[test]
+    fn one_bad_fix_is_dropped_without_losing_the_track() {
+        // Thirteen good fixes over 60 s and a newest one 400 km off track.
+        let unit = |p: [f64; 3]| mul(p, 1.0 / dot(p, p).sqrt());
+        let mut fixes: Vec<Fix> = (0..=12)
+            .map(|k| {
+                let t = 940.0 + 5.0 * k as f64;
+                Fix { t, u: unit(sat_at(10.0, 40.0, true, t)), alt: ALT }
+            })
+            .collect();
+        let bad = sat_at(10.0 + 400.0 / 111.2 / 40f64.to_radians().cos(), 40.0, true, 1005.0);
+        fixes.push(Fix { t: 1005.0, u: unit(bad), alt: ALT });
+        let (p, _, kept) = fit_track(&fixes, None).expect("the good fixes still fit");
+        assert_eq!(kept, 1000.0, "the newest fix kept is the last good one");
+        assert!(ground_km(unit(p), unit(sat_at(10.0, 40.0, true, 1000.0))) < 2.0);
+
+        // The pattern then ages from that last good fix, not the bad one.
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 3, true, 1000.0, 60.0);
+        r.observe(3, ALT, bad, 0, 1005.0);
+        assert!(!r.project(1000.0 + 119.0, 120.0).is_empty());
+        assert!(r.project(1000.0 + 121.0, 120.0).is_empty());
+    }
+
+    #[test]
+    fn access_starts_afresh_after_the_hold() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 7, true, 1000.0, 60.0);
+        let blocked = |r: &BeamReconstructor, now: f64| {
+            r.project(now, 600.0).into_iter().find(|c| c.sat == 7 && c.beam == 40).unwrap().blocked
+        };
+        r.access(7, 40, true, ACQ_ALL_OPEN, 1000.0);
+        r.access(7, 40, true, ACQ_ALL_OPEN, 1000.2);
+        assert!(blocked(&r, 1001.0));
+        // Silent past the hold, then one open frame: open, not blocked again.
+        let later = 1000.2 + ACCESS_HOLD_S + 5.0;
+        r.access(7, 40, false, ACQ_ALL_OPEN, later);
+        assert!(!blocked(&r, later + 0.5));
+        // And one blocking frame after a gap isn't enough on its own.
+        let much_later = later + ACCESS_HOLD_S + 5.0;
+        r.access(7, 40, true, ACQ_ALL_OPEN, much_later);
+        assert!(!blocked(&r, much_later + 0.5));
+    }
+
+    #[test]
+    fn a_late_final_ring_alert_does_not_switch_a_reopened_beam_off() {
+        let mut r = BeamReconstructor::new();
+        track(&mut r, 7, true, 1000.0, 60.0);
+        r.ring_interval(7, 40, 0, 995.0);
+        r.ring_interval(7, 40, 48, 996.0);
+        r.ring_interval(7, 40, 0, 994.0); // delivered late
+        let c = r.project(1000.0, 120.0).into_iter().find(|c| c.sat == 7 && c.beam == 40).unwrap();
+        assert_eq!(c.off_for_s, None);
+        // A newer final alert still counts.
+        r.ring_interval(7, 40, 0, 997.0);
+        let c = r.project(1000.0, 120.0).into_iter().find(|c| c.sat == 7 && c.beam == 40).unwrap();
+        assert_eq!(c.off_for_s, Some(3.0));
+    }
+
+    #[test]
+    fn outlines_stay_continuous_and_close_around_a_pole() {
+        let ring = |lat: f64, lon0: f64, span: f64| -> Vec<V3> {
+            (0..48).map(|k| ecef(lat, lon0 + span * k as f64 / 48.0, R_EARTH_KM)).collect()
+        };
+        let steps_ok = |o: &[(f64, f64)]| o.windows(2).all(|w| (w[1].1 - w[0].1).abs() < 90.0);
+        // Across the date line, no pole: continuous, nothing added.
+        let o = outline(&ring(60.0, 170.0, 20.0), 178.0);
+        assert_eq!(o.len(), 48);
+        assert!(steps_ok(&o) && o.iter().all(|q| (q.1 - 178.0).abs() < 30.0), "{o:?}");
+        // A ring all the way round the north pole: continuous, then closed
+        // along the pole back to where it began.
+        let o = outline(&ring(85.0, -170.0, 360.0), -160.0);
+        assert_eq!(o.len(), 50);
+        assert!(steps_ok(&o[..48]));
+        let (first, end) = (o[0].1, o[49].1);
+        assert_eq!(o[48].0, 90.0);
+        assert_eq!(o[49], (90.0, first));
+        assert!((o[48].1 - first).abs() > 300.0, "{:?} {end}", o[48]);
+        // The same round the south pole closes along it.
+        let o = outline(&ring(-85.0, 0.0, 360.0), 10.0);
+        assert_eq!((o.len(), o[48].0, o[49].0), (50, -90.0, -90.0));
     }
 
     #[test]
