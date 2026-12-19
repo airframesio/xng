@@ -18,7 +18,7 @@
 //! `TS_RETRY=0` turns off the timing retry; `TS_SHOW=1` prints each false
 //! accept.
 use num_complex::Complex;
-use xng_mode_acars::modulate::{burst_iq, FrameSpec};
+use xng_mode_acars::modulate::{burst_iq, frame_octets, FrameSpec};
 use xng_mode_acars::AcarsChannelDecoder;
 
 const FS: f64 = 24_000.0;
@@ -79,12 +79,10 @@ fn spec(m: &Msg) -> FrameSpec<'_> {
     }
 }
 
+/// Good only if every transmitted octet came back, mode to BCS: a CRC-valid
+/// frame that differs anywhere (block id, ack, terminator) is a false accept.
 fn matches(f: &xng_mode_acars::frame::AcarsFrame, m: &Msg) -> bool {
-    f.tail.as_deref() == Some(m.tail.as_str())
-        && f.label == m.label
-        && f.text == m.text
-        && f.msg_num.as_deref() == Some(m.msg_num.as_str())
-        && f.flight.as_deref() == Some(m.flight.as_str())
+    f.raw == frame_octets(&spec(m))
 }
 
 fn main() {
