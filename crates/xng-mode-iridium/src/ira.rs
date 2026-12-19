@@ -314,6 +314,10 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
                     g.insert("dtoa".into(), json!(signed(field(b, 26..34), 8)));
                     g.insert("dfoa".into(), json!(dfoa));
                     g.insert("dfoa_hz".into(), json!((dfoa as f64 * 195.3125 * 10.0).round() / 10.0));
+                    // The same bits read as a NEXT grant, which can't be ruled
+                    // out here: both readings go out.
+                    g.insert("next_dtoa".into(), json!(signed(field(b, 26..35), 9)));
+                    g.insert("next_dfoa_hz".into(), json!(signed(field(b, 35..42), 7) * 100));
                 }
                 serde_json::Value::Object(g)
             })
@@ -465,6 +469,10 @@ mod bc_tests {
         assert_eq!(a["dtoa"], -44);
         assert_eq!(a["dfoa"], 17);
         assert_eq!(a["dfoa_hz"], 3320.3);
+        // Read as NEXT, the same bits give timing int9 26..34 = 110101000
+        // (-88) and frequency int7 35..41 = 1000100 (-60, x100 Hz).
+        assert_eq!(a["next_dtoa"], -88);
+        assert_eq!(a["next_dfoa_hz"], -6000);
         // dfoa is 6-bit signed: 63 reads -1.
         let mut g = grant.into_bytes();
         for b in &mut g[34..40] {
