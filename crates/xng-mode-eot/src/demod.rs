@@ -39,7 +39,15 @@
 //!   One-bit repairs are exempt: real single errors on confident bits
 //!   (interference) are common off air.
 //!
-//! The same packet seen by several lanes is reported once.
+//! The same packet seen by several lanes is reported once. Lanes finish a
+//! burst within about a bit of each other, so a packet is held for
+//! [`HOLD_BITS`] while the other lanes vote on its unchecked trailer, each
+//! weighted by its trailer margin over the median margin of its 63 checked
+//! bits. If no lane reads the trailer with a positive margin, or the votes
+//! cancel exactly, it is left out (unknown). [`AfskDemod::finish`] reports
+//! the packets still held when the input ends. A later burst with the same 74 bits is a separate copy: it is
+//! folded only if its trailer matches too, so a direct copy and a repeater
+//! copy are both reported.
 
 use crate::{bch, frame, hot};
 
@@ -74,12 +82,30 @@ const SYNC_MAX_ERR: u32 = 1;
 const MAX_FIXED: u32 = 2;
 /// A packet seen again within this many seconds is the same transmission.
 const DEDUP_SECONDS: f64 = 0.5;
+/// Reports this many bits apart or less come from one burst (all lanes
+/// finish within about a bit). A second copy starts a whole burst later.
+const SAME_BURST_BITS: f64 = frame::PACKET_BITS as f64 / 2.0;
+/// A packet is held this many bits for the other lanes' trailer votes.
+const HOLD_BITS: f64 = 2.0;
+
+/// A packet held for trailer votes from the lanes of its burst.
+struct Pending {
+    /// The 74 packet bits after any repair.
+    bits: Vec<u8>,
+    /// Sample of the first lane's report: the packet's time.
+    sample: u64,
+    corrected: u32,
+    /// Sum of +w (trailer 1) and -w (trailer 0) over the lanes.
+    score: f64,
+    /// Sum of w: zero when no lane read the trailer with a positive margin.
+    weight: f64,
+}
 
 /// One packet the demod recovered.
 #[derive(Debug, Clone)]
 pub struct DemodPacket {
     /// The 74 packet bits (frame sync + data + check), after any BCH repair,
-    /// then the trailer bit as received.
+    /// then the trailer bit as the lanes voted it, when they could read it.
     pub bits: Vec<u8>,
     /// Bits the BCH repair flipped (0 when the check verified as received).
     pub corrected: u32,
@@ -129,7 +155,9 @@ pub struct AfskDemod {
     lanes: Vec<Lane>,
     n: u64,
     rate: f64,
-    recent: Vec<(Vec<u8>, u64)>,
+    /// Decided packets: bits, sample, and whether they were reported.
+    recent: Vec<(Vec<u8>, u64, bool)>,
+    pending: Vec<Pending>,
     recent_hot: Vec<(hot::HotCommand, u64)>,
     commands: Vec<DemodCommand>,
     /// The last half bit of slicer outputs, and their sum: a bit's margin.
@@ -176,6 +204,7 @@ impl AfskDemod {
             n: 0,
             rate,
             recent: Vec::new(),
+            pending: Vec::new(),
             recent_hot: Vec::new(),
             commands: Vec::new(),
             half: vec![[0.0; SLICERS]; (win / 2).max(1)],
@@ -232,6 +261,9 @@ impl AfskDemod {
             }
             self.n += 1;
 
+            if !self.pending.is_empty() {
+                self.release(out, false);
+            }
             for li in 0..self.lanes.len() {
                 let lane = &mut self.lanes[li];
                 lane.clock += 1.0;
@@ -279,15 +311,18 @@ impl AfskDemod {
                 // is outside the check.
                 let end = lane.bits.len() - 1;
                 let at = lane.bits.len().saturating_sub(WINDOW);
-                if let Some((mut bits, corrected)) = check_window(&lane.bits[at..end], &lane.margin[at..end]) {
-                    bits.push(lane.bits[end]);
+                if let Some((bits, corrected)) = check_window(&lane.bits[at..end], &lane.margin[at..end]) {
+                    let w = trailer_weight(lane.margin[end], &lane.margin[end - 63..end]);
+                    let vote = if lane.bits[end] == 1 { w } else { -w };
+                    let hold = (HOLD_BITS * self.spb) as u64;
                     let n = self.n;
-                    let horizon = (DEDUP_SECONDS * self.rate) as u64;
-                    self.recent.retain(|(_, at)| n - at < horizon);
-                    let packet = &bits[..frame::PACKET_BITS];
-                    if !self.recent.iter().any(|(b, _)| b[..frame::PACKET_BITS] == *packet) {
-                        self.recent.push((bits.clone(), n));
-                        out.push(DemodPacket { bits, corrected, sample: n });
+                    match self.pending.iter_mut().find(|p| p.bits == bits && n - p.sample <= hold) {
+                        Some(p) => {
+                            p.score += vote;
+                            p.weight += w;
+                            p.corrected = p.corrected.min(corrected);
+                        }
+                        None => self.pending.push(Pending { bits, sample: n, corrected, score: vote, weight: w }),
                     }
                 }
             }
@@ -296,6 +331,45 @@ impl AfskDemod {
 }
 
 impl AfskDemod {
+    /// End of input: report the packets still held for trailer votes.
+    pub fn finish(&mut self, out: &mut Vec<DemodPacket>) {
+        self.release(out, true);
+    }
+
+    /// Report the held packets whose vote is over (all of them when `all`):
+    /// decide each trailer, then drop repeats. A folded packet is remembered
+    /// too, so a late lane of the same burst folds into it rather than into
+    /// an older copy.
+    fn release(&mut self, out: &mut Vec<DemodPacket>, all: bool) {
+        let hold = (HOLD_BITS * self.spb) as u64;
+        let burst = (SAME_BURST_BITS * self.spb) as u64;
+        let horizon = (DEDUP_SECONDS * self.rate) as u64;
+        let n = self.n;
+        let mut i = 0;
+        while i < self.pending.len() {
+            if !all && n - self.pending[i].sample <= hold {
+                i += 1;
+                continue;
+            }
+            let p = self.pending.remove(i);
+            let mut bits = p.bits;
+            if p.weight > 0.0 && p.score != 0.0 {
+                bits.push((p.score > 0.0) as u8);
+            }
+            self.recent.retain(|(_, at, _)| p.sample.saturating_sub(*at) < horizon);
+            // A folded copy only absorbs late lanes of its own burst; the
+            // dedup horizon runs from the copy that was reported.
+            let repeat = self.recent.iter().any(|(b, at, reported)| {
+                let ago = p.sample.saturating_sub(*at);
+                (*reported || ago <= burst) && is_repeat(b, ago, &bits, burst)
+            });
+            self.recent.push((bits.clone(), p.sample, !repeat));
+            if !repeat {
+                out.push(DemodPacket { bits, corrected: p.corrected, sample: p.sample });
+            }
+        }
+    }
+
     /// HOT -> EOT commands completed since the last call.
     pub fn take_commands(&mut self) -> Vec<DemodCommand> {
         std::mem::take(&mut self.commands)
@@ -365,9 +439,70 @@ fn unit(a: (f64, f64)) -> (f64, f64) {
     (a.0 / m, a.1 / m)
 }
 
+/// True when a packet `bits` (74 checked bits, then the trailer when known)
+/// repeats `prev`, seen `ago` samples earlier inside the dedup horizon.
+/// Within one burst (`ago <= burst`) only the checked bits count. Across
+/// bursts the trailer counts too, so a direct copy (1) and a repeater copy
+/// (0) are kept apart; an unknown trailer matches either.
+fn is_repeat(prev: &[u8], ago: u64, bits: &[u8], burst: u64) -> bool {
+    let n = frame::PACKET_BITS;
+    if prev[..n] != bits[..n] {
+        return false;
+    }
+    ago <= burst
+        || match (prev.get(n), bits.get(n)) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
+        }
+}
+
+/// A lane's trailer vote weight: its trailer margin over the median margin
+/// of the 63 checked bits (the two slicers have different scales), or 0
+/// when the margin disagrees with the bit it read.
+fn trailer_weight(trailer: f32, checked: &[f32]) -> f64 {
+    let mut m: Vec<f32> = checked.iter().map(|v| v.abs()).collect();
+    let mid = m.len() / 2;
+    let (_, med, _) = m.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+    if trailer <= 0.0 || *med <= 0.0 {
+        0.0
+    } else {
+        (trailer / *med) as f64
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailer_weight_needs_a_margin_that_agrees() {
+        let checked = [2.0f32; 63];
+        assert_eq!(trailer_weight(-1.0, &checked), 0.0);
+        assert_eq!(trailer_weight(0.0, &checked), 0.0);
+        assert!((trailer_weight(3.0, &checked) - 1.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn repeat_ignores_the_trailer_within_one_burst_only() {
+        let mut a = vec![0u8; frame::PACKET_BITS];
+        a[20] = 1;
+        let (mut direct, mut relayed) = (a.clone(), a.clone());
+        direct.push(1);
+        relayed.push(0);
+        let burst = 100;
+        // Lanes of one burst that read the trailer differently: one report.
+        assert!(is_repeat(&direct, 3, &relayed, burst));
+        // A later copy: same trailer folds, a different trailer is reported.
+        assert!(is_repeat(&direct, 5000, &direct, burst));
+        assert!(!is_repeat(&direct, 5000, &relayed, burst));
+        // An unknown trailer (74 bits only) matches either.
+        assert!(is_repeat(&direct, 5000, &a, burst));
+        assert!(is_repeat(&a, 5000, &relayed, burst));
+        // Different checked bits never fold.
+        let mut b = direct.clone();
+        b[21] = 1;
+        assert!(!is_repeat(&direct, 3, &b, burst));
+    }
 
     /// A valid 74-bit packet with pseudo-random data.
     fn packet() -> Vec<u8> {
