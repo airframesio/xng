@@ -196,3 +196,22 @@ fn satellites_need_a_whole_cycle() {
     assert!(hk.satellites().is_none());
     assert_eq!(hk.battery_v(), Some(5.98));
 }
+
+#[test]
+fn satellites_never_join_cycles_across_a_gap() {
+    let fs = frames();
+    let mut hk = Housekeeping::default();
+    // Fragments 2 to 5, then 12 frames lost, then 6 to 10 of a later
+    // cycle: the index rises, but the two halves are 11 s apart.
+    for k in (1..5).chain(16..21) {
+        let (i, b) = housekeeping_fragment(&fs[k]).unwrap();
+        hk.add(i, b, k as f64);
+    }
+    assert!(hk.satellites().is_none());
+    // The whole next cycle gives a list again.
+    for (k, f) in fs.iter().enumerate().take(32).skip(21) {
+        let (i, b) = housekeeping_fragment(f).unwrap();
+        hk.add(i, b, k as f64);
+    }
+    assert!(hk.satellites().is_some());
+}

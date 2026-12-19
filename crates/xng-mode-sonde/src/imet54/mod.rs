@@ -246,7 +246,8 @@ pub struct Housekeeping {
     fragments: [Option<([u8; 8], f64)>; HOUSEKEEPING_FRAGMENTS],
     /// Fragments of the cycle being received (the index rises through it).
     cycle: [Option<[u8; 8]>; HOUSEKEEPING_FRAGMENTS],
-    last_index: Option<usize>,
+    /// Index of the last fragment and when it came.
+    last: Option<(usize, f64)>,
     /// Satellite list bytes ([`SAT_TABLE`]) of the last whole cycle, and when.
     table: Option<(Vec<u8>, f64)>,
     now: f64,
@@ -260,10 +261,16 @@ impl Housekeeping {
         }
         self.tick(now_s);
         self.fragments[index] = Some((bytes, now_s));
-        if self.last_index.is_some_and(|l| index <= l) {
+        // One fragment a second: a new cycle when the index does not rise,
+        // or when more time passed than the step from the last index takes
+        // (a whole cycle or more was missed).
+        if self
+            .last
+            .is_some_and(|(l, t)| index <= l || now_s - t > (index - l) as f64 + 5.5)
+        {
             self.cycle = Default::default();
         }
-        self.last_index = Some(index);
+        self.last = Some((index, now_s));
         self.cycle[index] = Some(bytes);
         let first = SAT_TABLE.start / 8;
         let last = (SAT_TABLE.end - 1) / 8;
