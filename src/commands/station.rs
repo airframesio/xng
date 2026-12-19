@@ -249,12 +249,14 @@ fn default_true() -> bool {
 impl AirframesToml {
     /// Catch the `targets` mistakes the schema can't: giving it together with
     /// `host`/`port`, an empty list, or a transport the mode's format can't
-    /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP).
+    /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP),
+    /// and a `gateway://` entry naming some other host, which would not get it.
     pub fn check(&self) -> Result<(), String> {
         // Nothing under a disabled block is fed.
         if !self.enabled {
             return Ok(());
         }
+        let gateway = self.quic_endpoint.as_deref().and_then(|e| e.rsplit_once(':')).map(|(host, _)| host);
         let blocks = [
             ("acars", &self.acars, Mode::AcarsPoa),
             ("vdl2", &self.vdl2, Mode::Vdl2),
@@ -279,9 +281,11 @@ impl AirframesToml {
             }
             for t in targets {
                 let Some(p) = t.proto else { continue };
-                if p == Proto::Gateway && t.host != AIRFRAMES_HOST {
+                // `gateway://` sends to the feed gateway whatever host it names.
+                if p == Proto::Gateway && t.host != AIRFRAMES_HOST && Some(t.host.as_str()) != gateway {
+                    let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
                     return Err(format!(
-                        "{at}: `gateway://` reaches only {AIRFRAMES_HOST}, not {}; use udp, tcp or http",
+                        "{at}: `gateway://` sends to the feed gateway, not to {}; use {usable}",
                         t.host
                     ));
                 }
@@ -1279,6 +1283,10 @@ mode = "sonde"
         // The feed gateway relays only to Airframes, so no other host is reached.
         assert!(check_sonde("", "gateway://192.168.1.20:5573").is_err());
         check_sonde("", "gateway://feed.airframes.io:5573").unwrap();
+        // A self-hosted gateway may be named too.
+        let lab = "quic-endpoint = \"gw.lab:5580\"";
+        check_sonde(lab, "gateway://gw.lab:5580").unwrap();
+        assert!(check_sonde(lab, "gateway://192.168.1.20:5573").is_err());
     }
 
     #[test]
