@@ -240,6 +240,11 @@ struct StreamStats {
     chan_dropped: AtomicU64,
     /// Transfers still to throw away after a retune (old-frequency samples).
     skip: AtomicU64,
+    /// Held by the callback from its skip check through its send, and by a
+    /// retune around each change to `skip`: a transfer that saw the count
+    /// before a retune is queued (and dropped with the queue) by the time the
+    /// retune moves on.
+    gate: std::sync::Mutex<()>,
     /// Firmware shortfalls since the stream started and the longest one
     /// (bytes), kept by the poll thread.
     shortfalls: AtomicU64,
@@ -272,6 +277,7 @@ unsafe extern "C" fn rx_callback(transfer: *mut ffi::Transfer) -> c_int {
     if n == 0 {
         return 0;
     }
+    let _gate = ctx.stats.gate.lock().unwrap_or_else(|e| e.into_inner());
     // A transfer captured before a retune: discard it, not a loss.
     if take_skip(&ctx.stats.skip) {
         return 0;
@@ -489,11 +495,18 @@ impl IqSource for HackrfIqSource {
         // request runs (as many as it takes), then the ones still on the bus
         // once it returns, and drop what is already queued. (The radio's PLL
         // settling is the caller's to allow.)
-        self.stats.skip.store(SKIP_ALL, Ordering::Relaxed);
+        // The gate orders this against a callback between its check and its
+        // send; the control request itself runs outside it.
+        let gate = || self.stats.gate.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let _g = gate();
+            self.stats.skip.store(SKIP_ALL, Ordering::Relaxed);
+        }
         if let Err(e) = check("set_freq", unsafe { ffi::hackrf_set_freq(self.dev, tuned) }) {
             self.stats.skip.store(0, Ordering::Relaxed);
             return Err(e);
         }
+        let _g = gate();
         self.stats.skip.store(IN_FLIGHT_TRANSFERS, Ordering::Relaxed);
         self.pump.discard_queued();
         self.center_freq_hz = center_hz;

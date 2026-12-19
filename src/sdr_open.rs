@@ -98,6 +98,28 @@ pub fn open_sdr_for(
     open_soapy(&args, sample_rate, center_hz, gain, mode)
 }
 
+/// Antenna port power for the native HackRF backend: `bias=`, or
+/// SoapyHackRF's own `set.bias_tx=` so a device string written for the
+/// plugin powers the same antenna. The two may not disagree. Off when
+/// neither is given, as on SoapyHackRF.
+#[cfg_attr(not(feature = "hackrf"), allow(dead_code))]
+fn hackrf_bias(args: &crate::sdr_args::SdrArgs) -> anyhow::Result<bool> {
+    let soapy = match args.settings.iter().rev().find(|(k, _)| k == "bias_tx") {
+        None => None,
+        Some((_, v)) => match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Some(true),
+            "false" | "0" | "no" | "off" => Some(false),
+            _ => anyhow::bail!("--sdr set.bias_tx={v}: use true or false (or bias=1 / bias=0)"),
+        },
+    };
+    match (args.bias, soapy) {
+        (Some(b), Some(s)) if b != s => {
+            anyhow::bail!("--sdr bias={} and set.bias_tx={s} disagree: give one", u8::from(b))
+        }
+        (b, s) => Ok(b.or(s).unwrap_or(false)),
+    }
+}
+
 /// The native HackRF backend: `gain.AMP` / `gain.LNA` / `gain.VGA` (or an
 /// overall `gain`) set the stages, `ppm` corrects the radio's clock at the
 /// source, `bandwidth` the baseband filter, `bias` the antenna power, and
@@ -112,7 +134,8 @@ fn open_hackrf(
     mode: Option<xng_types::Mode>,
 ) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
     use xng_sdr::hackrf::{HackrfConfig, HackrfIqSource};
-    if args.antenna.is_some() || !args.settings.is_empty() {
+    let bias = hackrf_bias(args)?;
+    if args.antenna.is_some() || args.settings.iter().any(|(k, _)| k != "bias_tx") {
         tracing::warn!("--sdr antenna/set.* keys are SoapySDR keys and are ignored by the native hackrf backend");
     }
     let hw_gain = hackrf_gain(args, gain, mode)?;
@@ -123,7 +146,7 @@ fn open_hackrf(
         center_freq_hz: tuned,
         gain: hw_gain.clone(),
         baseband_filter_hz: Some(args.bandwidth_hz.unwrap_or_else(|| crate::sdr_defaults::hackrf_filter_hz(sample_rate))),
-        bias: args.bias.unwrap_or(false),
+        bias,
         ppm: args.ppm.unwrap_or(0.0),
     };
     let src = HackrfIqSource::open(&cfg)?;
@@ -381,9 +404,24 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
 
 #[cfg(all(test, feature = "soapy"))]
 mod tests {
-    use super::soapy_tuning;
+    use super::{hackrf_bias, soapy_tuning};
     use crate::sdr_args::SdrArgs;
     use xng_types::Mode;
+
+    #[test]
+    fn a_soapyhackrf_bias_setting_powers_the_antenna_on_the_native_path() {
+        for (sdr, want) in [
+            ("driver=hackrf", Some(false)),
+            ("driver=hackrf,bias=1", Some(true)),
+            ("driver=hackrf,set.bias_tx=true", Some(true)),
+            ("driver=hackrf,set.bias_tx=false", Some(false)),
+            ("driver=hackrf,bias=1,set.bias_tx=true", Some(true)),
+            ("driver=hackrf,bias=0,set.bias_tx=true", None),
+            ("driver=hackrf,set.bias_tx=maybe", None),
+        ] {
+            assert_eq!(hackrf_bias(&SdrArgs::parse(sdr)).ok(), want, "{sdr}");
+        }
+    }
 
     #[test]
     fn hackrf_without_gain_gets_mode_defaults_and_a_filter() {
