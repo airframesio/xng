@@ -141,6 +141,7 @@ pub fn tap(
         stats: stats.clone(),
         analyzer: Analyzer::new(rate),
         second: None,
+        health: None,
     };
     (Box::new(tap), stats)
 }
@@ -185,6 +186,8 @@ struct Tap {
     analyzer: Analyzer,
     /// Start of the current one-second accounting window and samples in it.
     second: Option<(Instant, u64)>,
+    /// The backend's own loss counts at the last window, when it has them.
+    health: Option<xng_sdr::StreamHealth>,
 }
 
 impl IqSource for Tap {
@@ -237,6 +240,30 @@ impl Tap {
         let expected = self.stats.sample_rate * elapsed;
         let got_f = *got as f64;
         let short = expected - got_f;
+        // A backend that counts its own losses (device drops, transfers it
+        // dropped) is believed over the wall clock: reads arrive in blocks,
+        // so a one-second window can come up short (and the next one long)
+        // with nothing lost.
+        if let Some(h) = self.source.stream_health() {
+            let prev = self.health.replace(h.clone()).unwrap_or_default();
+            let lost = h.dropped_samples.saturating_sub(prev.dropped_samples);
+            let overruns = h.overruns.saturating_sub(prev.overruns);
+            let mut inner = self.stats.inner.lock().unwrap();
+            inner.achieved_rate = Some(got_f / elapsed);
+            if lost > 0 {
+                self.stats.dropped.fetch_add(lost, Ordering::Relaxed);
+                inner.recent_dropped.push_back((now, lost));
+            }
+            for _ in 0..overruns.min(1000) {
+                self.stats.overflows.fetch_add(1, Ordering::Relaxed);
+                inner.recent_overflows.push_back(now);
+            }
+            trim(&mut inner.recent_dropped, now, |e| e.0);
+            trim(&mut inner.recent_overflows, now, |t| *t);
+            drop(inner);
+            self.second = Some((now, 0));
+            return;
+        }
         let mut inner = self.stats.inner.lock().unwrap();
         inner.achieved_rate = Some(got_f / elapsed);
         if short > expected * SHORTFALL_TOLERANCE {
@@ -870,6 +897,55 @@ fn analyse_spectrum(db: &[f32], rate: f64) -> (f32, f32, u32) {
 
 #[cfg(test)]
 mod tests {
+    /// Delivers 1 000 samples per read at about half its nominal rate, and
+    /// reports `health` when it has one.
+    struct Slow {
+        health: Option<Arc<std::sync::Mutex<xng_sdr::StreamHealth>>>,
+    }
+    impl IqSource for Slow {
+        fn sample_rate(&self) -> f64 {
+            1e6
+        }
+        fn center_freq_hz(&self) -> u64 {
+            100_000_000
+        }
+        fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let n = buf.len().min(1000);
+            buf[..n].fill(Complex::new(0.1, 0.0));
+            Ok(n)
+        }
+        fn stream_health(&self) -> Option<xng_sdr::StreamHealth> {
+            self.health.as_ref().map(|h| h.lock().unwrap().clone())
+        }
+    }
+
+    fn run_for(src: &mut Box<dyn IqSource>, secs: f64) {
+        let mut buf = vec![Complex::new(0.0, 0.0); 1000];
+        let t = Instant::now();
+        while t.elapsed().as_secs_f64() < secs {
+            src.read(&mut buf).unwrap();
+        }
+    }
+
+    /// A backend that counts its own losses is believed: short wall-clock
+    /// windows book nothing until it reports a loss, then exactly that.
+    /// Without counts, the wall clock is all there is.
+    #[test]
+    fn backend_loss_counts_beat_the_wall_clock() {
+        let health = Arc::new(std::sync::Mutex::new(xng_sdr::StreamHealth::default()));
+        let (mut src, stats) = tap(Box::new(Slow { health: Some(health.clone()) }), "test", "test");
+        run_for(&mut src, 1.3);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+        health.lock().unwrap().dropped_samples = 5_000;
+        run_for(&mut src, 1.2);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 5_000);
+
+        let (mut src, stats) = tap(Box::new(Slow { health: None }), "test", "test");
+        run_for(&mut src, 1.3);
+        assert!(stats.dropped.load(Ordering::Relaxed) > 100_000);
+    }
+
     #[test]
     fn power_and_clips_matches_a_sample_by_sample_count() {
         use num_complex::Complex;

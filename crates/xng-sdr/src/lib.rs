@@ -39,6 +39,20 @@ pub enum SdrError {
     Config(String),
 }
 
+/// What a radio backend knows about its own losses, counted since it
+/// opened. Backends that can see them (the device's own drop counter, or
+/// transfers dropped because the reader fell behind) report them, so the
+/// radio stats need not estimate loss from the wall clock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamHealth {
+    /// Samples known lost, exactly.
+    pub dropped_samples: u64,
+    /// Overrun events of unknown size (e.g. the device found its buffer full).
+    pub overruns: u64,
+    /// Free-form detail for logs.
+    pub detail: Option<String>,
+}
+
 /// A source of complex baseband samples at a known rate and center frequency.
 pub trait IqSource: Send {
     /// Sample rate in Hz.
@@ -64,6 +78,11 @@ pub trait IqSource: Send {
     /// uses either this or [`Self::read`], not both.
     fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {
         Err(SdrError::Config("this source does not hand out blocks".into()))
+    }
+    /// Losses the backend has counted itself; `None` when it can't tell
+    /// (the radio stats then estimate loss from the delivered rate).
+    fn stream_health(&self) -> Option<StreamHealth> {
+        None
     }
     /// Whether [`Self::read_borrowed`] works: the source already holds its
     /// samples in memory (a shared capture's chunks) and can lend them
@@ -152,6 +171,10 @@ impl<S: IqSource> IqSource for OffsetSource<S> {
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
         self.inner.retune(Self::tuned_hz(center_hz, self.offset_hz)?)
+    }
+
+    fn stream_health(&self) -> Option<StreamHealth> {
+        self.inner.stream_health()
     }
 }
 
