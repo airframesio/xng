@@ -733,6 +733,14 @@ Frames on the clean samples: RS41 120 vs 118, RS92-SGP 120 vs 120, DFM-09
 96 vs 95, iMS-100 1287 vs 1079, RS-11G 1093 vs 585 (the Meisei counts are
 after the course and climb check of PR 360).
 
+RS-11G and LMS6-1680 (recordings in xng-corpus `sonde-samples-v2`):
+`AUTORX=<built radiosonde_auto_rx/auto_rx> bench/sonde-types-autorx.sh
+rs11g|lms6-1680 <recording>` adds the noise once (`types_sweep --write`,
+resampled to auto_rx's rate), runs auto_rx's own chain on each file
+(`fsk_demod` + `meisei100mod`, `mk2a1680mod`) and counts each decoder's
+distinct frames; a frame the clean decode does not contain counts as
+wrong. auto_rx is GPL: the script only runs it.
+
 ## SARSAT and DSC
 
 Real recordings (PR 340). Rival numbers are their published results:
