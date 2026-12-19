@@ -5,9 +5,7 @@
 
 use crate::bus::{MessageBus, WeakBus};
 use crate::engine::EngineState;
-use crate::outputs::console;
-use crate::outputs::{acarsdec_json, jsonl};
-use crate::runtime::OutputConfig;
+use crate::runtime::{self, OutputConfig};
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,53 +176,48 @@ pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -
 
 pub(crate) type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 
-/// Start the outputs a wrapped decoder supports: console, JSONL, UDP, the
-/// per-mode Airframes feeds and the web dashboard.
-pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
-    let mut tasks = Vec::new();
-    if outputs.console != console::ConsoleFormat::Off {
-        tasks.push(tokio::spawn({
-            let rx = bus.subscribe();
-            let fmt = outputs.console;
-            async move {
-                console::run(rx, fmt).await;
-                Ok::<(), std::io::Error>(())
-            }
-        }));
-    }
-    if let Some(path) = outputs.jsonl.clone() {
-        let rx = bus.subscribe();
-        tasks.push(tokio::spawn(async move { jsonl::run(rx, &path).await }));
-    }
-    for target in outputs.udp.clone() {
-        tasks.push(tokio::spawn(acarsdec_json::run(bus.subscribe(), target)));
-    }
-    for sink in outputs.hfdl.clone() {
-        tasks.push(tokio::spawn(crate::outputs::hfdl_output::run(bus.subscribe(), sink)));
-    }
-    if let Some(router) = outputs.airframes.clone().filter(|r| !r.is_empty()) {
-        tasks.push(tokio::spawn(crate::outputs::airframes::run(bus.subscribe(), router)));
-    }
-    if let Some(addr) = outputs.http.clone() {
-        tasks.push(tokio::spawn(crate::outputs::http::run(
-            bus.subscribe(),
-            addr,
-            station.ident.clone(),
-            Vec::new(),
-            outputs.map.clone(),
-        )));
-    }
-    tasks
+/// The running outputs. The TCP servers are held apart: they never end on
+/// their own, and a wrapped input must still exit when it runs out.
+pub(crate) struct Outputs {
+    tasks: Vec<OutputTask>,
+    servers: Vec<OutputTask>,
 }
 
-/// Close the bus and let every output drain.
-pub(crate) async fn finish_outputs(bus: MessageBus, tasks: Vec<OutputTask>) {
+/// Start the configured outputs, the same set a decode session gets.
+pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Outputs {
+    if outputs.metrics.is_some() {
+        tracing::warn!("--metrics is ignored here: a wrapped decoder or packet capture has no channel statistics");
+    }
+    let rest = OutputConfig { sbs: None, beast: None, nmea_tcp: None, ..outputs.clone() };
+    Outputs {
+        tasks: runtime::spawn_outputs(bus, &rest, station, &[]),
+        servers: runtime::spawn_servers(bus, outputs),
+    }
+}
+
+/// Close the bus, let every output drain, then stop the servers.
+pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
     drop(bus);
-    for t in tasks {
-        match t.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("output error: {e}"),
-            Err(e) => tracing::warn!("output task failed: {e}"),
+    let report = |done: Result<std::io::Result<()>, tokio::task::JoinError>| match done {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("output error: {e}"),
+        Err(e) => tracing::warn!("output task failed: {e}"),
+    };
+    for t in outputs.tasks {
+        report(t.await);
+    }
+    if !outputs.servers.is_empty() {
+        // shortcut: each server's client writers are detached tasks, so they
+        // get a fixed moment to send what is queued; join them if the servers
+        // ever learn to end with the bus.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    for t in outputs.servers {
+        // One already finished could not bind its address.
+        if t.is_finished() {
+            report(t.await);
+        } else {
+            t.abort();
         }
     }
 }
@@ -492,6 +485,7 @@ impl Drop for ExternSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outputs::console;
 
     fn station() -> StationIdentity {
         StationIdentity::new("XX-TEST")
@@ -608,6 +602,39 @@ mod tests {
         s.stop();
         wait(&s);
         assert_eq!(s.state(), EngineState::Finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_output_is_served_and_does_not_outlive_the_input() {
+        use std::io::{BufRead, Read};
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        // The decoder speaks only once the client is connected.
+        let go = std::env::temp_dir().join(format!("xng-extern-go-{}", std::process::id()));
+        let _ = std::fs::remove_file(&go);
+        let line = r#"{"hfdl":{"position":{"icao":"ABCDEF","lat":51.5,"lon":-0.12}}}"#;
+        let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done; echo '{line}'", go.display());
+        let cmd = vec!["sh".to_string(), "-c".to_string(), script];
+        let outputs = OutputConfig { sbs: Some(addr.clone()), ..quiet() };
+        let s = ExternSession::start(ExternFormat::Dumphfdl, cmd, "XX-TEST".into(), outputs).unwrap();
+        let client = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::net::TcpStream::connect(&addr).ok()
+        });
+        // Let the server take the client before the message is published.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::write(&go, "").unwrap();
+        let mut client = std::io::BufReader::new(client.expect("nothing listens on the --sbs address"));
+        client.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut got = String::new();
+        client.read_line(&mut got).unwrap();
+        assert!(got.starts_with("MSG,3,1,1,ABCDEF,"), "{got}");
+        wait(&s);
+        assert_eq!(s.state(), EngineState::Finished);
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "the server closes the client");
+        let _ = std::fs::remove_file(&go);
     }
 
     #[test]
