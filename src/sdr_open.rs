@@ -64,6 +64,12 @@ pub fn open_sdr_for(
                 return Ok((Box::new(src), "airspy"));
             }
         }
+        Some("hackrf") if !args.force_soapy => {
+            #[cfg(feature = "hackrf")]
+            {
+                return open_hackrf(&args, sample_rate, center_hz, gain, mode);
+            }
+        }
         Some("airspyhf") if !args.force_soapy => {
             #[cfg(feature = "airspyhf")]
             {
@@ -90,6 +96,79 @@ pub fn open_sdr_for(
         _ => {}
     }
     open_soapy(&args, sample_rate, center_hz, gain, mode)
+}
+
+/// The native HackRF backend: `gain.AMP` / `gain.LNA` / `gain.VGA` (or an
+/// overall `gain`) set the stages, `ppm` corrects the radio's clock at the
+/// source, `bandwidth` the baseband filter, `bias` the antenna power, and
+/// `offset` a frequency converter. With no gain given, the per-mode
+/// defaults of [`crate::sdr_defaults::hackrf_gains`] apply, as on SoapySDR.
+#[cfg(feature = "hackrf")]
+fn open_hackrf(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+    mode: Option<xng_types::Mode>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    use xng_sdr::hackrf::{HackrfConfig, HackrfGain, HackrfIqSource};
+    if args.antenna.is_some() || !args.settings.is_empty() {
+        tracing::warn!("--sdr antenna/set.* keys are SoapySDR keys and are ignored by the native hackrf backend");
+    }
+    let stage = |name: &str| {
+        args.gain_elements.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, db)| *db)
+    };
+    let unknown: Vec<&str> = args
+        .gain_elements
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !["amp", "lna", "vga"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!("--sdr gain.{}: the HackRF has gain.AMP, gain.LNA and gain.VGA", unknown.join(", gain."));
+    }
+    let hw_gain = if !args.gain_elements.is_empty() {
+        let defaults = crate::sdr_defaults::hackrf_gains(mode, args.bias == Some(true));
+        let def = |name: &str| {
+            defaults.and_then(|d| d.iter().find(|(n, _)| *n == name).map(|(_, db)| *db)).unwrap_or(0.0)
+        };
+        HackrfGain::from_stages(
+            stage("amp").unwrap_or_else(|| def("AMP")),
+            stage("lna").unwrap_or_else(|| def("LNA")),
+            stage("vga").unwrap_or_else(|| def("VGA")),
+        )
+    } else if let Some(g) = gain {
+        HackrfGain::from_total(g)
+    } else if let Some(d) = crate::sdr_defaults::hackrf_gains(mode, args.bias == Some(true)) {
+        let g = HackrfGain::from_stages(d[0].1, d[1].1, d[2].1);
+        tracing::info!("HackRF: no gain set, using {g} for {}", mode.map(|m| m.as_str()).unwrap_or("this mode"));
+        g
+    } else {
+        HackrfGain::from_stages(0.0, 32.0, 20.0)
+    };
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let cfg = HackrfConfig {
+        serial: args.serial.clone(),
+        sample_rate,
+        center_freq_hz: tuned,
+        gain: hw_gain.clone(),
+        baseband_filter_hz: Some(args.bandwidth_hz.unwrap_or_else(|| crate::sdr_defaults::hackrf_filter_hz(sample_rate))),
+        bias: args.bias.unwrap_or(false),
+        ppm: args.ppm.unwrap_or(0.0),
+    };
+    let src = HackrfIqSource::open(&cfg)?;
+    tracing::info!(
+        "hackrf (native, libhackrf {}): {hw_gain}, filter {:.2} MHz{}{}",
+        xng_sdr::hackrf::lib_version().0,
+        HackrfIqSource::filter_for(cfg.baseband_filter_hz.unwrap_or(0.0)) as f64 / 1e6,
+        if cfg.ppm != 0.0 { format!(", clock corrected {:+.3} ppm", cfg.ppm) } else { String::new() },
+        if cfg.bias { ", bias tee on" } else { "" }
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "hackrf"));
+    }
+    Ok((Box::new(src), "hackrf"))
 }
 
 /// Say where a frequency converter puts the radio, once at open.

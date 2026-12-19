@@ -30,4 +30,5 @@ fn main() {
     }
     link("CARGO_FEATURE_AIRSPY", "libairspy", "airspy");
     link("CARGO_FEATURE_AIRSPYHF", "libairspyhf", "airspyhf");
+    link("CARGO_FEATURE_HACKRF", "libhackrf", "hackrf");
 }
