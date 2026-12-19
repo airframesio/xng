@@ -573,6 +573,29 @@ fn trim<T>(q: &mut VecDeque<T>, now: Instant, at: impl Fn(&T) -> Instant) {
     }
 }
 
+/// Total power and the number of clipped samples (either rail within 2% of
+/// full scale) in `s`. Eight independent lanes, so the compiler vectorises
+/// it; the power sum is associated differently from a sample-by-sample sum
+/// (last-bit differences only).
+fn power_and_clips(s: &[Complex<f32>]) -> (f32, u64) {
+    let mut pow = [0.0f32; 8];
+    let mut clip = [0u32; 8];
+    let (blocks, rest) = s.as_chunks::<8>();
+    for b in blocks {
+        for (j, x) in b.iter().enumerate() {
+            pow[j] += x.re * x.re + x.im * x.im;
+            clip[j] += (x.re.abs().max(x.im.abs()) >= 0.98) as u32;
+        }
+    }
+    let mut p: f32 = pow.iter().sum();
+    let mut c: u64 = clip.iter().map(|&v| v as u64).sum();
+    for x in rest {
+        p += x.norm_sqr();
+        c += (x.re.abs().max(x.im.abs()) >= 0.98) as u64;
+    }
+    (p, c)
+}
+
 /// One second of samples.
 struct Block {
     spectrum: Vec<f32>,
@@ -649,12 +672,17 @@ impl Analyzer {
     }
 
     fn feed(&mut self, samples: &[Complex<f32>]) {
-        for &s in samples {
-            if s.re.abs() >= 0.98 || s.im.abs() >= 0.98 {
-                self.cur.clipped += 1;
-            }
-            self.frame_pow += s.norm_sqr();
-            self.frame_n += 1;
+        // A frame's worth (or what is left of one) at a time, summed without
+        // per-sample branches: this runs on every sample the radio delivers.
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let take = (FRAME_LEN - self.frame_n).min(rest.len());
+            let (part, later) = rest.split_at(take);
+            rest = later;
+            let (pow, clipped) = power_and_clips(part);
+            self.cur.clipped += clipped;
+            self.frame_pow += pow;
+            self.frame_n += take;
             if self.frame_n == FRAME_LEN {
                 let p = self.frame_pow / FRAME_LEN as f32;
                 self.frames.push(p);
@@ -826,6 +854,26 @@ fn analyse_spectrum(db: &[f32], rate: f64) -> (f32, f32, u32) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn power_and_clips_matches_a_sample_by_sample_count() {
+        use num_complex::Complex;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / 8_388_608.0 - 1.0
+        };
+        for len in [0usize, 1, 7, 8, 9, 511, 512, 4099] {
+            let s: Vec<Complex<f32>> = (0..len).map(|_| Complex::new(rnd(), rnd())).collect();
+            let (p, c) = super::power_and_clips(&s);
+            let want_c = s.iter().filter(|v| v.re.abs() >= 0.98 || v.im.abs() >= 0.98).count() as u64;
+            let want_p: f64 = s.iter().map(|v| v.norm_sqr() as f64).sum();
+            assert_eq!(c, want_c, "len {len}");
+            assert!((p as f64 - want_p).abs() <= 1e-5 * want_p.max(1.0), "len {len}: {p} vs {want_p}");
+        }
+    }
+
     use super::*;
 
     /// Gaussian-ish noise from a small LCG (sum of uniforms).
