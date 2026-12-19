@@ -19,7 +19,7 @@ pub mod synth;
 use chrono::Utc;
 use decode::{Cpr, PosTrust};
 use num_complex::Complex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// CPR pairing window (Annex 10: even/odd frames within 10 s).
@@ -59,6 +59,9 @@ pub struct AdsbDecoder {
     receiver: Option<(f64, f64)>,
     /// Synthetic validator position for [`Self::process_frame`].
     frame_pos: usize,
+    /// Validator position → arrival time of a [`Self::process_frame`] frame
+    /// that may still be held, to place it when it is released.
+    held_at: HashMap<usize, f64>,
 }
 
 impl AdsbDecoder {
@@ -72,6 +75,7 @@ impl AdsbDecoder {
             track: HashMap::new(),
             receiver: None,
             frame_pos: 0,
+            held_at: HashMap::new(),
         })
     }
 
@@ -86,6 +90,7 @@ impl AdsbDecoder {
             track: HashMap::new(),
             receiver: None,
             frame_pos: 0,
+            held_at: HashMap::new(),
         })
     }
 
@@ -122,10 +127,23 @@ impl AdsbDecoder {
         // every frame counts as a separate transmission.
         self.frame_pos = self.frame_pos.wrapping_add(16);
         let got = self.demod.validator.validate(bytes, level_dbfs, self.frame_pos);
-        let mut frames: Vec<_> = self.demod.validator.released.drain(..).map(|(_, f)| f).collect();
-        frames.extend(got);
-        for f in &mut frames {
-            self.locate(f, now_secs);
+        self.held_at.insert(self.frame_pos, now_secs);
+        let released: Vec<_> = self.demod.validator.released.drain(..).collect();
+        let mut frames = Vec::new();
+        for (pos, mut f) in released {
+            // Its own arrival time: a stale CPR half must not look fresh.
+            let at = self.held_at.remove(&pos).unwrap_or(now_secs);
+            self.locate(&mut f, at);
+            frames.push(f);
+        }
+        if let Some(mut f) = got {
+            self.locate(&mut f, now_secs);
+            frames.push(f);
+        }
+        // Forget frames the validator no longer holds (it holds at most 64).
+        if self.held_at.len() > 128 {
+            let held: HashSet<usize> = self.demod.validator.held_positions().collect();
+            self.held_at.retain(|pos, _| held.contains(pos));
         }
         frames
     }
@@ -390,6 +408,29 @@ mod tracker_tests {
         assert_eq!(got.len(), 2);
         let (lat, lon) = got[1].position.expect("position");
         assert!((lat - 52.266).abs() < 0.01 && (lon - 3.939).abs() < 0.01, "{lat} {lon}");
+    }
+
+    #[test]
+    fn process_frame_does_not_pair_a_held_frame_with_a_stale_one() {
+        let mut dec = AdsbDecoder::new_live(2_000_000.0).unwrap();
+        assert!(dec.process_frame(&hex(EVEN_HEX), 0.0, -10.0).is_empty());
+        // 60 s later: the held even half keeps its own arrival time.
+        let got = dec.process_frame(&hex(ODD_HEX), 60.0, -10.0);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|f| f.position.is_none()), "{got:?}");
+    }
+
+    #[test]
+    fn process_frame_keeps_held_frame_times_bounded() {
+        let mut dec = AdsbDecoder::new_live(2_000_000.0).unwrap();
+        for icao in 1u32..=1000 {
+            let mut f = hex(EVEN_HEX);
+            f[1..4].copy_from_slice(&icao.to_be_bytes()[1..]);
+            let parity = xng_dsp::checksum::mode_s_crc(&f[..11]).to_be_bytes();
+            f[11..].copy_from_slice(&parity[1..]);
+            assert!(dec.process_frame(&f, f64::from(icao), -10.0).is_empty());
+        }
+        assert!(dec.held_at.len() <= 128, "{}", dec.held_at.len());
     }
 
     #[test]

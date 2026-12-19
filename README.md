@@ -811,6 +811,10 @@ Every mode and every command shares the same output options:
 --zmq tcp://0.0.0.0:5555                        # ZMQ PUB ([mode, json]; repeatable; connect: to connect)
 ```
 
+`--beast-in` is taken by `decode`, `listen`, `extern`, `wifi` and `ble-sniff`,
+and by station files as `beast-in` under `[outputs]`; `tui`, `scan` and `survey`
+do not accept it.
+
 **In place of dumphfdl.** `--hfdl-output` sends every HFDL message as dumphfdl's
 `decoded:json` object, one per datagram or line, so software built around
 dumphfdl can take xng instead. It accepts dumphfdl's own `--output` value or a

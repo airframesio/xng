@@ -123,6 +123,8 @@ struct Dash {
     remote: Option<Box<Dash>>,
     /// In the remote store: unix secs of the last expiry sweep from the feed.
     swept: u64,
+    /// In the remote store: records are keyed by ICAO address alone.
+    by_address: bool,
 }
 
 impl Dash {
@@ -1087,10 +1089,12 @@ fn merge_aircraft(
     if let Some(i) = &ids.icao {
         tokens.push(format!("ic:{i}"));
     }
-    if let Some(r) = &ids.reg {
+    // In the remote store, two addresses sending one callsign or registration
+    // are two aircraft.
+    if let Some(r) = ids.reg.as_ref().filter(|_| !d.by_address) {
         tokens.push(format!("rg:{r}"));
     }
-    if let Some(f) = &ids.flight {
+    if let Some(f) = ids.flight.as_ref().filter(|_| !d.by_address) {
         tokens.push(format!("fl:{f}"));
     }
     if tokens.is_empty() {
@@ -1240,6 +1244,7 @@ fn is_link_housekeeping(m: &Message) -> bool {
 
 fn update_remote(d: &mut Dash, m: &Message) {
     if let Some(remote) = &mut d.remote {
+        remote.by_address = true;
         update(remote, m);
         // `snapshot_value` expires too, but an unattended station is never polled.
         let now = now_s();
@@ -2855,6 +2860,23 @@ mod tests {
         let left: Vec<&String> = d.remote.as_ref().unwrap().aircraft.keys().collect();
         assert_eq!(left, ["222222"]);
         assert!(d.aircraft.contains_key("AAAAAA"), "the local store is left to the poll");
+    }
+
+    #[test]
+    fn remote_aircraft_sharing_a_callsign_stay_separate() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        for icao in ["111111", "222222"] {
+            let mut m = mode_s(icao, None);
+            if let MessageBody::ModeS { callsign, .. } = &mut m.body {
+                *callsign = Some("TEST123".into());
+            }
+            update_remote(&mut d, &m);
+        }
+        let remote = &d.remote.as_ref().unwrap().aircraft;
+        assert_eq!(remote.len(), 2, "{remote:?}");
+        for icao in ["111111", "222222"] {
+            assert_eq!(remote[icao]["flight"], "TEST123");
+        }
     }
 
     #[test]
