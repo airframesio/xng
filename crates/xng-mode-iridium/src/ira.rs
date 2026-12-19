@@ -305,6 +305,22 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
                 };
                 json!({"type": 5, "dbcch": [ch(3), ch(21)]})
             }
+            // Type 7: the broadcasting satellite's own ECEF position (subtype
+            // 4), 12-bit signed X/Y/Z in 4 km units like the ring alert. It
+            // fills assignment slots not used for grants or DBCCH adverts.
+            7 => {
+                let sub = field(b, 3..6);
+                if sub == 4 {
+                    json!({
+                        "type": 7, "subtype": 4,
+                        "x": signed(field(b, 6..18), 12),
+                        "y": signed(field(b, 18..30), 12),
+                        "z": signed(field(b, 30..42), 12),
+                    })
+                } else {
+                    json!({"type": 7, "subtype": sub, "raw": bits_hex(&b[3..])})
+                }
+            }
             t => json!({"type": t, "raw": bits_hex(&b[3..])}),
         });
     }
@@ -365,7 +381,25 @@ mod bc_tests {
         assert_eq!(a.len(), 1);
         assert_eq!(a[0]["type"], 7);
         assert!(a[0].get("random_id").is_none());
+        // ASG's subtype bits are 000 (not the position subtype), so raw.
+        assert_eq!(a[0]["subtype"], 0);
         assert!(a[0]["raw"].is_string());
+    }
+
+    #[test]
+    fn type_7_subtype_4_is_the_satellite_position() {
+        // 111 100, then X = 195, Y = -1393, Z = 1104 (4 km units), from an
+        // off-air record that matched the satellite's ring-alert ECEF
+        // (780, -5568, 4424) km to the 4 km step.
+        let x = format!("{:012b}", 195u32);
+        let y = format!("{:012b}", (-1393i32 as u32) & 0xfff);
+        let z = format!("{:012b}", 1104u32);
+        let rec = format!("111100{x}{y}{z}");
+        let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let r = &d["assignments"][0];
+        assert_eq!(r["type"], 7);
+        assert_eq!(r["subtype"], 4);
+        assert_eq!((r["x"].as_i64(), r["y"].as_i64(), r["z"].as_i64()), (Some(195), Some(-1393), Some(1104)));
     }
 
     #[test]
