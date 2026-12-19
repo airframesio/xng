@@ -194,7 +194,20 @@ impl ChannelBack {
     /// Only decodes whose sync lies within [`RETRY_SYNC_SLACK`] of the failed
     /// block's own count: the window also holds the lead-in and the rest of
     /// the demodulated chunk, where another transmission may sit.
-    fn retry_fixed_clock(&mut self, sync_pos: u64, end_pos: u64) -> Option<frame::AcarsFrame> {
+    /// [`Self::retry_fixed_clock`], recording the repair: the next retry
+    /// window starts after the recovered block, and a CRC-valid copy of it
+    /// that the live path completes later is suppressed (see `last_retry`).
+    fn retry_window(&mut self, sync_pos: u64, end_pos: u64) -> Option<frame::AcarsFrame> {
+        let (rf, rec_end) = self.retry_fixed_clock(sync_pos, end_pos)?;
+        self.last_ok_end = rec_end;
+        self.last_retry = Some((rf.clone(), sync_pos, rec_end));
+        Some(rf)
+    }
+
+    /// Re-demodulate a failed block's window at fixed clock phases. Returns
+    /// the recovered frame and the filtered-stream position where it ended
+    /// (which can be well before `end_pos`, e.g. after a runaway).
+    fn retry_fixed_clock(&mut self, sync_pos: u64, end_pos: u64) -> Option<(frame::AcarsFrame, u64)> {
         let win_start = sync_pos.saturating_sub(RETRY_LEAD_IN).max(self.last_ok_end);
         let win_end = self.demod.filtered_pos().max(end_pos);
         if win_end <= win_start + RETRY_MIN_SAMPLES as u64 {
@@ -221,7 +234,7 @@ impl ChannelBack {
                     continue;
                 }
                 if seen.iter().any(|(p, g)| *p != pi && same_frame(g, &f)) {
-                    return Some(f);
+                    return Some((f, pos));
                 }
                 seen.push((pi, f));
             }
@@ -254,16 +267,9 @@ impl ChannelBack {
                 let failed = self.deframer.take_failed_window();
                 // A failure the deframer held back and then lost behind a
                 // restart came first: report it, or what the retry makes of it.
-                if let Some((of, (s_pos, e_pos))) = self.deframer.take_orphan() {
-                    let rf = if self.timing_retry { self.retry_fixed_clock(s_pos, e_pos) } else { None };
-                    match rf {
-                        Some(rf) => {
-                            self.last_ok_end = e_pos;
-                            self.last_retry = Some((rf.clone(), s_pos, e_pos));
-                            frames.push(rf);
-                        }
-                        None => frames.push(of),
-                    }
+                while let Some((of, (s_pos, e_pos))) = self.deframer.take_orphan_window() {
+                    let rf = if self.timing_retry { self.retry_window(s_pos, e_pos) } else { None };
+                    frames.push(rf.unwrap_or(of));
                 }
                 if let Some(f) = emitted {
                     if f.crc_ok {
@@ -278,22 +284,12 @@ impl ChannelBack {
                         }
                         frames.push(f);
                     } else if let Some((s_pos, e_pos)) = failed.filter(|_| self.timing_retry) {
-                        if let Some(rf) = self.retry_fixed_clock(s_pos, e_pos) {
-                            self.last_ok_end = e_pos;
-                            self.last_retry = Some((rf.clone(), s_pos, e_pos));
-                            frames.push(rf);
-                        } else {
-                            frames.push(f);
-                        }
+                        frames.push(self.retry_window(s_pos, e_pos).unwrap_or(f));
                     } else {
                         frames.push(f);
                     }
                 } else if let Some((s_pos, e_pos)) = failed.filter(|_| self.timing_retry) {
-                    if let Some(rf) = self.retry_fixed_clock(s_pos, e_pos) {
-                        self.last_ok_end = e_pos;
-                        self.last_retry = Some((rf.clone(), s_pos, e_pos));
-                        frames.push(rf);
-                    }
+                    frames.extend(self.retry_window(s_pos, e_pos));
                 }
             }
             // Mid-block at this boundary means the gate must stay open across

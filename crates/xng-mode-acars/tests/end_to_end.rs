@@ -760,3 +760,41 @@ fn a_held_block_followed_by_a_good_one_is_reported_with_or_without_retry() {
         );
     }
 }
+
+#[test]
+fn a_public_deframer_caller_gets_a_held_failure_back() {
+    use xng_mode_acars::frame::Deframer;
+    use xng_mode_acars::modulate::frame_octets;
+    // Through the public API only: a block held at a bad-parity terminator,
+    // then a good block before the held one runs away. `push_bit` returns
+    // the good block; `take_orphan` gives back the failure that came first.
+    let lsb = |octets: &[u8]| -> Vec<u8> {
+        octets.iter().flat_map(|&o| (0..8).map(move |i| (o >> i) & 1)).collect()
+    };
+    let mut o = frame_octets(&downlink("ABCDEFGH", "XG0042"));
+    let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+    o.truncate(at);
+    o.extend([0x03, 0x31, 0x32]);
+    let mut bits = vec![1u8; 64];
+    bits.extend(lsb(&[0xAB, 0x2A, 0x16, 0x16, 0x01]));
+    bits.extend(lsb(&o));
+    bits.extend(vec![1u8; 64]);
+    bits.extend(lsb(&[0xAB, 0x2A, 0x16, 0x16, 0x01]));
+    bits.extend(lsb(&frame_octets(&downlink("POSN 4737.2N 12218.1W", "XG0042"))));
+
+    let mut d = Deframer::new();
+    let mut seen = Vec::new();
+    for &b in &bits {
+        let f = d.push_bit(b);
+        while let Some(o) = d.take_orphan() {
+            seen.push((o.crc_ok, o.text));
+        }
+        if let Some(f) = f {
+            seen.push((f.crc_ok, f.text));
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![(false, "ABC".to_string()), (true, "POSN 4737.2N 12218.1W".to_string())]
+    );
+}
