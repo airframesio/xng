@@ -2781,8 +2781,10 @@ mod tests {
     /// cell the projector gives for that sat+beam at the alert's own time.
     #[test]
     #[ignore]
+    #[cfg(unix)] // compares file identities (device, inode) to protect the capture
     fn replay_capture() {
         use std::io::{BufRead, Write};
+        use std::os::unix::fs::MetadataExt;
         let Ok(path) = std::env::var("XNG_REPLAY") else { return };
         let out = std::env::var("XNG_REPLAY_OUT").unwrap_or_else(|_| "/dev/null".into());
         // Open the capture first, and never write the report over it: open
@@ -2796,17 +2798,8 @@ mod tests {
             .open(&out)
             .unwrap();
         let om = w.metadata().unwrap();
-        #[cfg(unix)]
-        let same = {
-            use std::os::unix::fs::MetadataExt;
-            let im = input.metadata().unwrap();
-            (im.dev(), im.ino()) == (om.dev(), om.ino())
-        };
-        #[cfg(not(unix))]
-        let same = matches!(
-            (std::fs::canonicalize(&path), std::fs::canonicalize(&out)),
-            (Ok(x), Ok(y)) if x == y
-        );
+        let im = input.metadata().unwrap();
+        let same = (im.dev(), im.ino()) == (om.dev(), om.ino());
         assert!(!same, "XNG_REPLAY_OUT names the capture itself: {out}");
         if om.is_file() {
             w.set_len(0).unwrap();
