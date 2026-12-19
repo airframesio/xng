@@ -880,6 +880,19 @@ fn adsl_update(d: &mut Dash, m: &Message, kind: &str, details: &Value) {
     o.insert("msgs".into(), json!(msgs + 1));
 }
 
+/// Like [`push_trail`], but only once the point is `min_deg` from the last.
+fn push_trail_spaced(o: &mut serde_json::Map<String, Value>, lat: f64, lon: f64, min_deg: f64) {
+    let far = o
+        .get("trail")
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .and_then(trail_lat_lon)
+        .is_none_or(|(pl, po)| (pl - lat).abs().max(((po - lon + 540.0) % 360.0 - 180.0).abs()) >= min_deg);
+    if far {
+        push_trail(o, lat, lon);
+    }
+}
+
 fn push_trail(o: &mut serde_json::Map<String, Value>, lat: f64, lon: f64) {
     let trail = o.entry("trail").or_insert_with(|| json!([]));
     let arr = trail.as_array_mut().unwrap();
@@ -1545,6 +1558,32 @@ fn update(d: &mut Dash, m: &Message) {
             {
                 if let (Ok(beam), Ok(cls)) = (u8::try_from(beam), u16::try_from(cls)) {
                     d.beams.access(sat, beam, blk != 0, cls, m.timestamp.timestamp_millis() as f64 / 1000.0);
+                }
+            }
+            // Type-7 records carry the broadcasting satellite's ECEF position
+            // (4 km units, as in ring alerts): a fix in every IBC frame.
+            if let Some(sat) = get("sat") {
+                let pos = details.get("assignments").and_then(Value::as_array).and_then(|a| {
+                    a.iter().find(|r| r["type"] == 7 && r["subtype"] == 4).and_then(|r| {
+                        Some([r["x"].as_i64()? as f64 * 4.0, r["y"].as_i64()? as f64 * 4.0, r["z"].as_i64()? as f64 * 4.0])
+                    })
+                });
+                if let Some(ecef) = pos {
+                    // Altitude on the ring alert's 6355 km convention.
+                    let alt = (ecef[0] * ecef[0] + ecef[1] * ecef[1] + ecef[2] * ecef[2]).sqrt() - 6355.0;
+                    if matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Satellite) {
+                        d.beams.observe(sat, alt, ecef, 0, m.timestamp.timestamp_millis() as f64 / 1000.0);
+                        let (lat, lon) = crate::beam::display_satellite(ecef);
+                        let e = d.iridium_sats.entry(sat).or_insert_with(|| json!({}));
+                        let o = e.as_object_mut().unwrap();
+                        o.insert("sat".into(), json!(sat));
+                        o.insert("lat".into(), json!(lat));
+                        o.insert("lon".into(), json!(lon));
+                        o.insert("alt".into(), json!(alt.round()));
+                        o.insert("seen".into(), json!(now_s()));
+                        // Keep the trail's spacing near the ring alert's (~4 s).
+                        push_trail_spaced(o, lat, lon, 0.25);
+                    }
                 }
             }
         }
@@ -2730,6 +2769,34 @@ mod tests {
         let c = cell(&mut d, 40);
         assert_eq!(c["blocked"], false);
         assert_eq!(c["classes_open"], json!([10, 11, 13, 14]));
+    }
+
+    #[test]
+    fn broadcast_position_records_track_a_satellite_without_ring_alerts() {
+        let mut d = Dash::default();
+        let now = chrono::Utc::now();
+        // IBC frames only: a northbound satellite's type-7 position, 2 per s.
+        for k in 0..=100 {
+            let (lat, lon, r) = ((35.0 + 0.0663 * k as f64 * 0.5).to_radians(), (10.0f64).to_radians(), 6355.0 + 795.0);
+            let rec = |_: u8| {
+                json!({"type": 7, "subtype": 4, "x": (r * lat.cos() * lon.cos() / 4.0).round() as i64,
+                       "y": (r * lat.cos() * lon.sin() / 4.0).round() as i64, "z": (r * lat.sin() / 4.0).round() as i64})
+            };
+            let mut m = iridium(
+                "broadcast",
+                json!({"bc_type": 0, "sat": 9, "beam": 30, "sv_blocking": 0, "acq_classes": 65535,
+                       "assignments": [rec(0), rec(1)]}),
+            );
+            m.timestamp = now - chrono::Duration::milliseconds(50_000 - 500 * k);
+            update(&mut d, &m);
+        }
+        let snap = snapshot_value(&mut d, false);
+        let sat = snap["iridium_sats"].as_array().unwrap().iter().find(|s| s["sat"] == 9).expect("satellite marker");
+        assert!((sat["lat"].as_f64().unwrap() - 38.5).abs() < 0.1, "{sat}"); // last fix, geodetic
+        let trail = sat["trail"].as_array().unwrap().len();
+        assert!((8..=20).contains(&trail), "trail spaced like ring alerts, got {trail} points");
+        let cells = snap["iridium_beam_cells"].as_array().unwrap();
+        assert_eq!(cells.iter().filter(|c| c["sat"] == 9).count(), 48, "pattern projected from IBC fixes alone");
     }
 
     #[test]

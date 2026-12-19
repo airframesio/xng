@@ -50,6 +50,8 @@ const FIT_WINDOW_S: f64 = 90.0;
 /// ...spanning at least this long, and at least this many of them.
 const MIN_SPAN_S: f64 = 20.0;
 const MIN_FIXES: usize = 3;
+/// Satellite fixes closer together than this are thinned to the first.
+const FIX_SPACING_S: f64 = 0.25;
 /// A fix further than this from the fitted track (km) is a bad decode; it is
 /// dropped and the track refitted.
 const FIT_OUTLIER_KM: f64 = 30.0;
@@ -569,6 +571,12 @@ impl BeamReconstructor {
                 let tr = self.tracks.entry(sat).or_default();
                 let f = Fix { t: time, u: unit(ecef), alt: alt_km };
                 let at = tr.fixes.partition_point(|g| g.t <= time);
+                // Broadcast (IBC) frames carry a fix several times a second;
+                // one per FIX_SPACING_S is plenty for the fit.
+                let near = |i: usize| tr.fixes.get(i).is_some_and(|g: &Fix| (g.t - time).abs() < FIX_SPACING_S);
+                if (at > 0 && near(at - 1)) || near(at) {
+                    return;
+                }
                 tr.fixes.insert(at, f);
                 let newest = tr.fixes.last().map_or(time, |g| g.t);
                 tr.fixes.retain(|g| newest - g.t <= 2.0 * FIT_WINDOW_S);
