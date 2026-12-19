@@ -12,6 +12,11 @@
 //! `L = r·N/fs` bins and keeps the last `H·L/N` of its `L` outputs; the plan
 //! makes both whole numbers, so every channel stays on one continuous sample
 //! grid across blocks.
+//!
+//! Several consumers of one capture (decoders of different modes on one
+//! radio) can share the forward transform: plan one [`FastConvPlan`] for all
+//! their output rates, transform each block once ([`FastConvDdc::transform`]),
+//! and hand every consumer the spectrum ([`FastConvDdc::process_bins`]).
 
 use std::sync::Arc;
 
@@ -37,20 +42,31 @@ const OVERLAP_DIV: usize = 4;
 const MIN_N: usize = 1 << 10;
 const MAX_N: usize = 1 << 18;
 
-/// Block geometry: FFT size `n`, overlap `v`.
-#[derive(Clone, Debug, PartialEq)]
-struct Plan {
-    input_rate: f64,
-    n: usize,
-    v: usize,
+/// Whether the fast-convolution front end may be used: it is unless
+/// `XNG_FASTCONV=0`, which keeps the channelizer banks (for A/B runs).
+pub fn enabled() -> bool {
+    std::env::var("XNG_FASTCONV").as_deref() != Ok("0")
 }
 
-impl Plan {
-    fn hop(&self) -> usize {
+/// Block geometry: FFT size `n`, overlap `v`, shared by every consumer of
+/// one capture's transform.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FastConvPlan {
+    pub input_rate: f64,
+    /// Block FFT size.
+    pub n: usize,
+    /// Overlap: input samples each block repeats from the one before.
+    pub v: usize,
+}
+
+impl FastConvPlan {
+    /// New input samples per block.
+    pub fn hop(&self) -> usize {
         self.n - self.v
     }
 
-    fn bin_hz(&self) -> f64 {
+    /// Bin spacing (Hz).
+    pub fn bin_hz(&self) -> f64 {
         self.input_rate / self.n as f64
     }
 
@@ -61,27 +77,29 @@ impl Plan {
         (x - x.round()).abs() < 1e-6 && x.round() >= 1.0
     }
 
-    /// Smallest geometry for `output_rate` and `passband` at `input_rate`:
-    /// `N` factors into 2, 3, 5 and 7 (rustfft's fast radices), `V = N/4` is
-    /// long enough for the channel filter, and both are whole output
-    /// samples. Among blocks up to twice that size, one whose bin spacing
-    /// puts every offset on a bin is preferred (no residual mixer). None
-    /// when no such `N` exists up to [`MAX_N`], e.g. an output rate that
-    /// doesn't divide the input rate in small factors.
-    fn for_channels(
-        input_rate: f64,
-        output_rate: f64,
-        passband: f64,
-        offsets: &[f64],
-    ) -> Option<Self> {
-        if input_rate <= 0.0 || output_rate > input_rate || output_rate < 2.0 * passband {
+    /// Smallest geometry serving every `(output_rate, passband)` in `uses`
+    /// at `input_rate`: `N` factors into 2, 3, 5 and 7 (rustfft's fast
+    /// radices), `V = N/4` is long enough for the longest channel filter,
+    /// and both are whole output samples at every rate. Among blocks up to
+    /// twice that size, one whose bin spacing puts every offset on a bin is
+    /// preferred (no residual mixer). None when no such `N` exists up to
+    /// [`MAX_N`], e.g. an output rate that doesn't divide the input rate in
+    /// small factors.
+    pub fn for_channels(input_rate: f64, uses: &[(f64, f64)], offsets: &[f64]) -> Option<Self> {
+        if uses.is_empty() || input_rate <= 0.0 {
             return None;
         }
-        let tw = transition_for(output_rate, passband);
-        if tw <= 0.0 {
-            return None;
+        let mut v_min = 0usize;
+        for &(output_rate, passband) in uses {
+            if output_rate > input_rate || output_rate < 2.0 * passband {
+                return None;
+            }
+            let tw = transition_for(output_rate, passband);
+            if tw <= 0.0 {
+                return None;
+            }
+            v_min = v_min.max((BH_TRANSITION * input_rate / tw).ceil() as usize);
         }
-        let v_min = (BH_TRANSITION * input_rate / tw).ceil() as usize;
         let fits = |n: usize| {
             let p = Self {
                 input_rate,
@@ -90,8 +108,7 @@ impl Plan {
             };
             (smooth(n)
                 && n.is_multiple_of(OVERLAP_DIV)
-                && p.whole(output_rate, p.n)
-                && p.whole(output_rate, p.v))
+                && uses.iter().all(|&(r, _)| p.whole(r, p.n) && p.whole(r, p.v)))
             .then_some(p)
         };
         let on_bins = |p: &Self| {
@@ -148,7 +165,7 @@ struct Channel {
 /// [`ChannelizedDdc`](crate::ChannelizedDdc): every channel filtered to
 /// ±`passband_hz` and delivered at `output_rate`.
 pub struct FastConvDdc {
-    plan: Plan,
+    plan: FastConvPlan,
     /// Bins per channel (`L`) and the outputs of each block's `L` that
     /// overlap the previous block (dropped).
     l: usize,
@@ -170,6 +187,10 @@ pub struct FastConvDdc {
     z: Vec<Complex<f32>>,
     /// Blocks transformed so far.
     blocks: u64,
+    /// Fed shared spectra ([`Self::process_bins`]) rather than samples: the
+    /// owner of the transform pads the stream's end, so [`Self::flush`]
+    /// has nothing to add.
+    fed_bins: bool,
 }
 
 /// `bin·start mod n`, reduced first so the product can't overflow however long the stream runs.
@@ -187,19 +208,38 @@ impl FastConvDdc {
         offsets: &[f64],
         passband_hz: f64,
     ) -> Result<Self, String> {
+        let fs = input_rate;
+        let plan = FastConvPlan::for_channels(fs, &[(output_rate, passband_hz)], offsets)
+            .ok_or_else(|| {
+                format!("no fast-convolution block size serves {output_rate} S/s out of {fs} S/s")
+            })?;
+        Self::with_plan(plan, output_rate, offsets, passband_hz)
+    }
+
+    /// On a block geometry shared with other consumers of the capture (see
+    /// [`FastConvPlan::for_channels`]); feed it with [`Self::process_bins`],
+    /// or with [`Self::process`] like any other.
+    pub fn with_plan(
+        plan: FastConvPlan,
+        output_rate: f64,
+        offsets: &[f64],
+        passband_hz: f64,
+    ) -> Result<Self, String> {
         if offsets.is_empty() {
             return Err("FastConvDdc needs at least one channel".into());
         }
-        let fs = input_rate;
+        let fs = plan.input_rate;
         if let Some(off) = offsets.iter().find(|o| o.abs() + passband_hz > fs / 2.0) {
             return Err(format!(
                 "channel offset {off} Hz is outside the {fs} S/s capture"
             ));
         }
-        let plan = Plan::for_channels(fs, output_rate, passband_hz, offsets).ok_or_else(|| {
-            format!("no fast-convolution block size serves {output_rate} S/s out of {fs} S/s")
-        })?;
         let (n, v) = (plan.n, plan.v);
+        if !plan.whole(output_rate, n) || !plan.whole(output_rate, v) {
+            return Err(format!(
+                "a {n}-sample block with {v} overlap is not whole at {output_rate} S/s"
+            ));
+        }
         let l = (output_rate * n as f64 / fs).round() as usize;
         let skip = (v as f64 * l as f64 / n as f64).round() as usize;
 
@@ -256,7 +296,35 @@ impl FastConvDdc {
             bins: vec![zero; n],
             z: vec![zero; l],
             blocks: 0,
+            fed_bins: false,
         })
+    }
+
+    /// The block geometry this front end reads.
+    pub fn plan(&self) -> &FastConvPlan {
+        &self.plan
+    }
+
+    /// Forward transform of one `N`-sample block (the input from
+    /// `index·H − V`, as [`Self::process_bins`] expects it).
+    pub fn transform(&self, block: &[IqSample]) -> Vec<Complex<f32>> {
+        assert_eq!(block.len(), self.plan.n, "a block is N samples");
+        let mut bins = block.to_vec();
+        self.fft.process(&mut bins);
+        bins
+    }
+
+    /// Downconvert from a block's spectrum, shared with other consumers:
+    /// block `index` of the stream (input from `index·H − V`, the stream
+    /// starting with `V` zeros of history) and its [`Self::transform`].
+    /// Same `out` contract as [`Self::process`]; blocks must come in order.
+    pub fn process_bins(&mut self, index: u64, bins: &[Complex<f32>], out: &mut [Vec<IqSample>]) {
+        assert_eq!(bins.len(), self.plan.n, "a block's spectrum is N bins");
+        self.clear_out(out);
+        self.fed_bins = true;
+        self.blocks = index;
+        self.emit_block(bins, out);
+        self.blocks = index + 1;
     }
 
     /// Geometry for logs: block size, overlap, bins per channel, filter
@@ -291,8 +359,14 @@ impl FastConvDdc {
     /// input sample comes out (followed by up to a block of near-silence).
     /// Same `out` contract as [`Self::process`]. Further input after a
     /// flush continues from the padded stream.
+    ///
+    /// A front end fed shared spectra emits nothing here: whoever cuts the
+    /// shared blocks pads the end of the stream for every consumer.
     pub fn flush(&mut self, out: &mut [Vec<IqSample>]) {
         self.clear_out(out);
+        if self.fed_bins {
+            return;
+        }
         let (n, v) = (self.plan.n, self.plan.v);
         // A causal filter's output for input sample t comes out at
         // t + (taps − 1)/2.
@@ -330,14 +404,17 @@ impl FastConvDdc {
                     .process_with_scratch(&mut self.bins, &mut self.fft_scratch);
                 self.buf.copy_within(n - self.plan.v.., 0);
                 self.buf.truncate(self.plan.v);
-                self.emit_block(out);
+                let bins = std::mem::take(&mut self.bins);
+                self.emit_block(&bins, out);
+                self.bins = bins;
                 self.blocks += 1;
             }
         }
     }
 
-    /// Append the current block's outputs to every channel.
-    fn emit_block(&mut self, out: &mut [Vec<IqSample>]) {
+    /// Append block `self.blocks`'s outputs, from its spectrum `bins`, to
+    /// every channel.
+    fn emit_block(&mut self, bins: &[Complex<f32>], out: &mut [Vec<IqSample>]) {
         let n = self.plan.n as i64;
         let l = self.l;
         let scale = 1.0 / n as f32;
@@ -352,7 +429,7 @@ impl FastConvDdc {
                     kk as i64 - l as i64
                 };
                 let resp = ch.resp.as_ref().unwrap_or(&self.resp);
-                *zk = self.bins[(ch.bin + k).rem_euclid(n) as usize] * resp[kk];
+                *zk = bins[(ch.bin + k).rem_euclid(n) as usize] * resp[kk];
             }
             self.ifft
                 .process_with_scratch(&mut self.z, &mut self.ifft_scratch);
@@ -457,7 +534,8 @@ mod tests {
                 if r == 100_000.0 && (fs / r).fract() != 0.0 {
                     continue; // VDL2 runs these rates at 50 kS/s
                 }
-                let p = Plan::for_channels(fs, r, pb, &[]).unwrap_or_else(|| panic!("{fs} -> {r}"));
+                let p = FastConvPlan::for_channels(fs, &[(r, pb)], &[])
+                    .unwrap_or_else(|| panic!("{fs} -> {r}"));
                 assert!(smooth(p.n) && p.n.is_multiple_of(OVERLAP_DIV), "{p:?}");
                 assert!(p.whole(r, p.n) && p.whole(r, p.v), "{p:?}");
                 assert!(
@@ -466,7 +544,7 @@ mod tests {
                 );
             }
         }
-        assert!(Plan::for_channels(10e6, 24_001.0, 5_000.0, &[]).is_none());
+        assert!(FastConvPlan::for_channels(10e6, &[(24_001.0, 5_000.0)], &[]).is_none());
     }
 
     /// Offsets on a 12.5 kHz raster land on bins when a block that size
@@ -602,6 +680,80 @@ mod tests {
             "{} outputs",
             got.len()
         );
+    }
+
+    /// Cut `x` into the stream's overlap-save blocks (`V` zeros of history
+    /// first), as a shared capture does, and pad the end so every sample
+    /// comes out: whole blocks past the last sample plus one more.
+    fn blocks(p: &FastConvPlan, x: &[IqSample]) -> Vec<Vec<IqSample>> {
+        let zero = Complex::new(0.0, 0.0);
+        let mut stream = vec![zero; p.v];
+        stream.extend_from_slice(x);
+        let held = stream.len() - p.v;
+        stream.resize(p.v + held.div_ceil(p.hop()) * p.hop() + p.hop(), zero);
+        (0..(stream.len() - p.v) / p.hop())
+            .map(|i| stream[i * p.hop()..i * p.hop() + p.n].to_vec())
+            .collect()
+    }
+
+    /// One plan for ACARS's and VDL2's rates on the captures they share a
+    /// radio at: whole at both, with an overlap long enough for both filters.
+    #[test]
+    fn one_plan_serves_acars_and_vdl2_together() {
+        for fs in [10e6_f64, 6e6, 3e6, 2.5e6, 2.4e6] {
+            let vdl2 = if (fs / 100_000.0).fract() == 0.0 { 100_000.0 } else { 50_000.0 };
+            let uses = [(24_000.0, 5_000.0), (vdl2, 7_500.0)];
+            let p = FastConvPlan::for_channels(fs, &uses, &[]).unwrap_or_else(|| panic!("{fs}"));
+            for (r, pb) in uses {
+                assert!(p.whole(r, p.n) && p.whole(r, p.v), "{fs}: {p:?} at {r}");
+                assert!(p.v as f64 >= BH_TRANSITION * fs / transition_for(r, pb), "{fs}: {p:?}");
+                FastConvDdc::with_plan(p.clone(), r, &[-200_000.0, 125_000.0], pb)
+                    .unwrap_or_else(|e| panic!("{fs} at {r}: {e}"));
+            }
+        }
+    }
+
+    /// Fed a shared transform block by block, a front end gives exactly
+    /// what it gives fed the samples themselves (then flushed): the same
+    /// spectra, the same mixing phase per block.
+    #[test]
+    fn shared_spectra_match_feeding_the_samples() {
+        let fs = 2.4e6;
+        let offs = [-387_500.0, 101_300.0];
+        let p = FastConvPlan::for_channels(fs, &[(24_000.0, 5_000.0), (50_000.0, 7_500.0)], &offs)
+            .unwrap();
+        let x: Vec<IqSample> = tone(fs, 101_000.0, 250_000)
+            .iter()
+            .zip(tone(fs, -388_000.0, 250_000))
+            .map(|(a, b)| a + b * 0.5)
+            .collect();
+        for (r, pb) in [(24_000.0, 5_000.0), (50_000.0, 7_500.0)] {
+            let mut own = FastConvDdc::with_plan(p.clone(), r, &offs, pb).unwrap();
+            let mut want = run(&mut own, &x, 7_777);
+            let mut out = vec![Vec::new(); offs.len()];
+            own.flush(&mut out);
+            for (w, o) in want.iter_mut().zip(&out) {
+                w.extend_from_slice(o);
+            }
+
+            let mut fed = FastConvDdc::with_plan(p.clone(), r, &offs, pb).unwrap();
+            let mut got = vec![Vec::new(); offs.len()];
+            for (i, b) in blocks(&p, &x).iter().enumerate() {
+                let bins = fed.transform(b);
+                fed.process_bins(i as u64, &bins, &mut out);
+                for (g, o) in got.iter_mut().zip(&out) {
+                    g.extend_from_slice(o);
+                }
+            }
+            fed.flush(&mut out);
+            assert!(out.iter().all(Vec::is_empty), "a shared-spectrum front end flushes nothing");
+            for (g, w) in got.iter().zip(&want) {
+                // Both cover every input sample; the padding after differs.
+                let k = w.len().min(g.len());
+                assert!(k as f64 >= x.len() as f64 * r / fs, "{k}");
+                assert_eq!(&g[..k], &w[..k], "at {r} S/s");
+            }
+        }
     }
 
     #[test]
