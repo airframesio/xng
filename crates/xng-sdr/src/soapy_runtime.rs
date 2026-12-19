@@ -18,14 +18,95 @@ pub fn ensure() -> Result<(), String> {
     #[cfg(windows)]
     {
         static LOADED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *LOADED.get_or_init(windows::load) {
-            Ok(())
-        } else {
-            Err(INSTALL_HINT.to_owned())
+        if !*LOADED.get_or_init(windows::load) {
+            return Err(INSTALL_HINT.to_owned());
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(feature = "soapy")]
+    log::install();
     Ok(())
+}
+
+/// SoapySDR's own messages, through xng's log.
+///
+/// Its default handler writes to stderr, and modules print streaming status
+/// indicators there with no newline: one `O` per overflow (`U` underflow,
+/// `S` time error, `L` late). Those land in front of xng's next log line
+/// (`O2026-12-17T08:30:40Z  WARN ...`). xng already counts overflows per
+/// radio and logs read errors, so the indicators are dropped; every other
+/// message becomes a `soapysdr` log line at its level.
+#[cfg(feature = "soapy")]
+mod log {
+    use std::ffi::{c_char, c_int, CStr};
+
+    type Handler = extern "C" fn(c_int, *const c_char);
+
+    extern "C" {
+        fn SoapySDR_registerLogHandler(handler: Option<Handler>);
+    }
+
+    // SoapySDRLogLevel (SoapySDR/Logger.h).
+    const FATAL: c_int = 1;
+    const CRITICAL: c_int = 2;
+    const ERROR: c_int = 3;
+    const WARNING: c_int = 4;
+    const NOTICE: c_int = 5;
+    const INFO: c_int = 6;
+    const DEBUG: c_int = 7;
+    const SSI: c_int = 9;
+
+    pub(super) fn install() {
+        static DONE: std::sync::Once = std::sync::Once::new();
+        // SAFETY: registers a plain function pointer with no captured state.
+        DONE.call_once(|| unsafe { SoapySDR_registerLogHandler(Some(handle)) });
+    }
+
+    /// What to log for one SoapySDR message: `None` drops it.
+    pub(super) fn line(level: c_int, message: &str) -> Option<(c_int, String)> {
+        if level == SSI {
+            return None;
+        }
+        let text = message.trim_matches(|c: char| c == '\r' || c == '\n').to_owned();
+        if text.is_empty() {
+            return None;
+        }
+        Some((level, text))
+    }
+
+    extern "C" fn handle(level: c_int, message: *const c_char) {
+        if message.is_null() {
+            return;
+        }
+        // SAFETY: SoapySDR passes a NUL-terminated string valid for the call.
+        let raw = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+        let Some((level, text)) = line(level, &raw) else {
+            return;
+        };
+        match level {
+            FATAL | CRITICAL | ERROR => tracing::error!(target: "soapysdr", "{text}"),
+            WARNING => tracing::warn!(target: "soapysdr", "{text}"),
+            NOTICE | INFO => tracing::info!(target: "soapysdr", "{text}"),
+            DEBUG => tracing::debug!(target: "soapysdr", "{text}"),
+            _ => tracing::trace!(target: "soapysdr", "{text}"),
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn status_indicators_are_dropped() {
+            assert_eq!(line(SSI, "O"), None);
+            assert_eq!(line(SSI, "U"), None);
+        }
+
+        #[test]
+        fn messages_keep_their_level_without_line_breaks() {
+            assert_eq!(line(WARNING, "Unable to set gain\n"), Some((WARNING, "Unable to set gain".to_owned())));
+            assert_eq!(line(INFO, "\r\n"), None);
+        }
+    }
 }
 
 /// The folders to look for `SoapySDR.dll` in, after the program's own

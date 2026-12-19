@@ -55,8 +55,20 @@ fn frames_decode_to_the_sonde_on_the_pad() {
     // auto_rx reports 19.4 C for this frame (raw thermistor 7.25 kOhm).
     let t = first.temp_c.unwrap();
     assert!((t - 19.4).abs() < 0.05, "{t}");
+    // Field 10: satellites used; fields 14-16 split them by GNSS system.
+    assert_eq!(g.num_sv, Some(9));
+    let x = first.extra.as_ref().unwrap();
+    assert_eq!(x["sats_by_system"], serde_json::json!([5, 3, 1]));
     for (i, r) in rs.iter().enumerate() {
         assert_eq!(r.frame_num, Some(1251 + i as u32));
+        let used = r.gps_pos.as_ref().unwrap().num_sv.unwrap();
+        let split: u64 = r.extra.as_ref().unwrap()["sats_by_system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_u64().unwrap())
+            .sum();
+        assert_eq!(split, used as u64);
         // A frame every 2 s.
         let dt = r.datetime.unwrap() - first.datetime.unwrap();
         assert_eq!(dt.num_seconds(), 2 * i as i64);

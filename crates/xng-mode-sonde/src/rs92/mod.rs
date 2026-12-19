@@ -109,6 +109,47 @@ pub fn crc16(data: &[u8]) -> u16 {
     r
 }
 
+/// Aux block status of an RS92 with an ozone interface (OIF92) attached.
+const AUX_OZONE: u16 = 0x0300;
+
+/// The `68 05` auxiliary block: a status word and four signed 16-bit
+/// channels, all little-endian. Status `0303` (channels zero) means nothing
+/// is attached and `0300` an ozone sonde (ra-firmware). The OIF92 sends the
+/// ozone cell current, the pump temperature and two voltages (Vaisala
+/// RS92 ozone manual), but no open decoder or document gives their order or
+/// scaling, so the channels are reported as sent: `aux_channels` signed,
+/// `aux` as four hex words like rs92mod and auto_rx (`aux_data` in its
+/// logs).
+#[derive(Debug, Clone, PartialEq)]
+struct Aux {
+    status: u16,
+    channels: [i16; 4],
+}
+
+impl Aux {
+    fn read(d: &[u8]) -> Option<Aux> {
+        if d.len() < 10 {
+            return None;
+        }
+        let w = |i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
+        Some(Aux {
+            status: w(0),
+            channels: [0, 1, 2, 3].map(|k| w(2 + 2 * k) as i16),
+        })
+    }
+
+    fn used(&self) -> bool {
+        self.channels.iter().any(|&c| c != 0)
+    }
+
+    fn hex(&self) -> String {
+        self.channels
+            .iter()
+            .map(|&c| format!("{:04x}", c as u16))
+            .collect()
+    }
+}
+
 /// Smallest data length the decoder reads from each block: blocks sit end
 /// to end (data, CRC, next id and length), so a block's length is the gap
 /// to the next one. A block that checks but is shorter is not read.
@@ -692,8 +733,7 @@ impl Rs92Decoder {
                 alt_ref: Some("ellipsoid"),
             })
         });
-        // `03 03` and zeros: no auxiliary instrument.
-        let aux = block(f, POS_AUX, 0x68).filter(|a| a[2..].iter().any(|&b| b != 0));
+        let aux = block(f, POS_AUX, 0x68).and_then(Aux::read);
         Some(SondeReport {
             kind: "rs92",
             serial: Some(serial),
@@ -712,7 +752,10 @@ impl Rs92Decoder {
                 "gps_orbits": nav.as_ref().map(|n| if n.almanac { "almanac" } else { "ephemeris" }),
                 "gps_pdop": fix.as_ref().map(|s| round(s.pdop, 2)),
                 "gps_rms_m": fix.as_ref().map(|s| round(s.rms, 1)),
-                "aux": aux.map(|a| a.iter().map(|b| format!("{b:02x}")).collect::<String>()),
+                "aux_status": aux.as_ref().map(|a| format!("{:04x}", a.status)),
+                "ozone": aux.as_ref().map(|a| a.status == AUX_OZONE),
+                "aux_channels": aux.as_ref().filter(|a| a.used()).map(|a| a.channels),
+                "aux": aux.as_ref().filter(|a| a.used()).map(Aux::hex),
             })),
             crc_ok: true,
             fec_corrected,
@@ -758,6 +801,39 @@ mod tests {
         }
         assert_eq!(correct(&rs, &mut g, &[]), Some(12));
         assert_eq!(g, f);
+    }
+
+    #[test]
+    fn aux_block_without_instrument() {
+        let mut d = Rs92Decoder::new();
+        let r = d.handle_frame(&example(), 0).unwrap();
+        let x = r.extra.unwrap();
+        assert_eq!(x["aux_status"], "0303");
+        assert_eq!(x["ozone"], false);
+        assert!(x["aux_channels"].is_null());
+        assert!(x["aux"].is_null());
+    }
+
+    #[test]
+    fn aux_block_of_an_ozone_sonde() {
+        let mut f = example();
+        // Status 0x0300 and channels 1234, -2, 0x7FFF, 7 (little-endian).
+        let data = [0x00, 0x03, 0xD2, 0x04, 0xFE, 0xFF, 0xFF, 0x7F, 0x07, 0x00];
+        f[POS_AUX..POS_AUX + 10].copy_from_slice(&data);
+        let crc = crc16(&data).to_le_bytes();
+        f[POS_AUX + 10..POS_AUX + 12].copy_from_slice(&crc);
+        let mut d = Rs92Decoder::new();
+        let x = d.handle_frame(&f, 0).unwrap().extra.unwrap();
+        assert_eq!(x["aux_status"], "0300");
+        assert_eq!(x["ozone"], true);
+        assert_eq!(x["aux_channels"], json!([1234, -2, 32767, 7]));
+        // rs92mod's and auto_rx's `aux` string: the four words in hex.
+        assert_eq!(x["aux"], "04d2fffe7fff0007");
+        // A bad CRC drops the block.
+        f[POS_AUX + 3] ^= 1;
+        let mut d = Rs92Decoder::new();
+        let x = d.handle_frame(&f, 0).unwrap().extra.unwrap();
+        assert!(x["aux_status"].is_null() && x["ozone"].is_null());
     }
 
     #[test]

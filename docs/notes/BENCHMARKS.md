@@ -727,11 +727,33 @@ better). Details in [SONDE.md](SONDE.md).
 | iMet-4 | 14.3 dB | 18.9 dB |
 | iMet-54 | 6.4 dB | 8.7 dB |
 | MRZ | 7.9 dB | 10.6 dB |
-| LMS6-1680 | 13.3 dB | not measured |
+| LMS6-1680 | 13.3 dB | 14.3 dB |
+| RS-11G (300 s) | 12.2 dB | 17.3 dB |
 
 Frames on the clean samples: RS41 120 vs 118, RS92-SGP 120 vs 120, DFM-09
-96 vs 95, iMS-100 1287 vs 1079, RS-11G 1093 vs 585 (the Meisei counts are
-after the course and climb check of PR 360).
+96 vs 95, LMS6-1680 122 vs 118, iMS-100 1287 vs 1079, RS-11G 1093 vs 585
+(the Meisei counts are after the course and climb check of PR 360).
+
+LMS6-1680 and RS-11G were measured on 2026-12-19 with
+`bench/sonde-types-autorx.sh` (auto_rx 1.9.1, master b5f4434; 2 seeds;
+LMS6-1680 whole file, RS-11G its first 300 s). Each figure is the point
+where the decoder reports half of its own clean count. auto_rx's RS-11G
+output counts differently: meisei100mod writes at most one JSON report a
+second, only when a GPS frame and the next frame both decode without a
+block error (its text output has 1344 frames with a position on the whole
+file, 585 of them reported), so against xng's clean count (256 on the
+excerpt) it would reach half only at 23.8 dB. Frames missing from the
+decoder's own clean decode (possibly wrong): xng RS-11G up to 6.5 a point
+(9% at 10 dB, under 3% from 12 dB up), auto_rx RS-11G up to 4.5 (3%),
+LMS6-1680 at most 1 for xng and none for auto_rx.
+
+RS-11G and LMS6-1680 (recordings in xng-corpus `sonde-samples-v2`):
+`AUTORX=<built radiosonde_auto_rx/auto_rx> bench/sonde-types-autorx.sh
+rs11g|lms6-1680 <recording>` adds the noise once (`types_sweep --write`,
+resampled to auto_rx's rate), runs auto_rx's own chain on each file
+(`fsk_demod` + `meisei100mod`, `mk2a1680mod`) and counts each decoder's
+distinct frames; a frame the clean decode does not contain counts as
+wrong. auto_rx is GPL: the script only runs it.
 
 ## SARSAT and DSC
 

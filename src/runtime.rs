@@ -1430,19 +1430,17 @@ fn vdl2_shared_out(
             Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
             _ => Vec::new(),
         };
-        let level = dec.level_dbfs(k);
         let prov = base.for_channel(base_index + k, freq, dec.channel_rate());
-        let seen = frames.len() as u64;
-        let ok = frames
-            .iter()
-            .filter(|f| f.acars.as_ref().map(|a| a.crc_ok).unwrap_or(true))
-            .count() as u64;
-        let msgs: Vec<Message> = frames
-            .iter()
-            .map(|f| xng_mode_vdl2::to_message(f, freq, level, prov.clone()))
-            .collect();
-        out.push(ChannelOut { freq, level, msgs, seen, ok });
+        out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(k), &prov));
     }
+}
+
+/// One channel's VDL2 frames as its `ChannelOut`.
+fn vdl2_channel_out(frames: &[xng_mode_vdl2::Vdl2Frame], freq: u64, level: f32, prov: &Provenance) -> ChannelOut {
+    let seen = frames.len() as u64;
+    let ok = frames.iter().filter(|f| f.acars.as_ref().map(|a| a.crc_ok).unwrap_or(true)).count() as u64;
+    let msgs = frames.iter().map(|f| xng_mode_vdl2::to_message(f, freq, level, prov.clone())).collect();
+    ChannelOut { freq, level, msgs, seen, ok }
 }
 
 /// Wideband Iridium frames as messages: each burst's offset from the capture
@@ -1464,15 +1462,25 @@ fn iridium_wide_messages(
 impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
     /// and an ident still being keyed, a sonde frame cut short, a navaid's
-    /// last partial report interval.
+    /// last partial report interval, an EOT packet still held for its
+    /// trailer vote.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
-        // Multi-channel ACARS/VDL2: the fast-convolution front end's last
-        // partial block.
+        // Multi-channel ACARS: the fast-convolution front end's last partial block.
         if let Self::AcarsShared(dec) = self {
             let decoded = dec.finish();
             acars_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
+        // VDL2: a timing retry, or a burst cut off, still waiting on samples.
+        if let Self::Vdl2(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, dec.channel_rate());
+            let frames = dec.finish();
+            out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(), &prov));
+            return;
+        }
+        // Multi-channel VDL2: the front end's last partial block, then each demod's held burst. One row per
+        // channel, in order: rows map to channels by position.
         if let Self::Vdl2Shared(dec) = self {
             let decoded = dec.finish();
             vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
@@ -1575,6 +1583,20 @@ impl ModeChannel {
             let msgs = fpv_messages(det, &events, freq, &prov);
             let seen = msgs.len() as u64;
             out.push(ChannelOut { freq, level: det.level_dbfs(), msgs, seen, ok: seen });
+            return;
+        }
+        if let Self::Eot(dec) = self {
+            // Packets still held for the trailer vote when the input ended.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_eot::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let msgs: Vec<Message> = dec
+                .finish()
+                .iter()
+                .map(|f| xng_mode_eot::to_message(f, freq, level, false, prov.clone()))
+                .collect();
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
             return;
         }
         if let Self::Navaid(dec) = self {
@@ -2057,14 +2079,33 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
                 }
             }
         });
-        let stats = decode.await??;
+        let stats = decode.await?;
 
         drop(bus); // close the channel so outputs drain and exit
-        for t in output_tasks {
-            if let Err(e) = t.await? {
-                tracing::warn!("output error: {e}");
+        let stats = match stats {
+            Ok(stats) => {
+                for t in output_tasks {
+                    if let Err(e) = t.await? {
+                        tracing::warn!("output error: {e}");
+                    }
+                }
+                stats
             }
-        }
+            Err(e) => {
+                // A fatal read error still flushed held frames: give the outputs a bounded drain, then stop the
+                // listeners (TCP, HTTP) that never finish on their own, so the error returns.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                for t in output_tasks {
+                    let abort = t.abort_handle();
+                    match tokio::time::timeout_at(deadline, t).await {
+                        Ok(Ok(Err(oe))) => tracing::warn!("output error: {oe}"),
+                        Err(_) => abort.abort(),
+                        _ => {}
+                    }
+                }
+                return Err(e);
+            }
+        };
 
         let voice = cfg.mode == Mode::Airband;
         for (freq, count, crc_ok) in &stats {
@@ -2135,6 +2176,8 @@ pub(crate) fn decode_loop(
     let base = SharedProvenance { station, app: AppInfo::xng(), sdr };
     let mut out: Vec<ChannelOut> = Vec::new();
     let mut consecutive_errors: u32 = 0;
+    // A read error that ends the session, returned after the flush below.
+    let mut fatal: Option<anyhow::Error> = None;
     let mut dedup = DedupFilter::new();
     let mut ais_gate = AisGate::default();
 
@@ -2150,7 +2193,8 @@ pub(crate) fn decode_loop(
                 // on live streams; only give up if they persist.
                 consecutive_errors += 1;
                 if consecutive_errors >= 10 {
-                    return Err(anyhow::anyhow!("giving up after {consecutive_errors} consecutive read errors: {e}"));
+                    fatal = Some(anyhow::anyhow!("giving up after {consecutive_errors} consecutive read errors: {e}"));
+                    break;
                 }
                 tracing::warn!("{radio}: read error ({consecutive_errors}/10): {e}");
                 continue;
@@ -2225,21 +2269,38 @@ pub(crate) fn decode_loop(
             }
         }
     }
-    // End of stream or stop: flush decoders that hold results back.
+    // End of stream, stop or a failed source: flush decoders that hold
+    // results back (what they hold came from reads that succeeded).
     for group in &mut groups {
         out.clear();
         group.dec.finish(&group.freqs, group.base_index, &base, &mut out);
+        // The same accounting as a chunk's frames, so the live counters
+        // match the session totals. A channel that flushed nothing keeps its
+        // last live row (another session may share that frequency's row).
         for (k, co) in out.drain(..).enumerate() {
             let row = &mut stats[group.base_index + k];
             row.1 += co.seen;
             row.2 += co.ok;
+            let (seen, ok) = (row.1, row.2);
+            let flushed = co.seen > 0;
+            if let (true, Some((state, _, _))) = (flushed, &live) {
+                let fec: u64 =
+                    co.msgs.iter().map(|m| m.decode.fec_corrected.unwrap_or(0) as u64).sum();
+                state.record_fec(co.freq, fec);
+            }
             for msg in co.msgs {
                 publish_msg(
                     msg, co.freq, &mut dedup, reasm.as_deref_mut(), &label_filter,
                     &ais_filter, &mut ais_gate, &live, &bus,
                 );
             }
+            if let (true, Some((state, _, _))) = (flushed, &live) {
+                state.record_channel(co.freq, seen, ok, co.level);
+            }
         }
+    }
+    if let Some(e) = fatal {
+        return Err(e);
     }
     Ok(stats)
 }
@@ -2263,13 +2324,7 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    // AIS skips the cross-channel dedup: the same payload on channels A
-    // and B is two transmissions (base stations repeat type 4/20 on both,
-    // and feeds expect both), and the AIS decoder already dedups each
-    // burst within its channel by sample time. The dedup's wall-clock
-    // window also spans ~15 s of a file decoded at 6x real time, which
-    // dropped repeats on the same channel.
-    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
+    if !skips_cross_channel_dedup(msg.mode) && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {
@@ -2525,6 +2580,20 @@ pub(crate) fn reasm_timeout_s(mode: Mode) -> f64 {
         Mode::AcarsPoa | Mode::Vdl2 => 120.0,
         _ => 660.0,
     }
+}
+
+/// Modes that skip [`DedupFilter`]. Their decoders already drop repeats
+/// within a channel by sample time, and its wall-clock window spans far
+/// more than 2.5 s of a file decoded faster than real time (~15 s at 6x),
+/// so it dropped real repeats on the same channel.
+/// - AIS: the same payload on channels A and B is two transmissions (base
+///   stations repeat type 4/20 on both, and feeds expect both).
+/// - EOT: the rear-unit and head-end channels never carry the same frame,
+///   and units resend unchanged status, so a file decode dropped most
+///   real repeats (it printed 43 of 288 packets from a 13-minute
+///   recording).
+fn skips_cross_channel_dedup(mode: Mode) -> bool {
+    matches!(mode, Mode::Ais | Mode::Eot)
 }
 
 /// Suppresses cross-channel duplicates: the same transmission decoded
@@ -2968,6 +3037,13 @@ mod tests {
         assert!(g.pass(&ais_msg(1, 8, None, 1005), &cfg, 1005.0));
         assert!(g.pass(&ais_msg(5, 7, None, 1006), &cfg, 1006.0));
         assert!(g.pass(&ais_msg(5, 7, None, 1007), &cfg, 1007.0));
+    }
+
+    #[test]
+    fn eot_and_ais_skip_the_cross_channel_dedup() {
+        assert!(skips_cross_channel_dedup(Mode::Ais));
+        assert!(skips_cross_channel_dedup(Mode::Eot));
+        assert!(!skips_cross_channel_dedup(Mode::AcarsPoa));
     }
 
     #[test]

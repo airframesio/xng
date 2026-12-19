@@ -79,6 +79,20 @@ const AUDIO_LPF_TAPS: usize = 121;
 const DC_ALPHA: f32 = 0.005;
 /// Timing loop gain (fraction of the phase error applied per zero crossing).
 const TIMING_GAIN: f64 = 0.15;
+/// Samples without a zero crossing after which the timing is taken as lost:
+/// 12 bits. The pre-key is one tone with no transitions, so the timing loop
+/// free-runs through it and meets the sync up to half a bit off.
+const ACQUIRE_AFTER: usize = 12 * SAMPLES_PER_BIT;
+/// Crossings after such a quiet spell that use [`ACQUIRE_GAIN`]. At
+/// [`TIMING_GAIN`] alone a half-bit error takes about 15 crossings to pull
+/// in, past the sync and into the header, and the phase loop slips on the
+/// way: a strong burst could fail outright depending on where its pre-key
+/// fell on the sample grid (16 of 400 clean bursts at sigma 0.20 in
+/// `examples/sensitivity.rs`, and real frames at -54 dBFS off air).
+/// 4 x 0.6 measured best across sigma; 3 x 0.8 gains a little at the top
+/// and loses at 0.35, 6 x 0.4 the reverse.
+const ACQUIRE_CROSSINGS: u8 = 4;
+const ACQUIRE_GAIN: f64 = 0.6;
 /// Envelope power smoothing factor for the level estimate.
 const LEVEL_ALPHA: f32 = 0.005;
 /// Noise-floor EMA factor (slower than the level tracker).
@@ -293,6 +307,10 @@ pub struct MskDemod {
     /// Bit-timing phase in samples, advances by 1 per sample, wraps at
     /// SAMPLES_PER_BIT (the bit boundary).
     timing: f64,
+    /// Filtered samples since the discriminator last crossed zero.
+    since_crossing: usize,
+    /// Crossings left at [`ACQUIRE_GAIN`] (see [`ACQUIRE_AFTER`]).
+    acquiring: u8,
     /// Smoothed envelope power for RSSI.
     level: f32,
     /// DC (carrier level) tracker of the coherent AM output.
@@ -318,6 +336,8 @@ impl MskDemod {
             prev_sample: Complex::new(0.0, 0.0),
             prev_disc: 0.0,
             timing: 0.0,
+            since_crossing: 0,
+            acquiring: 0,
             level: 0.0,
             dc: 0.0,
             noise: 0.0,
@@ -420,8 +440,19 @@ impl MskDemod {
             if disc != 0.0 && self.prev_disc != 0.0 && (disc < 0.0) != (self.prev_disc < 0.0) {
                 let spb = SAMPLES_PER_BIT as f64;
                 let err = self.timing - (self.timing / spb).round() * spb;
-                self.timing -= TIMING_GAIN * err;
+                if self.since_crossing >= ACQUIRE_AFTER {
+                    self.acquiring = ACQUIRE_CROSSINGS;
+                }
+                let gain = if self.acquiring > 0 {
+                    self.acquiring -= 1;
+                    ACQUIRE_GAIN
+                } else {
+                    TIMING_GAIN
+                };
+                self.timing -= gain * err;
+                self.since_crossing = 0;
             }
+            self.since_crossing = self.since_crossing.saturating_add(1);
             self.prev_disc = disc;
 
             self.timing += 1.0;

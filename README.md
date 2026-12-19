@@ -131,11 +131,27 @@ Mini backend (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Air
 `bandwidth=8M` sets a SoapySDR radio's analog filter.
 
 `--gain` is in dB everywhere, and omitting it selects hardware AGC. The
-native Airspy backends map dB sensibly onto the actual hardware controls
-(R2/Mini: 22-step linearity gain; HF+: attenuator/preamp, bigger = more
-gain). With a native backend compiled in, its driver name routes to it
-automatically; add `backend=soapy` to force SoapySDR instead. IQ-file
-input (`xng decode`) needs no hardware or SDR libraries at all.
+native Airspy backends map dB onto the actual hardware controls
+(R2/Mini: a step of the 22-step linearity table, `round(dB / 45 × 21)`;
+HF+: attenuator/preamp, bigger = more gain). With a native backend
+compiled in, its driver name routes to it automatically; add
+`backend=soapy` to force SoapySDR instead. IQ-file input (`xng decode`)
+needs no hardware or SDR libraries at all.
+
+The Airspy R2/Mini gain can also be set on the device string, and then
+`--gain` is ignored (with a warning). libairspy has two tables that split
+one overall gain between the tuner's LNA, mixer and VGA: *linearity*
+keeps the front end lower, for strong signals nearby, and *sensitivity*
+raises it, for weak ones. Or set the stages yourself:
+
+| Key | Range | Sets |
+|---|---|---|
+| `linearity=N` | 0–21 | a step of the linearity table (what `--gain` picks) |
+| `sensitivity=N` | 0–21 | a step of the sensitivity table |
+| `lna=N,mixer=N,vga=N` | 0–14, 0–15, 0–15 | each stage directly, AGC off; all three together |
+
+For example `--sdr driver=airspy,sensitivity=18`. The gain in use is logged
+at start.
 
 ## Benchmarks
 
@@ -208,9 +224,9 @@ local speech-to-text there: use `--whisper-url`). The binaries need
 `libsoapysdr` at runtime (plus `libairspy`/`libairspyhf` for native Airspy):
 
 ```bash
-sudo apt install ./xng-0.42.1-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
+sudo apt install ./xng-0.42.3-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
 # or
-tar xzf xng-v0.42.1-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.42.1-x86_64-unknown-linux-gnu/xng /usr/local/bin/
+tar xzf xng-v0.42.3-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.42.3-x86_64-unknown-linux-gnu/xng /usr/local/bin/
 ```
 
 On Windows, unzip the `x86_64-pc-windows-msvc` release. To use a radio,

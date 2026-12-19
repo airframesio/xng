@@ -236,8 +236,19 @@ impl ChannelBack {
             }
             None => channel,
         };
+        let bursts = self.demod.process(selected, &self.rs);
+        self.frames(bursts, now)
+    }
+
+    /// End of input: the bursts the demod still holds ([`demod::Vdl2Demod::finish`]).
+    fn finish(&mut self, now: f64) -> Vec<Vdl2Frame> {
+        let bursts = self.demod.finish(&self.rs);
+        self.frames(bursts, now)
+    }
+
+    fn frames(&mut self, bursts: Vec<demod::Burst>, now: f64) -> Vec<Vdl2Frame> {
         let mut out = Vec::new();
-        for burst in self.demod.process(selected, &self.rs) {
+        for burst in bursts {
             for frame in burst.frames {
                 let mut f = self.frames.decode_frame(frame, now);
                 f.rs_corrected = burst.rs_corrected;
@@ -297,6 +308,12 @@ impl Vdl2ChannelDecoder {
             None => input,
         };
         self.back.process(channel, now)
+    }
+
+    /// End of input: decode what the demod still holds. Call once, after
+    /// the last `process`.
+    pub fn finish(&mut self) -> Vec<Vdl2Frame> {
+        self.back.finish(self.samples_seen as f64 / self.input_rate)
     }
 
     pub fn level_dbfs(&self) -> f32 {
@@ -560,14 +577,25 @@ impl Vdl2MultiChannelDecoder {
         self.run_backs()
     }
 
-    /// End of stream: decode what the front end still holds (the fast
-    /// convolution's last partial block). Same output as [`Self::process`].
+    /// End of input: decode what the front end still holds (the fast
+    /// convolution's last partial block), then what each channel's demod
+    /// still holds (a timing retry, or a burst cut off). Same output as
+    /// [`Self::process`]: ascending `i`. Call once, after the last `process`.
     pub fn finish(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
-        if self.front.flush(&mut self.channel_bufs) {
-            self.run_backs()
-        } else {
-            Vec::new()
+        let mut out = if self.front.flush(&mut self.channel_bufs) { self.run_backs() } else { Vec::new() };
+        let now = self.samples_seen as f64 / self.input_rate;
+        for (i, back) in self.backs.iter_mut().enumerate() {
+            let frames = back.finish(now);
+            if frames.is_empty() {
+                continue;
+            }
+            match out.iter_mut().find(|(j, _)| *j == i) {
+                Some((_, held)) => held.extend(frames),
+                None => out.push((i, frames)),
+            }
         }
+        out.sort_by_key(|(i, _)| *i);
+        out
     }
 
     fn run_backs(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
@@ -581,6 +609,7 @@ impl Vdl2MultiChannelDecoder {
         }
         out
     }
+
 
     /// Demod level (dBFS) for channel `i`.
     pub fn level_dbfs(&self, i: usize) -> f32 {

@@ -64,6 +64,9 @@ mod ffi {
         pub fn airspy_set_lna_agc(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_set_mixer_agc(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_set_linearity_gain(device: *mut Device, value: u8) -> c_int;
+        pub fn airspy_set_sensitivity_gain(device: *mut Device, value: u8) -> c_int;
+        pub fn airspy_set_lna_gain(device: *mut Device, value: u8) -> c_int;
+        pub fn airspy_set_mixer_gain(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_set_rf_bias(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_start_rx(device: *mut Device, cb: SampleBlockCb, ctx: *mut c_void) -> c_int;
         pub fn airspy_stop_rx(device: *mut Device) -> c_int;
@@ -114,6 +117,85 @@ pub fn device_rates(serial: Option<u64>) -> Result<Vec<u32>, SdrError> {
 /// (22 steps spanning roughly 0..45 dB).
 pub fn linearity_index(gain_db: f64) -> u8 {
     (gain_db / 45.0 * 21.0).round().clamp(0.0, 21.0) as u8
+}
+
+/// Highest step of libairspy's linearity and sensitivity gain tables.
+pub const PRESET_MAX: u8 = 21;
+/// Highest LNA, mixer and VGA gain index.
+pub const LNA_MAX: u8 = 14;
+pub const MIXER_MAX: u8 = 15;
+pub const VGA_MAX: u8 = 15;
+
+/// How to set the R820T tuner's gain.
+///
+/// libairspy has two 22-step tables that split one overall gain between the
+/// LNA, mixer and VGA stages: *linearity* keeps the front end lower (better
+/// with strong signals nearby) and *sensitivity* raises it (better for weak
+/// signals). The stages can also be set directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AirspyGain {
+    /// Hardware AGC on the LNA and mixer, VGA at mid-scale.
+    Agc,
+    /// Linearity table step, 0..=21.
+    Linearity(u8),
+    /// Sensitivity table step, 0..=21.
+    Sensitivity(u8),
+    /// Each stage by index: LNA 0..=14, mixer 0..=15, VGA 0..=15.
+    Manual { lna: u8, mixer: u8, vga: u8 },
+}
+
+impl AirspyGain {
+    /// The setting a plain `gain` in dB has always meant: a linearity step,
+    /// or AGC when no gain is given.
+    pub fn from_db(gain_db: Option<f64>) -> Self {
+        gain_db.map_or(Self::Agc, |g| Self::Linearity(linearity_index(g)))
+    }
+}
+
+impl std::fmt::Display for AirspyGain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agc => write!(f, "AGC"),
+            Self::Linearity(i) => write!(f, "linearity {i}"),
+            Self::Sensitivity(i) => write!(f, "sensitivity {i}"),
+            Self::Manual { lna, mixer, vga } => write!(f, "LNA {lna}, mixer {mixer}, VGA {vga}"),
+        }
+    }
+}
+
+fn set_gain(dev: *mut ffi::Device, gain: AirspyGain) -> Result<(), SdrError> {
+    let range = |what: &str, v: u8, max: u8| {
+        if v > max {
+            Err(SdrError::Config(format!("airspy {what} gain {v} is out of range 0..={max}")))
+        } else {
+            Ok(())
+        }
+    };
+    match gain {
+        AirspyGain::Agc => {
+            check("set_lna_agc", unsafe { ffi::airspy_set_lna_agc(dev, 1) })?;
+            check("set_mixer_agc", unsafe { ffi::airspy_set_mixer_agc(dev, 1) })?;
+            check("set_vga_gain", unsafe { ffi::airspy_set_vga_gain(dev, 13) })
+        }
+        AirspyGain::Linearity(i) => {
+            range("linearity", i, PRESET_MAX)?;
+            check("set_linearity_gain", unsafe { ffi::airspy_set_linearity_gain(dev, i) })
+        }
+        AirspyGain::Sensitivity(i) => {
+            range("sensitivity", i, PRESET_MAX)?;
+            check("set_sensitivity_gain", unsafe { ffi::airspy_set_sensitivity_gain(dev, i) })
+        }
+        AirspyGain::Manual { lna, mixer, vga } => {
+            range("LNA", lna, LNA_MAX)?;
+            range("mixer", mixer, MIXER_MAX)?;
+            range("VGA", vga, VGA_MAX)?;
+            check("set_lna_agc", unsafe { ffi::airspy_set_lna_agc(dev, 0) })?;
+            check("set_mixer_agc", unsafe { ffi::airspy_set_mixer_agc(dev, 0) })?;
+            check("set_lna_gain", unsafe { ffi::airspy_set_lna_gain(dev, lna) })?;
+            check("set_mixer_gain", unsafe { ffi::airspy_set_mixer_gain(dev, mixer) })?;
+            check("set_vga_gain", unsafe { ffi::airspy_set_vga_gain(dev, vga) })
+        }
+    }
 }
 
 #[derive(Default)]
@@ -186,6 +268,8 @@ pub struct AirspyIqSource {
     center_freq_hz: u64,
     stats: Arc<StreamStats>,
     reads: u64,
+    /// Loss counters (usb, chan, near-zero) at the last check.
+    warned: [u64; 3],
 }
 
 // The device handle is only touched from Drop; samples arrive via the channel.
@@ -198,13 +282,13 @@ fn check(what: &str, ret: c_int) -> Result<(), SdrError> {
 impl AirspyIqSource {
     /// Open (optionally by serial), tune, and start streaming.
     ///
-    /// `gain_db` of 0..45 maps onto the linearity composite gain; hardware
-    /// AGC (LNA+mixer, VGA mid-scale) when omitted.
+    /// See [`AirspyGain`] for the gain settings; [`AirspyGain::from_db`]
+    /// turns a gain in dB into the linearity step it has always meant.
     pub fn open(
         serial: Option<u64>,
         sample_rate: f64,
         center_freq_hz: u64,
-        gain_db: Option<f64>,
+        gain: AirspyGain,
         bias_t: bool,
     ) -> Result<Self, SdrError> {
         if !(FREQ_MIN_HZ..=FREQ_MAX_HZ).contains(&center_freq_hz) {
@@ -246,16 +330,7 @@ impl AirspyIqSource {
             )));
         }
 
-        match gain_db {
-            Some(g) => check("set_linearity_gain", unsafe {
-                ffi::airspy_set_linearity_gain(dev, linearity_index(g))
-            })?,
-            None => {
-                check("set_lna_agc", unsafe { ffi::airspy_set_lna_agc(dev, 1) })?;
-                check("set_mixer_agc", unsafe { ffi::airspy_set_mixer_agc(dev, 1) })?;
-                check("set_vga_gain", unsafe { ffi::airspy_set_vga_gain(dev, 13) })?;
-            }
-        }
+        set_gain(dev, gain)?;
         if bias_t {
             check("set_rf_bias", unsafe { ffi::airspy_set_rf_bias(dev, 1) })?;
         }
@@ -279,7 +354,7 @@ impl AirspyIqSource {
         })?;
 
         std::mem::forget(guard);
-        Ok(Self { dev, _ctx: ctx, pump, sample_rate, center_freq_hz, stats, reads: 0 })
+        Ok(Self { dev, _ctx: ctx, pump, sample_rate, center_freq_hz, stats, reads: 0, warned: [0; 3] })
     }
 }
 
@@ -315,6 +390,23 @@ impl Drop for AirspyIqSource {
     }
 }
 
+/// The stream-health warning, when any loss counter grew since `last`:
+/// running totals, then what is new since the last check.
+fn new_losses(last: [u64; 3], now: [u64; 3], transfers: u64) -> Option<String> {
+    if now.iter().zip(&last).all(|(n, l)| n <= l) {
+        return None;
+    }
+    let [usb, chan, nz] = now;
+    let d = |i: usize| now[i].saturating_sub(last[i]);
+    Some(format!(
+        "airspy stream WARNING: usb_dropped={usb}, chan_dropped={chan}, near_zero={nz} over {transfers} transfers \
+         (new: +{}, +{}, +{})",
+        d(0),
+        d(1),
+        d(2)
+    ))
+}
+
 impl IqSource for AirspyIqSource {
     fn sample_rate(&self) -> f64 {
         self.sample_rate
@@ -335,20 +427,20 @@ impl IqSource for AirspyIqSource {
 
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
         self.reads += 1;
-        // Stream-health watchdog: warn (periodically) only if the device or
-        // pipeline is actually losing samples — silent when healthy.
+        // Stream-health watchdog: warn (periodically) only when the device
+        // or pipeline lost samples since the last check — silent when
+        // healthy, and silent again once a loss is over.
         if self.reads % 500 == 0 {
             let s = &self.stats;
-            let usb = s.usb_dropped.load(Ordering::Relaxed);
-            let chan = s.chan_dropped.load(Ordering::Relaxed);
-            let nz = s.near_zero.load(Ordering::Relaxed);
-            if usb > 0 || chan > 0 || nz > 0 {
-                eprintln!(
-                    "airspy stream WARNING: usb_dropped={usb}, chan_dropped={chan}, near_zero={nz} \
-                     over {} transfers",
-                    s.transfers.load(Ordering::Relaxed)
-                );
+            let now = [
+                s.usb_dropped.load(Ordering::Relaxed),
+                s.chan_dropped.load(Ordering::Relaxed),
+                s.near_zero.load(Ordering::Relaxed),
+            ];
+            if let Some(msg) = new_losses(self.warned, now, s.transfers.load(Ordering::Relaxed)) {
+                eprintln!("{msg}");
             }
+            self.warned = now;
         }
         self.pump.read(buf)
     }
@@ -357,6 +449,18 @@ impl IqSource for AirspyIqSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_loss_warns_once_not_forever() {
+        assert_eq!(new_losses([0; 3], [0; 3], 500), None);
+        let w = new_losses([0; 3], [1_048_576, 0, 0], 1000).expect("new loss warns");
+        assert!(w.contains("usb_dropped=1048576") && w.contains("(new: +1048576, +0, +0)"), "{w}");
+        // Same totals at the next check: quiet.
+        assert_eq!(new_losses([1_048_576, 0, 0], [1_048_576, 0, 0], 1500), None);
+        // Any counter growing warns again, with only the new part as new.
+        let w = new_losses([1_048_576, 0, 0], [1_048_576, 2, 0], 2000).expect("chan loss warns");
+        assert!(w.contains("(new: +0, +2, +0)"), "{w}");
+    }
 
     #[test]
     fn linkage_and_enumeration_work_without_hardware() {
@@ -386,5 +490,12 @@ mod tests {
         assert_eq!(linearity_index(100.0), 21);
         assert_eq!(linearity_index(-3.0), 0);
         assert_eq!(linearity_index(21.0), 10);
+    }
+
+    #[test]
+    fn gain_from_db_keeps_its_meaning() {
+        assert_eq!(AirspyGain::from_db(None), AirspyGain::Agc);
+        assert_eq!(AirspyGain::from_db(Some(38.6)), AirspyGain::Linearity(18));
+        assert_eq!(AirspyGain::Sensitivity(18).to_string(), "sensitivity 18");
     }
 }

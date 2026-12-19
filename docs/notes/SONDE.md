@@ -39,16 +39,33 @@ directly. It sends no serial and its GPS time has no date (completed with
 the day nearest the receive time).
 
 iMet-54 sends its serial, GPS (time of day, position, altitude above mean
-sea level; no velocity or satellite count) and temperature plus humidity
+sea level, satellites used; no velocity) and temperature plus humidity
 measured at the humidity sensor's own temperature. `humidity_pct` is scaled
 to air temperature (saturation vapor pressure ratio, Hyland and Wexler) and
 left out when the raw reading is pinned at 0 or 100 % (the heated sensor on
 the ground). The iMet-50 sends the same frame with no PTU and is reported as
 subtype `iMet-50`.
+Each frame also carries one 8-byte fragment of an 88-byte housekeeping
+block (index and fragment after the main block; layout from ra-firmware,
+BSD-3, checked on the auto_rx sample): the decoder collects the 11
+fragments per sonde (one cycle is 11 s) and adds `battery_v`, the CPU and
+inner (LM75) temperatures (`cpu_temp_c`, `inner_temp_c`), `sats_visible`
+and `satellites` (PRN in NMEA numbering, so GPS 1-32, SBAS 33-64, GLONASS
+65-96, with system, C/N0 and used flag; the used flags match the main
+block's satellite count when it did not change during the cycle). The
+satellite list comes only from a cycle whose fragments 2-10 all arrived,
+so it never mixes two cycles; values are dropped 30 s (list 60 s) after
+their fragment was last heard, so a sonde heard again after a gap does not
+show old readings as current. Sondes with the optional MS5607 pressure sensor
+get `pressure_hpa` and `pressure_sensor_temp_c`; the sample has none (both
+fields zero). auto_rx reports none of these for the iMet-54.
 
 LMS6 sends GPS time of week without the week number (placed in the week
 nearest the receive time, then GPS minus 18 s to UTC), position, ellipsoid
-altitude and east/north/up velocity. Its PTU is not decoded yet.
+altitude and east/north/up velocity. Its PTU is not decoded: no decoder
+(auto_rx, rs1729, ra-firmware) or document gives the channel equations, and
+both recordings (LMS6-403 and LMS6-1680) are of sondes on the ground, so
+there is nothing to fit them against either.
 
 MRZ-H1 sends each 2-second frame six times; copies that fail the CRC are
 summed (soft bits) with the earlier failed copies of the same frame, which
@@ -67,7 +84,11 @@ Its thermistor reading is the resistance in kΩ. xng turns it into
 `temp_c` with the beta equation auto_rx uses (R0 = 15 kΩ at 0 °C,
 B = 3000 K): 19.4 °C on the auto_rx sample, the same as auto_rx. No
 calibration is published, so this is an estimate. Humidity has no known
-conversion and stays raw under `details.mts01`, with both raw temperatures.
+conversion (no decoder converts it, and the one recording is from the
+ground) and stays raw under `details.mts01`, with both raw temperatures.
+Field 10 is the number of satellites used (`num_sv`); fields 14-16 split it
+by GNSS system (`sats_by_system`, adding up to field 10 in all 54 frames of
+the sample; which system is which is not known).
 
 Meisei sondes send their serial in rotating configuration slots (one slot
 every half second, the serial slot every 8 s), so the first reports of a
@@ -95,6 +116,14 @@ sonde on the ground with no satellites locked. Temperature, humidity and
 pressure use the 32 calibration fragments (66 coefficients; Haeberli 2001),
 so they start after 32 frames. The transmit frequency comes from fragment
 0.
+The `68 05` auxiliary block is a status word and four signed 16-bit
+channels: `aux_status` `0303` means nothing is attached, `0300` an ozone
+sonde (`ozone`, from ra-firmware). The ozone interface (OIF92) sends the
+cell current, the pump temperature and two voltages (Vaisala's RS92 ozone
+manual), but nobody has published their order or scaling, so they are
+reported as sent: `aux_channels`, and `aux` as four hex words, the string
+rs92mod and auto_rx produce. SondeHub gets `aux` as `xdata`, as from
+auto_rx.
 
 SRS-C50 and SRS-C34 send 8-byte packets as AFSK on an FM carrier; the
 decoder runs on the whole channel's FM discriminator. WxR-301D frames are
@@ -700,9 +729,11 @@ carrier, a random-data FSK signal that never decodes, an encrypted sonde).
   decoded (no weather).
 - **RS92 positions need GPS orbits** from the network (or a file); with
   none the frames carry serial, frame number, frequency and PTU only.
-- **Not decoded yet:** LMS6 PTU, MTS01 humidity (its temperature is the
-  same thermistor estimate auto_rx makes), iMet-54 and
-  RS92 auxiliary (ozone) payloads beyond their raw bytes.
+- **Not decoded, no format known:** LMS6 PTU and MTS01 humidity (its
+  temperature is the same thermistor estimate auto_rx makes), the RS92
+  ozone interface channels' scaling, and the iMet-54's XDATA block (no
+  recording or layout). Every open decoder leaves them raw too, and the
+  recordings are all of sondes on the ground.
 - **M10 humidity** uses the U.P.S.I. sensor's published transfer function
   and moves the reading from the sensor's temperature to the air's; auto_rx
   adds an empirical cold correction below 0 C that xng does not have, so

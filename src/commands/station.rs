@@ -670,20 +670,11 @@ pub fn build(
         for &i in group {
             let mode: xng_types::Mode =
                 tunes[i].mode.parse().map_err(|e: String| anyhow::anyhow!("{label}: {e}"))?;
-            let channels = tunes[i]
-                .channels
-                .iter()
-                .map(|c| crate::freq::parse_hz(c))
-                .collect::<anyhow::Result<Vec<u64>>>()?;
+            let channels = crate::tuning::parse_channels(&tunes[i].channels)?;
             members.push(crate::shared_capture::Member { mode, auto: channels.is_empty(), channels });
         }
-        // One gain for the radio.
-        let gains: Vec<f64> = group.iter().filter_map(|&i| st.sessions[i].gain).collect();
-        anyhow::ensure!(
-            gains.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9),
-            "{label}: sessions sharing a radio must use the same gain"
-        );
-        let gain = gains.first().copied();
+        let gains: Vec<Option<f64>> = group.iter().map(|&i| st.sessions[i].gain).collect();
+        let gain = shared_gain(&label, &sdr, &gains)?;
         let caps = crate::sdr_open::probe_rate_caps(&sdr);
         let rtl = crate::sdr_args::SdrArgs::parse(&sdr)
             .driver
@@ -903,9 +894,47 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
     router
 }
 
+
+/// One gain for a radio that sessions share. A gain the device string sets
+/// (Airspy `sensitivity=` and the like) is the radio's whatever the sessions'
+/// `gain` says, and they all name that string; otherwise the `gain`s that are
+/// set must agree.
+fn shared_gain(label: &str, sdr: &str, gains: &[Option<f64>]) -> anyhow::Result<Option<f64>> {
+    if let Some(g) = crate::sdr_open::device_gain(sdr) {
+        if gains.iter().any(Option::is_some) {
+            tracing::warn!("{label}: using {g} from the device string; the sessions' gain is ignored");
+        }
+        return Ok(None);
+    }
+    let set: Vec<f64> = gains.iter().flatten().copied().collect();
+    anyhow::ensure!(
+        set.windows(2).all(|w| (w[0] - w[1]).abs() < 1e-9),
+        "{label}: sessions sharing a radio must use the same gain"
+    );
+    Ok(set.first().copied())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A device-string Airspy gain is the shared radio's whatever the
+    /// sessions' `gain` says; without one the `gain`s must agree.
+    #[test]
+    fn shared_radio_gain() {
+        let ok = |sdr: &str, g: &[Option<f64>]| shared_gain("t", sdr, g).map_err(|e| e.to_string());
+        assert_eq!(ok("driver=airspy", &[Some(20.0), Some(20.0)]), Ok(Some(20.0)));
+        assert_eq!(ok("driver=airspy", &[Some(20.0), None]), Ok(Some(20.0)));
+        assert!(ok("driver=airspy", &[Some(10.0), Some(20.0)]).is_err());
+        let native = cfg!(feature = "airspy");
+        let r = ok("driver=airspy,sensitivity=18", &[Some(10.0), Some(20.0)]);
+        assert_eq!(r.is_ok(), native, "{r:?}");
+        if native {
+            assert_eq!(r, Ok(None));
+        }
+        // backend=soapy ignores the keys, so the dB gains still have to agree.
+        assert!(ok("driver=airspy,backend=soapy,sensitivity=18", &[Some(10.0), Some(20.0)]).is_err());
+    }
 
     /// Configs written for the removed asf-2.0 outputs must still load.
     #[test]

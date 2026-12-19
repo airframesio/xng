@@ -141,7 +141,9 @@ pub struct EotFrame {
     /// From the trailer bit (`packet[74]`), which follows the check bits and
     /// is not covered by them: later revisions of the standard send 0 from
     /// a repeater and 1 otherwise (the initial standard always sent 1).
-    /// `None` when the slice ends before the trailer.
+    /// `None` when the slice ends before the trailer, which the demod does
+    /// when no lane read the trailer with a margin that agrees with it, or
+    /// the lanes' votes cancel exactly.
     pub repeater: Option<bool>,
 }
 

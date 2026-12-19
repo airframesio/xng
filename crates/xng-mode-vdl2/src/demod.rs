@@ -6,11 +6,16 @@
 //!
 //! Acquisition: differential correlation against the 16-symbol unique
 //! word; the correlation phase yields the per-symbol carrier offset
-//! rotation. Demod: symbol-spaced differential phase → nearest π/4
-//! multiple → inverse Gray triplet, with decision-directed phase-drift
-//! tracking; bits are descrambled on the fly, the 25-bit header gives the
+//! rotation. Demod: decision-feedback differential detection — each
+//! symbol's phase is taken against a reference that averages the past
+//! symbols, each rotated by its decided phase step, rather than against
+//! the previous symbol alone — → nearest π/4 multiple → inverse Gray
+//! triplet, with decision-directed phase-drift tracking; bits are
+//! descrambled on the fly, the 25-bit header gives the
 //! transmission length, and the burst completes through deinterleave/RS
-//! into an AVLC bit stream.
+//! into an AVLC bit stream. A burst that fails header, RS or FCS under
+//! DF-DD is retried with plain differential detection and at slightly
+//! shifted symbol timings (`RETIME_SHIFTS`) before it is given up.
 
 use crate::avlc;
 use crate::header::{self, HEADER_BITS};
@@ -26,6 +31,8 @@ pub static STAT_HDR_FAIL: AtomicUsize = AtomicUsize::new(0);
 pub static STAT_RS_FAIL: AtomicUsize = AtomicUsize::new(0);
 pub static STAT_SOFT_OK: AtomicUsize = AtomicUsize::new(0);
 pub static STAT_BURST_OK: AtomicUsize = AtomicUsize::new(0);
+/// Bursts decoded only on a timing-shifted pass (`RETIME_SHIFTS`).
+pub static STAT_RETIME_OK: AtomicUsize = AtomicUsize::new(0);
 /// RS-corrected bursts that carried no FCS-valid AVLC frame (RS miscorrection).
 pub static STAT_FCS_FAIL: AtomicUsize = AtomicUsize::new(0);
 /// Collections abandoned mid-burst by the energy-dropout gate (PERF-21):
@@ -90,7 +97,35 @@ const DROPOUT_RATIO: f32 = 8.0;
 const DROPOUT_BLOCKS: u32 = 2;
 const ENERGY_FACTOR: f32 = 12.0;
 const NOISE_ALPHA: f32 = 1e-4;
-const PHASE_GAIN: f32 = 0.1;
+/// Carrier-drift loop gain (rad of correction per rad of decision residual).
+/// With the averaged DF-DD reference below, a slower loop decodes more: on
+/// a 5-minute KHVN off-air capture, 0.02–0.05 all beat 0.1, and 0.2 lost
+/// frames.
+const PHASE_GAIN: f32 = 0.03;
+/// Decision-feedback differential detection (DF-DD) memory. Plain
+/// differential detection compares each symbol with the previous one, so
+/// both carry noise; DF-DD compares it with `s[k-1] + β·ref[k-1]·e^{jΔφ}`,
+/// the past symbols rotated by their decided phase steps and summed, whose
+/// noise averages down (effective memory 1/(1-β) ≈ 3 symbols). β → 1
+/// approaches coherent detection but follows residual carrier drift worse;
+/// on the KHVN capture 0.7–0.8 decoded the most (0.9 less, 0.93 ≈ plain).
+const DFDD_BETA: f32 = 0.7;
+/// Symbol-timing offsets (in symbols) tried after DF-DD and plain-DD fail
+/// at the preamble fit's timing. The 16-symbol UW fit scatters by ~0.03
+/// symbol (sd, off-air) around the burst's best sampling instant; retrying
+/// the already-buffered burst at ±0.05 and ±0.10 symbols costs demod work
+/// only, and RS + AVLC FCS arbitrate every pass.
+const RETIME_SHIFTS: [f64; 4] = [0.05, -0.05, 0.1, -0.1];
+/// Pass schedule `(timing_shift_symbols, dfdd_beta)`: DF-DD at fit timing,
+/// plain-DD fallback at fit timing, then DF-DD at `RETIME_SHIFTS`.
+const PASSES: [(f64, f32); 6] = [
+    (0.0, DFDD_BETA),
+    (0.0, 0.0),
+    (RETIME_SHIFTS[0], DFDD_BETA),
+    (RETIME_SHIFTS[1], DFDD_BETA),
+    (RETIME_SHIFTS[2], DFDD_BETA),
+    (RETIME_SHIFTS[3], DFDD_BETA),
+];
 /// Channel samples per noise-floor block (0.64 ms at 100 kS/s): short
 /// enough that a 5 ms inter-burst gap holds several noise-only blocks.
 const FLOOR_BLOCK: usize = 64;
@@ -224,6 +259,19 @@ impl NoiseFloor {
     }
 }
 
+/// How a collection pass failed. The first pass's outcome decides the
+/// statistics and the hunt rewind once every pass has failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass0Fail {
+    None,
+    Header,
+    Dropout,
+    Fcs,
+    Rs,
+    /// The input ended inside Pass 0 (see [`Vdl2Demod::finish`]).
+    Truncated,
+}
+
 struct Collecting {
     /// Start of the UW that began this collection (+1 sample is the
     /// re-hunt point when the burst turns out to be a false lock).
@@ -236,7 +284,20 @@ struct Collecting {
     /// The initial preamble-fit carrier-rotation estimate (rad/symbol),
     /// preserved (unlike `theta`, which drifts) for the burst's freq skew.
     cfo: f32,
+    /// DF-DD phase reference: the decided-phase-aligned, β-weighted sum of
+    /// the symbols so far (the last UW symbol at the start).
     prev: Complex<f32>,
+    /// DF-DD memory for this pass: `DFDD_BETA`, or 0 (plain differential
+    /// detection) on the fallback pass over a burst that failed with it.
+    beta: f32,
+    /// Index into `PASSES` for this attempt.
+    pass: usize,
+    /// Outcome of Pass 0 so final failure attribution and rewind semantics
+    /// reflect Pass 0 rather than whichever shifted pass ran last.
+    pass0_fail: Pass0Fail,
+    /// Pass 0's collection when it failed RS and `VDL2_DUMP_BITS` is set,
+    /// carried through the retries so the RS-failure dump shows that pass.
+    rs_dump: Option<Box<RsDump>>,
     /// Descrambled bits collected so far.
     bits: Vec<u8>,
     /// Per-symbol decision confidence: |phase residual| at the π/4 grid
@@ -260,6 +321,14 @@ struct Collecting {
     /// what the gate saw when it accepted this candidate, not whatever it
     /// has drifted to since.
     lock_noise: f32,
+}
+
+/// The collection that failed RS on Pass 0, kept for the `VDL2_DUMP_BITS`
+/// dump while later passes reuse the live buffers.
+struct RsDump {
+    needed: usize,
+    bits: Vec<u8>,
+    conf: Vec<f32>,
 }
 
 /// Why a `Collect` ended without a decoded burst.
@@ -322,6 +391,8 @@ pub struct Vdl2Demod {
     debug: bool,
     /// `VDL2_DUMP_BITS` directory (read once at construction).
     dump_dir: Option<String>,
+    /// Retry failed bursts at shifted symbol timings (`RETIME_SHIFTS`).
+    retime: bool,
 }
 
 /// A demodulated, descrambled, RS-corrected burst: the AVLC bit stream.
@@ -356,6 +427,7 @@ impl Vdl2Demod {
             spare: (Vec::new(), Vec::new()),
             debug: std::env::var("VDL2_DEBUG").is_ok(),
             dump_dir: std::env::var("VDL2_DUMP_BITS").ok(),
+            retime: true,
             sps: channel_rate / SYMBOL_RATE,
             buf: Vec::new(),
             start_abs: 0.0,
@@ -375,6 +447,11 @@ impl Vdl2Demod {
     /// disables it (the default — every CFO-fit candidate is accepted).
     pub fn set_max_ppm(&mut self, ppm: Option<f64>) {
         self.max_ppm = ppm;
+    }
+
+    /// Enable or disable timing-shifted retries (`RETIME_SHIFTS`, on by default).
+    pub fn set_retime(&mut self, on: bool) {
+        self.retime = on;
     }
 
     /// Linear interpolation at an absolute sample position.
@@ -611,13 +688,17 @@ impl Vdl2Demod {
                     }
                 }
             }
+            // `prev` is the DF-DD reference, not the bare previous symbol.
             let d = s * c.prev.conj();
-            c.prev = s;
             c.next_pos += self.sps;
             let ph = d.arg() - c.theta;
             let idx_f = (ph / (PI / 4.0)).round();
             let idx = (idx_f as i32).rem_euclid(8) as usize;
             let residual = ph - idx_f * (PI / 4.0);
+            // Rotate the reference by this symbol's decided step (and the
+            // carrier rotation) so it lines up with `s`, then fold `s` in.
+            let step = Complex::from_polar(1.0, idx_f * (PI / 4.0) + c.theta);
+            c.prev = s + c.beta * c.prev * step;
             c.theta += PHASE_GAIN * residual;
             c.conf.push(residual.abs());
             let (x, y, z) = GRAY_INV[idx];
@@ -627,12 +708,178 @@ impl Vdl2Demod {
         }
     }
 
+    /// Snap the hunt cursor to an integer sample position so preamble fits do
+    /// not depend on the fractional end position of earlier bursts.
+    #[inline]
+    fn set_cursor(&mut self, pos: f64) {
+        self.cursor = pos.ceil();
+    }
+
+    /// A collection from the UW at `uw_pos` with preamble-fit carrier
+    /// rotation `theta`, using `PASSES[pass]`. `lock_noise` is the noise
+    /// floor when the burst was locked: a retry keeps Pass 0's.
+    fn start_collect(
+        &mut self,
+        uw_pos: f64,
+        theta: f32,
+        pass: usize,
+        pass0_fail: Pass0Fail,
+        lock_noise: f32,
+    ) -> Option<Box<Collecting>> {
+        let (shift, beta) = PASSES[pass];
+        let last_uw = uw_pos + (15.0 + shift) * self.sps;
+        let prev = self.sample(last_uw)?;
+        Some(Box::new(Collecting {
+            uw_start: uw_pos,
+            next_pos: last_uw + self.sps,
+            theta,
+            cfo: theta, // preamble-fit CFO, kept undrifted
+            prev,
+            beta,
+            pass,
+            pass0_fail,
+            rs_dump: None,
+            bits: std::mem::take(&mut self.spare.0),
+            conf: std::mem::take(&mut self.spare.1),
+            scr: Scrambler::new(),
+            needed: None,
+            dropout_energy: 0.0,
+            dropout_syms: 0,
+            dropout_low_run: 0,
+            lock_noise,
+        }))
+    }
+
+    /// Advance a failed burst to the next pass in `PASSES` (plain-DD fallback,
+    /// then timing-shifted DF-DD passes when `self.retime` is enabled).
+    /// Once every pass has failed, or the next pass's start lies outside the
+    /// buffer, the burst is given up through [`Self::finalize_failure`].
+    fn next_pass(&mut self, mut c: Collecting, cur_fail: Pass0Fail) {
+        let max_pass = if self.retime { PASSES.len() - 1 } else { 1 };
+        let pass0_fail = if c.pass == 0 { cur_fail } else { c.pass0_fail };
+        let next = c.pass + 1;
+        let (uw, cfo, lock_noise) = (c.uw_start, c.cfo, c.lock_noise);
+        if c.pass >= max_pass || self.sample(uw + (15.0 + PASSES[next].0) * self.sps).is_none() {
+            self.finalize_failure(c, cur_fail);
+            return;
+        }
+        // Recycling clears Pass 0's buffers: keep them for the dump.
+        let rs_dump = if c.pass == 0 {
+            match (cur_fail, c.needed, &self.dump_dir) {
+                (Pass0Fail::Rs, Some(needed), Some(_)) => {
+                    Some(Box::new(RsDump { needed, bits: c.bits.clone(), conf: c.conf.clone() }))
+                }
+                _ => None,
+            }
+        } else {
+            c.rs_dump.take()
+        };
+        self.recycle(c);
+        if self.debug {
+            eprintln!("RETRY pass={next} uw={uw}");
+        }
+        // The sample was checked above, so this cannot come back empty.
+        if let Some(mut col) = self.start_collect(uw, cfo, next, pass0_fail, lock_noise) {
+            col.rs_dump = rs_dump;
+            self.state = State::Collect(col);
+        } else {
+            self.state = State::Hunt;
+        }
+    }
+
+    /// Record final failure statistics and rewind/cursor state using Pass 0's
+    /// outcome (so a shifted pass's header/dropout failure cannot mask a
+    /// Pass 0 RS/FCS rewind, nor arm `last_rs_fail` on a Pass 0 false lock).
+    fn finalize_failure(&mut self, c: Collecting, cur_fail: Pass0Fail) {
+        let fail = if c.pass == 0 { cur_fail } else { c.pass0_fail };
+        match fail {
+            Pass0Fail::Header => {
+                // Bad header: resume hunting just past this UW.
+                STAT_HDR_FAIL.fetch_add(1, AOrd::Relaxed);
+            }
+            Pass0Fail::Dropout => {
+                if self.debug {
+                    eprintln!("DROPOUT uw={}", c.uw_start);
+                }
+                STAT_COLLECT_DROPOUT.fetch_add(1, AOrd::Relaxed);
+                // Same rewind as an RS/FCS failure: the header passed FEC on
+                // this lock, so it is deterministic and would immediately
+                // re-dropout if re-hunted from the same position.
+                self.last_rs_fail = c.uw_start;
+                self.set_cursor(c.uw_start + 1.0);
+            }
+            Pass0Fail::Fcs => {
+                if self.debug {
+                    eprintln!("FCSFAIL uw={}", c.uw_start);
+                }
+                // RS passed but no frame has a valid FCS. RS alone can
+                // miscorrect a false lock (e.g. on a burst's decaying tail);
+                // skipping its header-declared length would swallow the real
+                // bursts inside it, so rewind like an RS failure.
+                STAT_FCS_FAIL.fetch_add(1, AOrd::Relaxed);
+                self.last_rs_fail = c.uw_start;
+                self.set_cursor(c.uw_start + 1.0);
+            }
+            Pass0Fail::Truncated => {
+                // No outcome to count. Skip this UW if it is found again; the
+                // hunt goes on from where it stood.
+                self.last_rs_fail = c.uw_start;
+            }
+            Pass0Fail::Rs | Pass0Fail::None => {
+                if self.debug {
+                    eprintln!("RSFAIL uw={}", c.uw_start);
+                }
+                if let Some(dir) = &self.dump_dir {
+                    // The pass that failed RS: Pass 0, kept aside if
+                    // later passes ran.
+                    let failed = match c.rs_dump.as_deref() {
+                        Some(d) => Some((d.needed, &d.bits, &d.conf)),
+                        None if c.pass == 0 => c.needed.map(|n| (n, &c.bits, &c.conf)),
+                        None => None,
+                    };
+                    if let Some((n, bits, conf)) = failed {
+                        dump_rs_fail(dir, c.uw_start, n, bits, conf);
+                    }
+                }
+                STAT_RS_FAIL.fetch_add(1, AOrd::Relaxed);
+                self.last_rs_fail = c.uw_start;
+                // A false UW lock (e.g. on a burst edge) can pass the header
+                // FEC with a bogus length and swallow the real burst; resume
+                // right after the false UW start so the true preamble (which
+                // may begin within those 16 symbols) is retried.
+                self.set_cursor(c.uw_start + 1.0);
+            }
+        }
+        self.recycle(c);
+        self.state = State::Hunt;
+    }
+
     /// Keep a finished collection's buffers (emptied) for the next one.
     fn recycle(&mut self, c: Collecting) {
         let Collecting { mut bits, mut conf, .. } = c;
         bits.clear();
         conf.clear();
         self.spare = (bits, conf);
+    }
+
+    /// End of input: a pass still waiting for samples (its header declared
+    /// more than the input holds) counts as failed, and the burst's remaining
+    /// passes run over the samples held: a later pass may read a header that
+    /// fits. Once a burst is decoded or given up, the samples behind it are
+    /// hunted, so a complete burst there is not lost. Call once, after the
+    /// last `process`; a live stream never ends this way.
+    pub fn finish(&mut self, rs: &ReedSolomon) -> Vec<Burst> {
+        let mut out = Vec::new();
+        loop {
+            out.extend(self.run(rs));
+            let State::Collect(c) = std::mem::replace(&mut self.state, State::Hunt) else {
+                break;
+            };
+            // Each round ends a pass, and a burst has at most `PASSES.len()`,
+            // so the loop ends.
+            self.next_pass(*c, Pass0Fail::Truncated);
+        }
+        out
     }
 
     pub fn process(&mut self, input: &[Complex<f32>], rs: &ReedSolomon) -> Vec<Burst> {
@@ -652,6 +899,33 @@ impl Vdl2Demod {
         if let Some(f) = self.floor.value {
             self.noise = self.noise.min(f * FLOOR_CEILING_RATIO);
         }
+        let out = self.run(rs);
+
+        // Drop consumed samples (keep a tail behind the active position).
+        // While collecting, retain everything back to the UW that started
+        // the collection: if the header was a false decode with a bogus
+        // length, the RS failure rewinds the hunt to uw_start + 1, and
+        // any real burst inside the consumed span must still be in the
+        // buffer. Worst case (max TL ≈ 6240 symbols) this holds ~150 KB
+        // of samples at the 50 kHz channel rate.
+        let active = match self.startup {
+            Startup::Watching { from, .. } => self.active().min(from),
+            Startup::Seeding | Startup::Settled => self.active(),
+        };
+        let keep_from = (active - self.start_abs - 4.0 * self.sps).max(0.0) as usize;
+        if keep_from > 0 && keep_from <= self.buf.len() {
+            self.buf.drain(..keep_from);
+            self.start_abs += keep_from as f64;
+        }
+        if settled {
+            // Release the startup retention's capacity once.
+            self.buf.shrink_to_fit();
+        }
+        out
+    }
+
+    /// Hunt and collect over the samples held until more are needed.
+    fn run(&mut self, rs: &ReedSolomon) -> Vec<Burst> {
         let mut out = Vec::new();
 
         loop {
@@ -660,26 +934,17 @@ impl Vdl2Demod {
                     Some((uw_pos, _)) if (uw_pos - self.last_rs_fail).abs() < 1.5 => {
                         // Deterministic re-detection of a burst that
                         // already failed RS: skip past its UW entirely.
-                        self.cursor = uw_pos + 17.0 * self.sps;
+                        self.set_cursor(uw_pos + 17.0 * self.sps);
                     }
                     Some((uw_pos, theta)) => {
-                        let last_uw = uw_pos + 15.0 * self.sps;
-                        let prev = self.sample(last_uw).unwrap();
-                        self.state = State::Collect(Box::new(Collecting {
-                            uw_start: uw_pos,
-                            next_pos: last_uw + self.sps,
-                            theta,
-                            cfo: theta, // preamble-fit CFO, kept undrifted
-                            prev,
-                            bits: std::mem::take(&mut self.spare.0),
-                            conf: std::mem::take(&mut self.spare.1),
-                            scr: Scrambler::new(),
-                            needed: None,
-                            dropout_energy: 0.0,
-                            dropout_syms: 0,
-                            dropout_low_run: 0,
-                            lock_noise: self.noise,
-                        }));
+                        if let Some(col) = self.start_collect(uw_pos, theta, 0, Pass0Fail::None, self.noise) {
+                            self.state = State::Collect(col);
+                        } else {
+                            // The UW fit just read these samples, so this
+                            // should not happen; step past the UW rather
+                            // than re-finding it forever.
+                            self.set_cursor(uw_pos + 1.0);
+                        }
                     }
                     None => break, // need more samples
                 },
@@ -689,24 +954,17 @@ impl Vdl2Demod {
                         break; // need more samples
                     }
                     Some(Err(CollectFail::Header)) => {
-                        STAT_HDR_FAIL.fetch_add(1, AOrd::Relaxed);
-                        // Bad header: resume hunting just past this UW.
-                        self.recycle(*c);
-                        self.state = State::Hunt;
+                        self.next_pass(*c, Pass0Fail::Header);
                     }
                     Some(Err(CollectFail::Dropout)) => {
-                        if self.debug {
-                            eprintln!("DROPOUT uw={}", c.uw_start);
+                        // A first-pass dropout means the energy left: no
+                        // other demodulation of it will do better. On a later
+                        // pass it is that pass's failure only.
+                        if c.pass == 0 {
+                            self.finalize_failure(*c, Pass0Fail::Dropout);
+                        } else {
+                            self.next_pass(*c, Pass0Fail::Dropout);
                         }
-                        STAT_COLLECT_DROPOUT.fetch_add(1, AOrd::Relaxed);
-                        // Same rewind as an RS/FCS failure: the header
-                        // passed FEC on this lock, so it is deterministic
-                        // and would immediately re-dropout if re-hunted
-                        // from the same position.
-                        self.last_rs_fail = c.uw_start;
-                        self.cursor = c.uw_start + 1.0;
-                        self.recycle(*c);
-                        self.state = State::Hunt;
                     }
                     Some(Ok(())) => {
                         let n = c.needed.unwrap();
@@ -726,9 +984,12 @@ impl Vdl2Demod {
                         }) {
                             Some((avlc_bits, fixed, soft, frames)) if !frames.is_empty() => {
                                 if self.debug {
-                                    eprintln!("RSOK   tl_bits={tl_bits} syms={} soft={soft}", n / 3);
+                                    eprintln!("RSOK   tl_bits={tl_bits} syms={} soft={soft} pass={}", n / 3, c.pass);
                                 }
                                 STAT_BURST_OK.fetch_add(1, AOrd::Relaxed);
+                                if c.pass >= 2 {
+                                    STAT_RETIME_OK.fetch_add(1, AOrd::Relaxed);
+                                }
                                 if soft {
                                     STAT_SOFT_OK.fetch_add(1, AOrd::Relaxed);
                                 }
@@ -756,90 +1017,23 @@ impl Vdl2Demod {
                                 // skipping ahead.
                                 if soft {
                                     self.last_rs_fail = c.uw_start;
-                                    self.cursor = c.uw_start + 1.0;
+                                    self.set_cursor(c.uw_start + 1.0);
                                 } else {
-                                    self.cursor = c.next_pos; // skip past the burst
+                                    self.set_cursor(c.next_pos); // skip past the burst
                                 }
+                                self.recycle(*c);
+                                self.state = State::Hunt;
                             }
                             Some(_) => {
-                                // RS passed but no frame has a valid FCS. RS
-                                // alone can miscorrect a false lock (e.g. on a
-                                // burst's decaying tail); skipping its
-                                // header-declared length would swallow the
-                                // real bursts inside it, so rewind like an RS
-                                // failure.
-                                if self.debug {
-                                    eprintln!("FCSFAIL tl_bits={tl_bits} syms={}", n / 3);
-                                }
-                                STAT_FCS_FAIL.fetch_add(1, AOrd::Relaxed);
-                                self.last_rs_fail = c.uw_start;
-                                self.cursor = c.uw_start + 1.0;
+                                self.next_pass(*c, Pass0Fail::Fcs);
                             }
                             None => {
-                                if self.debug {
-                                    eprintln!("RSFAIL tl_bits={tl_bits} syms={}", n / 3);
-                                }
-                                if let Some(dir) = &self.dump_dir {
-                                    use std::sync::atomic::AtomicU32;
-                                    static N: AtomicU32 = AtomicU32::new(0);
-                                    let k = N.fetch_add(1, AOrd::Relaxed);
-                                    let _ = std::fs::write(
-                                        format!(
-                                            "{dir}/rx_tl{tl_bits}_{k}_at{}.bits",
-                                            c.uw_start as u64
-                                        ),
-                                        &c.bits[HEADER_BITS..n],
-                                    );
-                                    let conf_txt: String = c
-                                        .conf
-                                        .iter()
-                                        .map(|v| format!("{v:.3}\n"))
-                                        .collect();
-                                    let _ = std::fs::write(
-                                        format!(
-                                            "{dir}/rx_tl{tl_bits}_{k}_at{}.conf",
-                                            c.uw_start as u64
-                                        ),
-                                        conf_txt,
-                                    );
-                                }
-                                STAT_RS_FAIL.fetch_add(1, AOrd::Relaxed);
-                                self.last_rs_fail = c.uw_start;
-                                // A false UW lock (e.g. on a burst edge) can
-                                // pass the header FEC with a bogus length and
-                                // swallow the real burst; resume right after
-                                // the false UW start so the true preamble
-                                // (which may begin within those 16 symbols)
-                                // is retried.
-                                self.cursor = c.uw_start + 1.0;
+                                self.next_pass(*c, Pass0Fail::Rs);
                             }
                         }
-                        self.recycle(*c);
-                        self.state = State::Hunt;
                     }
                 },
             }
-        }
-
-        // Drop consumed samples (keep a tail behind the active position).
-        // While collecting, retain everything back to the UW that started
-        // the collection: if the header was a false decode with a bogus
-        // length, the RS failure rewinds the hunt to uw_start + 1, and
-        // any real burst inside the consumed span must still be in the
-        // buffer. Worst case (max TL ≈ 6240 symbols) this holds ~150 KB
-        // of samples at the 50 kHz channel rate.
-        let active = match self.startup {
-            Startup::Watching { from, .. } => self.active().min(from),
-            Startup::Seeding | Startup::Settled => self.active(),
-        };
-        let keep_from = (active - self.start_abs - 4.0 * self.sps).max(0.0) as usize;
-        if keep_from > 0 && keep_from <= self.buf.len() {
-            self.buf.drain(..keep_from);
-            self.start_abs += keep_from as f64;
-        }
-        if settled {
-            // Release the startup retention's capacity once.
-            self.buf.shrink_to_fit();
         }
         out
     }
@@ -884,6 +1078,22 @@ impl Vdl2Demod {
     }
 }
 
+/// Write the `VDL2_DUMP_BITS` files of a burst that failed RS: its data bits
+/// (after the header) and per-symbol decision confidences.
+fn dump_rs_fail(dir: &str, uw_start: f64, n: usize, bits: &[u8], conf: &[f32]) {
+    use std::sync::atomic::AtomicU32;
+    static N: AtomicU32 = AtomicU32::new(0);
+    // The header's transmission length (`n` also counts the RS check bits).
+    let tl_bits = bits[..HEADER_BITS].try_into().ok().and_then(header::decode).unwrap_or(0);
+    let k = N.fetch_add(1, AOrd::Relaxed);
+    let _ = std::fs::write(
+        format!("{dir}/rx_tl{tl_bits}_{k}_at{}.bits", uw_start as u64),
+        &bits[HEADER_BITS..n.min(bits.len())],
+    );
+    let conf_txt: String = conf.iter().map(|v| format!("{v:.3}\n")).collect();
+    let _ = std::fs::write(format!("{dir}/rx_tl{tl_bits}_{k}_at{}.conf", uw_start as u64), conf_txt);
+}
+
 /// EVM-derived SNR (dB) from the per-symbol phase-decision residuals (radians)
 /// accumulated during a burst: `snr ≈ 1 / EVM²`, with `EVM² = mean(residual²)`
 /// (small-angle PSK). A pure quality metric — higher means cleaner symbols.
@@ -893,4 +1103,177 @@ fn evm_snr_db(residuals: &[f32]) -> f32 {
     }
     let evm2 = residuals.iter().map(|r| r * r).sum::<f32>() / residuals.len() as f32;
     -10.0 * evm2.max(1e-9).log10()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avlc::{encode_address, AddressType};
+    use crate::modulate::burst_iq_shaped;
+
+    const RATE: f64 = 50_000.0;
+
+    fn frames(tag: u8) -> Vec<Vec<u8>> {
+        let mut f = Vec::new();
+        f.extend(encode_address(AddressType::GroundIcao, 0x10A234, false, false));
+        f.extend(encode_address(AddressType::Aircraft, 0x800F5C, true, true));
+        f.push(0x01);
+        f.extend((0..120usize).map(|i| (i * 37 + tag as usize) as u8));
+        vec![f]
+    }
+
+    fn rng(mut seed: u64) -> impl FnMut() -> f32 {
+        move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed as f32 / u64::MAX as f32) * 2.0 - 1.0
+        }
+    }
+
+    /// Low-level noise over `iq`, so the noise floor is not zero.
+    fn add_noise(iq: &mut [Complex<f32>], seed: u64) {
+        let mut r = rng(seed);
+        for s in iq {
+            *s += Complex::new(r() * 0.005, r() * 0.005);
+        }
+    }
+
+    /// A burst whose middle 30% is replaced by random phases at full power:
+    /// its header decodes and no pass gets through RS.
+    fn wrecked_burst(tag: u8) -> Vec<Complex<f32>> {
+        let mut b = burst_iq_shaped(&frames(tag), RATE, 0.0, 0.5);
+        let (lo, hi) = (b.len() * 4 / 10, b.len() * 7 / 10);
+        let mut r = rng(0x5eed);
+        for s in &mut b[lo..hi] {
+            *s = Complex::from_polar(0.5, r() * PI);
+        }
+        b
+    }
+
+    /// A demod holding `iq` with the noise floor `process` would seed from
+    /// it, for driving the hunt and collection by hand.
+    fn holding(iq: &[Complex<f32>]) -> Vdl2Demod {
+        let mut d = Vdl2Demod::new(RATE);
+        d.floor.push(iq);
+        if let Some(seed) = d.floor.seed.take() {
+            d.noise = d.noise.max(seed);
+        }
+        d.buf = iq.to_vec();
+        d
+    }
+
+    #[test]
+    fn rs_fail_dump_holds_the_pass_that_failed_rs() {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(wrecked_burst(11));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 5_000]);
+        add_noise(&mut iq, 1);
+        let rs = interleave::vdl2_rs();
+
+        // Pass 0 by hand: what the dump must hold.
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
+        assert!(matches!(d.collect(&mut c), Some(Ok(()))));
+        let n = c.needed.unwrap();
+        let hdr: [u8; HEADER_BITS] = c.bits[..HEADER_BITS].try_into().unwrap();
+        let tl = header::decode(&hdr).unwrap() as usize;
+        assert!(n > HEADER_BITS + tl, "n also counts the RS check bits");
+        assert!(
+            interleave::deinterleave_soft(&c.bits[HEADER_BITS..n], &c.conf, HEADER_BITS, tl, &rs).is_none(),
+            "pass 0 must fail RS for this test"
+        );
+        let want = c.bits[HEADER_BITS..n].to_vec();
+
+        let dir = std::env::temp_dir().join(format!("vdl2-rsdump-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Vdl2Demod::new(RATE);
+        d.dump_dir = Some(dir.to_str().unwrap().to_string());
+        assert!(d.process(&iq, &rs).is_empty());
+        let dumps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|x| x == "bits"))
+            .collect();
+        let got = dumps.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(dumps.len(), 1, "one RS-failure dump: {dumps:?}");
+        let name = dumps[0].file_name().unwrap().to_str().unwrap().to_string();
+        assert!(name.starts_with(&format!("rx_tl{tl}_")), "{name}");
+        assert!(got[0] == want, "the dump must hold pass 0's bits, not a later pass's");
+    }
+
+    #[test]
+    fn a_retry_keeps_the_lock_time_noise_floor() {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(wrecked_burst(11));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 5_000]);
+        add_noise(&mut iq, 3);
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
+        let lock = c.lock_noise;
+        // The floor rises while Pass 0 runs (e.g. the startup seed).
+        d.noise = lock * 1000.0;
+        d.next_pass(*c, Pass0Fail::Rs);
+        match &d.state {
+            State::Collect(r) => assert_eq!((r.pass, r.lock_noise), (1, lock)),
+            State::Hunt => panic!("expected a retry"),
+        }
+    }
+
+    #[test]
+    fn finish_runs_the_remaining_passes_over_a_burst_the_input_ended_inside() {
+        // A clean burst, but the pass under way read a header longer than
+        // the input: a later pass reads the right one and decodes it.
+        let a_frames = frames(31);
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(burst_iq_shaped(&a_frames, RATE, 0.0, 0.5));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 200]);
+        add_noise(&mut iq, 4);
+        let rs = interleave::vdl2_rs();
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let mut c = d.start_collect(uw, theta, 1, Pass0Fail::Header, d.noise).unwrap();
+        c.needed = Some(HEADER_BITS + 3 * iq.len());
+        d.state = State::Collect(c);
+        // Past the UW, so a re-hunt cannot find the burst again: only its
+        // remaining passes can decode it.
+        d.cursor = uw + 17.0 * d.sps;
+
+        assert!(d.process(&[], &rs).is_empty());
+        let got = d.finish(&rs);
+        assert!(got.iter().any(|b| b.bits == avlc::build(&a_frames)), "a later pass decodes it");
+    }
+
+    #[test]
+    fn finish_hunts_past_a_retry_the_input_ended_inside() {
+        // Burst A fails; B follows it closely; the input ends soon after B.
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(wrecked_burst(11));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 40]);
+        let b_frames = frames(23);
+        iq.extend(burst_iq_shaped(&b_frames, RATE, 0.0, 0.5));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 100]);
+        add_noise(&mut iq, 2);
+        let rs = interleave::vdl2_rs();
+
+        // A retry of A that took a header length running past the input
+        // (power stays up through B, so the dropout gate does not end it).
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW of A");
+        let mut c = d.start_collect(uw, theta, 2, Pass0Fail::Rs, d.noise).unwrap();
+        c.needed = Some(HEADER_BITS + 3 * iq.len());
+        d.state = State::Collect(c);
+
+        assert!(d.process(&[], &rs).is_empty(), "the retry waits for samples");
+        assert!(matches!(d.state, State::Collect(_)));
+        let got = d.finish(&rs);
+        let truth = avlc::build(&b_frames);
+        assert!(got.iter().any(|b| b.bits == truth), "B decoded at end of input");
+        assert!(matches!(d.state, State::Hunt));
+        assert!(d.finish(&rs).is_empty(), "nothing left on a second finish");
+    }
 }
