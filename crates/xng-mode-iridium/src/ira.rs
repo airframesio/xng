@@ -15,6 +15,12 @@ pub struct IridiumFrame {
     pub raw_bits: Vec<u8>,
 }
 
+/// Sign-extend an `n`-bit two's-complement field.
+fn signed(v: u32, n: u32) -> i32 {
+    let v = v as i32;
+    if v >= 1 << (n - 1) { v - (1 << n) } else { v }
+}
+
 fn field(bits: &[u8], range: std::ops::Range<usize>) -> u32 {
     bits[range].iter().fold(0u32, |v, &b| (v << 1) | b as u32)
 }
@@ -264,22 +270,107 @@ pub fn parse_bc(bc_type: u32, data: &[u8], fixed: u32, raw_bits: &[u8]) -> Iridi
             }
         }
     }
-    // Remaining blocks: channel assignments (skip the all-"111"+0 filler).
+    // Remaining blocks: typed 42-bit records (skip the all-"111"+0 filler).
+    // Bits 0..2 are the record type (9523 firmware). Only type 0 is a
+    // channel grant; type 5 advertises two DBCCH (PTT) channels; type 7
+    // carries the satellite's position. Uplink/downlink follow the FCC sense
+    // (uplink = terminal to satellite). The 9523 grant handler
+    // (FUN_7004bcfc) passes bits 13..17 to the synthesizer's transmit slot and
+    // 18..22 to its receive slot (the slot BCCH and ring-alert reception use),
+    // so the uplink sub-band comes first, as the toolkit labels it.
     let mut assignments = Vec::new();
     for b in &blocks[next..] {
         let is_filler = b[0] == 1 && b[1] == 1 && b[2] == 1 && b[3..].iter().all(|&v| v == 0);
         if is_filler {
             continue;
         }
-        assignments.push(json!({
-            "random_id": field(b, 3..11),
-            "timeslot": 1 + field(b, 11..13),
-            "uplink_sub_band": field(b, 13..18),
-            "downlink_sub_band": field(b, 18..23),
-            "access": 1 + field(b, 23..26),
-            "dtoa": field(b, 26..34),
-            "dfoa": field(b, 34..40),
-        }));
+        assignments.push(match field(b, 0..3) {
+            0 => json!({
+                "type": 0,
+                "random_id": field(b, 3..11),
+                "timeslot": 1 + field(b, 11..13),
+                "uplink_sub_band": field(b, 13..18),
+                "downlink_sub_band": field(b, 18..23),
+                "channel": field(b, 23..26),
+            })
+            .as_object()
+            .cloned()
+            .map(|mut g| {
+                // Two layouts share the first 26 bits; the terminal picks one
+                // by the request it sent (Certus CX 2.4.5, FUN_800012f4):
+                // Block-1: timing int8 26..33, frequency int6 34..39 (195.3 Hz),
+                // 40..41 unused; NEXT: timing int9 26..34 (x10), frequency int7
+                // 35..41 (100 Hz). Bits 40..41 set mean NEXT. Clear, it is
+                // Block-1 or a NEXT grant whose frequency is a multiple of 4.
+                if field(b, 40..42) != 0 {
+                    let dfoa = signed(field(b, 35..42), 7);
+                    g.insert("layout".into(), json!("next"));
+                    g.insert("dtoa".into(), json!(signed(field(b, 26..35), 9)));
+                    g.insert("dfoa".into(), json!(dfoa));
+                    g.insert("dfoa_hz".into(), json!(dfoa * 100));
+                } else {
+                    let dfoa = signed(field(b, 34..40), 6);
+                    g.insert("layout".into(), json!("block1_or_next"));
+                    g.insert("dtoa".into(), json!(signed(field(b, 26..34), 8)));
+                    g.insert("dfoa".into(), json!(dfoa));
+                    g.insert("dfoa_hz".into(), json!((dfoa as f64 * 195.3125 * 10.0).round() / 10.0));
+                    // The same bits read as a NEXT grant, which can't be ruled
+                    // out here: both readings go out.
+                    g.insert("next_dtoa".into(), json!(signed(field(b, 26..35), 9)));
+                    g.insert("next_dfoa_hz".into(), json!(signed(field(b, 35..42), 7) * 100));
+                }
+                serde_json::Value::Object(g)
+            })
+            .unwrap(),
+            // Type 3: sync response (Certus FUN_800012f4): the random id, then
+            // timing int10 24..33 (x8) and frequency int8 34..41 (48.83 Hz).
+            // Bits 11..23 are zero in most records; `mid` keeps them otherwise.
+            3 => {
+                let freq = signed(field(b, 34..42), 8);
+                let mut r = json!({
+                    "type": 3,
+                    "kind": "sync_response",
+                    "random_id": field(b, 3..11),
+                    "dtoa": signed(field(b, 24..34), 10),
+                    "dfoa": freq,
+                    "dfoa_hz": (freq as f64 * 48.828125 * 10.0).round() / 10.0,
+                });
+                if field(b, 11..24) != 0 {
+                    r["mid"] = json!(bits_hex(&b[11..24]));
+                }
+                r
+            }
+            5 => {
+                let ch = |o: usize| {
+                    json!({
+                        "timeslot": 1 + field(b, o..o + 2),
+                        "sub_band": field(b, o + 2..o + 7),
+                        "channel": field(b, o + 7..o + 10),
+                        "service": 1 + field(b, o + 10..o + 14),
+                        // The Certus firmware names channel types PuCH#1..#16.
+                        "service_name": format!("PuCH#{}", 1 + field(b, o + 10..o + 14)),
+                    })
+                };
+                json!({"type": 5, "dbcch": [ch(3), ch(21)]})
+            }
+            // Type 7: the broadcasting satellite's own ECEF position (subtype
+            // 4), 12-bit signed X/Y/Z in 4 km units like the ring alert. It
+            // fills assignment slots not used for grants or DBCCH adverts.
+            7 => {
+                let sub = field(b, 3..6);
+                if sub == 4 {
+                    json!({
+                        "type": 7, "subtype": 4,
+                        "x": signed(field(b, 6..18), 12),
+                        "y": signed(field(b, 18..30), 12),
+                        "z": signed(field(b, 30..42), 12),
+                    })
+                } else {
+                    json!({"type": 7, "subtype": sub, "raw": bits_hex(&b[3..])})
+                }
+            }
+            t => json!({"type": t, "raw": bits_hex(&b[3..])}),
+        });
     }
     if !assignments.is_empty() {
         d.insert("assignments".into(), json!(assignments));
@@ -331,17 +422,107 @@ mod bc_tests {
         // No descriptor/info fields for a non-zero bc_type.
         assert!(d.get("sat").is_none());
         assert!(d.get("info_type").is_none());
-        // The single non-filler block is surfaced as a channel assignment,
-        // with the exact fields the toolkit decoded.
+        // The single non-filler block is a type-7 record (bits 0..2 = 111):
+        // not a channel grant, so it is surfaced raw. (Older toolkit builds
+        // printed it as `[111 Rid:001 ...]`; current ones only parse type 0.)
         let a = d["assignments"].as_array().unwrap();
         assert_eq!(a.len(), 1);
-        assert_eq!(a[0]["random_id"], 1);
-        assert_eq!(a[0]["timeslot"], 1);
-        assert_eq!(a[0]["uplink_sub_band"], 3);
-        assert_eq!(a[0]["downlink_sub_band"], 22);
-        assert_eq!(a[0]["access"], 6);
-        assert_eq!(a[0]["dtoa"], 212);
-        assert_eq!(a[0]["dfoa"], 17);
+        assert_eq!(a[0]["type"], 7);
+        assert!(a[0].get("random_id").is_none());
+        // ASG's subtype bits are 000 (not the position subtype), so raw.
+        assert_eq!(a[0]["subtype"], 0);
+        assert!(a[0]["raw"].is_string());
+    }
+
+    #[test]
+    fn type_7_subtype_4_is_the_satellite_position() {
+        // 111 100, then X = 195, Y = -1393, Z = 1104 (4 km units), from an
+        // off-air record that matched the satellite's ring-alert ECEF
+        // (780, -5568, 4424) km to the 4 km step.
+        let x = format!("{:012b}", 195u32);
+        let y = format!("{:012b}", (-1393i32 as u32) & 0xfff);
+        let z = format!("{:012b}", 1104u32);
+        let rec = format!("111100{x}{y}{z}");
+        let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let r = &d["assignments"][0];
+        assert_eq!(r["type"], 7);
+        assert_eq!(r["subtype"], 4);
+        assert_eq!((r["x"].as_i64(), r["y"].as_i64(), r["z"].as_i64()), (Some(195), Some(-1393), Some(1104)));
+    }
+
+    #[test]
+    fn type_0_record_is_a_grant_in_firmware_field_order() {
+        // ASG's payload with type 000: Rid 1, ts 1, then bits 13..17 = 3
+        // (uplink: the 9523's transmit synthesizer), 18..22 = 22 (downlink),
+        // channel 5, dtoa 212 = -44 and dfoa 17 as signed fields.
+        let grant = format!("000{}", &ASG[3..]);
+        let data = bits(&format!("{grant}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}"));
+        let d = parse_bc(1, &data, 0, &[]).details;
+        let a = &d["assignments"][0];
+        assert_eq!(a["type"], 0);
+        assert_eq!(a["random_id"], 1);
+        assert_eq!(a["timeslot"], 1);
+        assert_eq!(a["uplink_sub_band"], 3);
+        assert_eq!(a["downlink_sub_band"], 22);
+        assert_eq!(a["channel"], 5);
+        assert_eq!(a["layout"], "block1_or_next");
+        assert_eq!(a["dtoa"], -44);
+        assert_eq!(a["dfoa"], 17);
+        assert_eq!(a["dfoa_hz"], 3320.3);
+        // Read as NEXT, the same bits give timing int9 26..34 = 110101000
+        // (-88) and frequency int7 35..41 = 1000100 (-60, x100 Hz).
+        assert_eq!(a["next_dtoa"], -88);
+        assert_eq!(a["next_dfoa_hz"], -6000);
+        // dfoa is 6-bit signed: 63 reads -1.
+        let mut g = grant.into_bytes();
+        for b in &mut g[34..40] {
+            *b = b'1';
+        }
+        let g = String::from_utf8(g).unwrap();
+        let d = parse_bc(1, &bits(&format!("{g}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        assert_eq!(d["assignments"][0]["dfoa"], -1);
+    }
+
+    #[test]
+    fn grant_with_bits_40_41_set_uses_the_next_layout() {
+        // Same grant, bits 40..41 = 10: timing int9 26..34 = 110101000 (-88),
+        // frequency int7 35..41 = 1000110 (-58, x100 Hz).
+        let grant = format!("000{}10", &ASG[3..40]);
+        let d = parse_bc(1, &bits(&format!("{grant}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let a = &d["assignments"][0];
+        assert_eq!(a["layout"], "next");
+        assert_eq!(a["uplink_sub_band"], 3);
+        assert_eq!(a["dtoa"], -88);
+        assert_eq!(a["dfoa"], -58);
+        assert_eq!(a["dfoa_hz"], -5800);
+    }
+
+    #[test]
+    fn type_3_record_is_a_sync_response() {
+        // 011, id 154, 13 zero bits, timing -37 (int10), frequency -5 (int8).
+        let rec = "011100110100000000000000111101101111111011";
+        let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let r = &d["assignments"][0];
+        assert_eq!(r["type"], 3);
+        assert_eq!(r["kind"], "sync_response");
+        assert_eq!(r["random_id"], 154);
+        assert_eq!(r["dtoa"], -37);
+        assert_eq!(r["dfoa"], -5);
+        assert_eq!(r["dfoa_hz"], -244.1);
+        assert!(r.get("mid").is_none());
+    }
+
+    #[test]
+    fn type_5_record_carries_two_dbcch_channels() {
+        // type 101; A: slot 2, sub-band 18, channel 4, service 3;
+        // B (bit 21): slot 1, sub-band 30, channel 7, service 16.
+        let rec = concat!("101", "01", "10010", "100", "0010", "0000", "00", "11110", "111", "1111", "0000000");
+        assert_eq!(rec.len(), 42);
+        let d = parse_bc(1, &bits(&format!("{rec}{FILLER_ASG}{FILLER_ASG}{FILLER_ASG}")), 0, &[]).details;
+        let r = &d["assignments"][0];
+        assert_eq!(r["type"], 5);
+        assert_eq!(r["dbcch"][0], serde_json::json!({"timeslot": 2, "sub_band": 18, "channel": 4, "service": 3, "service_name": "PuCH#3"}));
+        assert_eq!(r["dbcch"][1], serde_json::json!({"timeslot": 1, "sub_band": 30, "channel": 7, "service": 16, "service_name": "PuCH#16"}));
     }
 
     #[test]
