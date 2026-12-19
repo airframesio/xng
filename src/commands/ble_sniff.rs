@@ -218,8 +218,9 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
             }
         }
         drop(rx);
-        finish_outputs(bus, tasks).await;
+        // Read before the drain: a signal during it must not hide a capture error.
         let stopped = stop.load(Ordering::Relaxed);
+        finish_outputs(bus, tasks).await;
         if stopped {
             // The reader may be blocked on a quiet input; do not wait.
             tracing::info!("ble-sniff: stopped, {sent} message(s)");
