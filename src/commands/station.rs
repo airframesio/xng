@@ -40,6 +40,7 @@
 
 use crate::outputs::airframes::{
     auto_suffix, default_endpoint, has_serializer, AirframesRouter, AirframesTarget, Proto, Route,
+    AIRFRAMES_HOST,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -250,6 +251,10 @@ impl AirframesToml {
     /// `host`/`port`, an empty list, or a transport the mode's format can't
     /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP).
     pub fn check(&self) -> Result<(), String> {
+        // Nothing under a disabled block is fed.
+        if !self.enabled {
+            return Ok(());
+        }
         let blocks = [
             ("acars", &self.acars, Mode::AcarsPoa),
             ("vdl2", &self.vdl2, Mode::Vdl2),
@@ -274,6 +279,12 @@ impl AirframesToml {
             }
             for t in targets {
                 let Some(p) = t.proto else { continue };
+                if p == Proto::Gateway && t.host != AIRFRAMES_HOST {
+                    return Err(format!(
+                        "{at}: `gateway://` reaches only {AIRFRAMES_HOST}, not {}; use udp, tcp or http",
+                        t.host
+                    ));
+                }
                 if mode == Mode::Ais && p != Proto::Http {
                     return Err(format!("{at}: AIS is posted over http, not {}", p.as_str()));
                 }
@@ -1250,6 +1261,24 @@ mode = "sonde"
         check(&format!("enabled = false\n{bad}")).unwrap();
         assert!(check(bad).is_err());
         assert!(check(&format!("enabled = true\n{bad}")).is_err());
+    }
+
+    fn check_sonde(parent: &str, targets: &str) -> Result<(), String> {
+        let toml = format!("station-id = \"X\"\n[outputs.airframes]\n{parent}\n[outputs.airframes.sonde]\ntargets = [\"{targets}\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+        toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
+    }
+
+    #[test]
+    fn a_disabled_airframes_block_is_not_checked() {
+        check_sonde("enabled = false", "http://h:1").unwrap();
+        assert!(check_sonde("enabled = true", "http://h:1").is_err());
+    }
+
+    #[test]
+    fn a_gateway_target_must_name_airframes() {
+        // The feed gateway relays only to Airframes, so no other host is reached.
+        assert!(check_sonde("", "gateway://192.168.1.20:5573").is_err());
+        check_sonde("", "gateway://feed.airframes.io:5573").unwrap();
     }
 
     #[test]
