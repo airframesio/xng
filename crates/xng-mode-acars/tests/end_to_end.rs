@@ -574,3 +574,38 @@ fn squelch_does_not_change_what_decodes() {
     assert_eq!(gated[1], ["EQUIVALENCE TWO"]);
     assert_eq!(gated[2], ["EQUIVALENCE TRE"]);
 }
+
+/// A burst well above the noise must decode wherever its pre-key falls on
+/// the sample grid. The pre-key is one tone, so the timing loop free-runs
+/// through it and meets the sync up to half a bit off. Pulled in at the
+/// tracking gain alone, that lost 6 of these 400 bursts (16 of 400 at the
+/// same noise in examples/sensitivity.rs), and real off-air frames 30 dB
+/// over the noise. The seeds are fixed; with fast acquisition the count is
+/// 0, and the assertion leaves 2 for floating-point differences between
+/// platforms.
+#[test]
+fn bursts_decode_at_every_start_offset() {
+    const TRIALS: u64 = 400;
+    let spec = downlink("POSN 4737.2N 12218.1W,ALT 37000", "XG0042");
+    let burst = burst_iq(&spec, 24_000.0, 0.0, 0.5);
+    // Uniform noise of half-width 0.35: sigma 0.20 per component against a
+    // 0.5 carrier, the top row of examples/sensitivity.rs.
+    let k = 0.35;
+    let mut failed = Vec::new();
+    for trial in 0..TRIALS {
+        let offset = (trial % 10) as usize;
+        let mut noise = Noise(0x9E37_79B9_7F4A_7C15 ^ (trial + 1).wrapping_mul(0x2545_F491_4F6C_DD1D));
+        let mut iq = vec![Complex::new(0.0, 0.0); 2_400 + offset];
+        iq.extend(burst.iter().copied());
+        iq.extend(vec![Complex::new(0.0, 0.0); 2_400]);
+        for s in &mut iq {
+            *s += Complex::new(noise.next(), noise.next()) * k;
+        }
+        let mut dec = AcarsChannelDecoder::new(24_000.0, 0.0).unwrap();
+        let ok = iq.chunks(1024).flat_map(|c| dec.process(c)).filter(|f| f.crc_ok).count();
+        if ok != 1 {
+            failed.push(trial);
+        }
+    }
+    assert!(failed.len() <= 2, "{} of {TRIALS} bursts failed: {failed:?}", failed.len());
+}

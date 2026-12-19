@@ -99,6 +99,7 @@ enum State {
     Collect { suffix_seen: bool, bcs_remaining: u8 },
 }
 
+#[derive(Clone)]
 pub struct Deframer {
     shift: u32,
     state: State,
@@ -113,6 +114,11 @@ pub struct Deframer {
     /// Tone reliability of every bit collected into `chars` (8 per char,
     /// LSB first), from [`Self::push_bit_soft`]; infinite when unknown.
     soft: Vec<f32>,
+    /// The block that was being collected when an exact sync arrived inside
+    /// it, still running beside the restart (see [`Self::push_bit_soft`]).
+    shelved: Option<Box<Deframer>>,
+    /// False for a shelved block, which collects as if no sync had appeared.
+    restart_on_sync: bool,
 }
 
 impl Deframer {
@@ -126,6 +132,8 @@ impl Deframer {
             chars: Vec::with_capacity(MAX_CHARS),
             parity_bad: Vec::new(),
             soft: Vec::new(),
+            shelved: None,
+            restart_on_sync: true,
         }
     }
 
@@ -136,7 +144,7 @@ impl Deframer {
     /// signal that fades part-way through a block is still followed to the end
     /// of it instead of being cut off by the squelch closing underneath.
     pub fn is_collecting(&self) -> bool {
-        matches!(self.state, State::Collect { .. })
+        matches!(self.state, State::Collect { .. }) || self.shelved.is_some()
     }
 
     /// Push one demodulated bit; returns a frame when one completes.
@@ -150,7 +158,48 @@ impl Deframer {
     /// [`Self::push_bit`] with the demod's tone reliability for this bit
     /// (small = the tone decision was close), used to repair inverted
     /// stretches left by a wrong tone decision.
+    ///
+    /// A block can't hold SYN SYN SOH: its characters are text and a few
+    /// other controls. An exact sync while the block being collected already
+    /// fails parity usually means that block began on a false sync in noise
+    /// and a real one starts here, so collection restarts on it. But one bit
+    /// error in a real block can also leave an exact sync at an unaligned
+    /// offset, so the old block is shelved, not dropped: it keeps collecting
+    /// beside the restart, and whichever ends with a valid CRC first is kept.
     pub fn push_bit_soft(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
+        if self.shelved.is_none() && self.restart_on_sync && !self.parity_bad.is_empty() {
+            if let State::Collect { .. } = self.state {
+                let w = ((self.shift >> 1) | ((bit as u32) << 23)) & SYNC_MASK;
+                if w == SYNC_PATTERN || w == SYNC_PATTERN ^ SYNC_MASK {
+                    let mut old = self.clone();
+                    old.restart_on_sync = false;
+                    self.shelved = Some(Box::new(old));
+                }
+            }
+        }
+        let shelved_frame = match self.shelved.as_mut() {
+            Some(old) => {
+                let f = old.step(bit, soft);
+                if !old.is_collecting() {
+                    self.shelved = None;
+                }
+                f
+            }
+            None => None,
+        };
+        let frame = self.step(bit, soft);
+        if let Some(f) = shelved_frame.filter(|f| f.crc_ok) {
+            // The shelved block was real; the sync inside it was a bit error.
+            self.state = State::Hunt;
+            return Some(f);
+        }
+        if frame.as_ref().is_some_and(|f| f.crc_ok) {
+            self.shelved = None;
+        }
+        frame
+    }
+
+    fn step(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
         self.shift = (self.shift >> 1) | ((bit as u32) << 23);
 
         match self.state {
@@ -165,6 +214,19 @@ impl Deframer {
                 None
             }
             State::Collect { suffix_seen, bcs_remaining } => {
+                // Restart on an exact sync inside a failing block; the old
+                // block is shelved by `push_bit_soft`.
+                if self.restart_on_sync && !self.parity_bad.is_empty() {
+                    let w = self.shift & SYNC_MASK;
+                    if w == SYNC_PATTERN {
+                        self.start_collect(0);
+                        return None;
+                    }
+                    if w == SYNC_PATTERN ^ SYNC_MASK {
+                        self.start_collect(1);
+                        return None;
+                    }
+                }
                 self.cur |= (bit ^ self.invert) << self.nbits;
                 self.soft.push(soft);
                 self.nbits += 1;
@@ -495,6 +557,57 @@ mod tests {
         assert_eq!(f.text, "TEST MESSAGE");
         assert_eq!(f.ack, None);
         assert!(!f.more_to_come);
+    }
+
+    #[test]
+    fn real_sync_ends_a_block_begun_on_a_false_one() {
+        // Noise that happens to look like SYN SYN SOH starts a block; the
+        // garbage after it fails parity, and the real burst (pre-key, sync,
+        // frame) arrives before any ETX would end it.
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&[0x41; 20]));
+        bits.extend(vec![1u8; 64]);
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+        let frames = run(&bits);
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].text, "TEST MESSAGE");
+    }
+
+    #[test]
+    fn single_bit_errors_that_form_a_sync_still_repair() {
+        // A one-bit error inside a real block can leave an exact SYN SYN SOH
+        // at an unaligned offset (in "AB2 ", flipping bit 4 of the '2' does).
+        // The block already fails parity there, so the restart above fires;
+        // the block must still reach the repair and decode.
+        let mut lost = Vec::new();
+        for text in ["AB2 ", "TEST MESSAGE", "POSN 4737.2N 12218.1W,ALT 37000"] {
+            let octets = frame_octets(&FrameSpec { text, ..downlink_spec() });
+            // Every bit of every character before the STX and in the body.
+            // Not the STX, suffix or BCS, and no flip that makes an ETX or ETB:
+            // those end the block early or late, which the repair can't fix.
+            let stx = HEADER_LEN;
+            let suffix = octets.len() - 3;
+            for i in (0..suffix).filter(|&i| i != stx) {
+                for b in 0..8 {
+                    let mut o = octets.clone();
+                    o[i] ^= 1 << b;
+                    if matches!(o[i] & 0x7F, ETX | ETB) {
+                        continue;
+                    }
+                    let mut bits = vec![1u8; 64];
+                    bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+                    bits.extend(bits_lsb_first(&o));
+                    bits.extend(vec![1u8; 32]);
+                    if !run(&bits).iter().any(|f| f.crc_ok && f.text == text) {
+                        lost.push((text, i, b));
+                    }
+                }
+            }
+        }
+        assert!(lost.is_empty(), "blocks lost to one bit error: {lost:?}");
     }
 
     #[test]
