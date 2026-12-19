@@ -104,8 +104,10 @@ fn parse_args() -> Args {
     a
 }
 
-fn default_baud(kind: &str) -> f64 {
+fn default_baud(kind: &str, l_band: bool) -> f64 {
     match kind {
+        // LMS6-1680 (the 1680 MHz path) sends 9616 bit/s, LMS6-403 4800.
+        "lms6" if l_band => 9616.0,
         "dfm" => 2500.0,
         "m10" | "m20" => 9600.0,
         "imet" | "imet4" | "mts01" => 1200.0,
@@ -349,7 +351,7 @@ fn decode_set(x: &[Complex<f32>], fs: f64, kind: &str, l_band: bool) -> BTreeSet
 
 fn main() {
     let a = parse_args();
-    let baud = a.baud.unwrap_or_else(|| default_baud(&a.kind));
+    let baud = a.baud.unwrap_or_else(|| default_baud(&a.kind, a.l_band));
     let clean = read_iq(
         &a.input,
         a.cs16,
