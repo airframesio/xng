@@ -410,6 +410,14 @@ impl OutputOpts {
         Ok(r)
     }
 
+    /// [`Self::build`] plus the Airframes router, for packet-capture commands,
+    /// whose modes are fixed rather than tuned.
+    fn build_for(&self, modes: &[xng_types::Mode]) -> anyhow::Result<(runtime::OutputConfig, String)> {
+        let (mut outputs, station_ident) = self.build()?;
+        outputs.airframes = Some(self.airframes_router(&station_ident, modes)?);
+        Ok((outputs, station_ident))
+    }
+
     /// `--sondehub` / `--aprs` as an `[outputs.sonde]` block.
     fn sonde_outputs(&self) -> anyhow::Result<outputs::sonde::SondeOutputs> {
         let o = outputs::sonde::SondeOutputs {
@@ -840,7 +848,7 @@ fn main() -> anyhow::Result<()> {
             // recording of a Bluetooth channel, named by --format or its
             // extension, takes the normal path below.)
             if tune.mode.parse() == Ok(xng_types::Mode::RidBt) && format.is_none() && IqFormat::from_extension(&file).is_none() {
-                let (outputs, station_ident) = output.build()?;
+                let (outputs, station_ident) = output.build_for(&[xng_types::Mode::RidBt])?;
                 return commands::rid_bt::run(&file, station_ident, outputs);
             }
             // "-" reads IQ from stdin (ECO-15): KiwiSDR/GNU Radio/rx_sdr pipes.
@@ -961,7 +969,7 @@ fn main() -> anyhow::Result<()> {
             commands::extern_cmd::run(fmt, &command, station_ident, outputs)
         }
         Command::Wifi { pcap, iface, channels, dwell_ms, no_hop, all_frames, realtime, output } => {
-            let (outputs, station_ident) = output.build()?;
+            let (outputs, station_ident) = output.build_for(&[xng_types::Mode::RidWifi, xng_types::Mode::DjiDroneid])?;
             commands::wifi::run(
                 commands::wifi::WifiOpts {
                     pcap,
@@ -1315,4 +1323,27 @@ fn listen(
                     airband: airband_session,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_capture_commands_feed_drones_to_airframes_on_opt_in() {
+        use xng_types::Mode;
+        // The route saves a station UUID: keep it out of the real config directory.
+        std::env::set_var("XNG_STATE_DIR", std::env::temp_dir().join(format!("xng-test-{}", std::process::id())));
+        let fed = |extra: &[&str], mode: Mode| {
+            let args = ["xng", "wifi", "--pcap", "-", "--feed-airframes", "--station-id", "XX-TEST"];
+            let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
+            let Command::Wifi { output, .. } = cli.command else { panic!("not wifi") };
+            let (outputs, _) = output.build_for(&[mode]).unwrap();
+            outputs.airframes.is_some_and(|r| !r.resolve_all(mode, None).is_empty())
+        };
+        for mode in [Mode::RidWifi, Mode::DjiDroneid, Mode::RidBt] {
+            assert!(fed(&["--airframes-drones"], mode), "{mode:?} not fed");
+            assert!(!fed(&[], mode), "{mode:?} fed without --airframes-drones");
+        }
+    }
 }
