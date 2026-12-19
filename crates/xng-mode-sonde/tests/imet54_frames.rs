@@ -7,7 +7,9 @@
 //! sample gives 242 frames, every one passing the frame check.
 
 use chrono::{NaiveDate, Timelike};
-use xng_mode_sonde::imet54::{crc_ok, decode, FRAME_BYTES};
+use xng_mode_sonde::imet54::{
+    crc_ok, decode, housekeeping_fragment, Housekeeping, FRAME_BYTES, HOUSEKEEPING_FRAGMENTS,
+};
 
 fn frames() -> Vec<Vec<u8>> {
     include_str!("data/imet54_frames.txt")
@@ -66,4 +68,90 @@ fn frames_decode_to_the_sonde_on_the_pad() {
         let dt = w[1].datetime.unwrap() - w[0].datetime.unwrap();
         assert!((1..=3).contains(&dt.num_seconds()), "{dt}");
     }
+}
+
+#[test]
+fn frames_carry_satellites_used_and_no_pressure_sensor() {
+    for f in frames() {
+        let r = decode(&f, NaiveDate::from_ymd_opt(2020, 1, 1), 0).unwrap();
+        // No MS5607 on this sonde: both of its fields are zero.
+        assert_eq!(r.pressure_hpa, None);
+        assert_eq!(
+            r.extra.as_ref().unwrap()["pressure_sensor_temp_c"],
+            serde_json::Value::Null
+        );
+        let n = r.gps_pos.as_ref().unwrap().num_sv.unwrap();
+        assert!((8..=9).contains(&n), "{n}");
+    }
+}
+
+#[test]
+fn housekeeping_block_repeats_every_eleven_frames() {
+    let fs = frames();
+    let idx: Vec<usize> = fs
+        .iter()
+        .map(|f| housekeeping_fragment(f).unwrap().0)
+        .collect();
+    // Indices 1, 2, ..., 10, 0, 1, ... from the first frame on.
+    for (n, i) in idx.iter().enumerate() {
+        assert_eq!(*i, (n + 1) % HOUSEKEEPING_FRAGMENTS, "frame {n}");
+    }
+    // Copies of a fragment agree (fragment 1 holds no live value).
+    let ones: Vec<_> = fs
+        .iter()
+        .filter_map(|f| housekeeping_fragment(f).filter(|(i, _)| *i == 1))
+        .collect();
+    assert!(ones.len() >= 5 && ones.iter().all(|o| o.1 == ones[0].1));
+}
+
+#[test]
+fn housekeeping_gives_battery_temperatures_and_satellites() {
+    let mut hk = Housekeeping::default();
+    let fs = frames();
+    for f in &fs[..10] {
+        let (i, b) = housekeeping_fragment(f).unwrap();
+        hk.add(i, b);
+    }
+    // Fragments 1 to 10: everything but fragment 0 (which holds none of these).
+    assert_eq!(hk.cpu_temp_c(), Some(18.83));
+    assert_eq!(hk.battery_v(), Some(5.98));
+    // Inside the housing, next to the 16.6 C air on the pad.
+    assert_eq!(hk.inner_temp_c(), Some(17.0));
+    let sats = hk.satellites().unwrap();
+    assert_eq!(sats.len(), 16);
+    // Exactly the 8 the main block counts are flagged as used, all GPS.
+    let used: Vec<u8> = sats.iter().filter(|s| s.used).map(|s| s.prn).collect();
+    assert_eq!(used, [16, 31, 22, 27, 26, 29, 32, 3]);
+    assert!(sats
+        .iter()
+        .filter(|s| s.used)
+        .all(|s| s.system() == Some("GPS") && s.cn0_db >= 30));
+    // An SBAS satellite and GLONASS ones listed but not used.
+    assert!(sats
+        .iter()
+        .any(|s| s.prn == 40 && s.system() == Some("SBAS") && !s.used));
+    assert!(sats
+        .iter()
+        .any(|s| s.system() == Some("GLONASS") && s.cn0_db == 0));
+}
+
+#[test]
+fn reports_carry_the_housekeeping_values() {
+    let mut hk = Housekeeping::default();
+    let mut last = None;
+    for f in frames() {
+        let mut r = decode(&f, NaiveDate::from_ymd_opt(2020, 1, 1), 0).unwrap();
+        let (i, b) = housekeeping_fragment(&f).unwrap();
+        hk.add(i, b);
+        hk.apply(&mut r);
+        last = Some(r);
+    }
+    let r = last.unwrap();
+    assert_eq!(r.battery_v, Some(5.98));
+    let x = r.extra.unwrap();
+    assert_eq!(x["cpu_temp_c"], 18.83);
+    assert_eq!(x["inner_temp_c"], 17.0);
+    assert!((17..=19).contains(&x["sats_visible"].as_u64().unwrap()));
+    assert_eq!(x["satellites"][0]["prn"], 16);
+    assert_eq!(x["satellites"][0]["system"], "GPS");
 }

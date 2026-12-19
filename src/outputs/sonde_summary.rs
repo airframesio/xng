@@ -69,8 +69,13 @@ pub fn sonde_fix(details: &Value) -> Option<SondeFix> {
 }
 
 /// XDATA packets in auto_rx's form: each as sent (type, chain, fields), '#'
-/// between. SondeHub decodes the instruments from this.
+/// between. SondeHub decodes the instruments from this. An RS92's
+/// auxiliary (ozone interface) words go as auto_rx sends them: four hex
+/// words.
 pub fn xdata_text(details: &Value) -> Option<String> {
+    if let Some(aux) = details.pointer("/rs92/aux").and_then(Value::as_str) {
+        return Some(aux.to_string());
+    }
     let text: Vec<String> = details
         .get("xdata")?
         .as_array()?
@@ -169,10 +174,10 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
     if details.get("burst").and_then(Value::as_bool) == Some(true) {
         v["burst"] = json!(true);
     }
+    if let Some(text) = xdata_text(details) {
+        v["xdata"] = json!(text);
+    }
     if let Some(packets) = details.get("xdata").and_then(Value::as_array) {
-        if let Some(text) = xdata_text(details) {
-            v["xdata"] = json!(text);
-        }
         if let Some(ppbv) = packets.iter().find_map(|p| {
             p.get("ozone")?
                 .get("mixing_ratio_ppbv")
@@ -258,6 +263,8 @@ mod tests {
         assert_eq!(v["pressure_source"], json!("computed"));
         assert_eq!(v["xdata"], json!("0501R20234850000006EI"));
         assert_eq!(v["ozone_ppbv"], json!(61.5));
+        let rs92 = json!({"rs92": {"aux": "04d2fffe7fff0007", "ozone": true}});
+        assert_eq!(xdata_text(&rs92).as_deref(), Some("04d2fffe7fff0007"));
         if let MessageBody::Sonde { details, .. } = &mut msg.body {
             details["pressure_source"] = json!("sensor");
         }

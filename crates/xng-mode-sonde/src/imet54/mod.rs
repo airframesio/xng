@@ -16,15 +16,41 @@
 //! | 0x04 | GPS time of day, i32 `hhmmssmmm` (UTC) |
 //! | 0x08 / 0x0C | latitude / longitude, i32 `dddmm.mmmm` x 10^4 |
 //! | 0x10 | altitude above mean sea level, i32 decimeters |
+//! | 0x14 | pressure sensor temperature, i32 1/100 °C (0: no sensor) |
+//! | 0x18 | pressure, i32 1/100 hPa (0: no pressure sensor) |
 //! | 0x1C | air temperature, f32 °C |
 //! | 0x20 | humidity as measured, f32 % |
 //! | 0x24 | humidity sensor temperature, f32 °C |
+//! | 0x29 | satellites used in the fix, u8 |
 //! | 0x2A | status, u16 |
 //! | 0x34 | CRC-32 over 0x00..0x34 (continuous frames) |
 //! | 0x64, 0x6A | CRC-32 over the frame (standard frames, `40 00` at 0x68) |
 //!
 //! Everything is big-endian. A float of `0x4E6E6B28` (1e9) means "no
-//! sensor". Both frame checks are CRC-32 (polynomial 0x04C11DB7, MSB
+//! sensor". The optional pressure sensor (an MS5607) and the
+//! housekeeping block below follow the iMet-54 notes of ra-firmware
+//! (einergehtnochrein, BSD-3, `src/imet/imet54.c`, from firmware analysis).
+//!
+//! Every frame also carries one 8-byte fragment of an 88-byte housekeeping
+//! block, with its index (0 to 10); the block repeats every 11 frames.
+//! Read in the CRC's byte order (each 32-bit word reversed, see
+//! [`word_swapped`]), the index is at 0x5D and the fragment at 0x5E in a
+//! standard frame (0x2B and 0x2C in a continuous one). The block,
+//! little-endian:
+//!
+//! | offset | field |
+//! |---|---|
+//! | 14 | CPU temperature, i16 1/100 °C |
+//! | 16 | battery voltage, u16 1/100 V |
+//! | 18 | inner temperature (sensor boom, LM75A), i16 1/100 °C |
+//! | 20 | 32 satellites, 2 bytes each: PRN (NMEA numbering), then bit 7 = used in the fix, bits 0-5 = C/N0 dB-Hz |
+//! | 86 | satellites listed (visible), u8 |
+//!
+//! ra-firmware's notes put the used flag and a GNSS system field elsewhere
+//! in the satellite entries; on the auto_rx sample (55064062) bit 7 of the
+//! second byte is set on exactly the main block's used count (8 of 17 to
+//! 19), and the PRNs are NMEA numbers (GPS 1-32, SBAS 40, GLONASS 66-83), so
+//! xng reads them that way. Both frame checks are CRC-32 (polynomial 0x04C11DB7, MSB
 //! first) over the frame with the bytes of each 32-bit word reversed; see
 //! [`crc_ok`]. Humidity is reported at the humidity sensor's
 //! temperature; it is scaled to air temperature by the ratio of the
@@ -157,6 +183,141 @@ pub fn crc_ok(frame: &[u8]) -> bool {
     crc_ok_standard(frame) || crc_ok_continuous(frame)
 }
 
+/// Fragments in the housekeeping block.
+pub const HOUSEKEEPING_FRAGMENTS: usize = 11;
+
+/// The housekeeping fragment a checked frame carries: its index (0 to 10)
+/// and 8 bytes, in the block's byte order.
+pub fn housekeeping_fragment(frame: &[u8]) -> Option<(usize, [u8; 8])> {
+    let (index_at, at) = if crc_ok_standard(frame) {
+        (0x5D, 0x5E)
+    } else if crc_ok_continuous(frame) {
+        (0x2B, 0x2C)
+    } else {
+        return None;
+    };
+    let w = word_swapped(&frame[..FRAME_BYTES.min(frame.len())]);
+    let index = *w.get(index_at)? as usize;
+    let bytes: [u8; 8] = w.get(at..at + 8)?.try_into().ok()?;
+    (index < HOUSEKEEPING_FRAGMENTS).then_some((index, bytes))
+}
+
+/// One satellite of the housekeeping block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Satellite {
+    /// NMEA satellite number.
+    pub prn: u8,
+    /// Carrier to noise density, dB-Hz (0: not received).
+    pub cn0_db: u8,
+    /// Used in the position fix.
+    pub used: bool,
+}
+
+impl Satellite {
+    /// GNSS by NMEA number.
+    pub fn system(&self) -> Option<&'static str> {
+        match self.prn {
+            1..=32 => Some("GPS"),
+            33..=64 => Some("SBAS"),
+            65..=96 => Some("GLONASS"),
+            _ => None,
+        }
+    }
+}
+
+/// The housekeeping block of one sonde, built up a fragment at a time.
+/// Values come from the latest copy of each fragment.
+#[derive(Debug, Clone, Default)]
+pub struct Housekeeping {
+    fragments: [Option<[u8; 8]>; HOUSEKEEPING_FRAGMENTS],
+}
+
+impl Housekeeping {
+    pub fn add(&mut self, index: usize, bytes: [u8; 8]) {
+        if let Some(f) = self.fragments.get_mut(index) {
+            *f = Some(bytes);
+        }
+    }
+
+    /// Block bytes `at..at + n`, once every fragment holding them is in.
+    fn bytes(&self, at: usize, n: usize) -> Option<Vec<u8>> {
+        (at..at + n)
+            .map(|i| self.fragments.get(i / 8)?.map(|f| f[i % 8]))
+            .collect()
+    }
+
+    fn i16_at(&self, at: usize) -> Option<i16> {
+        self.bytes(at, 2).map(|b| i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    /// CPU temperature, °C.
+    pub fn cpu_temp_c(&self) -> Option<f64> {
+        Some(self.i16_at(14)? as f64 / 100.0).filter(|t| (-100.0..100.0).contains(t))
+    }
+
+    /// Battery voltage.
+    pub fn battery_v(&self) -> Option<f64> {
+        let b = self.bytes(16, 2)?;
+        Some(u16::from_le_bytes([b[0], b[1]]) as f64 / 100.0).filter(|v| (0.5..20.0).contains(v))
+    }
+
+    /// Inner temperature (sensor boom, inside the housing), °C.
+    pub fn inner_temp_c(&self) -> Option<f64> {
+        Some(self.i16_at(18)? as f64 / 100.0).filter(|t| (-100.0..100.0).contains(t))
+    }
+
+    /// The satellites the receiver lists, once fragments 2 to 10 are in.
+    pub fn satellites(&self) -> Option<Vec<Satellite>> {
+        let listed = *self.bytes(86, 1)?.first()? as usize;
+        let table = self.bytes(20, 64)?;
+        Some(
+            table
+                .chunks_exact(2)
+                .take(listed.min(32))
+                .filter(|e| e[0] != 0)
+                .map(|e| Satellite {
+                    prn: e[0],
+                    cn0_db: e[1] & 0x3F,
+                    used: e[1] & 0x80 != 0,
+                })
+                .collect(),
+        )
+    }
+
+    /// Add what the block holds so far to a report.
+    pub fn apply(&self, r: &mut SondeReport) {
+        if let Some(v) = self.battery_v() {
+            r.battery_v = Some(round(v, 2));
+        }
+        let mut add = |k: &str, v: serde_json::Value| {
+            if let Some(serde_json::Value::Object(m)) = &mut r.extra {
+                m.insert(k.into(), v);
+            }
+        };
+        if let Some(t) = self.cpu_temp_c() {
+            add("cpu_temp_c", json!(round(t, 2)));
+        }
+        if let Some(t) = self.inner_temp_c() {
+            add("inner_temp_c", json!(round(t, 2)));
+        }
+        if let Some(sats) = self.satellites() {
+            add("sats_visible", json!(sats.len()));
+            add(
+                "satellites",
+                json!(sats
+                    .iter()
+                    .map(|s| json!({
+                        "prn": s.prn,
+                        "system": s.system(),
+                        "cn0_db": s.cn0_db,
+                        "used": s.used,
+                    }))
+                    .collect::<Vec<_>>()),
+            );
+        }
+    }
+}
+
 fn be32(b: &[u8]) -> u32 {
     u32::from_be_bytes([b[0], b[1], b[2], b[3]])
 }
@@ -277,6 +438,13 @@ pub fn decode(frame: &[u8], date: Option<NaiveDate>, fec_corrected: u32) -> Opti
         _ => None,
     };
     let status = u16::from_be_bytes([frame[0x2A], frame[0x2B]]);
+    // Optional MS5607: zero when it is not fitted.
+    let pressure = (be32(&frame[0x18..]) as i32 as f64 / 100.0).max(0.0);
+    let pressure = (pressure > 0.0 && pressure < 1100.0).then_some(pressure);
+    let p_sensor_temp = pressure
+        .map(|_| be32(&frame[0x14..]) as i32 as f64 / 100.0)
+        .filter(plausible);
+    let sats_used = frame[0x29] as u32;
     let empty_ptu = [0x1C, 0x20, 0x24]
         .iter()
         .all(|&o| be32(&frame[o..]) == NO_SENSOR);
@@ -300,15 +468,18 @@ pub fn decode(frame: &[u8], date: Option<NaiveDate>, fec_corrected: u32) -> Opti
             lon: round(lon, 6),
             alt_m: alt,
             alt_ref: Some("msl"),
+            num_sv: (sats_used > 0 && sats_used < 64).then_some(sats_used),
             ..Default::default()
         }),
         datetime: Some(when),
         temp_c: temp.map(|t| round(t, 2)),
         humidity_pct: humidity.map(|r| round(r, 1)),
+        pressure_hpa: pressure.map(|p| round(p, 2)),
         extra: Some(json!({
             "status": status,
             "raw_humidity_pct": raw_rh.map(|r| round(r, 1)),
             "humidity_sensor_temp_c": rh_temp.map(|t| round(t, 2)),
+            "pressure_sensor_temp_c": p_sensor_temp.map(|t| round(t, 2)),
         })),
         crc_ok: true,
         fec_corrected,
@@ -330,6 +501,8 @@ pub struct Imet54Decoder {
     pub date: Option<NaiveDate>,
     /// Every CRC-checked frame, when set (fixture dumps).
     pub tap: Option<Vec<Vec<u8>>>,
+    /// Housekeeping blocks of the sondes heard last, most recent last.
+    housekeeping: Vec<(String, Housekeeping)>,
 }
 
 impl Default for Imet54Decoder {
@@ -349,7 +522,27 @@ impl Imet54Decoder {
             last: Vec::new(),
             date: None,
             tap: None,
+            housekeeping: Vec::new(),
         }
+    }
+
+    /// The housekeeping block of `serial`, made the most recent.
+    fn housekeeping(&mut self, serial: &str) -> &mut Housekeeping {
+        const SONDES: usize = 4;
+        match self.housekeeping.iter().position(|(s, _)| s == serial) {
+            Some(i) => {
+                let e = self.housekeeping.remove(i);
+                self.housekeeping.push(e);
+            }
+            None => {
+                if self.housekeeping.len() == SONDES {
+                    self.housekeeping.remove(0);
+                }
+                self.housekeeping
+                    .push((serial.to_string(), Housekeeping::default()));
+            }
+        }
+        &mut self.housekeeping.last_mut().unwrap().1
     }
 
     /// Feed soft symbols (positive = high tone); returns a report per
@@ -381,7 +574,17 @@ impl Imet54Decoder {
                 if let Some(tap) = &mut self.tap {
                     tap.push(frame.clone());
                 }
-                out.extend(decode(&frame, self.date, fixed));
+                let Some(mut r) = decode(&frame, self.date, fixed) else {
+                    continue;
+                };
+                if let Some(serial) = r.serial.clone() {
+                    let hk = self.housekeeping(&serial);
+                    if let Some((i, bytes)) = housekeeping_fragment(&frame) {
+                        hk.add(i, bytes);
+                    }
+                    hk.apply(&mut r);
+                }
+                out.push(r);
             }
             if self.window.len() == hl {
                 self.window.remove(0);
