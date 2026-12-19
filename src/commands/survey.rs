@@ -133,10 +133,16 @@ fn survey_order(mode: xng_types::Mode, mut groups: Vec<(u64, Vec<u64>)>) -> Vec<
 }
 
 /// The capture rate a survey runs at when none is given, and why it isn't
-/// the plan's: the same floor auto-tune applies (HackRF 8 MS/s, SDRplay
-/// 6 MS/s; see sdr_defaults), whichever backend opens the radio.
+/// the plan's. A HackRF gets the floor auto-tune applies to it (8 MS/s, 10
+/// for Iridium; see sdr_defaults), whichever backend opens the radio; every
+/// other radio starts from the plan's rate.
 fn survey_rate(sdr: &str, mode: Mode, plan_rate: f64) -> (f64, Option<String>) {
-    let floor = crate::sdr_defaults::auto_rate_floor(sdr, mode, plan_rate);
+    use crate::sdr_defaults::{auto_rate_floor, family_of, Family};
+    let floor = if family_of(sdr) == Family::HackRf {
+        auto_rate_floor(sdr, mode, plan_rate)
+    } else {
+        plan_rate
+    };
     let caps = crate::sdr_open::probe_rate_caps(sdr);
     let r = scan::choose_rate(&caps, mode, floor);
     let why = if floor > plan_rate {
@@ -956,6 +962,16 @@ mod tests {
         let (r, why) = survey_rate("driver=hackrf,serial=none", Mode::AcarsPoa, plan);
         assert_eq!(r, 8_000_000.0);
         assert!(why.is_some_and(|w| w.contains("at least 8000000")));
+    }
+
+    #[test]
+    fn other_radios_survey_at_the_plan_rate() {
+        let (plan, _) = scan::plan(Mode::AcarsPoa);
+        for sdr in ["driver=sdrplay,serial=none", "driver=rtlsdr,serial=none"] {
+            let (r, why) = survey_rate(sdr, Mode::AcarsPoa, plan);
+            assert_eq!(r, plan, "{sdr}");
+            assert!(why.is_none(), "{sdr}: {why:?}");
+        }
     }
 
     #[test]
