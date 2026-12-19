@@ -1280,7 +1280,7 @@ mode = "sonde"
 
     #[test]
     fn a_gateway_target_must_name_airframes() {
-        // The feed gateway relays only to Airframes, so no other host is reached.
+        // Only the feed gateway carries these, so no other host is reached.
         assert!(check_sonde("", "gateway://192.168.1.20:5573").is_err());
         check_sonde("", "gateway://feed.airframes.io:5573").unwrap();
         // A self-hosted gateway may be named too.
