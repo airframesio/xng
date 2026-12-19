@@ -40,6 +40,7 @@
 
 use crate::outputs::airframes::{
     auto_suffix, default_endpoint, has_serializer, AirframesRouter, AirframesTarget, Proto, Route,
+    AIRFRAMES_HOST,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -248,8 +249,14 @@ fn default_true() -> bool {
 impl AirframesToml {
     /// Catch the `targets` mistakes the schema can't: giving it together with
     /// `host`/`port`, an empty list, or a transport the mode's format can't
-    /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP).
+    /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP),
+    /// and a `gateway://` entry naming some other host, which would not get it.
     pub fn check(&self) -> Result<(), String> {
+        // Nothing under a disabled block is fed.
+        if !self.enabled {
+            return Ok(());
+        }
+        let gateway = self.quic_endpoint.as_deref().and_then(|e| e.rsplit_once(':')).map(|(host, _)| host);
         let blocks = [
             ("acars", &self.acars, Mode::AcarsPoa),
             ("vdl2", &self.vdl2, Mode::Vdl2),
@@ -257,12 +264,12 @@ impl AirframesToml {
             ("ais", &self.ais, Mode::Ais),
             ("aero", &self.aero, Mode::AeroL),
             ("iridium", &self.iridium, Mode::Iridium),
+            ("sonde", &self.sonde, Mode::Sonde),
         ];
         for (name, block, mode) in blocks {
-            let Some(targets) = block.as_ref().and_then(|b| b.targets.as_ref()) else {
-                continue;
-            };
-            let b = block.as_ref().expect("targets come from a block");
+            // The router skips a disabled block, so it need not be valid.
+            let Some(b) = block.as_ref().filter(|b| b.enabled != Some(false)) else { continue };
+            let Some(targets) = b.targets.as_ref() else { continue };
             let at = format!("[outputs.airframes.{name}]");
             if b.host.is_some() || b.port.is_some() {
                 return Err(format!("{at}: give either `targets` or `host`/`port`, not both"));
@@ -274,6 +281,14 @@ impl AirframesToml {
             }
             for t in targets {
                 let Some(p) = t.proto else { continue };
+                // `gateway://` sends to the feed gateway whatever host it names.
+                if p == Proto::Gateway && t.host != AIRFRAMES_HOST && Some(t.host.as_str()) != gateway {
+                    let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
+                    return Err(format!(
+                        "{at}: `gateway://` sends to the feed gateway, not to {}; use {usable}",
+                        t.host
+                    ));
+                }
                 if mode == Mode::Ais && p != Proto::Http {
                     return Err(format!("{at}: AIS is posted over http, not {}", p.as_str()));
                 }
@@ -1222,6 +1237,56 @@ mode = "vdl2"
         let r = airframes_router(&f);
         let target = r.resolve(xng_types::Mode::Vdl2, Some("rtl-vdl2")).expect("VDL2 routed");
         assert_eq!(target.port, 5552);
+    }
+
+    #[test]
+    fn sonde_targets_are_checked_like_the_other_modes() {
+        let toml = r#"
+station-id = "XX-KHVN"
+[outputs.airframes]
+[outputs.airframes.sonde]
+targets = ["http://192.168.1.20:5573"]
+[[session]]
+sdr = "rtl-sonde"
+mode = "sonde"
+"#;
+        let f: StationFile = toml::from_str(toml).unwrap();
+        let e = f.outputs.airframes.as_ref().unwrap().check().unwrap_err();
+        assert!(e.contains("[outputs.airframes.sonde]") && e.contains("not http"), "{e}");
+    }
+
+    #[test]
+    fn disabled_blocks_are_not_checked() {
+        let check = |block: &str| {
+            let toml = format!("station-id = \"X\"\n[outputs.airframes]\n[outputs.airframes.sonde]\n{block}\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+            toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
+        };
+        let bad = "targets = [\"http://h:1\"]";
+        check(&format!("enabled = false\n{bad}")).unwrap();
+        assert!(check(bad).is_err());
+        assert!(check(&format!("enabled = true\n{bad}")).is_err());
+    }
+
+    fn check_sonde(parent: &str, targets: &str) -> Result<(), String> {
+        let toml = format!("station-id = \"X\"\n[outputs.airframes]\n{parent}\n[outputs.airframes.sonde]\ntargets = [\"{targets}\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+        toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
+    }
+
+    #[test]
+    fn a_disabled_airframes_block_is_not_checked() {
+        check_sonde("enabled = false", "http://h:1").unwrap();
+        assert!(check_sonde("enabled = true", "http://h:1").is_err());
+    }
+
+    #[test]
+    fn a_gateway_target_must_name_airframes() {
+        // Only the feed gateway carries these, so no other host is reached.
+        assert!(check_sonde("", "gateway://192.168.1.20:5573").is_err());
+        check_sonde("", "gateway://feed.airframes.io:5573").unwrap();
+        // A self-hosted gateway may be named too.
+        let lab = "quic-endpoint = \"gw.lab:5580\"";
+        check_sonde(lab, "gateway://gw.lab:5580").unwrap();
+        assert!(check_sonde(lab, "gateway://192.168.1.20:5573").is_err());
     }
 
     #[test]
