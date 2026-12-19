@@ -375,6 +375,22 @@ impl IqSource for Meter {
         self.returned_at = Some(Instant::now());
         res
     }
+    fn block_plan(&self) -> Option<(usize, usize)> {
+        self.source.block_plan()
+    }
+    fn read_block(&mut self) -> Result<std::sync::Arc<xng_sdr::SharedBlock>, SdrError> {
+        if let Some(t) = self.returned_at.take() {
+            self.load
+                .busy_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let res = self.source.read_block();
+        if let Ok(b) = &res {
+            self.load.samples.fetch_add(b.real as u64, Ordering::Relaxed);
+        }
+        self.returned_at = Some(Instant::now());
+        res
+    }
 }
 
 /// `/api/radios`.

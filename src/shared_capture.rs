@@ -11,7 +11,7 @@ use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use num_complex::Complex;
-use xng_sdr::{IqSource, SdrError};
+use xng_sdr::{IqSource, SdrError, SharedBlock};
 use xng_types::Mode;
 
 use crate::commands::scan::{self, RateCaps};
@@ -330,6 +330,38 @@ pub fn plan(
     })
 }
 
+/// Overlap-save block geometry `(N, V)` for a shared capture whose ACARS and
+/// VDL2 sessions read one fast-convolution transform, or None when fewer
+/// than two would (one gains nothing from sharing). `XNG_SHARED_FFT=0`
+/// turns sharing off (each session transforms the capture itself, for A/B
+/// runs), as does `XNG_FASTCONV=0` (no fast convolution at all).
+pub fn fastconv_blocks(members: &[Member], plan: &SharedPlan) -> Option<(usize, usize)> {
+    if !xng_dsp::fastconv::enabled() || std::env::var("XNG_SHARED_FFT").as_deref() == Ok("0") {
+        return None;
+    }
+    let mut uses = Vec::new();
+    let mut offsets = Vec::new();
+    for (m, chans) in members.iter().zip(&plan.channels) {
+        // Only sessions that collapse into a multi-channel decoder read the
+        // spectrum; the rest take the blocks' samples as plain IQ.
+        if chans.len() < 2 {
+            continue;
+        }
+        let u = match m.mode {
+            Mode::AcarsPoa => xng_mode_acars::AcarsMultiChannelDecoder::FASTCONV_USE,
+            Mode::Vdl2 => xng_mode_vdl2::Vdl2MultiChannelDecoder::fastconv_use(plan.sample_rate),
+            _ => continue,
+        };
+        uses.push(u);
+        offsets.extend(chans.iter().map(|&f| f as f64 - plan.center_hz as f64));
+    }
+    if uses.len() < 2 {
+        return None;
+    }
+    let p = xng_dsp::FastConvPlan::for_channels(plan.sample_rate, &uses, &offsets)?;
+    Some((p.n, p.v))
+}
+
 // ---- Fan-out ---------------------------------------------------------------
 
 /// Chunks each reader may fall behind before it starts losing them.
@@ -337,15 +369,40 @@ const QUEUE: usize = 32;
 /// Samples read from the radio per chunk.
 const CHUNK: usize = 65_536;
 
-type Chunk = Arc<[Complex<f32>]>;
+/// What the fan-out hands each reader: plain chunks, or overlap-save blocks
+/// when the sessions share a fast-convolution transform.
+#[derive(Clone)]
+enum Chunk {
+    Iq(Arc<[Complex<f32>]>),
+    Block(Arc<SharedBlock>),
+}
+
+impl Chunk {
+    fn samples(&self) -> &[Complex<f32>] {
+        match self {
+            Chunk::Iq(c) => c,
+            Chunk::Block(b) => b.new_samples(),
+        }
+    }
+}
 
 struct Handle {
     rx: Receiver<Chunk>,
     pending: Option<(Chunk, usize)>,
     rate: f64,
     center: u64,
+    blocks: Option<(usize, usize)>,
     /// Set when the reader stopped on an error (otherwise end of stream).
     failure: Arc<Mutex<Option<String>>>,
+}
+
+impl Handle {
+    fn ended(&self) -> SdrError {
+        match self.failure.lock().unwrap().clone() {
+            Some(e) => SdrError::Device(e),
+            None => SdrError::EndOfStream,
+        }
+    }
 }
 
 impl IqSource for Handle {
@@ -359,22 +416,83 @@ impl IqSource for Handle {
         if self.pending.is_none() {
             match self.rx.recv() {
                 Ok(c) => self.pending = Some((c, 0)),
-                Err(_) => {
-                    return Err(match self.failure.lock().unwrap().clone() {
-                        Some(e) => SdrError::Device(e),
-                        None => SdrError::EndOfStream,
-                    })
-                }
+                Err(_) => return Err(self.ended()),
             }
         }
         let (chunk, off) = self.pending.as_mut().expect("pending chunk");
-        let n = (chunk.len() - *off).min(buf.len());
-        buf[..n].copy_from_slice(&chunk[*off..*off + n]);
+        let src = chunk.samples();
+        let n = (src.len() - *off).min(buf.len());
+        buf[..n].copy_from_slice(&src[*off..*off + n]);
         *off += n;
-        if *off >= chunk.len() {
+        if *off >= src.len() {
             self.pending = None;
         }
         Ok(n)
+    }
+    fn block_plan(&self) -> Option<(usize, usize)> {
+        self.blocks
+    }
+    fn read_block(&mut self) -> Result<Arc<SharedBlock>, SdrError> {
+        match self.rx.recv() {
+            Ok(Chunk::Block(b)) => Ok(b),
+            Ok(Chunk::Iq(_)) => Err(SdrError::Config("this shared capture hands out plain chunks".into())),
+            Err(_) => Err(self.ended()),
+        }
+    }
+}
+
+/// Cuts the radio's stream into overlap-save blocks of `n` samples, each
+/// repeating the last `v` of the one before.
+struct Blocker {
+    n: usize,
+    v: usize,
+    cur: Vec<Complex<f32>>,
+    index: u64,
+}
+
+impl Blocker {
+    fn new(n: usize, v: usize) -> Self {
+        // The stream starts with `v` zeros of history, as a standalone
+        // fast-convolution front end's does.
+        let mut cur = Vec::with_capacity(n);
+        cur.resize(v, Complex::new(0.0, 0.0));
+        Self { n, v, cur, index: 0 }
+    }
+
+    fn push(&mut self, mut x: &[Complex<f32>], each: &mut impl FnMut(Arc<SharedBlock>)) {
+        while !x.is_empty() {
+            let take = (self.n - self.cur.len()).min(x.len());
+            self.cur.extend_from_slice(&x[..take]);
+            x = &x[take..];
+            if self.cur.len() == self.n {
+                self.emit(self.n - self.v, each);
+            }
+        }
+    }
+
+    fn emit(&mut self, real: usize, each: &mut impl FnMut(Arc<SharedBlock>)) {
+        let mut next = Vec::with_capacity(self.n);
+        next.extend_from_slice(&self.cur[self.n - self.v..]);
+        let samples = std::mem::replace(&mut self.cur, next);
+        each(Arc::new(SharedBlock {
+            index: self.index,
+            samples,
+            overlap: self.v,
+            real,
+            spectrum: std::sync::OnceLock::new(),
+        }));
+        self.index += 1;
+    }
+
+    /// End of stream: zero-pad the block being filled, and one more, so
+    /// every sample's output comes out of a channel filter (at most `v`
+    /// taps of delay), as a standalone front end's flush does.
+    fn finish(&mut self, each: &mut impl FnMut(Arc<SharedBlock>)) {
+        let real = self.cur.len() - self.v;
+        self.cur.resize(self.n, Complex::new(0.0, 0.0));
+        self.emit(real, each);
+        self.cur.resize(self.n, Complex::new(0.0, 0.0));
+        self.emit(0, each);
     }
 }
 
@@ -382,11 +500,16 @@ impl IqSource for Handle {
 /// every reader the same chunks. With `lossless` a slow reader holds the
 /// others back (files); otherwise it misses chunks while it catches up, as
 /// it would with its own radio overflowing, and the others carry on.
+///
+/// With `blocks = Some((N, V))` the chunks are overlap-save blocks (see
+/// [`SharedBlock`]): readers with a fast-convolution front end share each
+/// block's transform, and the rest read its new samples as plain IQ.
 pub fn split(
     mut source: Box<dyn IqSource>,
     n: usize,
     lossless: bool,
     label: String,
+    blocks: Option<(usize, usize)>,
 ) -> Vec<Box<dyn IqSource>> {
     let rate = source.sample_rate();
     let center = source.center_freq_hz();
@@ -401,6 +524,7 @@ pub fn split(
             pending: None,
             rate,
             center,
+            blocks,
             failure: failure.clone(),
         }));
     }
@@ -410,26 +534,8 @@ pub fn split(
             let mut buf = vec![Complex::new(0.0f32, 0.0f32); CHUNK];
             let mut errors = 0u32;
             let mut dropped = vec![0u64; txs.len()];
-            loop {
-                let got = match source.read(&mut buf) {
-                    Ok(0) => continue,
-                    Ok(got) => {
-                        errors = 0;
-                        got
-                    }
-                    Err(SdrError::EndOfStream) => break,
-                    Err(e) => {
-                        errors += 1;
-                        if errors >= 10 {
-                            *failure.lock().unwrap() =
-                                Some(format!("{label}: giving up after {errors} consecutive read errors: {e}"));
-                            break;
-                        }
-                        tracing::warn!("{label}: read error ({errors}/10): {e}");
-                        continue;
-                    }
-                };
-                let chunk: Chunk = Arc::from(&buf[..got]);
+            let mut blocker = blocks.map(|(n, v)| Blocker::new(n, v));
+            let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| {
                 for (k, slot) in txs.iter_mut().enumerate() {
                     let Some(tx) = slot else { continue };
                     let gone = if lossless {
@@ -455,9 +561,41 @@ pub fn split(
                         *slot = None;
                     }
                 }
+            };
+            let mut ended = false;
+            loop {
+                let got = match source.read(&mut buf) {
+                    Ok(0) => continue,
+                    Ok(got) => {
+                        errors = 0;
+                        got
+                    }
+                    Err(SdrError::EndOfStream) => {
+                        ended = true;
+                        break;
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        if errors >= 10 {
+                            *failure.lock().unwrap() =
+                                Some(format!("{label}: giving up after {errors} consecutive read errors: {e}"));
+                            break;
+                        }
+                        tracing::warn!("{label}: read error ({errors}/10): {e}");
+                        continue;
+                    }
+                };
+                match &mut blocker {
+                    Some(b) => b.push(&buf[..got], &mut |blk| send(Chunk::Block(blk), &mut txs)),
+                    None => send(Chunk::Iq(Arc::from(&buf[..got])), &mut txs),
+                }
                 if txs.iter().all(Option::is_none) {
                     break;
                 }
+            }
+            // A stream that ended (a file) gives up its last samples too.
+            if let (true, Some(b)) = (ended, &mut blocker) {
+                b.finish(&mut |blk| send(Chunk::Block(blk), &mut txs));
             }
         })
         .expect("spawn shared SDR reader");
@@ -710,6 +848,7 @@ mod tests {
             3,
             true,
             "test".into(),
+            None,
         );
         let threads: Vec<_> = handles
             .into_iter()
@@ -732,5 +871,79 @@ mod tests {
         for t in threads {
             assert_eq!(t.join().unwrap(), (0..10_000).collect::<Vec<_>>());
         }
+    }
+
+    /// Readers of a capture cut into overlap-save blocks get every block in
+    /// order, each repeating the last block's tail, and the stream's end
+    /// zero-padded (one part-real block, one all-padding block); a reader of
+    /// plain IQ on the same radio gets exactly the radio's samples.
+    #[test]
+    fn block_readers_share_blocks_and_iq_readers_get_the_stream() {
+        let (n, v) = (1_000usize, 250usize);
+        let total = 10_000;
+        let mut handles = split(Box::new(Ramp { n: 0, left: total }), 2, true, "test".into(), Some((n, v)));
+        let mut iq = handles.pop().unwrap();
+        let mut blk = handles.pop().unwrap();
+        assert_eq!(blk.block_plan(), Some((n, v)));
+        let t = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = vec![Complex::new(0.0f32, 0.0); 333];
+            while let Ok(k) = iq.read(&mut buf) {
+                got.extend(buf[..k].iter().map(|c| c.re as usize));
+            }
+            got
+        });
+        let mut prev: Option<Arc<SharedBlock>> = None;
+        let mut reals = Vec::new();
+        while let Ok(b) = blk.read_block() {
+            assert_eq!(b.index, reals.len() as u64);
+            assert_eq!(b.samples.len(), n);
+            if let Some(p) = &prev {
+                assert_eq!(&b.samples[..v], &p.samples[n - v..]);
+            } else {
+                assert!(b.samples[..v].iter().all(|c| c.norm() == 0.0));
+            }
+            // New samples continue the ramp, then zeros past the end.
+            let first = reals.len() * (n - v);
+            for (j, c) in b.samples[v..].iter().enumerate() {
+                let want = if first + j < total { (first + j) as f32 } else { 0.0 };
+                assert_eq!(c.re, want, "block {} sample {j}", b.index);
+            }
+            reals.push(b.real);
+            prev = Some(b);
+        }
+        // 10 000 samples, hop 750: 13 whole blocks, the last 250 samples in
+        // a padded block, and one block of padding after.
+        let mut want = vec![750; 13];
+        want.extend([250, 0]);
+        assert_eq!(reals, want);
+        assert_eq!(t.join().unwrap(), (0..total).collect::<Vec<_>>());
+    }
+
+    /// The transform is shared when both ACARS and VDL2 collapse into
+    /// multi-channel decoders on the radio; with one of them it isn't (the
+    /// session's own front end does the same work).
+    #[test]
+    fn acars_and_vdl2_on_one_airspy_get_a_shared_block_geometry() {
+        let caps = RateCaps::Discrete(vec![2_500_000, 10_000_000]);
+        let members = [m(Mode::AcarsPoa, &ACARS_EU), m(Mode::Vdl2, &[])];
+        let p = plan(&members, &caps, 10e6, 16, Fixed::default()).unwrap();
+        let (n, v) = fastconv_blocks(&members, &p).expect("shared geometry");
+        let fc = xng_dsp::FastConvPlan { input_rate: p.sample_rate, n, v };
+        for (r, _) in [
+            xng_mode_acars::AcarsMultiChannelDecoder::FASTCONV_USE,
+            xng_mode_vdl2::Vdl2MultiChannelDecoder::fastconv_use(p.sample_rate),
+        ] {
+            let x = n as f64 * r / p.sample_rate;
+            assert!((x - x.round()).abs() < 1e-9, "N not whole at {r}");
+        }
+        let offs = |k: usize| -> Vec<f64> {
+            p.channels[k].iter().map(|&f| f as f64 - p.center_hz as f64).collect()
+        };
+        xng_mode_acars::AcarsMultiChannelDecoder::new_on_plan(fc.clone(), &offs(0)).unwrap();
+        xng_mode_vdl2::Vdl2MultiChannelDecoder::new_on_plan(fc, &offs(1)).unwrap();
+
+        // ACARS alone on the radio (the VDL2 session not a reader of it).
+        assert_eq!(fastconv_blocks(&members[..1], &p), None);
     }
 }

@@ -55,6 +55,42 @@ pub trait IqSource: Send {
     fn retune(&mut self, _center_hz: u64) -> Result<(), SdrError> {
         Err(SdrError::Config("this source cannot retune".into()))
     }
+    /// `(N, V)` when the source hands out [`SharedBlock`]s: block size and
+    /// the overlap each block repeats from the one before.
+    fn block_plan(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// The next block, for sources with a [`Self::block_plan`]. A reader
+    /// uses either this or [`Self::read`], not both.
+    fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {
+        Err(SdrError::Config("this source does not hand out blocks".into()))
+    }
+}
+
+/// One block of a shared capture cut for overlap-save fast convolution: the
+/// last `overlap` samples of the previous block, then `N − overlap` new
+/// ones. Every session on the radio gets the same block, so its forward
+/// transform is computed once, by whichever session needs it first, and
+/// sessions reading plain IQ take the new samples without a copy of their
+/// own.
+pub struct SharedBlock {
+    /// Block number from the start of the stream (hop `N − overlap`); the
+    /// stream starts with `overlap` zeros of history.
+    pub index: u64,
+    pub samples: Vec<Complex<f32>>,
+    pub overlap: usize,
+    /// How many of the new samples came from the radio: fewer than
+    /// `N − overlap` only in the zero-padded blocks that end a stream.
+    pub real: usize,
+    /// The block's forward transform, filled on first use.
+    pub spectrum: std::sync::OnceLock<Vec<Complex<f32>>>,
+}
+
+impl SharedBlock {
+    /// The radio samples this block adds to the stream.
+    pub fn new_samples(&self) -> &[Complex<f32>] {
+        &self.samples[self.overlap..self.overlap + self.real]
+    }
 }
 
 /// Wraps a source behind a frequency converter (an upconverter such as a
