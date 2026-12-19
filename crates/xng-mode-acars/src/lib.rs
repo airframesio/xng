@@ -141,6 +141,21 @@ fn same_frame(a: &frame::AcarsFrame, b: &frame::AcarsFrame) -> bool {
         && a.more_to_come == b.more_to_come
 }
 
+/// Join a second batch of per-channel results onto the first, each channel's
+/// frames in arrival order, channels ascending and without empty entries:
+/// the order [`AcarsMultiChannelDecoder::process`] gives and its callers
+/// read in one pass.
+fn merge_by_channel<T>(mut out: Vec<(usize, Vec<T>)>, more: Vec<(usize, Vec<T>)>) -> Vec<(usize, Vec<T>)> {
+    for (i, frames) in more.into_iter().filter(|(_, f)| !f.is_empty()) {
+        match out.iter_mut().find(|(j, _)| *j == i) {
+            Some((_, v)) => v.extend(frames),
+            None => out.push((i, frames)),
+        }
+    }
+    out.sort_by_key(|(i, _)| *i);
+    out
+}
+
 /// Whether a failed window with no frame of its own goes before the failures
 /// the deframer released on the same bit: it does when it started earlier
 /// than the first of them (or there are none).
@@ -542,19 +557,10 @@ impl AcarsMultiChannelDecoder {
     /// End of stream: decode what the front end still holds (the fast
     /// convolution's last partial block). Same output as [`Self::process`].
     pub fn finish(&mut self) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
-        let mut out = if self.front.flush(&mut self.channel_bufs) { self.run_backs() } else { Vec::new() };
+        let out = if self.front.flush(&mut self.channel_bufs) { self.run_backs() } else { Vec::new() };
         // Then the failures each deframer still holds back.
-        for (i, back) in self.backs.iter_mut().enumerate() {
-            let frames = back.finish();
-            if frames.is_empty() {
-                continue;
-            }
-            match out.iter_mut().find(|(j, _)| *j == i) {
-                Some((_, v)) => v.extend(frames),
-                None => out.push((i, frames)),
-            }
-        }
-        out
+        let held: Vec<_> = self.backs.iter_mut().map(ChannelBack::finish).enumerate().collect();
+        merge_by_channel(out, held)
     }
 
     fn run_backs(&mut self) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
@@ -668,6 +674,15 @@ mod retry_copy_tests {
             fixed_bits: 0,
             raw: Vec::new(),
         }
+    }
+
+    #[test]
+    fn finish_results_stay_in_channel_order() {
+        // The flush finished a frame on channel 1; the deframers then let go
+        // of held failures on channels 0 and 1.
+        let flushed = vec![(1, vec!["1a"])];
+        let held = vec![(0, vec!["0x"]), (1, vec!["1x"]), (2, vec![])];
+        assert_eq!(merge_by_channel(flushed, held), vec![(0, vec!["0x"]), (1, vec!["1a", "1x"])]);
     }
 
     #[test]
