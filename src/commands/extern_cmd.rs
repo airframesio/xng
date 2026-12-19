@@ -339,7 +339,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let station = StationIdentity::new(station_ident);
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
+    let result = rt.block_on(async {
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
         let stop = Arc::new(AtomicBool::new(false));
@@ -354,7 +354,10 @@ pub fn run(
         finish_outputs(bus, tasks).await;
         tracing::info!("extern session: {count} message(s) normalized");
         Ok(())
-    })
+    });
+    // A read of a quiet stdin cannot be cancelled; do not wait for it.
+    rt.shutdown_background();
+    result
 }
 
 /// A wrapped external decoder running in the background, for front ends

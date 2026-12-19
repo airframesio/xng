@@ -195,6 +195,9 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
             }
         });
         let mut sent = 0u64;
+        // A second Ctrl-C quits if an output cannot drain.
+        crate::runtime::spawn_interrupt_handler(stop.clone(), "ble-sniff");
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
         loop {
             tokio::select! {
                 m = rx.recv() => match m {
@@ -207,20 +210,14 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
                     }
                     None => break,
                 },
-                _ = tokio::signal::ctrl_c() => {
-                    stop.store(true, Ordering::Relaxed);
-                    break;
+                _ = tick.tick() => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
             }
         }
         drop(rx);
-        // A Ctrl-C while the outputs drain quits, if one of them cannot.
-        tokio::spawn(async {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                eprintln!("forced quit");
-                std::process::exit(130);
-            }
-        });
         finish_outputs(bus, tasks).await;
         let stopped = stop.load(Ordering::Relaxed);
         if stopped {
