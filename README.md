@@ -802,6 +802,7 @@ Every mode and every command shares the same output options:
 --metrics 0.0.0.0:9090                         # Prometheus (frames, CRC, levels, per-label ACARS, FEC-corrected)
 --sbs 0.0.0.0:30003                            # SBS/BaseStation TCP (Mode S + UAT/HFDL positions)
 --beast 0.0.0.0:30005                          # Beast binary TCP (Mode S + synthesized UAT/HFDL)
+--beast-in pi.local:30005                      # remote Beast feed, dashboard display only (needs --http)
 --nmea-tcp 0.0.0.0:10110                       # NMEA AIVDM TCP server (AIS)
 --nmea-udp host:10110                          # NMEA AIVDM UDP push (AIS)
 --nmea-tag-blocks                              # prefix NMEA with \s:<station>,c:<ts>*HH\

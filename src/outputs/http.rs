@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 use xng_types::{Message, MessageBody};
@@ -118,6 +118,11 @@ struct Dash {
     started: u64,
     /// Static per-session descriptors (SDR, mode, tuning) for status.
     sessions: Vec<Value>,
+    /// Aircraft from the `--beast-in` feed, in a store of their own so they
+    /// stay out of the exports, message log, counts and alerts.
+    remote: Option<Box<Dash>>,
+    /// In the remote store: unix secs of the last expiry sweep from the feed.
+    swept: u64,
 }
 
 impl Dash {
@@ -1157,6 +1162,8 @@ fn merge_aircraft(
         o.insert(k.clone(), v.clone());
     }
     if let Some((la, lo)) = pos {
+        // `seen` is the last message; the page compares position times.
+        o.insert("pos_seen".into(), json!(now_s()));
         push_trail(o, la, lo);
     }
 
@@ -1229,6 +1236,18 @@ fn is_link_housekeeping(m: &Message) -> bool {
         &m.body,
         MessageBody::Iridium { kind, .. } if matches!(kind.as_str(), "sync" | "ida" | "itl")
     )
+}
+
+fn update_remote(d: &mut Dash, m: &Message) {
+    if let Some(remote) = &mut d.remote {
+        update(remote, m);
+        // `snapshot_value` expires too, but an unattended station is never polled.
+        let now = now_s();
+        if now.saturating_sub(remote.swept) >= 60 {
+            expire_aircraft(remote, now.saturating_sub(EXPIRE_S));
+            remote.swept = now;
+        }
+    }
 }
 
 fn update(d: &mut Dash, m: &Message) {
@@ -1917,15 +1936,23 @@ fn snapshot(d: &mut Dash) -> String {
     snapshot_value(d, true).to_string()
 }
 
+/// Drop aircraft not heard since `cutoff`.
+fn expire_aircraft(d: &mut Dash, cutoff: u64) {
+    d.aircraft.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    // Drop identifier-index entries whose master aircraft has expired.
+    let live: std::collections::HashSet<String> = d.aircraft.keys().cloned().collect();
+    d.ac_index.retain(|_, mid| live.contains(mid));
+}
+
 /// Expire stale entities and build the `/api/state` document. With
 /// `include_messages` false the (large) recent-message log is left out —
 /// embedders that stream messages separately poll only the entities.
 fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     let cutoff = now_s().saturating_sub(EXPIRE_S);
-    d.aircraft.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
-    // Drop identifier-index entries whose master aircraft has expired.
-    let live: std::collections::HashSet<String> = d.aircraft.keys().cloned().collect();
-    d.ac_index.retain(|_, mid| live.contains(mid));
+    expire_aircraft(d, cutoff);
+    if let Some(remote) = &mut d.remote {
+        expire_aircraft(remote, cutoff);
+    }
     d.vessels.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let sat_cut = now_s().saturating_sub(SAT_EXPIRE_S);
     let ring_cut = now_s().saturating_sub(RING_EXPIRE_S);
@@ -1969,6 +1996,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
             .unwrap_or_else(|| json!([])),
         "receiver_estimate": d.receiver_estimate,
         "aircraft": d.aircraft.values().collect::<Vec<_>>(),
+        "remote_aircraft": d.remote.as_ref().map(|r| r.aircraft.values().collect::<Vec<_>>()),
         "vessels": d.vessels.values().collect::<Vec<_>>(),
         "beacons": d.beacons.values().collect::<Vec<_>>(),
         "trains": d.trains.values().collect::<Vec<_>>(),
@@ -2309,8 +2337,12 @@ pub async fn run(
     station: String,
     sessions: Vec<Value>,
     map: crate::outputs::map::MapConfig,
+    beast_in: Option<String>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(Mutex::new(Dash::new(station, sessions)));
+    let mut dash = Dash::new(station.clone(), sessions);
+    // Set before the listener, so the first poll already offers the toggle.
+    dash.remote = beast_in.is_some().then(Box::default);
+    let state = Arc::new(Mutex::new(dash));
 
     // HTTP listener.
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -2430,6 +2462,14 @@ pub async fn run(
         }
     });
 
+    // The remote feed goes straight into the dashboard, never onto the bus.
+    let remote = beast_in.map(|addr| {
+        let state = state.clone();
+        let sink = move |m: Message| update_remote(&mut state.lock().unwrap(), &m);
+        let (idle, retry) = (Duration::from_secs(90), Duration::from_secs(5));
+        tokio::spawn(crate::outputs::beast_in::run(addr, station, idle, retry, sink))
+    });
+
     // Bus consumer.
     loop {
         match rx.recv().await {
@@ -2439,6 +2479,9 @@ pub async fn run(
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
+    }
+    if let Some(task) = remote {
+        task.abort();
     }
     Ok(())
 }
@@ -2761,6 +2804,90 @@ mod tests {
                 sdr: None,
                 channel: None,
             },
+        }
+    }
+
+    #[test]
+    fn pos_seen_is_the_time_of_the_last_position_not_the_last_message() {
+        let mut d = Dash::default();
+        update(&mut d, &mode_s("40621D", Some((52.26, 3.93))));
+        assert!(d.aircraft["40621D"]["pos_seen"].as_u64().is_some());
+        d.aircraft.get_mut("40621D").unwrap()["pos_seen"] = json!(1);
+        update(&mut d, &mode_s("40621D", None));
+        assert_eq!(d.aircraft["40621D"]["pos_seen"], 1);
+        update(&mut d, &mode_s("40621D", Some((52.26, 3.93))));
+        assert!(d.aircraft["40621D"]["pos_seen"].as_u64().unwrap() > 1);
+    }
+
+    fn mode_s(icao: &str, pos: Option<(f64, f64)>) -> Message {
+        msg(
+            Mode::Adsb,
+            MessageBody::ModeS {
+                df: 17,
+                icao: Some(icao.into()),
+                callsign: None,
+                altitude_ft: Some(38000),
+                squawk: None,
+                lat: pos.map(|p| p.0),
+                lon: pos.map(|p| p.1),
+                speed_kt: None,
+                speed_type: None,
+                track_deg: None,
+                vertical_rate_fpm: None,
+                comm_b: None,
+                adsb_status: None,
+            },
+        )
+    }
+
+    #[test]
+    fn an_unpolled_remote_store_still_expires() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        update(&mut d, &mode_s("AAAAAA", None));
+        d.aircraft.get_mut("AAAAAA").unwrap()["seen"] = json!(0);
+        update_remote(&mut d, &mode_s("111111", None));
+        d.remote.as_mut().unwrap().aircraft.get_mut("111111").unwrap()["seen"] = json!(0);
+        update_remote(&mut d, &mode_s("222222", None));
+        // Swept under a minute ago: not again yet.
+        assert_eq!(d.remote.as_ref().unwrap().aircraft.len(), 2);
+        d.remote.as_mut().unwrap().swept = now_s() - 60;
+        update_remote(&mut d, &mode_s("222222", None));
+        let left: Vec<&String> = d.remote.as_ref().unwrap().aircraft.keys().collect();
+        assert_eq!(left, ["222222"]);
+        assert!(d.aircraft.contains_key("AAAAAA"), "the local store is left to the poll");
+    }
+
+    #[test]
+    fn remote_aircraft_reach_only_the_remote_list() {
+        assert!(snapshot_value(&mut Dash::default(), true)["remote_aircraft"].is_null());
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        let m = msg(
+            Mode::Adsb,
+            MessageBody::ModeS {
+                df: 17,
+                icao: Some("40621D".into()),
+                callsign: None,
+                altitude_ft: Some(38000),
+                squawk: Some("7700".into()),
+                lat: Some(52.26),
+                lon: Some(3.93),
+                speed_kt: None,
+                speed_type: None,
+                track_deg: None,
+                vertical_rate_fpm: None,
+                comm_b: None,
+                adsb_status: None,
+            },
+        );
+        update_remote(&mut d, &m);
+        let snap = snapshot_value(&mut d, true);
+        assert_eq!(snap["remote_aircraft"][0]["icao"], "40621D");
+        for k in ["aircraft", "messages", "alerts"] {
+            assert_eq!(snap[k], json!([]), "{k}");
+        }
+        assert_eq!(snap["totals"], json!({}));
+        for out in [aircraft_json(&d, None), export_geojson(&d), export_gpx(&d), export_kml(&d)] {
+            assert!(!out.to_uppercase().contains("40621D"), "{out}");
         }
     }
 

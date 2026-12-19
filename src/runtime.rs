@@ -70,6 +70,8 @@ pub struct OutputConfig {
     pub iridium_satmap: Option<String>,
     /// Web dashboard listen address (live map + message stream).
     pub http: Option<String>,
+    /// Remote Beast feed (host:port) shown on the web dashboard only.
+    pub beast_in: Option<String>,
     /// Dashboard basemap (MapLibre style or raster).
     pub map: crate::outputs::map::MapConfig,
     /// MQTT broker URL (mqtt://[user:pass@]host[:port]).
@@ -1775,7 +1777,10 @@ pub(crate) fn spawn_outputs(
         let ident = station.ident.clone();
         let sessions = sessions.to_vec();
         let map = outputs.map.clone();
-        output_tasks.push(tokio::spawn(crate::outputs::http::run(rx, addr, ident, sessions, map)));
+        let beast_in = outputs.beast_in.clone();
+        output_tasks.push(tokio::spawn(crate::outputs::http::run(rx, addr, ident, sessions, map, beast_in)));
+    } else if outputs.beast_in.is_some() {
+        tracing::warn!("beast-in needs the web dashboard (--http): Beast input ignored");
     }
     if let Some(url) = outputs.mqtt.clone() {
         let rx = bus.subscribe();
