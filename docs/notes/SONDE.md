@@ -51,8 +51,12 @@ BSD-3, checked on the auto_rx sample): the decoder collects the 11
 fragments per sonde (one cycle is 11 s) and adds `battery_v`, the CPU and
 inner (LM75) temperatures (`cpu_temp_c`, `inner_temp_c`), `sats_visible`
 and `satellites` (PRN in NMEA numbering, so GPS 1-32, SBAS 33-64, GLONASS
-65-96, with system, C/N0 and used flag; the used flags add up to the main
-block's satellite count). Sondes with the optional MS5607 pressure sensor
+65-96, with system, C/N0 and used flag; the used flags match the main
+block's satellite count when it did not change during the cycle). The
+satellite list comes only from a cycle whose fragments 2-10 all arrived,
+so it never mixes two cycles; values are dropped 30 s (list 60 s) after
+their fragment was last heard, so a sonde heard again after a gap does not
+show old readings as current. Sondes with the optional MS5607 pressure sensor
 get `pressure_hpa` and `pressure_sensor_temp_c`; the sample has none (both
 fields zero). auto_rx reports none of these for the iMet-54.
 

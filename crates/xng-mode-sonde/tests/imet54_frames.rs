@@ -9,6 +9,7 @@
 use chrono::{NaiveDate, Timelike};
 use xng_mode_sonde::imet54::{
     crc_ok, decode, housekeeping_fragment, Housekeeping, FRAME_BYTES, HOUSEKEEPING_FRAGMENTS,
+    HOUSEKEEPING_MAX_AGE_S, SATELLITES_MAX_AGE_S,
 };
 
 fn frames() -> Vec<Vec<u8>> {
@@ -108,9 +109,9 @@ fn housekeeping_block_repeats_every_eleven_frames() {
 fn housekeeping_gives_battery_temperatures_and_satellites() {
     let mut hk = Housekeeping::default();
     let fs = frames();
-    for f in &fs[..10] {
+    for (k, f) in fs[..10].iter().enumerate() {
         let (i, b) = housekeeping_fragment(f).unwrap();
-        hk.add(i, b);
+        hk.add(i, b, k as f64);
     }
     // Fragments 1 to 10: everything but fragment 0 (which holds none of these).
     assert_eq!(hk.cpu_temp_c(), Some(18.83));
@@ -139,11 +140,18 @@ fn housekeeping_gives_battery_temperatures_and_satellites() {
 fn reports_carry_the_housekeeping_values() {
     let mut hk = Housekeeping::default();
     let mut last = None;
-    for f in frames() {
-        let mut r = decode(&f, NaiveDate::from_ymd_opt(2020, 1, 1), 0).unwrap();
-        let (i, b) = housekeeping_fragment(&f).unwrap();
-        hk.add(i, b);
+    for (k, f) in frames().iter().enumerate() {
+        let mut r = decode(f, NaiveDate::from_ymd_opt(2020, 1, 1), 0).unwrap();
+        let (i, b) = housekeeping_fragment(f).unwrap();
+        hk.add(i, b, k as f64);
         hk.apply(&mut r);
+        // Each list comes from one cycle: no satellite twice.
+        if let Some(sats) = r.extra.as_ref().unwrap()["satellites"].as_array() {
+            let mut prns: Vec<u64> = sats.iter().map(|s| s["prn"].as_u64().unwrap()).collect();
+            prns.sort();
+            prns.dedup();
+            assert_eq!(prns.len(), sats.len(), "frame {k}");
+        }
         last = Some(r);
     }
     let r = last.unwrap();
@@ -154,4 +162,37 @@ fn reports_carry_the_housekeeping_values() {
     assert!((17..=19).contains(&x["sats_visible"].as_u64().unwrap()));
     assert_eq!(x["satellites"][0]["prn"], 16);
     assert_eq!(x["satellites"][0]["system"], "GPS");
+}
+
+#[test]
+fn housekeeping_values_age_out() {
+    let fs = frames();
+    let mut hk = Housekeeping::default();
+    for (k, f) in fs[..10].iter().enumerate() {
+        let (i, b) = housekeeping_fragment(f).unwrap();
+        hk.add(i, b, k as f64);
+    }
+    assert!(hk.battery_v().is_some() && hk.satellites().is_some());
+    // Reception stops: old values are not passed off as current.
+    hk.tick(9.0 + HOUSEKEEPING_MAX_AGE_S + 1.0);
+    assert_eq!(hk.battery_v(), None);
+    assert_eq!(hk.cpu_temp_c(), None);
+    assert!(hk.satellites().is_some());
+    hk.tick(9.0 + SATELLITES_MAX_AGE_S + 1.0);
+    assert!(hk.satellites().is_none());
+}
+
+#[test]
+fn satellites_need_a_whole_cycle() {
+    let fs = frames();
+    let mut hk = Housekeeping::default();
+    // Fragments 1 to 10 with fragment 6 missing: no list yet.
+    for (k, f) in fs[..10].iter().enumerate() {
+        let (i, b) = housekeeping_fragment(f).unwrap();
+        if i != 6 {
+            hk.add(i, b, k as f64);
+        }
+    }
+    assert!(hk.satellites().is_none());
+    assert_eq!(hk.battery_v(), Some(5.98));
 }

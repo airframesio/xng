@@ -48,9 +48,11 @@
 //!
 //! ra-firmware's notes put the used flag and a GNSS system field elsewhere
 //! in the satellite entries; on the auto_rx sample (55064062) bit 7 of the
-//! second byte is set on exactly the main block's used count (8 of 17 to
-//! 19), and the PRNs are NMEA numbers (GPS 1-32, SBAS 40, GLONASS 66-83), so
-//! xng reads them that way. Both frame checks are CRC-32 (polynomial 0x04C11DB7, MSB
+//! second byte is set on as many satellites as the main block counts as
+//! used (8 of 17 to 19, when that count did not change during the 11 s
+//! cycle), and the PRNs are NMEA numbers (GPS 1-32, SBAS 40, GLONASS
+//! 66-83), so xng reads them that way. The satellite list is reported only
+//! from a cycle received whole ([`Housekeeping`]). Both frame checks are CRC-32 (polynomial 0x04C11DB7, MSB
 //! first) over the frame with the bytes of each 32-bit word reversed; see
 //! [`crc_ok`]. Humidity is reported at the humidity sensor's
 //! temperature; it is scaled to air temperature by the ratio of the
@@ -225,24 +227,67 @@ impl Satellite {
     }
 }
 
+/// How long a housekeeping fragment's values stay in reports after the
+/// fragment was last heard (a cycle is 11 s).
+pub const HOUSEKEEPING_MAX_AGE_S: f64 = 30.0;
+/// How long the satellite list of the last whole cycle stays in reports.
+pub const SATELLITES_MAX_AGE_S: f64 = 60.0;
+
+/// Block bytes holding the satellite list and its count (fragments 2-10).
+const SAT_TABLE: std::ops::Range<usize> = 20..88;
+
 /// The housekeeping block of one sonde, built up a fragment at a time.
-/// Values come from the latest copy of each fragment.
+/// Battery and temperatures come from the latest copy of their fragment,
+/// for [`HOUSEKEEPING_MAX_AGE_S`]; the satellite list only from a cycle
+/// whose fragments 2 to 10 all came, so it never mixes two cycles. Times
+/// are seconds on the caller's clock.
 #[derive(Debug, Clone, Default)]
 pub struct Housekeeping {
-    fragments: [Option<[u8; 8]>; HOUSEKEEPING_FRAGMENTS],
+    fragments: [Option<([u8; 8], f64)>; HOUSEKEEPING_FRAGMENTS],
+    /// Fragments of the cycle being received (the index rises through it).
+    cycle: [Option<[u8; 8]>; HOUSEKEEPING_FRAGMENTS],
+    last_index: Option<usize>,
+    /// Satellite list bytes ([`SAT_TABLE`]) of the last whole cycle, and when.
+    table: Option<(Vec<u8>, f64)>,
+    now: f64,
 }
 
 impl Housekeeping {
-    pub fn add(&mut self, index: usize, bytes: [u8; 8]) {
-        if let Some(f) = self.fragments.get_mut(index) {
-            *f = Some(bytes);
+    /// Add fragment `index`, heard at `now_s`.
+    pub fn add(&mut self, index: usize, bytes: [u8; 8], now_s: f64) {
+        if index >= HOUSEKEEPING_FRAGMENTS {
+            return;
+        }
+        self.tick(now_s);
+        self.fragments[index] = Some((bytes, now_s));
+        if self.last_index.is_some_and(|l| index <= l) {
+            self.cycle = Default::default();
+        }
+        self.last_index = Some(index);
+        self.cycle[index] = Some(bytes);
+        let first = SAT_TABLE.start / 8;
+        let last = (SAT_TABLE.end - 1) / 8;
+        if index == last && self.cycle[first..=last].iter().all(Option::is_some) {
+            let table = SAT_TABLE
+                .map(|i| self.cycle[i / 8].map_or(0, |f| f[i % 8]))
+                .collect();
+            self.table = Some((table, now_s));
         }
     }
 
-    /// Block bytes `at..at + n`, once every fragment holding them is in.
+    /// Move the clock on (a frame without a fragment).
+    pub fn tick(&mut self, now_s: f64) {
+        self.now = self.now.max(now_s);
+    }
+
+    /// Block bytes `at..at + n`, once every fragment holding them is in and
+    /// recent.
     fn bytes(&self, at: usize, n: usize) -> Option<Vec<u8>> {
         (at..at + n)
-            .map(|i| self.fragments.get(i / 8)?.map(|f| f[i % 8]))
+            .map(|i| {
+                let (f, t) = self.fragments.get(i / 8)?.as_ref()?;
+                (self.now - t <= HOUSEKEEPING_MAX_AGE_S).then_some(f[i % 8])
+            })
             .collect()
     }
 
@@ -266,12 +311,16 @@ impl Housekeeping {
         Some(self.i16_at(18)? as f64 / 100.0).filter(|t| (-100.0..100.0).contains(t))
     }
 
-    /// The satellites the receiver lists, once fragments 2 to 10 are in.
+    /// The satellites the receiver listed in the last cycle whose
+    /// fragments 2 to 10 all came.
     pub fn satellites(&self) -> Option<Vec<Satellite>> {
-        let listed = *self.bytes(86, 1)?.first()? as usize;
-        let table = self.bytes(20, 64)?;
+        let (table, t) = self.table.as_ref()?;
+        if self.now - t > SATELLITES_MAX_AGE_S {
+            return None;
+        }
+        let listed = table[86 - SAT_TABLE.start] as usize;
         Some(
-            table
+            table[..64]
                 .chunks_exact(2)
                 .take(listed.min(32))
                 .filter(|e| e[0] != 0)
@@ -578,9 +627,11 @@ impl Imet54Decoder {
                     continue;
                 };
                 if let Some(serial) = r.serial.clone() {
+                    let now = self.seen as f64 / BAUD;
                     let hk = self.housekeeping(&serial);
-                    if let Some((i, bytes)) = housekeeping_fragment(&frame) {
-                        hk.add(i, bytes);
+                    match housekeeping_fragment(&frame) {
+                        Some((i, bytes)) => hk.add(i, bytes, now),
+                        None => hk.tick(now),
                     }
                     hk.apply(&mut r);
                 }
