@@ -99,7 +99,11 @@ fn main() {
         d.set_retime(retime);
         d.set_paired_chase(chase);
         sent += truth.len();
-        for b in d.process(&filt, &rs) {
+        // finish: a pass still waiting at end of input gives way to the
+        // burst's remaining passes, whose frames count too.
+        let mut bursts = d.process(&filt, &rs);
+        bursts.extend(d.finish(&rs));
+        for b in bursts {
             for fr in &b.frames {
                 let body = &fr.raw[..fr.raw.len() - 2];
                 if truth.iter().any(|t| t[..] == *body) {
