@@ -15,6 +15,10 @@ pub struct SdrArgs {
     /// `bandwidth=FREQ`: analog baseband / IF filter width (SoapySDR), e.g.
     /// `bandwidth=8M`. Unset: the driver's choice for the sample rate.
     pub bandwidth_hz: Option<f64>,
+    /// Airspy R2/Mini gain, native backend: `linearity=N` or
+    /// `sensitivity=N` (a step of libairspy's 0..21 tables), or
+    /// `lna=N,mixer=N,vga=N` (each stage directly). At most one of the three.
+    pub airspy_gain: AirspyGainArg,
     /// `backend=soapy` — skip native routing.
     pub force_soapy: bool,
     /// `antenna=NAME`: RX antenna port (SoapySDR).
@@ -44,6 +48,7 @@ impl SdrArgs {
             serial: None,
             bias: None,
             bandwidth_hz: None,
+            airspy_gain: AirspyGainArg::default(),
             force_soapy: false,
             antenna: None,
             ppm: None,
@@ -73,6 +78,19 @@ impl SdrArgs {
                         _ => out.errors.push(format!("{k}={v}: not a bandwidth (e.g. 8M)")),
                     }
                     continue;
+                }
+                "linearity" | "sensitivity" | "lna" | "mixer" | "vga" => {
+                    match v.parse::<u8>() {
+                        Ok(n) => match k {
+                            "linearity" => out.airspy_gain.linearity = Some(n),
+                            "sensitivity" => out.airspy_gain.sensitivity = Some(n),
+                            "lna" => out.airspy_gain.lna = Some(n),
+                            "mixer" => out.airspy_gain.mixer = Some(n),
+                            _ => out.airspy_gain.vga = Some(n),
+                        },
+                        Err(_) => out.errors.push(format!("{k}={v}: not a gain step (a whole number)")),
+                    }
+                    continue; // xng-only key; never forward
                 }
                 "backend" => {
                     out.force_soapy = v == "soapy";
@@ -119,7 +137,51 @@ impl SdrArgs {
             soapy_parts.push(part);
         }
         out.soapy = soapy_parts.join(",");
+        if let Err(e) = out.airspy_gain.check() {
+            out.errors.push(e);
+        }
         out
+    }
+}
+
+/// Airspy gain keys as given on the device string; see [`SdrArgs::airspy_gain`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AirspyGainArg {
+    pub linearity: Option<u8>,
+    pub sensitivity: Option<u8>,
+    pub lna: Option<u8>,
+    pub mixer: Option<u8>,
+    pub vga: Option<u8>,
+}
+
+impl AirspyGainArg {
+    pub fn is_set(&self) -> bool {
+        *self != Self::default()
+    }
+
+    /// One gain mode at most, steps in range, and all three stages when set
+    /// by hand.
+    fn check(&self) -> Result<(), String> {
+        let manual = self.lna.is_some() || self.mixer.is_some() || self.vga.is_some();
+        let modes = [self.linearity.is_some(), self.sensitivity.is_some(), manual];
+        if modes.iter().filter(|&&m| m).count() > 1 {
+            return Err("choose one Airspy gain: linearity=N, sensitivity=N, or lna=N,mixer=N,vga=N".into());
+        }
+        if manual && (self.lna.is_none() || self.mixer.is_none() || self.vga.is_none()) {
+            return Err("lna, mixer and vga set the Airspy gain stages together: give all three".into());
+        }
+        for (k, v, max) in [
+            ("linearity", self.linearity, 21),
+            ("sensitivity", self.sensitivity, 21),
+            ("lna", self.lna, 14),
+            ("mixer", self.mixer, 15),
+            ("vga", self.vga, 15),
+        ] {
+            if let Some(v) = v.filter(|&v| v > max) {
+                return Err(format!("{k}={v}: out of range 0..{max}"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -168,6 +230,29 @@ mod tests {
         assert_eq!(SdrArgs::parse("driver=sdrplay,bias_tee=on").bias, Some(true));
         assert_eq!(SdrArgs::parse("driver=sdrplay").bias, None);
         assert_eq!(SdrArgs::parse("driver=hackrf,bias=maybe,bw=wide").errors.len(), 2);
+    }
+
+    #[test]
+    fn airspy_gain_keys() {
+        let a = SdrArgs::parse("driver=airspy,serial=AA,sensitivity=18");
+        assert!(a.errors.is_empty());
+        assert_eq!(a.airspy_gain.sensitivity, Some(18));
+        assert_eq!(a.soapy, "driver=airspy,serial=AA");
+        let m = SdrArgs::parse("driver=airspy,lna=14,mixer=12,vga=10");
+        assert!(m.errors.is_empty());
+        assert_eq!((m.airspy_gain.lna, m.airspy_gain.mixer, m.airspy_gain.vga), (Some(14), Some(12), Some(10)));
+        assert!(!SdrArgs::parse("driver=airspy").airspy_gain.is_set());
+    }
+
+    #[test]
+    fn airspy_gain_keys_are_checked() {
+        let err = |s: &str| SdrArgs::parse(s).errors.join("; ");
+        assert!(err("driver=airspy,linearity=10,sensitivity=10").contains("choose one"));
+        assert!(err("driver=airspy,sensitivity=5,lna=3,mixer=3,vga=3").contains("choose one"));
+        assert!(err("driver=airspy,lna=3,vga=3").contains("all three"));
+        assert!(err("driver=airspy,sensitivity=22").contains("out of range"));
+        assert!(err("driver=airspy,lna=15,mixer=0,vga=0").contains("out of range"));
+        assert!(err("driver=airspy,linearity=high").contains("whole number"));
     }
 
     #[test]

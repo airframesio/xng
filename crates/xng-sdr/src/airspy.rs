@@ -64,6 +64,9 @@ mod ffi {
         pub fn airspy_set_lna_agc(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_set_mixer_agc(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_set_linearity_gain(device: *mut Device, value: u8) -> c_int;
+        pub fn airspy_set_sensitivity_gain(device: *mut Device, value: u8) -> c_int;
+        pub fn airspy_set_lna_gain(device: *mut Device, value: u8) -> c_int;
+        pub fn airspy_set_mixer_gain(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_set_rf_bias(device: *mut Device, value: u8) -> c_int;
         pub fn airspy_start_rx(device: *mut Device, cb: SampleBlockCb, ctx: *mut c_void) -> c_int;
         pub fn airspy_stop_rx(device: *mut Device) -> c_int;
@@ -114,6 +117,85 @@ pub fn device_rates(serial: Option<u64>) -> Result<Vec<u32>, SdrError> {
 /// (22 steps spanning roughly 0..45 dB).
 pub fn linearity_index(gain_db: f64) -> u8 {
     (gain_db / 45.0 * 21.0).round().clamp(0.0, 21.0) as u8
+}
+
+/// Highest step of libairspy's linearity and sensitivity gain tables.
+pub const PRESET_MAX: u8 = 21;
+/// Highest LNA, mixer and VGA gain index.
+pub const LNA_MAX: u8 = 14;
+pub const MIXER_MAX: u8 = 15;
+pub const VGA_MAX: u8 = 15;
+
+/// How to set the R820T tuner's gain.
+///
+/// libairspy has two 22-step tables that split one overall gain between the
+/// LNA, mixer and VGA stages: *linearity* keeps the front end lower (better
+/// with strong signals nearby) and *sensitivity* raises it (better for weak
+/// signals). The stages can also be set directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AirspyGain {
+    /// Hardware AGC on the LNA and mixer, VGA at mid-scale.
+    Agc,
+    /// Linearity table step, 0..=21.
+    Linearity(u8),
+    /// Sensitivity table step, 0..=21.
+    Sensitivity(u8),
+    /// Each stage by index: LNA 0..=14, mixer 0..=15, VGA 0..=15.
+    Manual { lna: u8, mixer: u8, vga: u8 },
+}
+
+impl AirspyGain {
+    /// The setting a plain `gain` in dB has always meant: a linearity step,
+    /// or AGC when no gain is given.
+    pub fn from_db(gain_db: Option<f64>) -> Self {
+        gain_db.map_or(Self::Agc, |g| Self::Linearity(linearity_index(g)))
+    }
+}
+
+impl std::fmt::Display for AirspyGain {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Agc => write!(f, "AGC"),
+            Self::Linearity(i) => write!(f, "linearity {i}"),
+            Self::Sensitivity(i) => write!(f, "sensitivity {i}"),
+            Self::Manual { lna, mixer, vga } => write!(f, "LNA {lna}, mixer {mixer}, VGA {vga}"),
+        }
+    }
+}
+
+fn set_gain(dev: *mut ffi::Device, gain: AirspyGain) -> Result<(), SdrError> {
+    let range = |what: &str, v: u8, max: u8| {
+        if v > max {
+            Err(SdrError::Config(format!("airspy {what} gain {v} is out of range 0..={max}")))
+        } else {
+            Ok(())
+        }
+    };
+    match gain {
+        AirspyGain::Agc => {
+            check("set_lna_agc", unsafe { ffi::airspy_set_lna_agc(dev, 1) })?;
+            check("set_mixer_agc", unsafe { ffi::airspy_set_mixer_agc(dev, 1) })?;
+            check("set_vga_gain", unsafe { ffi::airspy_set_vga_gain(dev, 13) })
+        }
+        AirspyGain::Linearity(i) => {
+            range("linearity", i, PRESET_MAX)?;
+            check("set_linearity_gain", unsafe { ffi::airspy_set_linearity_gain(dev, i) })
+        }
+        AirspyGain::Sensitivity(i) => {
+            range("sensitivity", i, PRESET_MAX)?;
+            check("set_sensitivity_gain", unsafe { ffi::airspy_set_sensitivity_gain(dev, i) })
+        }
+        AirspyGain::Manual { lna, mixer, vga } => {
+            range("LNA", lna, LNA_MAX)?;
+            range("mixer", mixer, MIXER_MAX)?;
+            range("VGA", vga, VGA_MAX)?;
+            check("set_lna_agc", unsafe { ffi::airspy_set_lna_agc(dev, 0) })?;
+            check("set_mixer_agc", unsafe { ffi::airspy_set_mixer_agc(dev, 0) })?;
+            check("set_lna_gain", unsafe { ffi::airspy_set_lna_gain(dev, lna) })?;
+            check("set_mixer_gain", unsafe { ffi::airspy_set_mixer_gain(dev, mixer) })?;
+            check("set_vga_gain", unsafe { ffi::airspy_set_vga_gain(dev, vga) })
+        }
+    }
 }
 
 #[derive(Default)]
@@ -200,13 +282,13 @@ fn check(what: &str, ret: c_int) -> Result<(), SdrError> {
 impl AirspyIqSource {
     /// Open (optionally by serial), tune, and start streaming.
     ///
-    /// `gain_db` of 0..45 maps onto the linearity composite gain; hardware
-    /// AGC (LNA+mixer, VGA mid-scale) when omitted.
+    /// See [`AirspyGain`] for the gain settings; [`AirspyGain::from_db`]
+    /// turns a gain in dB into the linearity step it has always meant.
     pub fn open(
         serial: Option<u64>,
         sample_rate: f64,
         center_freq_hz: u64,
-        gain_db: Option<f64>,
+        gain: AirspyGain,
         bias_t: bool,
     ) -> Result<Self, SdrError> {
         if !(FREQ_MIN_HZ..=FREQ_MAX_HZ).contains(&center_freq_hz) {
@@ -248,16 +330,7 @@ impl AirspyIqSource {
             )));
         }
 
-        match gain_db {
-            Some(g) => check("set_linearity_gain", unsafe {
-                ffi::airspy_set_linearity_gain(dev, linearity_index(g))
-            })?,
-            None => {
-                check("set_lna_agc", unsafe { ffi::airspy_set_lna_agc(dev, 1) })?;
-                check("set_mixer_agc", unsafe { ffi::airspy_set_mixer_agc(dev, 1) })?;
-                check("set_vga_gain", unsafe { ffi::airspy_set_vga_gain(dev, 13) })?;
-            }
-        }
+        set_gain(dev, gain)?;
         if bias_t {
             check("set_rf_bias", unsafe { ffi::airspy_set_rf_bias(dev, 1) })?;
         }
@@ -417,5 +490,12 @@ mod tests {
         assert_eq!(linearity_index(100.0), 21);
         assert_eq!(linearity_index(-3.0), 0);
         assert_eq!(linearity_index(21.0), 10);
+    }
+
+    #[test]
+    fn gain_from_db_keeps_its_meaning() {
+        assert_eq!(AirspyGain::from_db(None), AirspyGain::Agc);
+        assert_eq!(AirspyGain::from_db(Some(38.6)), AirspyGain::Linearity(18));
+        assert_eq!(AirspyGain::Sensitivity(18).to_string(), "sensitivity 18");
     }
 }
