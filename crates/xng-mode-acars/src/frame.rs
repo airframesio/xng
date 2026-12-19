@@ -920,6 +920,38 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_shelved_block_is_handed_to_the_timing_retry() {
+        // As above, bit 4 of the '2' in "AB2 " leaves an exact sync inside a
+        // real block, so the block is shelved behind a restart. Two flipped
+        // bits in one flight character keep its parity and break the CRC, so
+        // no repair can save it. Its window must still reach the timing
+        // retry, not vanish with the shelf.
+        let mut o = frame_octets(&FrameSpec { text: "AB2 ", ..downlink_spec() });
+        let at = |o: &[u8], pat: &[u8]| {
+            o.windows(pat.len()).position(|w| w.iter().zip(pat).all(|(c, p)| c & 0x7F == *p)).unwrap()
+        };
+        let two = at(&o, b"AB2 ") + 2;
+        o[two] ^= 1 << 4;
+        let flight = at(&o, b"XG0042");
+        o[flight] ^= 0b11;
+
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        let sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&o));
+        bits.extend(vec![1u8; 32]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut windows) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            windows.extend(d.take_failed_window());
+        }
+        assert!(!frames.iter().any(|f| f.crc_ok), "the block must fail for this test: {frames:?}");
+        assert!(windows.iter().any(|&(s, _)| s == sync), "no window from the real sync at {sync}: {windows:?}");
+    }
+
+    #[test]
     fn decodes_inverted_stream() {
         let mut bits = vec![0u8; 64];
         bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
