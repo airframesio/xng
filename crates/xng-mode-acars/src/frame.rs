@@ -655,11 +655,27 @@ fn valid_acars_structure(c: &[u8]) -> bool {
 /// 3. `1..=2` bad-parity characters plus 1 bit flip in the parity-less 16-bit
 ///    BCS: tries the least reliable BCS bits and resolves the remaining body
 ///    suspect(s) via the syndrome table.
+///
+/// Every candidate that restores the CRC and passes [`valid_acars_structure`]
+/// is weighed by the summed reliability of the bits it flips, and the least
+/// costly one is kept: the search order is not a cost order, so the first
+/// valid candidate need not be the likeliest.
 fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Option<u32> {
     let n = chars.len();
     if n < HEADER_LEN + 3 || soft.len() != n * 8 || !soft.iter().all(|s| s.is_finite()) {
         return None;
     }
+
+    // The least costly valid repair so far: (summed flip reliability, chars).
+    let mut best: Option<(f32, Vec<u8>)> = None;
+    let mut keep = |cost: f32, trial: &[u8]| {
+        if acars_crc(trial) == 0
+            && valid_acars_structure(trial)
+            && best.as_ref().is_none_or(|(c, _)| cost < *c)
+        {
+            best = Some((cost, trial.to_vec()));
+        }
+    };
 
     let k = suspects.len();
     if (4..=CHASE_MAX_SUSPECTS).contains(&k) {
@@ -688,19 +704,19 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
 
         let mut trial = chars.to_vec();
         let mut combo = [0usize; CHASE_MAX_SUSPECTS];
-        loop {
+        'combos: loop {
+            let mut cost = 0.0;
             for (i, &(idx, bits, _)) in cands.iter().enumerate() {
                 trial[idx] ^= 1 << bits[combo[i]];
+                cost += soft[idx * 8 + bits[combo[i]] as usize];
             }
             if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
                 if locus.dist_from_end < n {
                     let idx = n - 1 - locus.dist_from_end;
-                    if idx == last_idx && soft[idx * 8 + locus.bit as usize] <= CHASE_MAX_SOFT {
+                    let s = soft[idx * 8 + locus.bit as usize];
+                    if idx == last_idx && s <= CHASE_MAX_SOFT {
                         trial[idx] ^= 1 << locus.bit;
-                        if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
-                            chars.copy_from_slice(&trial);
-                            return Some(k as u32);
-                        }
+                        keep(cost + s, &trial);
                         trial[idx] ^= 1 << locus.bit;
                     }
                 }
@@ -711,7 +727,7 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
             let mut p = 0;
             loop {
                 if p == cands.len() {
-                    return None;
+                    break 'combos;
                 }
                 combo[p] += 1;
                 if combo[p] < cands[p].2 {
@@ -721,6 +737,10 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
                 p += 1;
             }
         }
+        return best.map(|(_, t)| {
+            chars.copy_from_slice(&t);
+            k as u32
+        });
     }
 
     let mut trial = chars.to_vec();
@@ -741,19 +761,20 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
             if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
                 if locus.dist_from_end < n {
                     let bi2 = n - 1 - locus.dist_from_end;
-                    if bi2 == bi && soft[bi2 * 8 + locus.bit as usize] <= CHASE_MAX_SOFT {
+                    let s = soft[bi2 * 8 + locus.bit as usize];
+                    if bi2 == bi && s <= CHASE_MAX_SOFT {
                         trial[bi2] ^= 1 << locus.bit;
-                        if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
-                            chars.copy_from_slice(&trial);
-                            return Some(2);
-                        }
+                        keep(soft[pos] + s, &trial);
                         trial[bi2] ^= 1 << locus.bit;
                     }
                 }
             }
             trial[bi] ^= 1 << bit;
         }
-        return None;
+        return best.map(|(_, t)| {
+            chars.copy_from_slice(&t);
+            2
+        });
     }
 
     if suspects.len() <= 2 {
@@ -765,19 +786,15 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
         for &b in bcs_order.iter().take(8) {
             let bi = (n - 2) + (b / 8);
             let bit = b % 8;
+            let bcs_cost = soft[bcs_start + b];
             trial[bi] ^= 1 << bit;
             if suspects.len() == 1 {
                 let s0 = suspects[0];
                 if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
-                    if locus.dist_from_end < n
-                        && n - 1 - locus.dist_from_end == s0
-                        && soft[s0 * 8 + locus.bit as usize] <= CHASE_MAX_SOFT
-                    {
+                    let s = soft[s0 * 8 + locus.bit as usize];
+                    if locus.dist_from_end < n && n - 1 - locus.dist_from_end == s0 && s <= CHASE_MAX_SOFT {
                         trial[s0] ^= 1 << locus.bit;
-                        if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
-                            chars.copy_from_slice(&trial);
-                            return Some(2);
-                        }
+                        keep(bcs_cost + s, &trial);
                         trial[s0] ^= 1 << locus.bit;
                     }
                 }
@@ -789,15 +806,10 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
                 for &b0 in o0.iter().take(4) {
                     trial[s0] ^= 1 << b0;
                     if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
-                        if locus.dist_from_end < n
-                            && n - 1 - locus.dist_from_end == s1
-                            && soft[s1 * 8 + locus.bit as usize] <= CHASE_MAX_SOFT
-                        {
+                        let s = soft[s1 * 8 + locus.bit as usize];
+                        if locus.dist_from_end < n && n - 1 - locus.dist_from_end == s1 && s <= CHASE_MAX_SOFT {
                             trial[s1] ^= 1 << locus.bit;
-                            if acars_crc(&trial) == 0 && valid_acars_structure(&trial) {
-                                chars.copy_from_slice(&trial);
-                                return Some(3);
-                            }
+                            keep(bcs_cost + soft[s0 * 8 + b0 as usize] + s, &trial);
                             trial[s1] ^= 1 << locus.bit;
                         }
                     }
@@ -806,6 +818,11 @@ fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Opt
             }
             trial[bi] ^= 1 << bit;
         }
+        let fixed = suspects.len() as u32 + 1;
+        return best.map(|(_, t)| {
+            chars.copy_from_slice(&t);
+            fixed
+        });
     }
 
     None
@@ -1281,6 +1298,31 @@ mod tests {
         assert!(frames[0].crc_ok);
         assert_eq!(frames[0].raw, clean);
         assert_eq!(frames[0].fixed_bits, 5);
+    }
+
+    #[test]
+    fn soft_chase_keeps_the_least_costly_repair_not_the_first_found() {
+        // Eight bad-parity characters where two repairs restore the CRC and
+        // the structure: the counter order reaches a costly one that turns
+        // four `A`s into `B`s before the cheap one that restores the block.
+        let text = "A".repeat(100);
+        let clean = frame_octets(&FrameSpec { label: "H1", text: &text, ..downlink_spec() });
+        let sus = [35usize, 50, 58, 78, 88, 89, 103, 108];
+        let mut chars = clean.clone();
+        let mut soft = vec![5.0f32; chars.len() * 8];
+        for (j, &idx) in sus.iter().enumerate() {
+            chars[idx] ^= if idx == 58 { 1 << 1 } else { 1 };
+            soft[idx * 8] = 0.1;
+            soft[idx * 8 + 1] = if j == 2 { 0.2 } else { 2.0 };
+            for bit in 2..8 {
+                soft[idx * 8 + bit] = 5.0 - 0.1 * j as f32;
+            }
+        }
+        let suspects: Vec<usize> =
+            (0..chars.len() - 2).filter(|&i| chars[i].count_ones().is_multiple_of(2)).collect();
+        assert_eq!(suspects, sus);
+        assert_eq!(correct_soft_chase(&mut chars, &suspects, &soft), Some(8));
+        assert_eq!(chars, clean, "the cheapest repair is the transmitted block");
     }
 
     #[test]
