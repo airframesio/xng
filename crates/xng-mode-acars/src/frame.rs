@@ -137,6 +137,9 @@ pub struct Deframer {
     /// collection runs on for the real one, with its `(sync_pos, end_pos)`:
     /// returned (and retried) after all if the block then runs away.
     withheld: Option<(AcarsFrame, (u64, u64))>,
+    /// A block held back that way in a shelved collector, with its window,
+    /// orphaned when the shelf ended without it (see [`Self::take_orphan`]).
+    orphan: Option<(AcarsFrame, (u64, u64))>,
 }
 
 impl Deframer {
@@ -156,6 +159,7 @@ impl Deframer {
             failed_window: None,
             emitted_sync: 0,
             withheld: None,
+            orphan: None,
         }
     }
 
@@ -205,6 +209,14 @@ impl Deframer {
         self.emitted_sync
     }
 
+    /// The CRC-failed block, and its window for the retry, that a shelved
+    /// collector was holding at a bad-parity terminator when the shelf ended
+    /// without a valid CRC, or when the restart beside it ended with one. It
+    /// was a block heard, ahead of whatever the step returned.
+    pub(crate) fn take_orphan(&mut self) -> Option<(AcarsFrame, (u64, u64))> {
+        self.orphan.take()
+    }
+
     /// [`Self::push_bit_soft`] with the bit's filtered-stream sample position,
     /// recorded in a failed block's window.
     pub(crate) fn push_bit_soft_pos(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
@@ -220,11 +232,18 @@ impl Deframer {
         }
         let (shelved_frame, shelved_window, shelved_sync) = match self.shelved.as_mut() {
             Some(old) => {
+                let held = old.withheld.clone();
                 let f = old.step(bit, soft, pos);
-                let w = old.failed_window.take();
+                let mut w = old.failed_window.take();
                 let sync = old.sync_pos;
                 if !old.is_collecting() {
                     self.shelved = None;
+                    // Ended without a valid CRC past a block it held back:
+                    // that block is the failure to report and retry.
+                    if let Some(h) = held.filter(|_| !f.as_ref().is_some_and(|f| f.crc_ok)) {
+                        self.orphan = Some(h);
+                        w = None;
+                    }
                 }
                 (f, w, sync)
             }
@@ -242,7 +261,10 @@ impl Deframer {
             self.emitted_sync = self.sync_pos;
         }
         if frame.as_ref().is_some_and(|f| f.crc_ok) {
-            self.shelved = None;
+            // A failure the shelf was holding back is still a block heard.
+            if let Some(h) = self.shelved.take().and_then(|mut old| old.withheld.take()) {
+                self.orphan = Some(h);
+            }
         }
         // A shelved block that failed is retried like any other, unless the
         // restart failed on the same bit.
@@ -1033,6 +1055,41 @@ mod tests {
         assert!(!frames[0].crc_ok);
         assert_eq!(frames[0].text, "ABC");
         assert_eq!(windows, vec![(sync, held_end)]);
+    }
+
+    #[test]
+    fn a_held_block_ended_by_a_good_one_is_still_reported() {
+        // As above, a block held at a bad-parity terminator, but this time a
+        // good block follows before it runs away: the good block ends the
+        // shelved collector holding it, and the held failure must come out
+        // after all (as an orphan), with its window for the retry.
+        let mut o = frame_octets(&FrameSpec { text: "ABCDEFGH", ..downlink_spec() });
+        let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+        o.truncate(at);
+        o.push(ETX);
+        o.extend([0x31, 0x32]);
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        let sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&o));
+        let held_end = bits.len() as u64 - 1;
+        bits.extend(vec![1u8; 64]);
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            orphans.extend(d.take_orphan());
+            assert_eq!(d.take_failed_window(), None, "only the orphan's window is retried");
+        }
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(frames[0].crc_ok && frames[0].text == "TEST MESSAGE");
+        assert_eq!(orphans.len(), 1, "{orphans:?}");
+        let (f, w) = &orphans[0];
+        assert!(!f.crc_ok && f.text == "ABC", "{f:?}");
+        assert_eq!(*w, (sync, held_end));
     }
 
     #[test]

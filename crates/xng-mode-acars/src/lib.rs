@@ -252,6 +252,19 @@ impl ChannelBack {
                 let pos = self.pos_buf[i];
                 let emitted = self.deframer.push_bit_soft_pos(bit, soft, pos);
                 let failed = self.deframer.take_failed_window();
+                // A failure the deframer held back and then lost behind a
+                // restart came first: report it, or what the retry makes of it.
+                if let Some((of, (s_pos, e_pos))) = self.deframer.take_orphan() {
+                    let rf = if self.timing_retry { self.retry_fixed_clock(s_pos, e_pos) } else { None };
+                    match rf {
+                        Some(rf) => {
+                            self.last_ok_end = e_pos;
+                            self.last_retry = Some((rf.clone(), s_pos, e_pos));
+                            frames.push(rf);
+                        }
+                        None => frames.push(of),
+                    }
+                }
                 if let Some(f) = emitted {
                     if f.crc_ok {
                         self.last_ok_end = pos;

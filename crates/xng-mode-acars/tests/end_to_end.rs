@@ -722,3 +722,41 @@ fn timing_retry_gains_at_low_snr_and_never_loses() {
     assert_eq!(lost, 0, "timing retry must never lose a decoded burst");
     assert!(gained >= 3, "expected clear low-SNR gain from timing retry, got +{gained}");
 }
+
+#[test]
+fn a_held_block_followed_by_a_good_one_is_reported_with_or_without_retry() {
+    use xng_mode_acars::modulate::{burst_bits, frame_octets, modulate_audio, modulate_iq};
+    // A block cut short by a character that reads as ETX with bad parity
+    // (the deframer holds it and collects on for a real terminator), then,
+    // on the same carrier, a sync and a good block. The good block must not
+    // swallow the failure ahead of it.
+    let lsb = |octets: &[u8]| -> Vec<u8> {
+        octets.iter().flat_map(|&o| (0..8).map(move |i| (o >> i) & 1)).collect()
+    };
+    let good = downlink("POSN 4737.2N 12218.1W", "XG0042");
+    let mut o = frame_octets(&downlink("ABCDEFGH", "XG0042"));
+    let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+    o.truncate(at);
+    o.extend([0x03, 0x31, 0x32]); // ETX, even parity, then two BCS bytes
+    let mut bits = vec![1u8; 128];
+    bits.extend(lsb(&[0xAB, 0x2A, 0x16, 0x16, 0x01]));
+    bits.extend(lsb(&o));
+    bits.extend(vec![1u8; 64]);
+    bits.extend(burst_bits(&good));
+    let fs = 24_000.0;
+    let mut iq = vec![Complex::new(0.0, 0.0); 500];
+    iq.extend(modulate_iq(&modulate_audio(&bits, fs), fs, 0.0, 0.5, 0.85));
+    iq.extend(vec![Complex::new(0.0, 0.0); 500]);
+
+    for retry in [true, false] {
+        let mut dec = AcarsChannelDecoder::new(fs, 0.0).unwrap();
+        dec.set_timing_retry(retry);
+        let frames: Vec<_> = iq.chunks(1024).flat_map(|c| dec.process(c)).collect();
+        let seen: Vec<_> = frames.iter().map(|f| (f.crc_ok, f.text.as_str())).collect();
+        assert_eq!(
+            seen,
+            vec![(false, "ABC"), (true, "POSN 4737.2N 12218.1W")],
+            "retry {retry}"
+        );
+    }
+}
