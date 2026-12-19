@@ -2227,13 +2227,7 @@ fn publish_msg(
     live: &Option<(Arc<LiveState>, u64, f64)>,
     bus: &MessageBus,
 ) {
-    // AIS skips the cross-channel dedup: the same payload on channels A
-    // and B is two transmissions (base stations repeat type 4/20 on both,
-    // and feeds expect both), and the AIS decoder already dedups each
-    // burst within its channel by sample time. The dedup's wall-clock
-    // window also spans ~15 s of a file decoded at 6x real time, which
-    // dropped repeats on the same channel.
-    if msg.mode != Mode::Ais && dedup.is_duplicate(&msg) {
+    if !skips_cross_channel_dedup(msg.mode) && dedup.is_duplicate(&msg) {
         return;
     }
     if let Some((r, files)) = reasm {
@@ -2489,6 +2483,20 @@ pub(crate) fn reasm_timeout_s(mode: Mode) -> f64 {
         Mode::AcarsPoa | Mode::Vdl2 => 120.0,
         _ => 660.0,
     }
+}
+
+/// Modes that skip [`DedupFilter`]. Their decoders already drop repeats
+/// within a channel by sample time, and its wall-clock window spans far
+/// more than 2.5 s of a file decoded faster than real time (~15 s at 6x),
+/// so it dropped real repeats on the same channel.
+/// - AIS: the same payload on channels A and B is two transmissions (base
+///   stations repeat type 4/20 on both, and feeds expect both).
+/// - EOT: the rear-unit and head-end channels never carry the same frame,
+///   and units resend unchanged status, so a file decode dropped most
+///   real repeats (it printed 43 of 288 packets from a 13-minute
+///   recording).
+fn skips_cross_channel_dedup(mode: Mode) -> bool {
+    matches!(mode, Mode::Ais | Mode::Eot)
 }
 
 /// Suppresses cross-channel duplicates: the same transmission decoded
@@ -2932,6 +2940,13 @@ mod tests {
         assert!(g.pass(&ais_msg(1, 8, None, 1005), &cfg, 1005.0));
         assert!(g.pass(&ais_msg(5, 7, None, 1006), &cfg, 1006.0));
         assert!(g.pass(&ais_msg(5, 7, None, 1007), &cfg, 1007.0));
+    }
+
+    #[test]
+    fn eot_and_ais_skip_the_cross_channel_dedup() {
+        assert!(skips_cross_channel_dedup(Mode::Ais));
+        assert!(skips_cross_channel_dedup(Mode::Eot));
+        assert!(!skips_cross_channel_dedup(Mode::AcarsPoa));
     }
 
     #[test]

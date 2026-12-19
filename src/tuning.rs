@@ -77,12 +77,25 @@ pub fn parse_tune(tune: &Tune) -> anyhow::Result<(xng_types::Mode, f64, u64, Vec
         return Ok((mode, rate, center, channels));
     }
     anyhow::ensure!(!tune.channels.is_empty() || mode == xng_types::Mode::Sonde, "missing --channels");
-    let channels = tune
-        .channels
-        .iter()
-        .map(|c| crate::freq::parse_hz(c))
-        .collect::<anyhow::Result<Vec<u64>>>()?;
+    let channels = parse_channels(&tune.channels)?;
     Ok((mode, rate, center, channels))
+}
+
+/// Parse a channel list, keeping each frequency once (in first-listed
+/// order): every listed channel gets its own decoder, so a repeat would
+/// decode and publish each transmission twice, and modes that skip the
+/// cross-channel dedup (AIS, EOT) would pass both copies on.
+pub fn parse_channels(channels: &[String]) -> anyhow::Result<Vec<u64>> {
+    let mut out: Vec<u64> = Vec::with_capacity(channels.len());
+    for c in channels {
+        let hz = crate::freq::parse_hz(c)?;
+        if out.contains(&hz) {
+            tracing::warn!("channel {c} is listed more than once: decoding it once");
+        } else {
+            out.push(hz);
+        }
+    }
+    Ok(out)
 }
 
 /// Zero-config tuning for the tui: anything omitted is derived from the
@@ -151,11 +164,7 @@ pub fn resolve_tune_auto(
 
     // Explicit channels: only the center may need deriving.
     if !tune.channels.is_empty() {
-        let channels = tune
-            .channels
-            .iter()
-            .map(|c| crate::freq::parse_hz(c))
-            .collect::<anyhow::Result<Vec<u64>>>()?;
+        let channels = parse_channels(&tune.channels)?;
         let center = match &tune.center_freq {
             Some(c) => crate::freq::parse_hz(c)?,
             None => centroid_off_dc(&channels, crate::commands::scan::passband(mode) > 0.0),
@@ -280,6 +289,20 @@ pub fn centroid_off_dc(channels: &[u64], avoid_dc: bool) -> u64 {
     let center =
         (channels.iter().min().unwrap() + channels.iter().max().unwrap()) / 2;
     if avoid_dc && channels.contains(&center) { center + 25_000 } else { center }
+}
+
+#[cfg(test)]
+mod channel_tests {
+    use super::parse_channels;
+
+    #[test]
+    fn repeated_channels_are_decoded_once() {
+        let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The same frequency written two ways, and a third time.
+        let got = parse_channels(&list(&["457.9375", "452.9375", "457.9375M", "457937500"])).unwrap();
+        assert_eq!(got, vec![457_937_500, 452_937_500]);
+        assert!(parse_channels(&list(&["nope"])).is_err());
+    }
 }
 
 #[cfg(test)]
