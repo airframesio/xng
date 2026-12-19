@@ -51,7 +51,7 @@ use std::f64::consts::TAU;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
-use xng_dsp::{lowpass_taps, ChannelizedDdc, Fir, Oversample, SharedDdc};
+use xng_dsp::{lowpass_taps, ChannelizedDdc, FastConvDdc, Fir, Oversample, SharedDdc};
 use xng_mode_acars::modulate::{burst_iq, FrameSpec};
 use xng_mode_acars::{AcarsMultiChannelDecoder, CHANNEL_PASSBAND_HZ, CHANNEL_RATE};
 
@@ -102,6 +102,7 @@ fn build(fe: Fe, offs: &[f64]) -> Result<AcarsMultiChannelDecoder, String> {
 enum FrontOnly {
     Channelized(ChannelizedDdc),
     Shared(SharedDdc),
+    FastConv(FastConvDdc),
 }
 
 impl FrontOnly {
@@ -111,6 +112,9 @@ impl FrontOnly {
             // this tracks the library default instead of restating it.
             Fe::Default => {
                 let d = build(fe, offs)?.describe_front();
+                if d.starts_with("fastconv") {
+                    return Ok(Self::FastConv(FastConvDdc::new(FS, CHANNEL_RATE, offs, CHANNEL_PASSBAND_HZ)?));
+                }
                 if d.starts_with("shared") {
                     return Self::new(Fe::Shared, offs);
                 }
@@ -144,6 +148,7 @@ impl FrontOnly {
         match self {
             Self::Channelized(c) => c.process(input, out),
             Self::Shared(s) => s.process(input, out),
+            Self::FastConv(f) => f.process(input, out),
         }
     }
 }

@@ -89,6 +89,15 @@ impl FrontEndKind {
         }
     }
 
+    /// End of capture: what the front end still holds (the fast
+    /// convolution's last partial block). Per-channel decoders hold nothing.
+    fn finish(&mut self) -> Vec<(usize, Vec<AcarsFrame>)> {
+        match self {
+            Self::PerChannel(_) => Vec::new(),
+            Self::Multi(m) => m.finish(),
+        }
+    }
+
     fn level_dbfs(&self, i: usize) -> f32 {
         match self {
             Self::PerChannel(v) => v[i].level_dbfs(),
@@ -228,14 +237,15 @@ fn run_front_end(
     let mut health = if collect_health { Some(vec![ChannelHealth::default(); nch]) } else { None };
 
     loop {
-        let n = match src.read(&mut buf) {
-            Ok(n) => n,
-            Err(SdrError::EndOfStream) => break,
+        // The pass after the last read drains what the front end still holds.
+        let (n, at_end) = match src.read(&mut buf) {
+            Ok(n) => (n, false),
+            Err(SdrError::EndOfStream) => (0, true),
             Err(e) => return Err(e.to_string()),
         };
         let chunk = &buf[..n];
         let t0 = Instant::now();
-        let out = dec.process(chunk);
+        let out = if at_end { dec.finish() } else { dec.process(chunk) };
         cpu += t0.elapsed();
         n0 += n as u64;
         let time_s = n0 as f64 / rate;
@@ -265,6 +275,9 @@ fn run_front_end(
             for (ch, slot) in h.iter_mut().enumerate() {
                 slot.sample(dec.level_dbfs(ch), dec.noise_dbfs(ch));
             }
+        }
+        if at_end {
+            break;
         }
     }
 

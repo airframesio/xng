@@ -1,6 +1,7 @@
 //! Front-end selectivity regressions (PERF-20): a weak channel next to a
 //! strong neighbour, through the decoder the daemon builds
-//! ([`AcarsMultiChannelDecoder::new`]).
+//! ([`AcarsMultiChannelDecoder::new`], fast convolution) and through its
+//! channelizer fallback.
 //!
 //! The demod takes the AM envelope of whatever the front end hands it, so any
 //! neighbour energy left in the 24 kHz channel stream beats against the weak
@@ -12,6 +13,7 @@
 use num_complex::Complex;
 use std::f64::consts::TAU;
 use xng_mode_acars::modulate::{burst_iq, FrameSpec};
+use xng_dsp::Oversample;
 use xng_mode_acars::AcarsMultiChannelDecoder;
 
 const FS: f64 = 2_400_000.0;
@@ -92,6 +94,16 @@ const STRONG_SPEC: FrameSpec<'static> = FrameSpec {
     text: "STRONG NEIGHBOUR CHANNEL TRAFFIC 0123456789",
     etb: false,
 };
+
+/// The default front end (fast convolution) and the channelizer fallback.
+fn front_ends(s: &Scenario) -> [AcarsMultiChannelDecoder; 2] {
+    let offs = offsets(s);
+    let dflt = AcarsMultiChannelDecoder::new(FS, &offs).unwrap();
+    assert!(dflt.describe_front().starts_with("fastconv"), "{}", dflt.describe_front());
+    let chan =
+        AcarsMultiChannelDecoder::new_channelized_with_oversample(FS, &offs, Oversample::Twice);
+    [dflt, chan.unwrap()]
+}
 
 /// Weak-channel bursts decoded (CRC-OK, expected payload) by `dec`.
 fn weak_decodes(s: &Scenario, mut dec: AcarsMultiChannelDecoder) -> usize {
@@ -195,12 +207,17 @@ fn us_plan_weak_channel_survives_strong_acars_neighbour() {
         bursts: 40,
         seed: 11,
     };
-    let dec = AcarsMultiChannelDecoder::new(FS, &offsets(&s)).unwrap();
-    let front = dec.describe_front();
-    let got = weak_decodes(&s, dec);
-    eprintln!("{front}: {got}/{}", s.bursts);
-    // Floor a few bursts under the shared decimation's rate.
-    assert!(got >= 18, "{front}: weak channel decoded {got}/{} (floor 18)", s.bursts);
+    for dec in front_ends(&s) {
+        let front = dec.describe_front();
+        let got = weak_decodes(&s, dec);
+        eprintln!("{front}: {got}/{}", s.bursts);
+        // Floor a few bursts under the shared decimation's rate.
+        assert!(
+            got >= 18,
+            "{front}: weak channel decoded {got}/{} (floor 18)",
+            s.bursts
+        );
+    }
 }
 
 #[test]
@@ -219,10 +236,15 @@ fn weak_channel_survives_strong_voice_neighbour() {
         bursts: 40,
         seed: 12,
     };
-    let dec = AcarsMultiChannelDecoder::new(FS, &offsets(&s)).unwrap();
-    let front = dec.describe_front();
-    let got = weak_decodes(&s, dec);
-    eprintln!("{front}: {got}/{}", s.bursts);
-    // Floor a few bursts under the shared decimation's rate.
-    assert!(got >= 24, "{front}: weak channel decoded {got}/{} (floor 24)", s.bursts);
+    for dec in front_ends(&s) {
+        let front = dec.describe_front();
+        let got = weak_decodes(&s, dec);
+        eprintln!("{front}: {got}/{}", s.bursts);
+        // Floor a few bursts under the shared decimation's rate.
+        assert!(
+            got >= 24,
+            "{front}: weak channel decoded {got}/{} (floor 24)",
+            s.bursts
+        );
+    }
 }

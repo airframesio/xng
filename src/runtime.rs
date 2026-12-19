@@ -1370,54 +1370,68 @@ impl ModeChannel {
             return;
         }
         if let Self::AcarsShared(dec) = self {
-            // dec.process returns only channels that decoded a frame, sorted
-            // by channel index; walk it alongside k so quiet channels are
-            // still reported.
-            let mut decoded = dec.process(iq).into_iter().peekable();
-            for (k, &freq) in freqs.iter().enumerate() {
-                let frames = match decoded.peek() {
-                    Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                let (level, noise) = (dec.level_dbfs(k), dec.noise_dbfs(k));
-                let prov = base.for_channel(base_index + k, freq, xng_mode_acars::CHANNEL_RATE);
-                let seen = frames.len() as u64;
-                let ok = frames.iter().filter(|f| f.crc_ok).count() as u64;
-                let msgs: Vec<Message> = frames
-                    .iter()
-                    .map(|f| xng_mode_acars::to_message(f, freq, level, noise, prov.clone()))
-                    .collect();
-                out.push(ChannelOut { freq, level, msgs, seen, ok });
-            }
+            let decoded = dec.process(iq);
+            acars_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
         if let Self::Vdl2Shared(dec) = self {
-            // Same walk as `AcarsShared` above.
-            let mut decoded = dec.process(iq).into_iter().peekable();
-            for (k, &freq) in freqs.iter().enumerate() {
-                let frames = match decoded.peek() {
-                    Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                let level = dec.level_dbfs(k);
-                let prov = base.for_channel(base_index + k, freq, dec.channel_rate());
-                let seen = frames.len() as u64;
-                let ok = frames
-                    .iter()
-                    .filter(|f| f.acars.as_ref().map(|a| a.crc_ok).unwrap_or(true))
-                    .count() as u64;
-                let msgs: Vec<Message> = frames
-                    .iter()
-                    .map(|f| xng_mode_vdl2::to_message(f, freq, level, prov.clone()))
-                    .collect();
-                out.push(ChannelOut { freq, level, msgs, seen, ok });
-            }
+            let decoded = dec.process(iq);
+            vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
         let freq = freqs[0];
         let prov = base.for_channel(base_index, freq, self.channel_rate());
         let (msgs, seen, ok) = self.process(iq, freq, &prov);
         out.push(ChannelOut { freq, level: self.level(), msgs, seen, ok });
+    }
+}
+
+/// One `ChannelOut` per channel of a multi-channel ACARS decoder from what
+/// it decoded. `decoded` holds only channels that decoded a frame, sorted by
+/// channel index; walk it alongside k so quiet channels are still reported.
+fn acars_shared_out(
+    dec: &AcarsMultiChannelDecoder,
+    decoded: Vec<(usize, Vec<xng_mode_acars::frame::AcarsFrame>)>,
+    freqs: &[u64],
+    base_index: usize,
+    base: &SharedProvenance,
+    out: &mut Vec<ChannelOut>,
+) {
+    let mut decoded = decoded.into_iter().peekable();
+    for (k, &freq) in freqs.iter().enumerate() {
+        let frames = match decoded.peek() {
+            Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let (level, noise) = (dec.level_dbfs(k), dec.noise_dbfs(k));
+        let prov = base.for_channel(base_index + k, freq, xng_mode_acars::CHANNEL_RATE);
+        let seen = frames.len() as u64;
+        let ok = frames.iter().filter(|f| f.crc_ok).count() as u64;
+        let msgs: Vec<Message> = frames
+            .iter()
+            .map(|f| xng_mode_acars::to_message(f, freq, level, noise, prov.clone()))
+            .collect();
+        out.push(ChannelOut { freq, level, msgs, seen, ok });
+    }
+}
+
+/// As [`acars_shared_out`], for a multi-channel VDL2 decoder.
+fn vdl2_shared_out(
+    dec: &Vdl2MultiChannelDecoder,
+    decoded: Vec<(usize, Vec<xng_mode_vdl2::Vdl2Frame>)>,
+    freqs: &[u64],
+    base_index: usize,
+    base: &SharedProvenance,
+    out: &mut Vec<ChannelOut>,
+) {
+    let mut decoded = decoded.into_iter().peekable();
+    for (k, &freq) in freqs.iter().enumerate() {
+        let frames = match decoded.peek() {
+            Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        let prov = base.for_channel(base_index + k, freq, dec.channel_rate());
+        out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(k), &prov));
     }
 }
 
@@ -1451,6 +1465,12 @@ impl ModeChannel {
     /// last partial report interval, an EOT packet still held for its
     /// trailer vote.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        // Multi-channel ACARS: the fast-convolution front end's last partial block.
+        if let Self::AcarsShared(dec) = self {
+            let decoded = dec.finish();
+            acars_shared_out(dec, decoded, freqs, base_index, base, out);
+            return;
+        }
         // VDL2: a timing retry, or a burst cut off, still waiting on samples.
         if let Self::Vdl2(dec) = self {
             let freq = freqs[0];
@@ -1459,17 +1479,11 @@ impl ModeChannel {
             out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(), &prov));
             return;
         }
+        // Multi-channel VDL2: the front end's last partial block, then each demod's held burst. One row per
+        // channel, in order: rows map to channels by position.
         if let Self::Vdl2Shared(dec) = self {
-            // One row per channel, in order: rows map to channels by position.
-            let mut decoded = dec.finish().into_iter().peekable();
-            for (k, &freq) in freqs.iter().enumerate() {
-                let frames = match decoded.peek() {
-                    Some((ci, _)) if *ci == k => decoded.next().map(|(_, f)| f).unwrap_or_default(),
-                    _ => Vec::new(),
-                };
-                let prov = base.for_channel(base_index + k, freq, dec.channel_rate());
-                out.push(vdl2_channel_out(&frames, freq, dec.level_dbfs(k), &prov));
-            }
+            let decoded = dec.finish();
+            vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
         if let Self::IridiumWide(dec) = self {

@@ -312,6 +312,9 @@ fn multi_fronts(fs: f64, offsets: &[f64]) -> Vec<(&'static str, Vdl2MultiChannel
         ("new", Vdl2MultiChannelDecoder::new(fs, offsets).unwrap()),
         ("new_shared", Vdl2MultiChannelDecoder::new_shared(fs, offsets).unwrap()),
     ];
+    if let Ok(d) = Vdl2MultiChannelDecoder::new_fastconv(fs, offsets) {
+        v.push(("new_fastconv", d));
+    }
     if let Ok(d) = Vdl2MultiChannelDecoder::new_channelized(fs, offsets) {
         v.push(("new_channelized", d));
     }
@@ -323,13 +326,12 @@ fn multi_fronts(fs: f64, offsets: &[f64]) -> Vec<(&'static str, Vdl2MultiChannel
     v
 }
 
-/// The default front end on the live 7-channel plan is the 2× oversampled
-/// channelizer (PERF-20).
+/// The default front end on the live 7-channel plan is fast convolution.
 #[test]
-fn multi_channel_default_front_is_oversampled_channelizer() {
+fn multi_channel_default_front_is_fastconv() {
     let dec = Vdl2MultiChannelDecoder::new(2_400_000.0, &PLAN_OFFSETS).unwrap();
     let front = dec.describe_front();
-    assert!(front.starts_with("channelized ") && front.contains("Twice"), "got {front}");
+    assert!(front.starts_with("fastconv "), "got {front}");
 }
 
 /// A plan the 2× channelizer cannot serve falls back to the shared
@@ -493,4 +495,36 @@ fn multi_channel_rejects_adjacent_channel() {
             "{name}: strong burst lost"
         );
     }
+}
+
+/// A burst that ends just before the end of a finite capture: the fast
+/// convolution still holds its end in a partial block after `process`, and
+/// `finish` decodes it, as the channelizer does without one.
+#[test]
+fn multi_channel_finish_decodes_a_burst_at_end_of_stream() {
+    use xng_mode_vdl2::modulate::burst_iq_shaped;
+    const FS: f64 = 2_400_000.0;
+    let truth = chan_frame(3);
+    let burst = burst_iq_shaped(std::slice::from_ref(&truth), FS, PLAN_OFFSETS[3], 0.3);
+    let mut iq = vec![Complex::new(0.0f32, 0.0); 100_000];
+    iq.extend(&burst);
+    iq.extend(vec![Complex::new(0.0f32, 0.0); (FS * 0.002) as usize]);
+    let mut noise = Noise(0x5eed_f00d_0123_4567);
+    for s in &mut iq {
+        *s += Complex::new(noise.next() * 0.01, noise.next() * 0.01);
+    }
+    let hit = |got: &[(usize, Vec<u8>)]| got.iter().any(|(ch, raw)| *ch == 3 && is_frame(raw, &truth));
+
+    let mut fc = Vdl2MultiChannelDecoder::new_fastconv(FS, &PLAN_OFFSETS).unwrap();
+    let mut got = run_multi(&mut fc, &iq);
+    assert!(!hit(&got), "the burst's end was not held back; the test no longer covers finish");
+    for (ch, frames) in fc.finish() {
+        got.extend(frames.into_iter().map(|f| (ch, f.avlc.raw)));
+    }
+    assert!(hit(&got), "finish did not decode the burst at end of stream");
+
+    let mut ch =
+        Vdl2MultiChannelDecoder::new_channelized_with_oversample(FS, &PLAN_OFFSETS, Oversample::Twice)
+            .unwrap();
+    assert!(hit(&run_multi(&mut ch, &iq)), "channelizer missed it too");
 }

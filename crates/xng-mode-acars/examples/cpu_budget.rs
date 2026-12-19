@@ -124,20 +124,29 @@ fn main() {
     let nch = offs.len();
     println!("ACARS CPU budget — {nch} ch, {FS:.0} S/s, {DUR_S} s capture (noise)\n");
 
-    let Ok(mut full) = AcarsMultiChannelDecoder::new(FS, &offs) else {
+    if let Ok(mut fc) = AcarsMultiChannelDecoder::new(FS, &offs) {
+        let t = best(|| {
+            fc.process(&cap);
+        });
+        line(&format!("TOTAL end-to-end, default ({})", fc.describe_front()), t);
+    }
+
+    // The rest of the budget breaks down the channelizer front end (the
+    // fallback when no fast-convolution block size serves the rate).
+    let Ok(mut full) =
+        AcarsMultiChannelDecoder::new_channelized_with_oversample(FS, &offs, Oversample::Twice)
+    else {
         eprintln!("could not build the multi-channel decoder for this plan");
         return;
     };
     let total = best(|| {
         full.process(&cap);
     });
-    line("TOTAL end-to-end", total);
+    line("TOTAL end-to-end, channelizer", total);
 
-    // `AcarsMultiChannelDecoder::new` builds a 2x oversampled `ChannelizedDdc`
-    // (falling back to `SharedDdc` only if that bank is rejected). The rows
-    // below have to time THAT bank, not a critically sampled one, or "back
-    // end = total - front" is charging the wrong stage for the oversample's
-    // extra polyphase/FFT work.
+    // The rows below have to time the 2x oversampled bank, not a critically
+    // sampled one, or "back end = total - front" is charging the wrong stage
+    // for the oversample's extra polyphase/FFT work.
     let front_desc = full.describe_front();
     assert!(
         front_desc.starts_with("channelized "),
@@ -158,7 +167,7 @@ fn main() {
     assert_eq!(
         format!("channelized {cd_desc}"),
         front_desc,
-        "this ChannelizedDdc must match AcarsMultiChannelDecoder::new's front end exactly"
+        "this ChannelizedDdc must match the decoder's channelizer front end exactly"
     );
     let mut chans: Vec<Vec<Complex<f32>>> = vec![Vec::new(); nch];
     let front = best(|| {

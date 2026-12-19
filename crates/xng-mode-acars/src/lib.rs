@@ -16,7 +16,7 @@ pub mod sublabel;
 
 use chrono::Utc;
 use num_complex::Complex;
-use xng_dsp::{ChannelizedDdc, Ddc, Oversample, SharedDdc};
+use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, Oversample, SharedDdc};
 use xng_types::{
     AcarsCore, DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality,
 };
@@ -163,6 +163,7 @@ impl ChannelBack {
 enum Front {
     Channelized(ChannelizedDdc),
     Shared(SharedDdc),
+    FastConv(FastConvDdc),
 }
 
 impl Front {
@@ -170,6 +171,20 @@ impl Front {
         match self {
             Self::Channelized(c) => c.process(input, out),
             Self::Shared(s) => s.process(input, out),
+            Self::FastConv(f) => f.process(input, out),
+        }
+    }
+
+    /// End of stream: emit what the front end still holds. Only the fast
+    /// convolution holds whole blocks back; the filter banks' tails are a
+    /// filter delay, as for a single-channel `Ddc`. True when it emitted.
+    fn flush(&mut self, out: &mut [Vec<Complex<f32>>]) -> bool {
+        match self {
+            Self::FastConv(f) => {
+                f.flush(out);
+                true
+            }
+            Self::Channelized(_) | Self::Shared(_) => false,
         }
     }
 }
@@ -190,11 +205,13 @@ impl AcarsMultiChannelDecoder {
     /// center relative to the capture center (Hz). Requires `input_rate` ≥ the
     /// 24 kHz channel rate and wide enough to span every channel.
     ///
-    /// Uses the 2× oversampled channelizer front end ([`Oversample::Twice`]),
-    /// falling back to the shared-decimation front end if the channelizer
-    /// cannot be built for this rate/offset set.
+    /// Uses the fast-convolution front end ([`FastConvDdc`]): one FFT per
+    /// block of the capture serves every channel, which costs a fraction of
+    /// a filter bank on the RTL-SDR and Airspy rates people run. Falls back
+    /// to the 2× oversampled channelizer ([`Oversample::Twice`]) when no
+    /// block size serves the rate, then to the shared decimation.
     ///
-    /// Either bank filters each channel to ±[`CHANNEL_PASSBAND_HZ`] before
+    /// Every front end filters each channel to ±[`CHANNEL_PASSBAND_HZ`] before
     /// the demod, which takes the envelope of whatever it is handed: with
     /// only the bin's anti-alias stage, a strong neighbour 5–12 kHz away
     /// swamped a weak channel the shared decimation still decoded (PERF-20).
@@ -206,6 +223,9 @@ impl AcarsMultiChannelDecoder {
     /// decimation on every neighbour/offset case of the `acars_interf`
     /// harness.
     pub fn new(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
+        if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
+            return Ok(d);
+        }
         let front = match ChannelizedDdc::with_oversample(
             input_rate,
             CHANNEL_RATE,
@@ -226,6 +246,19 @@ impl AcarsMultiChannelDecoder {
                 )?,
             ),
         };
+        let backs = offsets.iter().map(|_| ChannelBack::new()).collect();
+        let channel_bufs = offsets.iter().map(|_| Vec::new()).collect();
+        Ok(Self { front, backs, channel_bufs })
+    }
+
+    /// Build with the fast-convolution front end explicitly (no fallback).
+    pub fn new_fastconv(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
+        let front = Front::FastConv(FastConvDdc::new(
+            input_rate,
+            CHANNEL_RATE,
+            offsets,
+            CHANNEL_PASSBAND_HZ,
+        )?);
         let backs = offsets.iter().map(|_| ChannelBack::new()).collect();
         let channel_bufs = offsets.iter().map(|_| Vec::new()).collect();
         Ok(Self { front, backs, channel_bufs })
@@ -279,6 +312,7 @@ impl AcarsMultiChannelDecoder {
         match &self.front {
             Front::Channelized(c) => format!("channelized {}", c.describe()),
             Front::Shared(_) => "shared".to_string(),
+            Front::FastConv(f) => format!("fastconv {}", f.describe()),
         }
     }
 
@@ -299,6 +333,20 @@ impl AcarsMultiChannelDecoder {
     /// `(i, frames)` for every channel that produced any.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
         self.front.process(input, &mut self.channel_bufs);
+        self.run_backs()
+    }
+
+    /// End of stream: decode what the front end still holds (the fast
+    /// convolution's last partial block). Same output as [`Self::process`].
+    pub fn finish(&mut self) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
+        if self.front.flush(&mut self.channel_bufs) {
+            self.run_backs()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn run_backs(&mut self) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
         let mut out = Vec::new();
         for (i, (back, buf)) in self.backs.iter_mut().zip(self.channel_bufs.iter()).enumerate() {
             let frames = back.process(buf);

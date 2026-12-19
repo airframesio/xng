@@ -119,6 +119,27 @@ impl FrontEnd {
             self.record(i, now, rssi, frames);
         }
     }
+
+    /// End of capture: what each decoder still holds (the fast convolution's
+    /// last partial block, a timing retry, a burst cut off).
+    fn finish(&mut self, now: f64) {
+        let t0 = Instant::now();
+        let results: Vec<(usize, f32, Vec<Vdl2Frame>)> = match &mut self.dec {
+            Under::PerChannel(decs) => decs
+                .iter_mut()
+                .enumerate()
+                .map(|(i, d)| (i, d.level_dbfs(), d.finish()))
+                .filter(|(_, _, f)| !f.is_empty())
+                .collect(),
+            Under::Multi(d) => {
+                d.finish().into_iter().map(|(i, frames)| (i, d.level_dbfs(i), frames)).collect()
+            }
+        };
+        self.cpu += t0.elapsed();
+        for (i, rssi, frames) in results {
+            self.record(i, now, rssi, frames);
+        }
+    }
 }
 
 /// Frame identity for set comparisons: `(channel, raw bytes)`.
@@ -387,6 +408,9 @@ fn main() {
             f.feed(chunk, now);
         }
         blocks += 1;
+    }
+    for f in &mut fronts {
+        f.finish(samples_seen as f64 / rate);
     }
     let io_wall = io_t0.elapsed();
 
