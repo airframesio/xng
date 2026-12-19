@@ -136,7 +136,9 @@ fn main() {
         d.hold_squelch_open(true);
         d.set_timing_retry(retry);
         sent += msgs.len();
-        for f in iq.chunks(1024).flat_map(|c| d.process(c)) {
+        let mut got: Vec<_> = iq.chunks(1024).flat_map(|c| d.process(c)).collect();
+        got.extend(d.finish());
+        for f in got {
             if !f.crc_ok {
                 continue;
             }

@@ -62,6 +62,12 @@ impl AcarsChannelDecoder {
         self.back.process(channel)
     }
 
+    /// End of stream: report the failures the deframer still holds back
+    /// (oldest first, each after its timing retry).
+    pub fn finish(&mut self) -> Vec<frame::AcarsFrame> {
+        self.back.finish()
+    }
+
     /// Hold the presence gate open, disabling the squelch for this channel.
     ///
     /// The gate is a CPU optimisation, not a decode decision, so it must be
@@ -133,6 +139,13 @@ fn same_frame(a: &frame::AcarsFrame, b: &frame::AcarsFrame) -> bool {
         && a.flight == b.flight
         && a.text == b.text
         && a.more_to_come == b.more_to_come
+}
+
+/// Whether a failed window with no frame of its own goes before the failures
+/// the deframer released on the same bit: it does when it started earlier
+/// than the first of them (or there are none).
+fn lone_window_first(window: (u64, u64), first_orphan: Option<(u64, u64)>) -> bool {
+    first_orphan.is_none_or(|o| window.0 < o.0)
 }
 
 /// A live CRC-valid frame is the block the retry already reported only if it
@@ -250,6 +263,23 @@ impl ChannelBack {
         None
     }
 
+    /// Report the failures the deframer held back and then let go, oldest
+    /// first: each one, or what the timing retry makes of it.
+    fn drain_orphans(&mut self, frames: &mut Vec<frame::AcarsFrame>) {
+        while let Some((of, (s_pos, e_pos))) = self.deframer.take_orphan_window() {
+            let rf = if self.timing_retry { self.retry_window(s_pos, e_pos) } else { None };
+            frames.push(rf.unwrap_or(of));
+        }
+    }
+
+    /// End of stream: the failures the deframer still holds back.
+    fn finish(&mut self) -> Vec<frame::AcarsFrame> {
+        self.deframer.end_stream();
+        let mut frames = Vec::new();
+        self.drain_orphans(&mut frames);
+        frames
+    }
+
     /// Feed already-downconverted 24 kHz channel IQ; return completed frames.
     ///
     /// Walked in [`INTERLOCK_BLOCK`] pieces so the deframer interlock is
@@ -272,13 +302,19 @@ impl ChannelBack {
                 let soft = self.soft_buf[i];
                 let pos = self.pos_buf[i];
                 let emitted = self.deframer.push_bit_soft_pos(bit, soft, pos);
-                let failed = self.deframer.take_failed_window();
+                let mut failed = self.deframer.take_failed_window();
+                // A window that failed with no frame of its own (a shelf that
+                // ran away holding nothing back) is retried before failures
+                // released on the same bit if it is older than them.
+                if emitted.is_none() && self.timing_retry {
+                    if let Some(w) = failed.filter(|&w| lone_window_first(w, self.deframer.next_orphan_window())) {
+                        frames.extend(self.retry_window(w.0, w.1));
+                        failed = None;
+                    }
+                }
                 // A failure the deframer held back and then lost behind a
                 // restart came first: report it, or what the retry makes of it.
-                while let Some((of, (s_pos, e_pos))) = self.deframer.take_orphan_window() {
-                    let rf = if self.timing_retry { self.retry_window(s_pos, e_pos) } else { None };
-                    frames.push(rf.unwrap_or(of));
-                }
+                self.drain_orphans(&mut frames);
                 if let Some(f) = emitted {
                     if f.crc_ok {
                         self.last_ok_end = pos;
@@ -506,11 +542,19 @@ impl AcarsMultiChannelDecoder {
     /// End of stream: decode what the front end still holds (the fast
     /// convolution's last partial block). Same output as [`Self::process`].
     pub fn finish(&mut self) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
-        if self.front.flush(&mut self.channel_bufs) {
-            self.run_backs()
-        } else {
-            Vec::new()
+        let mut out = if self.front.flush(&mut self.channel_bufs) { self.run_backs() } else { Vec::new() };
+        // Then the failures each deframer still holds back.
+        for (i, back) in self.backs.iter_mut().enumerate() {
+            let frames = back.finish();
+            if frames.is_empty() {
+                continue;
+            }
+            match out.iter_mut().find(|(j, _)| *j == i) {
+                Some((_, v)) => v.extend(frames),
+                None => out.push((i, frames)),
+            }
         }
+        out
     }
 
     fn run_backs(&mut self) -> Vec<(usize, Vec<frame::AcarsFrame>)> {
@@ -624,6 +668,15 @@ mod retry_copy_tests {
             fixed_bits: 0,
             raw: Vec::new(),
         }
+    }
+
+    #[test]
+    fn an_older_lone_window_is_retried_before_newer_released_failures() {
+        // A runaway shelf synced at 1,000; a failure behind it at 5,000.
+        assert!(lone_window_first((1_000, 30_000), Some((5_000, 9_000))));
+        // A newer window waits for the older released failures.
+        assert!(!lone_window_first((9_000, 12_000), Some((5_000, 9_000))));
+        assert!(lone_window_first((9_000, 12_000), None));
     }
 
     #[test]

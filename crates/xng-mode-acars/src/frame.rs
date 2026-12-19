@@ -232,6 +232,28 @@ impl Deframer {
         self.orphans.pop_front().map(|(f, _)| f)
     }
 
+    /// End of input: every failure still held back comes out through
+    /// [`Self::take_orphan`], oldest first (the shelved block's, those waiting
+    /// behind it, then this collector's own), and the deframer goes back to
+    /// hunting. A block cut off mid-way without a terminator is not a frame.
+    pub fn end_stream(&mut self) {
+        if let Some(mut old) = self.shelved.take() {
+            if let Some(h) = old.withheld.take() {
+                self.orphans.push_back(h);
+            }
+            self.release_behind_shelf(false);
+        }
+        if let Some(h) = self.withheld.take() {
+            self.orphans.push_back(h);
+        }
+        self.state = State::Hunt;
+    }
+
+    /// The window of the next failure [`Self::take_orphan_window`] would give.
+    pub(crate) fn next_orphan_window(&self) -> Option<(u64, u64)> {
+        self.orphans.front().map(|(_, w)| *w)
+    }
+
     /// [`Self::take_orphan`] with the block's filtered-stream window, for the
     /// timing retry.
     pub(crate) fn take_orphan_window(&mut self) -> Option<(AcarsFrame, (u64, u64))> {
@@ -1275,6 +1297,42 @@ mod tests {
         // C keeps its own window for the retry.
         assert_eq!(out[c_out].1.map(|w| w.0), Some(c_sync), "{out:?}");
         assert!(out.iter().all(|(f, _)| !f.crc_ok), "{texts:?}");
+    }
+
+    #[test]
+    fn the_end_of_input_releases_failures_still_held_behind_a_shelf() {
+        // As above, but the input stops while A's shelf is still open: A, B
+        // and C all come out, oldest first, once the stream ends.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut c = frame_octets(&FrameSpec { text: "QRSTUVWX", ..downlink_spec() });
+        let at = c.iter().position(|o| o & 0x7F == b'T').unwrap();
+        c[at] ^= 0x03;
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("ABCDEFGH", 'F')));
+        bits.extend([1, 0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("WXYZ1234", 'Z')));
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&c));
+        bits.extend(vec![1u8; 32]); // far short of the shelf running away
+
+        let mut d = Deframer::new();
+        let mut out = Vec::new();
+        for (pos, &b) in bits.iter().enumerate() {
+            let f = d.push_bit_soft_pos(b, f32::INFINITY, pos as u64);
+            out.extend(std::iter::from_fn(|| d.take_orphan()));
+            out.extend(f);
+        }
+        assert!(out.is_empty(), "nothing is out while the shelf is open: {out:?}");
+        d.end_stream();
+        let texts: Vec<_> = std::iter::from_fn(|| d.take_orphan()).map(|f| f.text).collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(&texts[..2], ["ABCDE", "WXY"]);
+        assert!(texts[2].starts_with("QRS"), "{texts:?}");
+        assert!(!d.is_collecting());
     }
 
     #[test]

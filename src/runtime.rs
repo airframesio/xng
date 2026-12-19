@@ -1471,6 +1471,18 @@ impl ModeChannel {
             acars_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
+        // ACARS: failures the deframer still holds back.
+        if let Self::Acars(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_acars::CHANNEL_RATE);
+            let frames = dec.finish();
+            let (level, noise) = (dec.level_dbfs(), dec.noise_dbfs());
+            let seen = frames.len() as u64;
+            let ok = frames.iter().filter(|f| f.crc_ok).count() as u64;
+            let msgs = frames.iter().map(|f| xng_mode_acars::to_message(f, freq, level, noise, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
         // VDL2: a timing retry, or a burst cut off, still waiting on samples.
         if let Self::Vdl2(dec) = self {
             let freq = freqs[0];
