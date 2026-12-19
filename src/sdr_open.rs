@@ -64,6 +64,12 @@ pub fn open_sdr_for(
                 return Ok((Box::new(src), "airspy"));
             }
         }
+        Some("hackrf") if !args.force_soapy => {
+            #[cfg(feature = "hackrf")]
+            {
+                return open_hackrf(&args, sample_rate, center_hz, gain, mode);
+            }
+        }
         Some("airspyhf") if !args.force_soapy => {
             #[cfg(feature = "airspyhf")]
             {
@@ -90,6 +96,99 @@ pub fn open_sdr_for(
         _ => {}
     }
     open_soapy(&args, sample_rate, center_hz, gain, mode)
+}
+
+/// The native HackRF backend: `gain.AMP` / `gain.LNA` / `gain.VGA` (or an
+/// overall `gain`) set the stages, `ppm` corrects the radio's clock at the
+/// source, `bandwidth` the baseband filter, `bias` the antenna power, and
+/// `offset` a frequency converter. With no gain given, the per-mode
+/// defaults of [`crate::sdr_defaults::hackrf_gains`] apply, as on SoapySDR.
+#[cfg(feature = "hackrf")]
+fn open_hackrf(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+    mode: Option<xng_types::Mode>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    use xng_sdr::hackrf::{HackrfConfig, HackrfIqSource};
+    if args.antenna.is_some() || !args.settings.is_empty() {
+        tracing::warn!("--sdr antenna/set.* keys are SoapySDR keys and are ignored by the native hackrf backend");
+    }
+    let hw_gain = hackrf_gain(args, gain, mode)?;
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let cfg = HackrfConfig {
+        serial: args.serial.clone(),
+        sample_rate,
+        center_freq_hz: tuned,
+        gain: hw_gain.clone(),
+        baseband_filter_hz: Some(args.bandwidth_hz.unwrap_or_else(|| crate::sdr_defaults::hackrf_filter_hz(sample_rate))),
+        bias: args.bias.unwrap_or(false),
+        ppm: args.ppm.unwrap_or(0.0),
+    };
+    let src = HackrfIqSource::open(&cfg)?;
+    tracing::info!(
+        "hackrf (native, libhackrf {}): {hw_gain}, filter {:.2} MHz{}{}",
+        xng_sdr::hackrf::lib_version().0,
+        HackrfIqSource::filter_for(cfg.baseband_filter_hz.unwrap_or(0.0)) as f64 / 1e6,
+        if cfg.ppm != 0.0 { format!(", clock corrected {:+.3} ppm", cfg.ppm) } else { String::new() },
+        if cfg.bias { ", bias tee on" } else { "" }
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "hackrf"));
+    }
+    Ok((Box::new(src), "hackrf"))
+}
+
+/// The native HackRF's stage gains for `--sdr` and `--gain`: named
+/// `gain.AMP`/`gain.LNA`/`gain.VGA` stages win; stages not named come from
+/// the overall gain when there is one (as SoapySDR applies it, then the named
+/// stages over it), else from the mode's defaults.
+#[cfg(feature = "hackrf")]
+fn hackrf_gain(
+    args: &crate::sdr_args::SdrArgs,
+    gain: Option<f64>,
+    mode: Option<xng_types::Mode>,
+) -> anyhow::Result<xng_sdr::hackrf::HackrfGain> {
+    use xng_sdr::hackrf::HackrfGain;
+    let stage = |name: &str| {
+        args.gain_elements.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, db)| *db)
+    };
+    let unknown: Vec<&str> = args
+        .gain_elements
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !["amp", "lna", "vga"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!("--sdr gain.{}: the HackRF has gain.AMP, gain.LNA and gain.VGA", unknown.join(", gain."));
+    }
+    Ok(if !args.gain_elements.is_empty() {
+        let overall = gain.map(HackrfGain::from_total);
+        let defaults = crate::sdr_defaults::hackrf_gains(mode, args.bias == Some(true));
+        let def = |name: &str| match &overall {
+            Some(g) => match name {
+                "AMP" => if g.amp { xng_sdr::hackrf::AMP_DB as f64 } else { 0.0 },
+                "LNA" => g.lna_db as f64,
+                _ => g.vga_db as f64,
+            },
+            None => defaults.and_then(|d| d.iter().find(|(n, _)| *n == name).map(|(_, db)| *db)).unwrap_or(0.0),
+        };
+        HackrfGain::from_stages(
+            stage("amp").unwrap_or_else(|| def("AMP")),
+            stage("lna").unwrap_or_else(|| def("LNA")),
+            stage("vga").unwrap_or_else(|| def("VGA")),
+        )
+    } else if let Some(g) = gain {
+        HackrfGain::from_total(g)
+    } else if let Some(d) = crate::sdr_defaults::hackrf_gains(mode, args.bias == Some(true)) {
+        let g = HackrfGain::from_stages(d[0].1, d[1].1, d[2].1);
+        tracing::info!("HackRF: no gain set, using {g} for {}", mode.map(|m| m.as_str()).unwrap_or("this mode"));
+        g
+    } else {
+        HackrfGain::from_stages(0.0, 32.0, 20.0)
+    })
 }
 
 /// Say where a frequency converter puts the radio, once at open.
@@ -175,6 +274,20 @@ pub fn device_gain(sdr: &str) -> Option<String> {
             && args.airspy_gain.is_set()
         {
             return Some(airspy_gain(&args.airspy_gain, None).to_string());
+        }
+    }
+    // The native HackRF with all three stages named: an overall gain then
+    // sets nothing.
+    #[cfg(feature = "hackrf")]
+    {
+        let args = crate::sdr_args::SdrArgs::parse(sdr);
+        let named = |k: &str| args.gain_elements.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+        if args.errors.is_empty()
+            && !args.force_soapy
+            && args.driver.as_deref() == Some("hackrf")
+            && ["amp", "lna", "vga"].iter().all(|k| named(k))
+        {
+            return hackrf_gain(&args, None, None).ok().map(|g| g.to_string());
         }
     }
     let _ = sdr;
@@ -351,5 +464,35 @@ mod airspy_tests {
             g("driver=airspy,lna=14,mixer=12,vga=10", None),
             AirspyGain::Manual { lna: 14, mixer: 12, vga: 10 }
         );
+    }
+}
+
+#[cfg(all(test, feature = "hackrf"))]
+mod hackrf_tests {
+    use super::{device_gain, hackrf_gain};
+    use crate::sdr_args::SdrArgs;
+    use xng_types::Mode;
+
+    fn g(sdr: &str, gain: Option<f64>) -> String {
+        hackrf_gain(&SdrArgs::parse(sdr), gain, Some(Mode::AcarsPoa)).unwrap().to_string()
+    }
+
+    #[test]
+    fn an_overall_gain_fills_the_stages_the_device_string_leaves_out() {
+        // As SoapySDR does: the overall gain spread first, the named stage over it.
+        assert_eq!(g("driver=hackrf", Some(40.0)), "AMP 14 dB, LNA 24 dB, VGA 2 dB");
+        assert_eq!(g("driver=hackrf,gain.VGA=10", Some(40.0)), "AMP 14 dB, LNA 24 dB, VGA 10 dB");
+        // So each step of a gain sweep still moves the unnamed stages.
+        assert_eq!(g("driver=hackrf,gain.VGA=10", Some(20.0)), "AMP 14 dB, LNA 0 dB, VGA 10 dB");
+        // With no overall gain, unnamed stages keep the mode's defaults.
+        assert_eq!(g("driver=hackrf,gain.VGA=10", None), "AMP 0 dB, LNA 32 dB, VGA 10 dB");
+        assert!(hackrf_gain(&SdrArgs::parse("driver=hackrf,gain.IFGR=20"), None, None).is_err());
+    }
+
+    #[test]
+    fn all_three_named_stages_are_a_device_gain() {
+        assert!(device_gain("driver=hackrf,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_some());
+        assert!(device_gain("driver=hackrf,gain.LNA=24,gain.VGA=20").is_none());
+        assert!(device_gain("driver=hackrf,backend=soapy,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_none());
     }
 }
