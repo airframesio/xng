@@ -1748,19 +1748,7 @@ pub(crate) fn spawn_outputs(
             output_tasks.push(tokio::spawn(crate::outputs::airframes::run(rx, router)));
         }
     }
-    if let Some(addr) = outputs.sbs.clone() {
-        let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(crate::outputs::sbs::run(rx, addr)));
-    }
-    if let Some(addr) = outputs.beast.clone() {
-        let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(crate::outputs::beast::run(rx, addr)));
-    }
-    if let Some(addr) = outputs.nmea_tcp.clone() {
-        let rx = bus.subscribe();
-        let tags = outputs.nmea_tag_blocks;
-        output_tasks.push(tokio::spawn(crate::outputs::nmea_tcp::run(rx, addr, tags)));
-    }
+    output_tasks.extend(spawn_servers(bus, outputs));
     if let Some(target) = outputs.nmea_udp.clone() {
         let rx = bus.subscribe();
         let tags = outputs.nmea_tag_blocks;
@@ -1807,6 +1795,29 @@ pub(crate) fn spawn_outputs(
     crate::outputs::sonde::spawn(bus, &outputs.sonde, sonde_session, receiver, &mut output_tasks);
     spawn_airband_outputs(bus, &outputs.airband, station, sessions, &mut output_tasks);
     output_tasks
+}
+
+/// The TCP server outputs. Unlike the rest, they don't end when the bus
+/// closes.
+pub(crate) fn spawn_servers(
+    bus: &MessageBus,
+    outputs: &OutputConfig,
+) -> Vec<tokio::task::JoinHandle<Result<(), std::io::Error>>> {
+    let mut tasks = Vec::new();
+    if let Some(addr) = outputs.sbs.clone() {
+        let rx = bus.subscribe();
+        tasks.push(tokio::spawn(crate::outputs::sbs::run(rx, addr)));
+    }
+    if let Some(addr) = outputs.beast.clone() {
+        let rx = bus.subscribe();
+        tasks.push(tokio::spawn(crate::outputs::beast::run(rx, addr)));
+    }
+    if let Some(addr) = outputs.nmea_tcp.clone() {
+        let rx = bus.subscribe();
+        let tags = outputs.nmea_tag_blocks;
+        tasks.push(tokio::spawn(crate::outputs::nmea_tcp::run(rx, addr, tags)));
+    }
+    tasks
 }
 
 /// Airband audio outputs. They read the audio hub and end when the bus

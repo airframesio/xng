@@ -201,14 +201,8 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
         let stop = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
-        });
+        // A second Ctrl-C quits if an output cannot drain.
+        crate::runtime::spawn_interrupt_handler(stop.clone(), "wifi");
         let worker = tokio::task::spawn_blocking({
             let (bus, stop) = (bus.clone(), stop.clone());
             move || -> anyhow::Result<String> {

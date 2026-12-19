@@ -195,6 +195,9 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
             }
         });
         let mut sent = 0u64;
+        // A second Ctrl-C quits if an output cannot drain.
+        crate::runtime::spawn_interrupt_handler(stop.clone(), "ble-sniff");
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(200));
         loop {
             tokio::select! {
                 m = rx.recv() => match m {
@@ -207,15 +210,17 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
                     }
                     None => break,
                 },
-                _ = tokio::signal::ctrl_c() => {
-                    stop.store(true, Ordering::Relaxed);
-                    break;
+                _ = tick.tick() => {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                 }
             }
         }
         drop(rx);
-        finish_outputs(bus, tasks).await;
+        // Read before the drain: a signal during it must not hide a capture error.
         let stopped = stop.load(Ordering::Relaxed);
+        finish_outputs(bus, tasks).await;
         if stopped {
             // The reader may be blocked on a quiet input; do not wait.
             tracing::info!("ble-sniff: stopped, {sent} message(s)");
