@@ -63,7 +63,7 @@ use std::collections::VecDeque;
 use xng_dsp::{lowpass_taps, Fir, Nco};
 
 const BAUD: f64 = 2400.0;
-const SAMPLES_PER_BIT: usize = 10;
+pub(crate) const SAMPLES_PER_BIT: usize = 10;
 const TONE_MID_HZ: f64 = 1800.0;
 const AUDIO_LPF_CUTOFF: f64 = 1300.0;
 /// Sizing here is set by **sensitivity**, not by image rejection: 51 taps

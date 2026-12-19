@@ -130,6 +130,13 @@ pub struct Deframer {
     /// Filtered-stream window `(sync_pos, end_pos)` of the most recent failed
     /// or silently dropped block, consumed by [`Self::take_failed_window`].
     failed_window: Option<(u64, u64)>,
+    /// Sync position of the block behind the most recently returned frame
+    /// (see [`Self::emitted_sync_pos`]).
+    emitted_sync: u64,
+    /// A CRC-failed block held back at a bad-parity terminator while
+    /// collection runs on for the real one, with its `(sync_pos, end_pos)`:
+    /// returned (and retried) after all if the block then runs away.
+    withheld: Option<(AcarsFrame, (u64, u64))>,
 }
 
 impl Deframer {
@@ -147,6 +154,8 @@ impl Deframer {
             restart_on_sync: true,
             sync_pos: 0,
             failed_window: None,
+            emitted_sync: 0,
+            withheld: None,
         }
     }
 
@@ -189,6 +198,13 @@ impl Deframer {
         self.failed_window.take()
     }
 
+    /// Filtered-stream sync position of the block behind the frame the last
+    /// [`Self::push_bit_soft_pos`] returned, so a caller can tie the frame to
+    /// one transmission.
+    pub(crate) fn emitted_sync_pos(&self) -> u64 {
+        self.emitted_sync
+    }
+
     /// [`Self::push_bit_soft`] with the bit's filtered-stream sample position,
     /// recorded in a failed block's window.
     pub(crate) fn push_bit_soft_pos(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
@@ -202,22 +218,28 @@ impl Deframer {
                 }
             }
         }
-        let (shelved_frame, shelved_window) = match self.shelved.as_mut() {
+        let (shelved_frame, shelved_window, shelved_sync) = match self.shelved.as_mut() {
             Some(old) => {
                 let f = old.step(bit, soft, pos);
                 let w = old.failed_window.take();
+                let sync = old.sync_pos;
                 if !old.is_collecting() {
                     self.shelved = None;
                 }
-                (f, w)
+                (f, w, sync)
             }
-            None => (None, None),
+            None => (None, None, 0),
         };
         let frame = self.step(bit, soft, pos);
         if let Some(f) = shelved_frame.filter(|f| f.crc_ok) {
             // The shelved block was real; the sync inside it was a bit error.
             self.state = State::Hunt;
+            self.withheld = None;
+            self.emitted_sync = shelved_sync;
             return Some(f);
+        }
+        if frame.is_some() {
+            self.emitted_sync = self.sync_pos;
         }
         if frame.as_ref().is_some_and(|f| f.crc_ok) {
             self.shelved = None;
@@ -280,12 +302,18 @@ impl Deframer {
                     let frame = self.finish();
                     if frame.as_ref().is_some_and(|f| f.crc_ok) {
                         self.state = State::Hunt;
+                        self.withheld = None;
                         return frame;
                     }
                     // A corrupted payload character can alias onto ETX/ETB and
                     // end the block early; when that byte itself broke odd
                     // parity and CRC failed, keep collecting for the real end.
                     if etx_bad_parity && n + 3 < MAX_CHARS {
+                        // Hold this failure back; it is still the answer if
+                        // no later terminator turns up (see the runaway case).
+                        if let Some(f) = frame {
+                            self.withheld = Some((f, (self.sync_pos, pos)));
+                        }
                         for idx in (n - 2)..n {
                             if self.chars[idx].count_ones().is_multiple_of(2) {
                                 self.parity_bad.push(idx);
@@ -298,6 +326,7 @@ impl Deframer {
                         self.failed_window = Some((self.sync_pos, pos));
                     }
                     self.state = State::Hunt;
+                    self.withheld = None;
                     return frame;
                 }
 
@@ -313,10 +342,16 @@ impl Deframer {
                     self.state = State::Collect { suffix_seen: true, bcs_remaining: 2 };
                 } else if self.chars.len() >= MAX_CHARS {
                     // Runaway (false sync or lost suffix): back to hunting.
+                    self.state = State::Hunt;
+                    // A block held back at a bad-parity terminator ended
+                    // there after all: report it, and retry that window.
+                    if let Some((f, w)) = self.withheld.take() {
+                        self.failed_window = Some(w);
+                        return Some(f);
+                    }
                     if pos > self.sync_pos {
                         self.failed_window = Some((self.sync_pos, pos));
                     }
-                    self.state = State::Hunt;
                 }
                 None
             }
@@ -332,6 +367,7 @@ impl Deframer {
         self.parity_bad.clear();
         self.soft.clear();
         self.sync_pos = sync_pos;
+        self.withheld = None;
     }
 
     fn finish(&mut self) -> Option<AcarsFrame> {
@@ -966,6 +1002,58 @@ mod tests {
         }
         assert!(!frames.iter().any(|f| f.crc_ok), "the block must fail for this test: {frames:?}");
         assert!(windows.iter().any(|&(s, _)| s == sync), "no window from the real sync at {sync}: {windows:?}");
+    }
+
+    #[test]
+    fn a_block_held_at_a_bad_parity_terminator_is_reported_if_it_runs_away() {
+        // A text character hit into a bad-parity ETX ends the block early,
+        // so collection runs on for the real terminator. Here none follows:
+        // the block runs away, and the failure held at the ETX must still be
+        // reported, with that window for the timing retry.
+        let mut o = frame_octets(&FrameSpec { text: "ABCDEFGH", ..downlink_spec() });
+        let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+        o.truncate(at);
+        o.push(ETX); // 0x03: even parity, so a bad-parity terminator
+        o.extend([0x31, 0x32]); // not its BCS
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        let sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&o));
+        let held_end = bits.len() as u64 - 1;
+        // Good-parity text with no terminator, past MAX_CHARS.
+        bits.extend(bits_lsb_first(&vec![b'A' | 0x80; MAX_CHARS]));
+
+        let mut d = Deframer::new();
+        let (mut frames, mut windows) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            windows.extend(d.take_failed_window());
+        }
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(!frames[0].crc_ok);
+        assert_eq!(frames[0].text, "ABC");
+        assert_eq!(windows, vec![(sync, held_end)]);
+    }
+
+    #[test]
+    fn emitted_sync_pos_names_the_block_behind_the_frame() {
+        let o = frame_octets(&downlink_spec());
+        let mut bits = Vec::new();
+        let mut syncs = Vec::new();
+        for _ in 0..2 {
+            bits.extend(vec![1u8; 64]);
+            bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+            syncs.push(bits.len() as u64 - 1);
+            bits.extend(bits_lsb_first(&o));
+        }
+        let mut d = Deframer::new();
+        let mut got = Vec::new();
+        for (pos, &b) in bits.iter().enumerate() {
+            if d.push_bit_soft_pos(b, f32::INFINITY, pos as u64).is_some_and(|f| f.crc_ok) {
+                got.push(d.emitted_sync_pos());
+            }
+        }
+        assert_eq!(got, syncs);
     }
 
     #[test]

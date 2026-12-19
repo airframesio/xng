@@ -116,6 +116,12 @@ const RETRY_LEAD_IN: u64 = 2_400;
 /// than that cannot hold a block header, let alone a whole block.
 const RETRY_MIN_SAMPLES: usize = 500;
 
+/// How far (in samples) a retry decode's sync may sit from the failed
+/// block's sync and still be the same transmission: a few bits either way
+/// covers the two timing paths' disagreement, and a neighbouring block in
+/// the window starts much further off.
+const RETRY_SYNC_SLACK: u64 = 4 * 10;
+
 /// Two decodes of one block carry the same message.
 fn same_frame(a: &frame::AcarsFrame, b: &frame::AcarsFrame) -> bool {
     a.mode == b.mode
@@ -146,6 +152,10 @@ struct ChannelBack {
     /// Filtered-stream end position of the most recent CRC-OK frame, preventing
     /// retries from reaching back into an already-decoded burst.
     last_ok_end: u64,
+    /// The last frame the timing retry recovered, with the failed block's
+    /// `(sync_pos, end_pos)`: the main path may still finish that same block
+    /// (a shelved collector, say) and must not report it twice.
+    last_retry: Option<(frame::AcarsFrame, u64, u64)>,
     /// Enable burst-buffered fixed-clock timing retry on failed bursts.
     timing_retry: bool,
     /// Squelch disabled for this channel (see
@@ -166,6 +176,7 @@ impl ChannelBack {
             retry_bits: Vec::new(),
             retry_soft: Vec::new(),
             last_ok_end: 0,
+            last_retry: None,
             timing_retry: true,
             hold: false,
         }
@@ -179,6 +190,10 @@ impl ChannelBack {
     /// its chance of a CRC-passing miscorrection (about 3x in collision and
     /// low-SNR tests). Agreement brings that back to the single-pass rate at
     /// low SNR and to under twice it in collisions.
+    ///
+    /// Only decodes whose sync lies within [`RETRY_SYNC_SLACK`] of the failed
+    /// block's own count: the window also holds the lead-in and the rest of
+    /// the demodulated chunk, where another transmission may sit.
     fn retry_fixed_clock(&mut self, sync_pos: u64, end_pos: u64) -> Option<frame::AcarsFrame> {
         let win_start = sync_pos.saturating_sub(RETRY_LEAD_IN).max(self.last_ok_end);
         let win_end = self.demod.filtered_pos().max(end_pos);
@@ -189,8 +204,9 @@ impl ChannelBack {
         if self.retry_iq.len() <= RETRY_MIN_SAMPLES {
             return None;
         }
-        let mut first: Option<frame::AcarsFrame> = None;
-        for &phase in &RETRY_PHASES {
+        // CRC-valid decodes of this block so far, with the phase behind each.
+        let mut seen: Vec<(usize, frame::AcarsFrame)> = Vec::new();
+        for (pi, &phase) in RETRY_PHASES.iter().enumerate() {
             demod::MskDemod::demod_fixed_phase(
                 &self.retry_iq,
                 phase,
@@ -198,17 +214,16 @@ impl ChannelBack {
                 &mut self.retry_soft,
             );
             let mut def = frame::Deframer::new();
-            for (&b, &s) in self.retry_bits.iter().zip(&self.retry_soft) {
-                if let Some(f) = def.push_bit_soft(b, s) {
-                    if !f.crc_ok {
-                        continue;
-                    }
-                    match &first {
-                        Some(p) if same_frame(p, &f) => return first,
-                        Some(_) => {}
-                        None => first = Some(f),
-                    }
+            for (i, (&b, &s)) in self.retry_bits.iter().zip(&self.retry_soft).enumerate() {
+                let pos = win_start + phase as u64 + (i * demod::SAMPLES_PER_BIT) as u64;
+                let Some(f) = def.push_bit_soft_pos(b, s, pos) else { continue };
+                if !f.crc_ok || def.emitted_sync_pos().abs_diff(sync_pos) > RETRY_SYNC_SLACK {
+                    continue;
                 }
+                if seen.iter().any(|(p, g)| *p != pi && same_frame(g, &f)) {
+                    return Some(f);
+                }
+                seen.push((pi, f));
             }
         }
         None
@@ -240,10 +255,19 @@ impl ChannelBack {
                 if let Some(f) = emitted {
                     if f.crc_ok {
                         self.last_ok_end = pos;
+                        // The retry already reported this block (a later,
+                        // retransmitted copy starts after it and is kept).
+                        let sync = self.deframer.emitted_sync_pos();
+                        if self.last_retry.take().is_some_and(|(r, s, e)| {
+                            same_frame(&r, &f) && sync + RETRY_SYNC_SLACK >= s && sync <= e
+                        }) {
+                            continue;
+                        }
                         frames.push(f);
                     } else if let Some((s_pos, e_pos)) = failed.filter(|_| self.timing_retry) {
                         if let Some(rf) = self.retry_fixed_clock(s_pos, e_pos) {
                             self.last_ok_end = e_pos;
+                            self.last_retry = Some((rf.clone(), s_pos, e_pos));
                             frames.push(rf);
                         } else {
                             frames.push(f);
@@ -254,6 +278,7 @@ impl ChannelBack {
                 } else if let Some((s_pos, e_pos)) = failed.filter(|_| self.timing_retry) {
                     if let Some(rf) = self.retry_fixed_clock(s_pos, e_pos) {
                         self.last_ok_end = e_pos;
+                        self.last_retry = Some((rf.clone(), s_pos, e_pos));
                         frames.push(rf);
                     }
                 }
