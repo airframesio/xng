@@ -2219,9 +2219,12 @@ pub(crate) fn decode_loop(
     let mut dedup = DedupFilter::new();
     let mut ais_gate = AisGate::default();
 
-    // A shared capture cut into overlap-save blocks hands out whole blocks;
-    // their new samples are this session's IQ.
+    // A shared capture cut into overlap-save blocks hands out whole blocks
+    // (their new samples are this session's IQ); a shared capture of plain
+    // chunks lends them; anything else is read into `buf`. No copy either way
+    // on a shared radio.
     let block_mode = source.block_plan().is_some();
+    let lends = !block_mode && source.lends();
     while !stop.load(Ordering::Relaxed) {
         let blk: Option<std::sync::Arc<xng_sdr::SharedBlock>>;
         let read: Result<&[Complex<f32>], SdrError> = if block_mode {
@@ -2235,6 +2238,9 @@ pub(crate) fn decode_loop(
                     Err(e)
                 }
             }
+        } else if lends {
+            blk = None;
+            source.read_borrowed()
         } else {
             blk = None;
             source.read(&mut buf).map(|n| &buf[..n])
@@ -2285,7 +2291,10 @@ pub(crate) fn decode_loop(
                 });
             }
         }
-        for group in &mut groups {
+        // A retune waits until every group has had this run of samples (it
+        // may be borrowed from the source).
+        let mut retune: Option<(usize, u64)> = None;
+        for (gi, group) in groups.iter_mut().enumerate() {
             out.clear();
             group.dec.run(iq, blk.as_deref(), &group.freqs, group.base_index, &base, &mut out);
             for (k, co) in out.drain(..).enumerate() {
@@ -2309,19 +2318,24 @@ pub(crate) fn decode_loop(
                 }
             }
             // A scanning detector is done with this frequency: move the
-            // radio. A source that cannot retune ends the scan, not the
-            // session.
+            // radio (below). A source that cannot retune ends the scan, not
+            // the session.
             if let ModeChannel::Fpv(det) = &mut group.dec {
                 if let Some(hz) = det.take_retune() {
-                    match source.retune(hz) {
-                        Ok(()) => det.retuned(hz),
-                        Err(e) => {
-                            tracing::warn!(
-                                "fpv scan off, watching {:.1} MHz only: {e}",
-                                det.center_hz() as f64 / 1e6
-                            );
-                            det.scan_failed();
-                        }
+                    retune = Some((gi, hz));
+                }
+            }
+        }
+        if let Some((gi, hz)) = retune {
+            if let ModeChannel::Fpv(det) = &mut groups[gi].dec {
+                match source.retune(hz) {
+                    Ok(()) => det.retuned(hz),
+                    Err(e) => {
+                        tracing::warn!(
+                            "fpv scan off, watching {:.1} MHz only: {e}",
+                            det.center_hz() as f64 / 1e6
+                        );
+                        det.scan_failed();
                     }
                 }
             }

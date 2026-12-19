@@ -65,6 +65,17 @@ pub trait IqSource: Send {
     fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {
         Err(SdrError::Config("this source does not hand out blocks".into()))
     }
+    /// Whether [`Self::read_borrowed`] works: the source already holds its
+    /// samples in memory (a shared capture's chunks) and can lend them
+    /// instead of copying them into a caller's buffer.
+    fn lends(&self) -> bool {
+        false
+    }
+    /// Borrow the next run of samples (valid until the next call), for a
+    /// source whose [`Self::lends`] is true; others use [`Self::read`].
+    fn read_borrowed(&mut self) -> Result<&[Complex<f32>], SdrError> {
+        Err(SdrError::Config("this source cannot lend its samples; use read".into()))
+    }
 }
 
 /// One block of a shared capture cut for overlap-save fast convolution: the

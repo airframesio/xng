@@ -7,6 +7,7 @@
 //! [`plan`] works out the shared capture (pure, so it is tested without a
 //! radio); [`split`] fans one source out to the sessions.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
@@ -371,9 +372,13 @@ const CHUNK: usize = 65_536;
 
 /// What the fan-out hands each reader: plain chunks, or overlap-save blocks
 /// when the sessions share a fast-convolution transform.
+///
+/// A plain chunk is one read from the radio: the reader thread reads
+/// straight into it and takes it back for the next read once every session
+/// is done with it, so a steady stream neither copies nor allocates.
 #[derive(Clone)]
 enum Chunk {
-    Iq(Arc<[Complex<f32>]>),
+    Iq(Arc<Vec<Complex<f32>>>),
     Block(Arc<SharedBlock>),
 }
 
@@ -403,6 +408,21 @@ impl Handle {
             None => SdrError::EndOfStream,
         }
     }
+
+    /// Make `pending` a chunk with samples left in it, waiting for the next
+    /// one if the last is used up.
+    fn fill(&mut self) -> Result<(), SdrError> {
+        if self.pending.as_ref().is_some_and(|(c, off)| *off >= c.samples().len()) {
+            self.pending = None;
+        }
+        if self.pending.is_none() {
+            match self.rx.recv() {
+                Ok(c) => self.pending = Some((c, 0)),
+                Err(_) => return Err(self.ended()),
+            }
+        }
+        Ok(())
+    }
 }
 
 impl IqSource for Handle {
@@ -413,12 +433,7 @@ impl IqSource for Handle {
         self.center
     }
     fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
-        if self.pending.is_none() {
-            match self.rx.recv() {
-                Ok(c) => self.pending = Some((c, 0)),
-                Err(_) => return Err(self.ended()),
-            }
-        }
+        self.fill()?;
         let (chunk, off) = self.pending.as_mut().expect("pending chunk");
         let src = chunk.samples();
         let n = (src.len() - *off).min(buf.len());
@@ -428,6 +443,18 @@ impl IqSource for Handle {
             self.pending = None;
         }
         Ok(n)
+    }
+    /// The rest of the current chunk, without a copy. It is kept (marked
+    /// used) until the next call, which is what lets the caller borrow it.
+    fn lends(&self) -> bool {
+        true
+    }
+    fn read_borrowed(&mut self) -> Result<&[Complex<f32>], SdrError> {
+        self.fill()?;
+        let (chunk, off) = self.pending.as_mut().expect("pending chunk");
+        let src = chunk.samples();
+        let start = std::mem::replace(off, src.len());
+        Ok(&src[start..])
     }
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.blocks
@@ -531,10 +558,17 @@ pub fn split(
     std::thread::Builder::new()
         .name("xng-shared-sdr".into())
         .spawn(move || {
-            let mut buf = vec![Complex::new(0.0f32, 0.0f32); CHUNK];
             let mut errors = 0u32;
             let mut dropped = vec![0u64; txs.len()];
             let mut blocker = blocks.map(|(n, v)| Blocker::new(n, v));
+            // Plain chunks handed out, oldest first. Every reader takes
+            // chunks in order, so the oldest is the first to come free; once
+            // no reader holds it any more it is read into again. Past `keep`
+            // the oldest are let go (a reader that fell far behind still
+            // frees them when done), so a stalled reader can't grow the pool.
+            let keep = txs.len() * (QUEUE + 2) + 2;
+            let mut sent: VecDeque<Arc<Vec<Complex<f32>>>> = VecDeque::with_capacity(keep + 1);
+            let mut spare: Option<Vec<Complex<f32>>> = None;
             let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| {
                 for (k, slot) in txs.iter_mut().enumerate() {
                     let Some(tx) = slot else { continue };
@@ -564,8 +598,20 @@ pub fn split(
             };
             let mut ended = false;
             loop {
+                let mut buf = spare.take().unwrap_or_else(|| {
+                    match sent.front().is_some_and(|c| Arc::strong_count(c) == 1) {
+                        // Only this thread hands out clones, so a count of 1
+                        // can't rise again behind our back.
+                        true => Arc::try_unwrap(sent.pop_front().expect("front")).unwrap_or_default(),
+                        false => Vec::with_capacity(CHUNK),
+                    }
+                });
+                buf.resize(CHUNK, Complex::new(0.0, 0.0));
                 let got = match source.read(&mut buf) {
-                    Ok(0) => continue,
+                    Ok(0) => {
+                        spare = Some(buf);
+                        continue;
+                    }
                     Ok(got) => {
                         errors = 0;
                         got
@@ -582,12 +628,25 @@ pub fn split(
                             break;
                         }
                         tracing::warn!("{label}: read error ({errors}/10): {e}");
+                        spare = Some(buf);
                         continue;
                     }
                 };
                 match &mut blocker {
-                    Some(b) => b.push(&buf[..got], &mut |blk| send(Chunk::Block(blk), &mut txs)),
-                    None => send(Chunk::Iq(Arc::from(&buf[..got])), &mut txs),
+                    // Blocks hold their own copy (each repeats the overlap).
+                    Some(b) => {
+                        b.push(&buf[..got], &mut |blk| send(Chunk::Block(blk), &mut txs));
+                        spare = Some(buf);
+                    }
+                    None => {
+                        buf.truncate(got);
+                        let chunk = Arc::new(buf);
+                        send(Chunk::Iq(chunk.clone()), &mut txs);
+                        sent.push_back(chunk);
+                        while sent.len() > keep {
+                            sent.pop_front();
+                        }
+                    }
                 }
                 if txs.iter().all(Option::is_none) {
                     break;
@@ -945,5 +1004,57 @@ mod tests {
 
         // ACARS alone on the radio (the VDL2 session not a reader of it).
         assert_eq!(fastconv_blocks(&members[..1], &p), None);
+    }
+
+    /// Lending readers see every sample in order, including one that holds
+    /// each borrowed run for a while: the reader thread recycles a chunk
+    /// only once no reader holds it, so a slow reader's run is never
+    /// overwritten under it. Mixed with a copying reader.
+    #[test]
+    fn lending_readers_get_every_sample_in_order() {
+        // f32 counts exactly to 2^24; stay well below.
+        let total = 3_000_000;
+        let handles = split(Box::new(Ramp { n: 0, left: total }), 3, true, "test".into(), None);
+        let threads: Vec<_> = handles
+            .into_iter()
+            .enumerate()
+            .map(|(k, mut h)| {
+                std::thread::spawn(move || {
+                    let mut got: Vec<usize> = Vec::with_capacity(total);
+                    if k == 2 {
+                        let mut buf = vec![Complex::new(0.0, 0.0); 777];
+                        loop {
+                            match h.read(&mut buf) {
+                                Ok(n) => got.extend(buf[..n].iter().map(|c| c.re as usize)),
+                                Err(SdrError::EndOfStream) => break,
+                                Err(e) => panic!("{e}"),
+                            }
+                        }
+                        return got;
+                    }
+                    assert!(h.lends());
+                    loop {
+                        match h.read_borrowed() {
+                            Ok(run) => {
+                                let first: Vec<usize> = run.iter().map(|c| c.re as usize).collect();
+                                if k == 1 {
+                                    // Slow reader: let the others run ahead,
+                                    // then check the run didn't change.
+                                    std::thread::sleep(std::time::Duration::from_micros(200));
+                                    assert!(run.iter().map(|c| c.re as usize).eq(first.iter().copied()));
+                                }
+                                got.extend(first);
+                            }
+                            Err(SdrError::EndOfStream) => break,
+                            Err(e) => panic!("{e}"),
+                        }
+                    }
+                    got
+                })
+            })
+            .collect();
+        for t in threads {
+            assert!(t.join().unwrap().into_iter().eq(0..total));
+        }
     }
 }

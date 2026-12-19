@@ -391,6 +391,22 @@ impl IqSource for Meter {
         self.returned_at = Some(Instant::now());
         res
     }
+    fn lends(&self) -> bool {
+        self.source.lends()
+    }
+    fn read_borrowed(&mut self) -> Result<&[Complex<f32>], SdrError> {
+        if let Some(t) = self.returned_at.take() {
+            self.load
+                .busy_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let res = self.source.read_borrowed();
+        if let Ok(run) = &res {
+            self.load.samples.fetch_add(run.len() as u64, Ordering::Relaxed);
+        }
+        self.returned_at = Some(Instant::now());
+        res
+    }
 }
 
 /// `/api/radios`.
