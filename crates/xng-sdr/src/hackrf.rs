@@ -111,9 +111,12 @@ pub const VGA_STEP_DB: u32 = 2;
 /// How often `read` asks the firmware for its shortfall count.
 const HEALTH_POLL: Duration = Duration::from_secs(1);
 /// Transfers libhackrf keeps queued on the USB bus (`TRANSFER_COUNT`), plus
-/// one completing while the retune's control request runs: what can still
-/// carry the old frequency's samples after a retune.
+/// one completing as the retune's control request returns: what can still
+/// carry the old frequency's samples once the radio has retuned.
 const IN_FLIGHT_TRANSFERS: u64 = 5;
+/// The skip count while the retune's control request runs: every transfer
+/// that completes before it returns holds the old frequency, however many.
+const SKIP_ALL: u64 = u64::MAX;
 
 /// libhackrf's version and release strings (linkage smoke test; works
 /// without hardware).
@@ -248,6 +251,20 @@ struct StreamCtx {
     stats: Arc<StreamStats>,
 }
 
+/// Whether a finished transfer is one a retune left to drop, counting it
+/// off. [`SKIP_ALL`] drops every transfer until the retune sets a count.
+fn take_skip(skip: &AtomicU64) -> bool {
+    let mut k = skip.load(Ordering::Relaxed);
+    while k > 0 {
+        let next = if k == SKIP_ALL { k } else { k - 1 };
+        match skip.compare_exchange_weak(k, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(now) => k = now,
+        }
+    }
+    false
+}
+
 unsafe extern "C" fn rx_callback(transfer: *mut ffi::Transfer) -> c_int {
     let t = &*transfer;
     let ctx = &*(t.rx_ctx as *const StreamCtx);
@@ -256,13 +273,8 @@ unsafe extern "C" fn rx_callback(transfer: *mut ffi::Transfer) -> c_int {
         return 0;
     }
     // A transfer captured before a retune: discard it, not a loss.
-    let skip = &ctx.stats.skip;
-    let mut k = skip.load(Ordering::Relaxed);
-    while k > 0 {
-        match skip.compare_exchange_weak(k, k - 1, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return 0,
-            Err(now) => k = now,
-        }
+    if take_skip(&ctx.stats.skip) {
+        return 0;
     }
     let raw = std::slice::from_raw_parts(t.buffer as *const i8, n * 2);
     let mut out = Vec::with_capacity(n);
@@ -473,13 +485,16 @@ impl IqSource for HackrfIqSource {
         }
         let tuned = corrected(center_hz as f64, self.ppm).round() as u64;
         // Samples from before the retune must not pass as the new
-        // frequency's: skip what is still on the bus, then drop what is
-        // already queued. (The radio's PLL settling is the caller's to allow.)
-        self.stats.skip.store(IN_FLIGHT_TRANSFERS, Ordering::Relaxed);
+        // frequency's: skip every transfer that completes while the control
+        // request runs (as many as it takes), then the ones still on the bus
+        // once it returns, and drop what is already queued. (The radio's PLL
+        // settling is the caller's to allow.)
+        self.stats.skip.store(SKIP_ALL, Ordering::Relaxed);
         if let Err(e) = check("set_freq", unsafe { ffi::hackrf_set_freq(self.dev, tuned) }) {
             self.stats.skip.store(0, Ordering::Relaxed);
             return Err(e);
         }
+        self.stats.skip.store(IN_FLIGHT_TRANSFERS, Ordering::Relaxed);
         self.pump.discard_queued();
         self.center_freq_hz = center_hz;
         Ok(())
@@ -505,6 +520,19 @@ impl IqSource for HackrfIqSource {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_retune_skips_every_transfer_until_it_returns_then_those_in_flight() {
+        let skip = std::sync::atomic::AtomicU64::new(0);
+        assert!(!super::take_skip(&skip), "nothing to skip outside a retune");
+        // A slow control request: however many transfers finish meanwhile.
+        skip.store(super::SKIP_ALL, Ordering::Relaxed);
+        assert!((0..1_000).all(|_| super::take_skip(&skip)));
+        // The request returned: exactly the transfers still in flight.
+        skip.store(super::IN_FLIGHT_TRANSFERS, Ordering::Relaxed);
+        let skipped = (0..20).filter(|_| super::take_skip(&skip)).count() as u64;
+        assert_eq!(skipped, super::IN_FLIGHT_TRANSFERS);
+    }
+
     use super::*;
 
     #[test]
