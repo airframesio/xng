@@ -582,7 +582,7 @@ mod tests {
             let bus = crate::bus::MessageBus::new();
             let rx = bus.subscribe();
             let sessions = vec![serde_json::json!({"mode": "sonde", "sdr": "rtlsdr", "channels": [403.0, 404.2], "receiver_pos": [station[0], station[1]]})];
-            tokio::spawn(crate::outputs::http::run(rx, addr.clone(), "KE7ABC".into(), sessions, Default::default()));
+            tokio::spawn(crate::outputs::http::run(rx, addr.clone(), "KE7ABC".into(), sessions, Default::default(), None));
             println!("sonde demo on http://{addr}/sondes");
             tokio::time::sleep(Duration::from_secs(secs)).await;
             drop(bus);

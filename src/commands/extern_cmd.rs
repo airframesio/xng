@@ -212,7 +212,10 @@ pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &
             station.ident.clone(),
             Vec::new(),
             outputs.map.clone(),
+            outputs.beast_in.clone(),
         )));
+    } else if outputs.beast_in.is_some() {
+        tracing::warn!("beast-in needs the web dashboard (--http): Beast input ignored");
     }
     tasks
 }
@@ -554,6 +557,7 @@ mod tests {
             gsmtap: None,
             iridium_satmap: None,
             http: None,
+            beast_in: None,
             map: Default::default(),
             mqtt: None,
             mqtt_topic: "xng".into(),
