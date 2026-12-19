@@ -260,10 +260,9 @@ impl AirframesToml {
             ("sonde", &self.sonde, Mode::Sonde),
         ];
         for (name, block, mode) in blocks {
-            let Some(targets) = block.as_ref().and_then(|b| b.targets.as_ref()) else {
-                continue;
-            };
-            let b = block.as_ref().expect("targets come from a block");
+            // The router skips a disabled block, so it need not be valid.
+            let Some(b) = block.as_ref().filter(|b| b.enabled != Some(false)) else { continue };
+            let Some(targets) = b.targets.as_ref() else { continue };
             let at = format!("[outputs.airframes.{name}]");
             if b.host.is_some() || b.port.is_some() {
                 return Err(format!("{at}: give either `targets` or `host`/`port`, not both"));
@@ -1239,6 +1238,18 @@ mode = "sonde"
         let f: StationFile = toml::from_str(toml).unwrap();
         let e = f.outputs.airframes.as_ref().unwrap().check().unwrap_err();
         assert!(e.contains("[outputs.airframes.sonde]") && e.contains("not http"), "{e}");
+    }
+
+    #[test]
+    fn disabled_blocks_are_not_checked() {
+        let check = |block: &str| {
+            let toml = format!("station-id = \"X\"\n[outputs.airframes]\n[outputs.airframes.sonde]\n{block}\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+            toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
+        };
+        let bad = "targets = [\"http://h:1\"]";
+        check(&format!("enabled = false\n{bad}")).unwrap();
+        assert!(check(bad).is_err());
+        assert!(check(&format!("enabled = true\n{bad}")).is_err());
     }
 
     #[test]
