@@ -258,6 +258,21 @@ fn main() {
                 r.wall += t0.elapsed();
             }
         }
+        // End of input: what the demods still hold.
+        for r in &mut rows {
+            match &mut r.dec {
+                Under::Single(d) => r.frames += d.finish().len(),
+                Under::Multi(d) => {
+                    for (i, f) in d.finish() {
+                        if i == ch {
+                            r.frames += f.len();
+                        } else {
+                            r.other += f.len();
+                        }
+                    }
+                }
+            }
+        }
         for r in &rows {
             println!(
                 "{:>+10.0}  {:<14}{:>8}{:>7}{:>10.0}",

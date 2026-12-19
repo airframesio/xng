@@ -31,23 +31,23 @@ fn main() {
     );
 
     let mut dec = Vdl2ChannelDecoder::new(rate, offset).expect("decoder");
-    let mut n = 0usize;
-    for chunk in samples.chunks(65_536) {
-        for f in dec.process(chunk) {
-            n += 1;
-            match &f.acars {
-                Some(b) => println!(
-                    "ACARS crc_ok={} tail={:?} label={} text={:?}",
-                    b.crc_ok,
-                    b.core.tail,
-                    b.core.label,
-                    b.core.text.chars().take(60).collect::<String>()
-                ),
-                None => println!(
-                    "AVLC {:?} -> {:?} ctrl={:?} len={}",
-                    f.avlc.src, f.avlc.dst, f.avlc.control, f.avlc.raw.len()
-                ),
-            }
+    // Decode every chunk, then what the demod still holds at end of input.
+    let mut frames: Vec<_> = samples.chunks(65_536).flat_map(|chunk| dec.process(chunk)).collect();
+    frames.extend(dec.finish());
+    let n = frames.len();
+    for f in &frames {
+        match &f.acars {
+            Some(b) => println!(
+                "ACARS crc_ok={} tail={:?} label={} text={:?}",
+                b.crc_ok,
+                b.core.tail,
+                b.core.label,
+                b.core.text.chars().take(60).collect::<String>()
+            ),
+            None => println!(
+                "AVLC {:?} -> {:?} ctrl={:?} len={}",
+                f.avlc.src, f.avlc.dst, f.avlc.control, f.avlc.raw.len()
+            ),
         }
     }
     println!("total: {n} frames");
