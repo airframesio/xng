@@ -2514,10 +2514,11 @@ function syncIridium(s) {
   // Tally decoded vs modelled beams per satellite for the detail card.
   const beamStats = new Map();
   for (const c of (s.iridium_beam_cells || [])) {
-    const st = beamStats.get(c.sat) || { seen: 0, est: 0, off: 0, blocked: 0, limited: 0 };
+    const st = beamStats.get(c.sat) || { seen: 0, est: 0, off: 0, blocked: 0, limited: 0, shut: 0 };
     if (c.decoded) st.seen++; else st.est++;
     if (c.off_for_s != null) st.off++;
-    else if (c.blocked) st.blocked++; else if (c.classes_open) st.limited++;
+    else if (c.blocked) st.blocked++;
+    else if (c.classes_open) { if (c.classes_open.length) st.limited++; else st.shut++; }
     beamStats.set(c.sat, st);
   }
   const seenSat = new Set();
@@ -2537,7 +2538,7 @@ function syncIridium(s) {
         'has not heard yet. Dark crossed-out cells are beams the satellite is switching ' +
         'off (their final ring alert said no next alert). Grey dotted cells are beams the satellite broadcasts as ' +
         'closed to new connections (SV blocking); amber dashed ones are open to some ' +
-        'user classes only.</div>'
+        'user classes only, or to none.</div>'
       : '';
     const popup = entityPopup('', label, [
       ['satellite', sat.name ? escapeHtml(sat.name) : null],
@@ -2550,6 +2551,7 @@ function syncIridium(s) {
       ['switched off', bs.off ? `${bs.off} beam${bs.off > 1 ? 's' : ''}` : null],
       ['closed', bs.blocked ? `${bs.blocked} beam${bs.blocked > 1 ? 's' : ''} closed to new connections` : null],
       ['restricted', bs.limited ? `${bs.limited} beam${bs.limited > 1 ? 's' : ''} open to some classes only` : null],
+      ['no classes', bs.shut ? `${bs.shut} beam${bs.shut > 1 ? 's' : ''} closed to every acquisition class` : null],
       ['seen', `${fmtAge(s.now - sat.seen)} ago`],
     ]) + note;
     let e = satMarkers.get(sat.sat);

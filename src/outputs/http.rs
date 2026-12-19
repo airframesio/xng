@@ -2785,13 +2785,32 @@ mod tests {
         use std::io::{BufRead, Write};
         let Ok(path) = std::env::var("XNG_REPLAY") else { return };
         let out = std::env::var("XNG_REPLAY_OUT").unwrap_or_else(|_| "/dev/null".into());
-        // Open the capture first, and never write the report over it.
+        // Open the capture first, and never write the report over it: open
+        // the report without truncating, and empty it only once it is known
+        // to be another file (a link of any kind to the capture is refused).
         let input = std::fs::File::open(&path).unwrap();
-        let same = |a: &str, b: &str| {
-            matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(x), Ok(y)) if x == y)
+        let mut w = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&out)
+            .unwrap();
+        let om = w.metadata().unwrap();
+        #[cfg(unix)]
+        let same = {
+            use std::os::unix::fs::MetadataExt;
+            let im = input.metadata().unwrap();
+            (im.dev(), im.ino()) == (om.dev(), om.ino())
         };
-        assert!(!same(&path, &out), "XNG_REPLAY_OUT names the capture itself: {out}");
-        let mut w = std::fs::File::create(out).unwrap();
+        #[cfg(not(unix))]
+        let same = matches!(
+            (std::fs::canonicalize(&path), std::fs::canonicalize(&out)),
+            (Ok(x), Ok(y)) if x == y
+        );
+        assert!(!same, "XNG_REPLAY_OUT names the capture itself: {out}");
+        if om.is_file() {
+            w.set_len(0).unwrap();
+        }
         // East-west difference in degrees, the short way round.
         let dlon = |a: f64, b: f64| (a - b + 540.0).rem_euclid(360.0) - 180.0;
         let mut d = Dash::default();
