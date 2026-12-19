@@ -172,6 +172,11 @@ pub struct FastConvDdc {
     blocks: u64,
 }
 
+/// `bin·start mod n`, reduced first so the product can't overflow however long the stream runs.
+fn bin_phase(bin: i64, start: i64, n: i64) -> i64 {
+    (bin.rem_euclid(n) * start.rem_euclid(n)).rem_euclid(n)
+}
+
 impl FastConvDdc {
     /// Errors when no block size serves `output_rate` out of `input_rate`
     /// (the caller falls back to another front end), when a channel lies
@@ -351,7 +356,7 @@ impl FastConvDdc {
             }
             self.ifft
                 .process_with_scratch(&mut self.z, &mut self.ifft_scratch);
-            let ph = -std::f64::consts::TAU * (ch.bin * start).rem_euclid(n) as f64 / n as f64;
+            let ph = -std::f64::consts::TAU * bin_phase(ch.bin, start, n) as f64 / n as f64;
             let (s, c) = ph.sin_cos();
             let rot = Complex::new(c as f32, s as f32) * scale;
             let from = o.len();
@@ -597,5 +602,17 @@ mod tests {
             "{} outputs",
             got.len()
         );
+    }
+
+    #[test]
+    fn bin_phase_holds_past_the_i64_product() {
+        // N=70000, bin 28000 (10 MS/s -> 24 kS/s, a channel at +4 MHz): bin*start passes i64::MAX after ~3.3e14
+        // samples, about a year at 10 MS/s.
+        let (n, bin) = (70_000i64, 28_000i64);
+        for start in [-52_500i64, 0, 1, 329_000_000_000_000, 400_000_000_000_000, i64::MAX / 3] {
+            let want = ((bin as i128 * start as i128).rem_euclid(n as i128)) as i64;
+            assert_eq!(bin_phase(bin, start, n), want, "start {start}");
+        }
+        assert_eq!(bin_phase(-3, 5, 7), (-15i64).rem_euclid(7));
     }
 }
