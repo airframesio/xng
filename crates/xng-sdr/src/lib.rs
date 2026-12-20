@@ -11,9 +11,11 @@
 pub mod airspy;
 #[cfg(feature = "airspyhf")]
 pub mod airspyhf;
+#[cfg(feature = "hackrf")]
+pub mod hackrf;
 pub mod audio;
 pub mod file;
-#[cfg(any(feature = "airspy", feature = "airspyhf"))]
+#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf"))]
 mod pump;
 #[cfg(feature = "soapy")]
 pub mod soapy;
