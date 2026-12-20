@@ -281,6 +281,12 @@ impl AirframesToml {
             }
             for t in targets {
                 let Some(p) = t.proto else { continue };
+                if p == Proto::Gateway && self.transport.as_deref() == Some("ports") {
+                    let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
+                    return Err(format!(
+                        "{at}: `gateway://` needs the feed gateway, which `transport = \"ports\"` turns off; use {usable}"
+                    ));
+                }
                 // `gateway://` sends to the feed gateway whatever host it names.
                 if p == Proto::Gateway && t.host != AIRFRAMES_HOST && Some(t.host.as_str()) != gateway {
                     let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
@@ -1276,6 +1282,15 @@ mode = "sonde"
     fn a_disabled_airframes_block_is_not_checked() {
         check_sonde("enabled = false", "http://h:1").unwrap();
         assert!(check_sonde("enabled = true", "http://h:1").is_err());
+    }
+
+    #[test]
+    fn a_gateway_target_needs_the_gateway() {
+        // `transport = "ports"` has no gateway, so nothing would be sent.
+        let ports = "transport = \"ports\"";
+        assert!(check_sonde(ports, "gateway://feed.airframes.io:5573").is_err());
+        check_sonde(ports, "udp://192.168.1.20:5573").unwrap();
+        check_sonde("transport = \"quic-only\"", "gateway://feed.airframes.io:5573").unwrap();
     }
 
     #[test]
