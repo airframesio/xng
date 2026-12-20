@@ -14,6 +14,7 @@ pub mod demod;
 pub mod oqpsk;
 pub mod frame;
 pub mod modulate;
+pub mod multi;
 pub mod msk;
 pub mod satellite;
 pub mod state;
