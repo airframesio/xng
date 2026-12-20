@@ -625,6 +625,8 @@ pub fn split(
                         if errors >= 10 {
                             *failure.lock().unwrap() =
                                 Some(format!("{label}: giving up after {errors} consecutive read errors: {e}"));
+                            // The samples already read still go out, then the error.
+                            ended = true;
                             break;
                         }
                         tracing::warn!("{label}: read error ({errors}/10): {e}");
@@ -652,7 +654,8 @@ pub fn split(
                     break;
                 }
             }
-            // A stream that ended (a file) gives up its last samples too.
+            // A stream that ended (a file, or a radio that stopped answering)
+            // gives up its last samples too.
             if let (true, Some(b)) = (ended, &mut blocker) {
                 b.finish(&mut |blk| send(Chunk::Block(blk), &mut txs));
             }
@@ -898,6 +901,42 @@ mod tests {
             self.left -= k;
             Ok(k)
         }
+    }
+
+    /// A radio that stops answering mid-block: the samples it delivered
+    /// still come out in the last blocks, then readers get its error.
+    #[test]
+    fn a_radio_that_fails_mid_block_still_delivers_what_it_read() {
+        struct Dies(Ramp);
+        impl IqSource for Dies {
+            fn sample_rate(&self) -> f64 {
+                1e6
+            }
+            fn center_freq_hz(&self) -> u64 {
+                100_000_000
+            }
+            fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+                match self.0.read(buf) {
+                    Err(SdrError::EndOfStream) => Err(SdrError::Config("unplugged".into())),
+                    r => r,
+                }
+            }
+        }
+        let (n, v) = (1_000usize, 250usize);
+        // 2 000 samples, hop 750: two whole blocks, then 500 in a partial one.
+        let total = 2_000;
+        let mut handles =
+            split(Box::new(Dies(Ramp { n: 0, left: total })), 1, true, "test".into(), Some((n, v)));
+        let mut blk = handles.pop().unwrap();
+        let mut got = Vec::new();
+        let err = loop {
+            match blk.read_block() {
+                Ok(b) => got.extend(b.new_samples().iter().map(|c| c.re as usize)),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(got, (0..total).collect::<Vec<_>>(), "every sample read comes out");
+        assert!(err.to_string().contains("consecutive read errors"), "{err}");
     }
 
     #[test]
