@@ -684,7 +684,16 @@ mod tests {
     #[test]
     fn an_unreachable_broker_does_not_hold_up_stop() {
         let s = mqtt_session(200, "exec sleep 60", "127.0.0.1:1");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Drop only once more has been published than the MQTT client queues.
+        let mut rx = s.subscribe();
+        let mut seen = 0;
+        while seen <= 64 {
+            match rx.blocking_recv() {
+                Ok(_) => seen += 1,
+                Err(broadcast::error::RecvError::Lagged(n)) => seen += n,
+                Err(broadcast::error::RecvError::Closed) => panic!("the session ended early"),
+            }
+        }
         within_secs(15, move || drop(s));
     }
 
