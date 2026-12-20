@@ -1246,6 +1246,8 @@ fn update_remote(d: &mut Dash, m: &Message) {
     if let Some(remote) = &mut d.remote {
         remote.by_address = true;
         update(remote, m);
+        // Remote alerts are never shown, and nothing would expire them.
+        remote.alerts.clear();
         // `snapshot_value` expires too, but an unattended station is never polled.
         let now = now_s();
         if now.saturating_sub(remote.swept) >= 60 {
@@ -2877,6 +2879,22 @@ mod tests {
         for icao in ["111111", "222222"] {
             assert_eq!(remote[icao]["flight"], "TEST123");
         }
+    }
+
+    #[test]
+    fn remote_emergencies_are_not_kept() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        let mut m = mode_s("111111", None);
+        if let MessageBody::ModeS { squawk, .. } = &mut m.body {
+            *squawk = Some("7700".into());
+        }
+        update_remote(&mut d, &m);
+        let remote = d.remote.as_ref().unwrap();
+        assert!(remote.alerts.is_empty(), "{:?}", remote.alerts);
+        assert!(d.alerts.is_empty(), "{:?}", d.alerts);
+        // The same message from this station's own receiver does alert.
+        update(&mut d, &m);
+        assert_eq!(d.alerts.len(), 1);
     }
 
     #[test]
