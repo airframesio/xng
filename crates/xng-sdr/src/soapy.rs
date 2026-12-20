@@ -6,6 +6,7 @@
 
 use crate::{IqSource, SdrError};
 use num_complex::Complex;
+use std::time::{Duration, Instant};
 
 /// Summary of an enumerated SoapySDR device.
 #[derive(Debug, Clone)]
@@ -109,6 +110,7 @@ pub struct SoapyIqSource {
     /// unread meanwhile fills its ~0.8 s of driver buffers and reports an
     /// overflow as soon as decoding starts.
     active: bool,
+    sdrplay_starting: bool,
 }
 
 impl SoapyIqSource {
@@ -187,7 +189,16 @@ impl SoapyIqSource {
         let stream = dev
             .rx_stream::<Complex<f32>>(&[0])
             .map_err(|e| SdrError::Device(format!("rx_stream: {e}")))?;
-        Ok(Self { dev, stream, sample_rate, center_freq_hz, offset_hz: tuning.offset_hz, active: false })
+        let sdrplay_starting = dev.driver_key().is_ok_and(|key| key.eq_ignore_ascii_case("sdrplay"));
+        Ok(Self {
+            dev,
+            stream,
+            sample_rate,
+            center_freq_hz,
+            offset_hz: tuning.offset_hz,
+            active: false,
+            sdrplay_starting,
+        })
     }
 }
 
@@ -218,9 +229,15 @@ impl IqSource for SoapyIqSource {
                 .map_err(|e| SdrError::Device(format!("activate: {e}")))?;
             self.active = true;
         }
-        self.stream
-            .read(&mut [buf], 1_000_000)
-            .map_err(|e| SdrError::Device(format!("stream read: {e}")))
+        let start = self.sdrplay_starting.then(Instant::now);
+        let result = self.stream.read(&mut [buf], 1_000_000);
+        if let Some(start) = start {
+            let delay = startup_delay(&mut self.sdrplay_starting, &result, start.elapsed());
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+        }
+        result.map_err(|e| SdrError::Device(format!("stream read: {e}")))
     }
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
@@ -232,9 +249,40 @@ impl IqSource for SoapyIqSource {
     }
 }
 
+// SDRplay can return Timeout immediately after activation (#450). Space out
+// fast failures so the tenth attempt is at least 2.7 s after the first.
+// Return each error to the caller so stop checks and retry limits still apply.
+fn startup_delay(starting: &mut bool, result: &Result<usize, soapysdr::Error>, elapsed: Duration) -> Duration {
+    match result {
+        Ok(n) if *n > 0 => *starting = false,
+        Err(e) if *starting && e.code == soapysdr::ErrorCode::Timeout => {
+            return Duration::from_millis(300).saturating_sub(elapsed);
+        }
+        _ => {}
+    }
+    Duration::ZERO
+}
+
 #[cfg(test)]
 mod tests {
-    use super::bias_setting_key;
+    use super::{bias_setting_key, startup_delay, Duration};
+    use soapysdr::{Error, ErrorCode};
+
+    #[test]
+    fn only_fast_timeouts_before_the_first_samples_are_paced() {
+        let timeout = Err(Error { code: ErrorCode::Timeout, message: String::new() });
+        let overflow = Err(Error { code: ErrorCode::Overflow, message: String::new() });
+        let mut starting = true;
+        let ms = Duration::from_millis;
+        assert_eq!(startup_delay(&mut starting, &timeout, ms(0)), ms(300));
+        assert_eq!(startup_delay(&mut starting, &timeout, ms(80)), ms(220));
+        assert_eq!(startup_delay(&mut starting, &timeout, ms(1000)), ms(0));
+        assert_eq!(startup_delay(&mut starting, &overflow, ms(0)), ms(0));
+        assert_eq!(startup_delay(&mut starting, &Ok(0), ms(0)), ms(0));
+        assert_eq!(startup_delay(&mut starting, &timeout, ms(0)), ms(300));
+        assert_eq!(startup_delay(&mut starting, &Ok(1), ms(0)), ms(0));
+        assert_eq!(startup_delay(&mut starting, &timeout, ms(0)), ms(0));
+    }
 
     #[test]
     fn bias_keys_follow_the_soapy_module() {
