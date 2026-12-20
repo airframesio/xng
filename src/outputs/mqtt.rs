@@ -2,7 +2,7 @@
 //! `<prefix>/<mode>` (e.g. `xng/vdl2`). URL form:
 //! `mqtt://[user:pass@]host[:port]` (default port 1883).
 
-use rumqttc::{AsyncClient, MqttOptions, QoS};
+use rumqttc::{AsyncClient, Event, MqttOptions, Outgoing, QoS};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::broadcast;
@@ -32,6 +32,9 @@ fn parse_url(url: &str, client_id: &str) -> anyhow::Result<MqttOptions> {
     Ok(opts)
 }
 
+/// How long to keep sending what is queued once the bus has closed.
+const FLUSH: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+
 /// Consume the bus until it closes, publishing each message.
 pub async fn run(
     mut rx: broadcast::Receiver<Arc<Message>>,
@@ -42,28 +45,50 @@ pub async fn run(
     let opts = parse_url(&url, &format!("xng-{station}"))?;
     let (client, mut eventloop) = AsyncClient::new(opts, 64);
     // The event loop must be polled for the client to make progress;
-    // connection errors are retried with a small backoff.
-    tokio::spawn(async move {
+    // connection errors are retried with a small backoff. It runs in this
+    // task, so stopping the task stops it too.
+    let poll = async move {
         loop {
-            if let Err(e) = eventloop.poll().await {
-                tracing::warn!("mqtt: {e}; reconnecting");
-                tokio::time::sleep(Duration::from_secs(5)).await;
-            }
-        }
-    });
-    loop {
-        match rx.recv().await {
-            Ok(msg) => {
-                let topic = format!("{topic_prefix}/{}", msg.mode.as_str());
-                let payload = serde_json::to_vec(&*msg)?;
-                if let Err(e) = client.publish(topic, QoS::AtMostOnce, false, payload).await {
-                    tracing::warn!("mqtt publish: {e}");
+            match eventloop.poll().await {
+                Ok(Event::Outgoing(Outgoing::Disconnect)) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::warn!("mqtt: {e}; reconnecting");
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                tracing::warn!("mqtt output lagged, dropped {n} messages");
+        }
+    };
+    tokio::pin!(poll);
+    let publish = async {
+        let mut queued = false;
+        loop {
+            match rx.recv().await {
+                Ok(msg) => {
+                    let topic = format!("{topic_prefix}/{}", msg.mode.as_str());
+                    let payload = serde_json::to_vec(&*msg)?;
+                    match client.publish(topic, QoS::AtMostOnce, false, payload).await {
+                        Ok(()) => queued = true,
+                        Err(e) => tracing::warn!("mqtt publish: {e}"),
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!("mqtt output lagged, dropped {n} messages");
+                }
+                Err(broadcast::error::RecvError::Closed) => return anyhow::Ok(queued),
             }
-            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    };
+    let queued = tokio::select! {
+        queued = publish => queued?,
+        // Ends only on a disconnect, which is not asked for yet.
+        _ = &mut poll => return Ok(()),
+    };
+    if queued {
+        // The disconnect queues behind the publishes: once it is sent, so are they.
+        let flush = async { tokio::join!(client.disconnect(), poll) };
+        if tokio::time::timeout(FLUSH, flush).await.is_err() {
+            tracing::warn!("mqtt: queued messages not sent within {}s; dropped", FLUSH.as_secs());
         }
     }
     Ok(())

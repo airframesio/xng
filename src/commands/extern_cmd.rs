@@ -179,7 +179,7 @@ pub(crate) type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>
 /// The running outputs. The TCP servers are held apart: they never end on
 /// their own, and a wrapped input must still exit when it runs out.
 pub(crate) struct Outputs {
-    tasks: Vec<OutputTask>,
+    tasks: Vec<(&'static str, OutputTask)>,
     servers: Vec<OutputTask>,
 }
 
@@ -190,12 +190,17 @@ pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &
     }
     let rest = OutputConfig { sbs: None, beast: None, nmea_tcp: None, ..outputs.clone() };
     Outputs {
-        tasks: runtime::spawn_outputs(bus, &rest, station, &[]),
+        tasks: runtime::spawn_named_outputs(bus, &rest, station, &[]),
         servers: runtime::spawn_servers(bus, outputs),
     }
 }
 
-/// Close the bus, let every output drain, then stop the servers.
+/// How long the outputs get, together, to send what is left once the input
+/// has ended. SondeHub uploads on a 15 s interval.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+
+/// Close the bus, let the outputs drain (for at most [`DRAIN`]), then stop
+/// the servers.
 pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
     drop(bus);
     let report = |done: Result<std::io::Result<()>, tokio::task::JoinError>| match done {
@@ -203,8 +208,16 @@ pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
         Ok(Err(e)) => tracing::warn!("output error: {e}"),
         Err(e) => tracing::warn!("output task failed: {e}"),
     };
-    for t in outputs.tasks {
-        report(t.await);
+    let deadline = tokio::time::Instant::now() + DRAIN;
+    for (name, mut t) in outputs.tasks {
+        match tokio::time::timeout_at(deadline, &mut t).await {
+            Ok(done) => report(done),
+            Err(_) => {
+                t.abort();
+                let _ = t.await;
+                tracing::warn!("{name} output did not finish within {}s; stopped", DRAIN.as_secs());
+            }
+        }
     }
     if !outputs.servers.is_empty() {
         // shortcut: each server's client writers are detached tasks, so they
@@ -632,6 +645,73 @@ mod tests {
         assert_eq!(s.state(), EngineState::Finished);
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "the server closes the client");
         let _ = std::fs::remove_file(&go);
+    }
+
+    /// Run `f` on its own thread, so a hang fails the test instead of it.
+    #[cfg(unix)]
+    fn within_secs(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).expect("did not finish in time");
+    }
+
+    /// A wrapped "decoder" that prints `count` messages, then runs `then`,
+    /// feeding MQTT at `broker`.
+    #[cfg(unix)]
+    fn mqtt_session(count: u32, then: &str, broker: &str) -> ExternSession {
+        let line = r#"{"timestamp":1717000123,"freq":131.55,"channel":0,"level":-20,"error":0,"mode":"2","label":"H1","tail":"N1","flight":"XX0001","text":"T"}"#;
+        let script = format!("i=0; while [ $i -lt {count} ]; do echo '{line}'; i=$((i+1)); done; {then}");
+        let cmd = vec!["sh".to_string(), "-c".to_string(), script];
+        let outputs = OutputConfig { mqtt: Some(format!("mqtt://{broker}")), mqtt_topic: "xng".into(), ..quiet() };
+        ExternSession::start(ExternFormat::Acarsdec, cmd, "XX-TEST".into(), outputs).unwrap()
+    }
+
+    // Port 1 refuses; 200 messages overflow the MQTT client's queue of 64.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_broker_does_not_hold_up_the_end_of_input() {
+        within_secs(15, || {
+            let s = mqtt_session(200, "true", "127.0.0.1:1");
+            wait(&s);
+            assert_eq!(s.state(), EngineState::Finished);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_broker_does_not_hold_up_stop() {
+        let s = mqtt_session(200, "exec sleep 60", "127.0.0.1:1");
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        within_secs(15, move || drop(s));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_short_input_reaches_a_slow_broker() {
+        use std::io::{Read, Write};
+        let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = broker.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = broker.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            sock.read(&mut buf).unwrap(); // CONNECT
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap(); // CONNACK
+            let mut got = Vec::new();
+            while let Ok(n @ 1..) = sock.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(6).any(|w| w == b"XX0001") {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+        });
+        within_secs(15, move || wait(&mqtt_session(1, "true", &addr)));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the broker got no PUBLISH");
     }
 
     #[test]
