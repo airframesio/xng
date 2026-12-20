@@ -33,7 +33,8 @@ fn parse_url(url: &str, client_id: &str) -> anyhow::Result<MqttOptions> {
 }
 
 /// Once the bus has closed, how long the broker may take nothing before the
-/// rest is dropped.
+/// rest is dropped. Longer than the reconnect backoff, so a connection that
+/// fails at once gets another try.
 const STALL: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 /// Return once `progress` has not been signalled for `limit`.
@@ -168,6 +169,18 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_broker_does_not_hold_up_the_end() {
         run_backlog(200, "127.0.0.1:1".into()).await;
+    }
+
+    #[tokio::test]
+    async fn a_live_session_is_not_cut_off() {
+        let (tx, rx) = broadcast::channel(1024);
+        for _ in 0..200 {
+            tx.send(message()).unwrap();
+        }
+        let output = run(rx, "mqtt://127.0.0.1:1".into(), "xng".into(), "T".into());
+        let ended = tokio::time::timeout(STALL + Duration::from_secs(1), output).await;
+        assert!(ended.is_err(), "the output ended while the bus was open");
+        drop(tx);
     }
 
     #[tokio::test]
