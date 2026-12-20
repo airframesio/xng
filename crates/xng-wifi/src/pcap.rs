@@ -489,6 +489,8 @@ mod tests {
     fn an_input_that_ends_before_the_header_is_an_unexpected_eof() {
         let kind = |input: &[u8]| PcapReader::new(input).err().unwrap().kind();
         assert_eq!(kind(b""), io::ErrorKind::UnexpectedEof);
+        // A valid magic number, then nothing.
+        assert_eq!(kind(&[0xd4, 0xc3, 0xb2, 0xa1]), io::ErrorKind::UnexpectedEof);
         assert_eq!(kind(b"nope nope nope"), io::ErrorKind::InvalidData);
     }
 
