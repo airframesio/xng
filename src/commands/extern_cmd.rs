@@ -183,12 +183,28 @@ pub(crate) struct Outputs {
     servers: Vec<OutputTask>,
 }
 
-/// Start the configured outputs, the same set a decode session gets.
+/// Start the configured outputs, the same set a decode session gets, except
+/// the sonde and Airband ones: nothing here produces sondes, so the tracker
+/// would only prune the history of the station that does, and the audio hub
+/// is process-wide, so its audio is not this session's to forward.
 pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Outputs {
     if outputs.metrics.is_some() {
         tracing::warn!("--metrics is ignored here: a wrapped decoder or packet capture has no channel statistics");
     }
-    let rest = OutputConfig { sbs: None, beast: None, nmea_tcp: None, ..outputs.clone() };
+    if outputs.sonde.configured() {
+        tracing::warn!("the sonde outputs are ignored here: a wrapped decoder or packet capture has no radiosondes");
+    }
+    if outputs.airband != Default::default() {
+        tracing::warn!("the airband outputs are ignored here: a wrapped decoder or packet capture has no audio");
+    }
+    let rest = OutputConfig {
+        sbs: None,
+        beast: None,
+        nmea_tcp: None,
+        sonde: Default::default(),
+        airband: Default::default(),
+        ..outputs.clone()
+    };
     Outputs {
         tasks: runtime::spawn_named_outputs(bus, &rest, station, &[]),
         servers: runtime::spawn_servers(bus, outputs),
@@ -667,6 +683,40 @@ mod tests {
         assert_eq!(s.state(), EngineState::Finished);
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "the server closes the client");
         let _ = std::fs::remove_file(&go);
+    }
+
+    // The audio hub is process-wide: another session's audio is not this
+    // session's to forward.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapped_session_does_not_forward_the_audio_hub() {
+        use crate::airband::hub::{hub, AudioEvent, ChannelMeta, StreamId};
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+        let airband = crate::airband::AirbandOutputs {
+            udp: vec![sink.local_addr().unwrap().to_string()],
+            ..Default::default()
+        };
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()];
+        let outputs = OutputConfig { airband, ..quiet() };
+        let s = ExternSession::start(ExternFormat::Acarsdec, cmd, "XX-TEST".into(), outputs).unwrap();
+        // Another session's transmission ends, again and again, so one lands
+        // after the output has subscribed.
+        for _ in 0..10 {
+            hub().publish(AudioEvent::Close {
+                stream: StreamId::Channel(118_300_000),
+                chan: Arc::new(ChannelMeta { freq_hz: 118_300_000, ..ChannelMeta::mix() }),
+                tx: 1,
+                at: Utc::now(),
+                duration_s: 1.0,
+                peak_dbfs: -20.0,
+                noise_dbfs: -60.0,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut buf = [0u8; 64];
+        assert!(sink.recv_from(&mut buf).is_err(), "the session forwarded another session's audio");
+        drop(s);
     }
 
     // A blocked write can't be cancelled; the drain limit still has to hold.
