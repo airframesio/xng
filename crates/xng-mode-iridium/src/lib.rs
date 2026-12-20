@@ -539,19 +539,43 @@ fn lcw_descriptor(lcw2: u32, lcw3: u32) -> serde_json::Value {
         2 => (
             "hndof",
             match lcw_code {
-                // Handoff candidate: the toolkit splits lcw3 into an 11-bit and
-                // a 10-bit field (formatted "%03x,%03x"); surface both rather
-                // than dropping the 21-bit payload.
-                12 => serde_json::json!({
-                    "code": "handoff_cand",
-                    "cand_a": f(0, 11),
-                    "cand_b": f(11, 21),
-                }),
+                // Handoff candidate: one entry of the handoff candidate list
+                // (the layout Iridium's Pilot/OpenPort firmware parses, 9 bits
+                // further in): list index, neighbour beam (63 = empty slot),
+                // the BCCH sub-band to scan for it and where the candidate
+                // satellite sits (`location`). The toolkit prints the same 21
+                // bits as two hex fields; `raw` keeps them. Bit 1 is not an
+                // inter-satellite flag: it is set for most same-satellite
+                // candidates, so it is surfaced as `bit1`, meaning unknown.
+                12 => {
+                    let beam = f(5, 11);
+                    let mut c = serde_json::json!({
+                        "code": "handoff_cand",
+                        "raw": format!("{:06x}", f(0, 21)),
+                        "index": f(2, 5),
+                        "bit1": f(1, 2),
+                        "empty": beam == 63,
+                    });
+                    if beam != 63 {
+                        let loc = f(17, 21);
+                        c["beam"] = beam.into();
+                        c["slot_flag"] = f(11, 12).into();
+                        c["bcch_sub_band"] = f(12, 17).into();
+                        c["location"] = loc.into();
+                        if let Some(name) = HANDOFF_LOCATIONS.get(loc as usize) {
+                            c["location_name"] = (*name).into();
+                        }
+                    }
+                    c
+                }
+                // Handoff response/command: uplink then downlink sub-band, then
+                // the carrier within the sub-band (Pilot FUN_00039bc0 feeds
+                // the first to the transmit synthesizer, the second to receive).
                 3 => serde_json::json!({
                     "code": "handoff_resp",
                     "cand": if f(2,3) == 1 { "S" } else { "P" },
                     "denied": f(3,4), "ref": f(4,5), "slot": 1 + f(6,8),
-                    "sband_up": f(8,13), "sband_dn": f(13,18), "access": 1 + f(18,21),
+                    "uplink_sub_band": f(8,13), "downlink_sub_band": f(13,18), "channel": f(18,21),
                 }),
                 15 => serde_json::json!("<silent>"),
                 c => serde_json::json!(format!("rsrvd({c})")),
@@ -670,3 +694,21 @@ pub fn to_message(
         source,
     }
 }
+
+/// Handoff-candidate location names, in the order the Certus CX 2.4.5
+/// firmware stores them (0x8049b478..). Off-air HCL entries use values 0..10,
+/// with 0 (the same satellite) by far the most common, which fits; "Co"/"Cn"
+/// are presumably co- and counter-rotating neighbouring planes.
+const HANDOFF_LOCATIONS: [&str; 11] = [
+    "Same_SV",
+    "Inplane_Fore",
+    "Inplane_Aft",
+    "Xplane_Rt_Co_Fore",
+    "Xplane_Lt_Co_Fore",
+    "Xplane_Rt_Co_Aft",
+    "Xplane_Lt_Co_Aft",
+    "Xplane_Rt_Cn_Fore",
+    "Xplane_Lt_Cn_Fore",
+    "Xplane_Rt_Cn_Aft",
+    "Xplane_Lt_Cn_Aft",
+];
