@@ -254,8 +254,10 @@ impl Tap {
                 self.stats.dropped.fetch_add(lost, Ordering::Relaxed);
                 inner.recent_dropped.push_back((now, lost));
             }
+            // Every overrun counts in the total; the recent window holds a
+            // timestamp per event, so it takes at most a thousand a window.
+            self.stats.overflows.fetch_add(overruns, Ordering::Relaxed);
             for _ in 0..overruns.min(1000) {
-                self.stats.overflows.fetch_add(1, Ordering::Relaxed);
                 inner.recent_overflows.push_back(now);
             }
             trim(&mut inner.recent_dropped, now, |e| e.0);
@@ -940,6 +942,12 @@ mod tests {
         health.lock().unwrap().dropped_samples = 5_000;
         run_for(&mut src, 1.2);
         assert_eq!(stats.dropped.load(Ordering::Relaxed), 5_000);
+
+        // Overruns of unknown size: every one counts in the total, however
+        // many arrive in one window.
+        health.lock().unwrap().overruns = 1_001;
+        run_for(&mut src, 1.2);
+        assert_eq!(stats.overflows.load(Ordering::Relaxed), 1_001);
 
         let (mut src, stats) = tap(Box::new(Slow { health: None }), "test", "test");
         run_for(&mut src, 1.3);
