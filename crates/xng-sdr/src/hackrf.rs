@@ -6,8 +6,9 @@
 //! - **Real loss counts.** The firmware's M0 core counts every time it found
 //!   the USB buffer full and had to discard samples (`num_shortfalls` in
 //!   `hackrf_get_m0_state`). Those, and any transfer this side drops because
-//!   the decoder fell behind, are counted, and a warning names them when
-//!   they grow, as the Airspy backend does.
+//!   the decoder fell behind, are counted, reported to the radio stats
+//!   through [`crate::IqSource::stream_health`], and named in a warning
+//!   when they grow, as the Airspy backend does.
 //! - **Frequency correction.** SoapyHackRF has none (`setFrequency(CORR)
 //!   unknown name`); here `ppm` scales the tuned frequency and the sample
 //!   rate, so a radio whose clock is off is corrected at the source.
@@ -21,7 +22,7 @@
 //! Airspy backends do.
 
 use crate::pump::{SamplePump, sample_channel};
-use crate::{IqSource, SdrError};
+use crate::{IqSource, SdrError, StreamHealth};
 use num_complex::Complex;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_int, c_void};
@@ -529,10 +530,44 @@ impl IqSource for HackrfIqSource {
         }
         self.pump.read(buf)
     }
+
+    /// Samples in transfers dropped because the reader fell behind, and the
+    /// firmware's shortfalls (USB buffer found full; their size is unknown,
+    /// so they count as overruns).
+    fn stream_health(&self) -> Option<StreamHealth> {
+        Some(health(&self.stats))
+    }
+}
+
+fn health(s: &StreamStats) -> StreamHealth {
+    let shortfalls = s.shortfalls.load(Ordering::Relaxed);
+    StreamHealth {
+        dropped_samples: s.chan_dropped.load(Ordering::Relaxed),
+        overruns: shortfalls,
+        detail: Some(format!(
+            "hackrf transfers={}, firmware_shortfalls={shortfalls} (longest {} bytes)",
+            s.transfers.load(Ordering::Relaxed),
+            s.longest_shortfall.load(Ordering::Relaxed)
+        )),
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn health_reports_dropped_samples_and_firmware_shortfalls() {
+        let s = super::StreamStats::default();
+        assert_eq!(super::health(&s).dropped_samples, 0);
+        s.transfers.store(200, Ordering::Relaxed);
+        s.chan_dropped.store(131_072, Ordering::Relaxed);
+        s.shortfalls.store(3, Ordering::Relaxed);
+        s.longest_shortfall.store(16_384, Ordering::Relaxed);
+        let h = super::health(&s);
+        assert_eq!((h.dropped_samples, h.overruns), (131_072, 3));
+        let d = h.detail.unwrap();
+        assert!(d.contains("transfers=200") && d.contains("firmware_shortfalls=3 (longest 16384 bytes)"), "{d}");
+    }
+
     #[test]
     fn a_retune_skips_every_transfer_until_it_returns_then_those_in_flight() {
         let skip = std::sync::atomic::AtomicU64::new(0);
