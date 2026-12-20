@@ -331,8 +331,9 @@ pub fn plan(
     })
 }
 
-/// Overlap-save block geometry `(N, V)` for a shared capture whose ACARS and
-/// VDL2 sessions read one fast-convolution transform, or None when fewer
+/// Overlap-save block geometry `(N, V)` for a shared capture whose
+/// multi-channel ACARS, VDL2, Aero and STD-C sessions read one
+/// fast-convolution transform, or None when fewer
 /// than two would (one gains nothing from sharing). `XNG_SHARED_FFT=0`
 /// turns sharing off (each session transforms the capture itself, for A/B
 /// runs), as does `XNG_FASTCONV=0` (no fast convolution at all).
@@ -351,6 +352,8 @@ pub fn fastconv_blocks(members: &[Member], plan: &SharedPlan) -> Option<(usize, 
         let u = match m.mode {
             Mode::AcarsPoa => xng_mode_acars::AcarsMultiChannelDecoder::FASTCONV_USE,
             Mode::Vdl2 => xng_mode_vdl2::Vdl2MultiChannelDecoder::fastconv_use(plan.sample_rate),
+            Mode::AeroL => xng_mode_aero::multi::AeroMultiChannelDecoder::FASTCONV_USE,
+            Mode::StdC => xng_mode_stdc::multi::StdcMultiChannelDecoder::FASTCONV_USE,
             _ => continue,
         };
         uses.push(u);
@@ -1043,6 +1046,31 @@ mod tests {
 
         // ACARS alone on the radio (the VDL2 session not a reader of it).
         assert_eq!(fastconv_blocks(&members[..1], &p), None);
+    }
+
+    /// Aero and STD-C on one L-band radio read one transform too: the block
+    /// size serves both channel rates and every carrier, and each mode's
+    /// multi-channel decoder builds on it.
+    #[test]
+    fn aero_and_stdc_on_one_radio_get_a_shared_block_geometry() {
+        let mhz = |v: &[f64]| -> Vec<u64> { v.iter().map(|f| (f * 1e6).round() as u64).collect() };
+        let aero = mhz(&[1545.020, 1545.075, 1545.110, 1545.320, 1546.0625, 1546.0775]);
+        let stdc = mhz(&[1537.700, 1539.525, 1539.545, 1539.685]);
+        let members = [m(Mode::AeroL, &aero), m(Mode::StdC, &stdc)];
+        let caps = RateCaps::Discrete(vec![2_000_000, 12_000_000]);
+        let fixed = Fixed { rate: Some(12e6), center: Some(1_541_889_000) };
+        let p = plan(&members, &caps, 12e6, 32, fixed).unwrap();
+        let (n, v) = fastconv_blocks(&members, &p).expect("shared geometry");
+        let fc = xng_dsp::FastConvPlan { input_rate: p.sample_rate, n, v };
+        let offs = |k: usize| -> Vec<f64> {
+            p.channels[k].iter().map(|&f| f as f64 - p.center_hz as f64).collect()
+        };
+        assert_eq!((offs(0).len(), offs(1).len()), (aero.len(), stdc.len()));
+        xng_mode_aero::multi::AeroMultiChannelDecoder::new_on_plan(fc.clone(), &offs(0)).unwrap();
+        xng_mode_stdc::multi::StdcMultiChannelDecoder::new_on_plan(fc, &offs(1)).unwrap();
+
+        // One of them alone gains nothing from sharing.
+        assert_eq!(fastconv_blocks(&members[1..], &p), None);
     }
 
     /// Lending readers see every sample in order, including one that holds
