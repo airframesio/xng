@@ -39,6 +39,33 @@ fn exits_with_stdout_unread(command: &str, capture: &[u8]) {
     let _ = std::fs::remove_file(&path);
 }
 
+// A capture can't produce sondes, so its upload flags must leave the history
+// of the station that does alone (the tracker prunes it on its first tick).
+#[test]
+fn upload_flags_do_not_prune_the_sonde_history() {
+    let state = std::env::temp_dir().join(format!("xng-sonde-history-{}", std::process::id()));
+    let day = (chrono::Utc::now() - chrono::Duration::days(400)).format("%Y-%m-%d").to_string();
+    let flight = state.join("sondes").join(day).join("OLD.json.gz");
+    std::fs::create_dir_all(flight.parent().unwrap()).unwrap();
+    std::fs::write(&flight, b"x").unwrap();
+    let pcap = state.join("capture.pcap");
+    std::fs::write(&pcap, include_bytes!("../crates/xng-wifi/tests/data/odid_wifi_sample.pcap")).unwrap();
+    for flag in ["--sondehub", "--aprs"] {
+        let status = Command::new(env!("CARGO_BIN_EXE_xng"))
+            .args(["wifi", "--pcap"])
+            .arg(&pcap)
+            .args([flag, "K1ABC"])
+            .env("XNG_STATE_DIR", &state)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "{flag}: {status}");
+        assert!(flight.exists(), "{flag} pruned a flight from 400 days ago");
+    }
+    let _ = std::fs::remove_dir_all(&state);
+}
+
 // Each of these takes the whole 20 s drain limit.
 #[test]
 fn a_stdout_nobody_reads_does_not_hold_up_wifi() {
