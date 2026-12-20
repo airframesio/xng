@@ -110,7 +110,10 @@ fn replay<R: std::io::Read>(
             // A capture cut off mid-packet (a killed tcpdump) still yields
             // everything before the cut.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                tracing::warn!("capture ends mid-packet: {e}");
+                // A stop that cut the read short is not news.
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::warn!("capture ends mid-packet: {e}");
+                }
                 break;
             }
             Err(e) => return Err(e.into()),
@@ -213,7 +216,7 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
                         match PcapReader::new(xng_sdr::file::StoppableStdin::new()) {
                             Ok(reader) => replay(reader, &opts, &mut decoders, &source, &bus, &stop)?,
                             // Stopped before the header arrived: not a bad capture.
-                            Err(_) if stop.load(Ordering::Relaxed) => {}
+                            Err(e) if stopped_before_header(&e, &stop) => {}
                             Err(e) => return Err(e.into()),
                         }
                     }
@@ -240,4 +243,24 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
     // An output stuck in a write can't be cancelled; do not wait for it.
     rt.shutdown_background();
     result
+}
+
+/// A stop hides only a header that the stop cut short, not a bad capture.
+fn stopped_before_header(e: &std::io::Error, stop: &AtomicBool) -> bool {
+    e.kind() == std::io::ErrorKind::UnexpectedEof && stop.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_hides_only_a_cut_header() {
+        let stopped = AtomicBool::new(true);
+        let cut = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let bad = std::io::Error::from(std::io::ErrorKind::InvalidData);
+        assert!(stopped_before_header(&cut, &stopped));
+        assert!(!stopped_before_header(&bad, &stopped));
+        assert!(!stopped_before_header(&cut, &AtomicBool::new(false)));
+    }
 }
