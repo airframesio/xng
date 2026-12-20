@@ -229,14 +229,15 @@ impl IqSource for SoapyIqSource {
                 .map_err(|e| SdrError::Device(format!("activate: {e}")))?;
             self.active = true;
         }
-        let start = self.sdrplay_starting.then(Instant::now);
-        let result = self.stream.read(&mut [buf], 1_000_000);
-        if let Some(start) = start {
-            let delay = startup_delay(&mut self.sdrplay_starting, &result, start.elapsed());
-            if !delay.is_zero() {
-                std::thread::sleep(delay);
+        let result = if self.sdrplay_starting {
+            let result = startup_read(|timeout| self.stream.read(&mut [&mut *buf], timeout));
+            if matches!(result, Ok(n) if n > 0) {
+                self.sdrplay_starting = false;
             }
-        }
+            result
+        } else {
+            self.stream.read(&mut [buf], 1_000_000)
+        };
         result.map_err(|e| SdrError::Device(format!("stream read: {e}")))
     }
 
@@ -249,39 +250,71 @@ impl IqSource for SoapyIqSource {
     }
 }
 
-// SDRplay can return Timeout immediately after activation (#450). Space out
-// fast failures so the tenth attempt is at least 2.7 s after the first.
-// Return each error to the caller so stop checks and retry limits still apply.
-fn startup_delay(starting: &mut bool, result: &Result<usize, soapysdr::Error>, elapsed: Duration) -> Duration {
-    match result {
-        Ok(n) if *n > 0 => *starting = false,
-        Err(e) if *starting && e.code == soapysdr::ErrorCode::Timeout => {
-            return Duration::from_millis(300).saturating_sub(elapsed);
+// SDRplay can return Timeout immediately after activation (#450). Keep
+// reading during a 300 ms window so arriving samples do not sit in the
+// driver buffer. A persistent timeout still reaches the caller for its
+// normal stop check and ten-error limit.
+fn startup_read(mut read: impl FnMut(i64) -> Result<usize, soapysdr::Error>) -> Result<usize, soapysdr::Error> {
+    let deadline = Instant::now() + Duration::from_millis(300);
+    let mut timeout_us = 1_000_000;
+    loop {
+        let error = match read(timeout_us) {
+            Err(e) if e.code == soapysdr::ErrorCode::Timeout => e,
+            other => return other,
+        };
+        // Avoid spinning on immediate errors without leaving the stream
+        // unattended for the entire window. Count driver wait time too.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(error);
         }
-        _ => {}
+        std::thread::sleep(remaining.min(Duration::from_millis(5)));
+        timeout_us = deadline.saturating_duration_since(Instant::now()).as_micros() as i64;
+        if timeout_us == 0 {
+            return Err(error);
+        }
     }
-    Duration::ZERO
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{bias_setting_key, startup_delay, Duration};
+    use super::{bias_setting_key, startup_read, Duration, Instant};
     use soapysdr::{Error, ErrorCode};
 
+    fn timeout() -> Result<usize, Error> {
+        Err(Error { code: ErrorCode::Timeout, message: String::new() })
+    }
+
     #[test]
-    fn only_fast_timeouts_before_the_first_samples_are_paced() {
-        let timeout = Err(Error { code: ErrorCode::Timeout, message: String::new() });
-        let overflow = Err(Error { code: ErrorCode::Overflow, message: String::new() });
-        let mut starting = true;
-        let ms = Duration::from_millis;
-        assert_eq!(startup_delay(&mut starting, &timeout, ms(0)), ms(300));
-        assert_eq!(startup_delay(&mut starting, &timeout, ms(80)), ms(220));
-        assert_eq!(startup_delay(&mut starting, &timeout, ms(1000)), ms(0));
-        assert_eq!(startup_delay(&mut starting, &overflow, ms(0)), ms(0));
-        assert_eq!(startup_delay(&mut starting, &Ok(0), ms(0)), ms(0));
-        assert_eq!(startup_delay(&mut starting, &timeout, ms(0)), ms(300));
-        assert_eq!(startup_delay(&mut starting, &Ok(1), ms(0)), ms(0));
-        assert_eq!(startup_delay(&mut starting, &timeout, ms(0)), ms(0));
+    fn startup_reads_arriving_samples_within_the_retry_window() {
+        let mut calls = 0;
+        let samples = startup_read(|us| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(us, 1_000_000);
+                return timeout();
+            }
+            assert!((1..=300_000).contains(&us));
+            Ok(512)
+        });
+        assert_eq!(samples.unwrap(), 512);
+        assert_eq!(calls, 2);
+    }
+
+    #[test]
+    fn startup_returns_persistent_timeouts_and_propagates_other_errors() {
+        let start = Instant::now();
+        let error = startup_read(|_| timeout()).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(start.elapsed() >= Duration::from_millis(300));
+
+        let mut calls = 0;
+        let error = startup_read(|_| {
+            calls += 1;
+            Err(Error { code: ErrorCode::Overflow, message: String::new() })
+        });
+        assert_eq!(error.unwrap_err().code, ErrorCode::Overflow);
+        assert_eq!(calls, 1);
     }
 
     #[test]
