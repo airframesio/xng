@@ -16,6 +16,8 @@ fn one_sigterm_ends_wifi_on_a_quiet_capture_pipe() {
     for sent in [&PCAP_HEADER[..], &[]] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_xng"))
             .args(["wifi", "--pcap", "-"])
+            // The test waits for an info line.
+            .env("RUST_LOG", "info")
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
