@@ -436,8 +436,11 @@ impl Vdl2MultiChannelDecoder {
     /// decimation (44/44 off-air at every tuning offset, the same 50%-decode
     /// SNR) at about half its CPU (PERF-20).
     pub fn new(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
-        if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
-            return Ok(d);
+        // `XNG_FASTCONV=0` keeps the channelizer (for A/B runs).
+        if xng_dsp::fastconv::enabled() {
+            if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
+                return Ok(d);
+            }
         }
         let channel_rate = channel_rate_for(input_rate);
         let front = match ChannelizedDdc::with_oversample(

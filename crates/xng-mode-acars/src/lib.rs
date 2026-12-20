@@ -433,8 +433,11 @@ impl AcarsMultiChannelDecoder {
     /// decimation on every neighbour/offset case of the `acars_interf`
     /// harness.
     pub fn new(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
-        if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
-            return Ok(d);
+        // `XNG_FASTCONV=0` keeps the channelizer (for A/B runs).
+        if xng_dsp::fastconv::enabled() {
+            if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
+                return Ok(d);
+            }
         }
         let front = match ChannelizedDdc::with_oversample(
             input_rate,
