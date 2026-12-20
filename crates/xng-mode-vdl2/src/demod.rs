@@ -33,6 +33,8 @@ pub static STAT_SOFT_OK: AtomicUsize = AtomicUsize::new(0);
 pub static STAT_BURST_OK: AtomicUsize = AtomicUsize::new(0);
 /// Bursts decoded only on a timing-shifted pass (`RETIME_SHIFTS`).
 pub static STAT_RETIME_OK: AtomicUsize = AtomicUsize::new(0);
+/// Bursts recovered by paired-symbol differential Chase on RS/FCS failure.
+pub static STAT_CHASE_OK: AtomicUsize = AtomicUsize::new(0);
 /// RS-corrected bursts that carried no FCS-valid AVLC frame (RS miscorrection).
 pub static STAT_FCS_FAIL: AtomicUsize = AtomicUsize::new(0);
 /// Collections abandoned mid-burst by the energy-dropout gate (PERF-21):
@@ -126,6 +128,13 @@ const PASSES: [(f64, f32); 6] = [
     (RETIME_SHIFTS[2], DFDD_BETA),
     (RETIME_SHIFTS[3], DFDD_BETA),
 ];
+/// Paired-symbol differential Chase: max doubtful data symbols considered
+/// when hard/erasure RS fails (up to 4 single-pair + 6 double-pair hard-RS
+/// trials, validated by AVLC FCS).
+const CHASE_CANDIDATES: usize = 4;
+/// Minimum |phase residual| (rad, half-boundary is π/8 ≈ 0.393) for a data
+/// symbol to qualify as a paired-symbol Chase flip candidate.
+const CHASE_MIN_RESIDUAL: f32 = 0.20;
 /// Channel samples per noise-floor block (0.64 ms at 100 kS/s): short
 /// enough that a 5 ms inter-burst gap holds several noise-only blocks.
 const FLOOR_BLOCK: usize = 64;
@@ -303,6 +312,12 @@ struct Collecting {
     /// Per-symbol decision confidence: |phase residual| at the π/4 grid
     /// (small = confident). One entry per data symbol.
     conf: Vec<f32>,
+    /// Decided D8PSK phase-step indices (0..8) per symbol, kept for paired
+    /// Chase recovery on RS/FCS failure.
+    idxs: Vec<u8>,
+    /// Signed phase residual (rad) per symbol; its sign gives the adjacent
+    /// D8PSK step direction for paired Chase flips.
+    sres: Vec<f32>,
     scr: Scrambler,
     /// Total bits to collect once the header is decoded.
     needed: Option<usize>,
@@ -384,15 +399,17 @@ pub struct Vdl2Demod {
     uw_ref_conj: [Complex<f32>; 16],
     /// Cumulative UW phase ramp for the preamble fit.
     uw_ramp: [f32; 16],
-    /// Bit / confidence buffers of the last finished collection, reused by
-    /// the next one so steady-state bursts do not reallocate.
-    spare: (Vec<u8>, Vec<f32>),
+    /// Recycled per-burst buffers (bits, conf, idxs, sres) so steady-state
+    /// bursts do not reallocate.
+    spare: (Vec<u8>, Vec<f32>, Vec<u8>, Vec<f32>),
     /// `VDL2_DEBUG` set (read once at construction).
     debug: bool,
     /// `VDL2_DUMP_BITS` directory (read once at construction).
     dump_dir: Option<String>,
     /// Retry failed bursts at shifted symbol timings (`RETIME_SHIFTS`).
     retime: bool,
+    /// Try paired-symbol differential Chase flips on RS/FCS failure.
+    paired_chase: bool,
 }
 
 /// A demodulated, descrambled, RS-corrected burst: the AVLC bit stream.
@@ -424,10 +441,11 @@ impl Vdl2Demod {
         Self {
             uw_ref_conj,
             uw_ramp,
-            spare: (Vec::new(), Vec::new()),
+            spare: (Vec::new(), Vec::new(), Vec::new(), Vec::new()),
             debug: std::env::var("VDL2_DEBUG").is_ok(),
             dump_dir: std::env::var("VDL2_DUMP_BITS").ok(),
             retime: true,
+            paired_chase: true,
             sps: channel_rate / SYMBOL_RATE,
             buf: Vec::new(),
             start_abs: 0.0,
@@ -452,6 +470,12 @@ impl Vdl2Demod {
     /// Enable or disable timing-shifted retries (`RETIME_SHIFTS`, on by default).
     pub fn set_retime(&mut self, on: bool) {
         self.retime = on;
+    }
+
+    /// Enable or disable paired-symbol differential Chase recovery on RS/FCS
+    /// failure (on by default).
+    pub fn set_paired_chase(&mut self, on: bool) {
+        self.paired_chase = on;
     }
 
     /// Linear interpolation at an absolute sample position.
@@ -653,7 +677,10 @@ impl Vdl2Demod {
                         c.needed = Some(n);
                         // Whole symbols: up to 2 bits past `n`.
                         c.bits.reserve((n + 2).saturating_sub(c.bits.len()));
-                        c.conf.reserve((n / 3 + 1).saturating_sub(c.conf.len()));
+                        let syms_extra = (n / 3 + 1).saturating_sub(c.conf.len());
+                        c.conf.reserve(syms_extra);
+                        c.idxs.reserve(syms_extra);
+                        c.sres.reserve(syms_extra);
                     }
                     None => return Some(Err(CollectFail::Header)),
                 }
@@ -701,6 +728,8 @@ impl Vdl2Demod {
             c.prev = s + c.beta * c.prev * step;
             c.theta += PHASE_GAIN * residual;
             c.conf.push(residual.abs());
+            c.idxs.push(idx as u8);
+            c.sres.push(residual);
             let (x, y, z) = GRAY_INV[idx];
             for b in [x, y, z] {
                 c.bits.push(b ^ c.scr.next_bit());
@@ -741,6 +770,8 @@ impl Vdl2Demod {
             rs_dump: None,
             bits: std::mem::take(&mut self.spare.0),
             conf: std::mem::take(&mut self.spare.1),
+            idxs: std::mem::take(&mut self.spare.2),
+            sres: std::mem::take(&mut self.spare.3),
             scr: Scrambler::new(),
             needed: None,
             dropout_energy: 0.0,
@@ -856,10 +887,12 @@ impl Vdl2Demod {
 
     /// Keep a finished collection's buffers (emptied) for the next one.
     fn recycle(&mut self, c: Collecting) {
-        let Collecting { mut bits, mut conf, .. } = c;
+        let Collecting { mut bits, mut conf, mut idxs, mut sres, .. } = c;
         bits.clear();
         conf.clear();
-        self.spare = (bits, conf);
+        idxs.clear();
+        sres.clear();
+        self.spare = (bits, conf, idxs, sres);
     }
 
     /// End of input: a pass still waiting for samples (its header declared
@@ -971,7 +1004,7 @@ impl Vdl2Demod {
                         let hdr: [u8; HEADER_BITS] = c.bits[..HEADER_BITS].try_into().unwrap();
                         let (tl, hdr_bits_fixed) = header::decode_with_fixed(&hdr).unwrap();
                         let tl_bits = tl as usize;
-                        match interleave::deinterleave_soft(
+                        let decoded = interleave::deinterleave_soft(
                             &c.bits[HEADER_BITS..n],
                             &c.conf,
                             HEADER_BITS,
@@ -981,16 +1014,37 @@ impl Vdl2Demod {
                         .map(|(avlc_bits, fixed, soft)| {
                             let frames = avlc::scan(&avlc_bits);
                             (avlc_bits, fixed, soft, frames)
-                        }) {
+                        });
+                        let (hit, fcs_fail) = match decoded {
                             Some((avlc_bits, fixed, soft, frames)) if !frames.is_empty() => {
+                                (Some((avlc_bits, fixed, soft, false, frames)), false)
+                            }
+                            other => {
+                                let chase = if self.paired_chase {
+                                    paired_chase_recover(&c.idxs, &c.sres, n, tl_bits, rs)
+                                        .map(|(b, fx, fr)| (b, fx, true, true, fr))
+                                } else {
+                                    None
+                                };
+                                (chase, other.is_some())
+                            }
+                        };
+                        match hit {
+                            Some((avlc_bits, fixed, soft, chased, frames)) => {
                                 if self.debug {
-                                    eprintln!("RSOK   tl_bits={tl_bits} syms={} soft={soft} pass={}", n / 3, c.pass);
+                                    eprintln!(
+                                        "RSOK   tl_bits={tl_bits} syms={} soft={soft} chased={chased} pass={}",
+                                        n / 3,
+                                        c.pass
+                                    );
                                 }
                                 STAT_BURST_OK.fetch_add(1, AOrd::Relaxed);
                                 if c.pass >= 2 {
                                     STAT_RETIME_OK.fetch_add(1, AOrd::Relaxed);
                                 }
-                                if soft {
+                                if chased {
+                                    STAT_CHASE_OK.fetch_add(1, AOrd::Relaxed);
+                                } else if soft {
                                     STAT_SOFT_OK.fetch_add(1, AOrd::Relaxed);
                                 }
                                 let freq_skew_hz =
@@ -1010,7 +1064,7 @@ impl Vdl2Demod {
                                 if matches!(self.startup, Startup::Watching { .. }) {
                                     self.startup = Startup::Settled;
                                 }
-                                // An erasure-assisted pass may be a
+                                // An erasure- or Chase-assisted pass may be a
                                 // miscorrection (the AVLC FCS arbitrates);
                                 // never let it swallow a later burst —
                                 // rewind like an RS failure instead of
@@ -1024,11 +1078,9 @@ impl Vdl2Demod {
                                 self.recycle(*c);
                                 self.state = State::Hunt;
                             }
-                            Some(_) => {
-                                self.next_pass(*c, Pass0Fail::Fcs);
-                            }
                             None => {
-                                self.next_pass(*c, Pass0Fail::Rs);
+                                let fail = if fcs_fail { Pass0Fail::Fcs } else { Pass0Fail::Rs };
+                                self.next_pass(*c, fail);
                             }
                         }
                     }
@@ -1103,6 +1155,97 @@ fn evm_snr_db(residuals: &[f32]) -> f32 {
     }
     let evm2 = residuals.iter().map(|r| r * r).sum::<f32>() / residuals.len() as f32;
     -10.0 * evm2.max(1e-9).log10()
+}
+
+/// Paired-symbol differential Chase recovery for RS/FCS-failed bursts.
+///
+/// Under DF-DD, a single symbol crossing a ±π/8 decision boundary corrupts
+/// two consecutive differential decisions in opposite directions: symbol `k`
+/// steps by `dir = sign(residual[k])` with large `|residual[k]|`, and symbol
+/// `k+1` steps by `-dir` with a small residual. Flipping `(k, k+1)` together
+/// heals up to two corrupted RS octets in one trial. Only hard RS + AVLC FCS
+/// are accepted (no soft erasures).
+fn paired_chase_recover(
+    idxs: &[u8],
+    sres: &[f32],
+    n: usize,
+    tl_bits: usize,
+    rs: &ReedSolomon,
+) -> Option<(Vec<u8>, usize, Vec<avlc::AvlcFrame>)> {
+    let nsym = n.div_ceil(3).min(idxs.len()).min(sres.len());
+    if nsym <= 8 {
+        return None;
+    }
+    // The `CHASE_CANDIDATES` least certain data symbols above the residual
+    // floor, worst first. Symbol 8 carries bits 24-26: the header's last bit
+    // and the first two payload bits.
+    let mut cands: Vec<(usize, f32)> = sres[..nsym]
+        .iter()
+        .enumerate()
+        .skip(8)
+        .map(|(k, r)| (k, r.abs()))
+        .filter(|&(_, ar)| ar >= CHASE_MIN_RESIDUAL)
+        .collect();
+    cands.sort_by(|a, b| b.1.total_cmp(&a.1));
+    cands.truncate(CHASE_CANDIDATES);
+    if cands.is_empty() {
+        return None;
+    }
+
+    let mut alt = idxs[..nsym].to_vec();
+    let mut bits = Vec::with_capacity(nsym * 3);
+    let mut try_alt = |alt: &[u8]| -> Option<(Vec<u8>, usize, Vec<avlc::AvlcFrame>)> {
+        bits.clear();
+        let mut scr = Scrambler::new();
+        for &ix in alt {
+            let (x, y, z) = GRAY_INV[ix as usize];
+            for b in [x, y, z] {
+                bits.push(b ^ scr.next_bit());
+            }
+        }
+        let (avlc_bits, fixed) = interleave::deinterleave(&bits[HEADER_BITS..n], tl_bits, rs)?;
+        let frames = avlc::scan(&avlc_bits);
+        if frames.is_empty() {
+            None
+        } else {
+            Some((avlc_bits, fixed, frames))
+        }
+    };
+
+    let flip_pair = |buf: &mut [u8], k: usize, dir: i32| {
+        buf[k] = (i32::from(buf[k]) + dir).rem_euclid(8) as u8;
+        if k + 1 < buf.len() {
+            buf[k + 1] = (i32::from(buf[k + 1]) - dir).rem_euclid(8) as u8;
+        }
+    };
+
+    // Single-pair flips (up to 4 trials).
+    for &(k, _) in &cands {
+        let dir = if sres[k] >= 0.0 { 1 } else { -1 };
+        flip_pair(&mut alt, k, dir);
+        let hit = try_alt(&alt);
+        flip_pair(&mut alt, k, -dir);
+        if hit.is_some() {
+            return hit;
+        }
+    }
+
+    // Double-pair flips (up to 6 trials).
+    for (i, &(ki, _)) in cands.iter().enumerate() {
+        let di = if sres[ki] >= 0.0 { 1 } else { -1 };
+        flip_pair(&mut alt, ki, di);
+        for &(kj, _) in &cands[i + 1..] {
+            let dj = if sres[kj] >= 0.0 { 1 } else { -1 };
+            flip_pair(&mut alt, kj, dj);
+            let hit = try_alt(&alt);
+            flip_pair(&mut alt, kj, -dj);
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        flip_pair(&mut alt, ki, -di);
+    }
+    None
 }
 
 #[cfg(test)]
