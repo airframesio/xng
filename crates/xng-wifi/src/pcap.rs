@@ -95,7 +95,7 @@ impl<R: Read> PcapReader<R> {
     pub fn new(mut r: R) -> io::Result<Self> {
         let mut magic = [0u8; 4];
         if !read_full(&mut r, &mut magic)? {
-            return Err(bad("empty capture"));
+            return Err(cut("empty capture"));
         }
         let fmt = match magic {
             [0xd4, 0xc3, 0xb2, 0xa1] => Self::pcap_header(&mut r, false, false)?,
@@ -481,6 +481,15 @@ mod tests {
         // Other link types are skipped rather than misparsed.
         let file = pcap(false, false, 1, &[&m]);
         assert!(PcapReader::new(&file[..]).unwrap().next_frame().unwrap().is_none());
+    }
+
+    // An input that ends before its header is cut, not malformed; one that
+    // is not a capture at all still is.
+    #[test]
+    fn an_input_that_ends_before_the_header_is_an_unexpected_eof() {
+        let kind = |input: &[u8]| PcapReader::new(input).err().unwrap().kind();
+        assert_eq!(kind(b""), io::ErrorKind::UnexpectedEof);
+        assert_eq!(kind(b"nope nope nope"), io::ErrorKind::InvalidData);
     }
 
     // A cut between a record's header and its body is still a cut.

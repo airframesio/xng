@@ -239,7 +239,7 @@ pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
                 t.abort();
                 // A blocked write can't be aborted, so wait only a moment.
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), t).await;
-                tracing::warn!("{name} output did not finish within {}s; stopped", DRAIN.as_secs());
+                tracing::warn!("{name} output did not finish within {}s; abandoned", DRAIN.as_secs());
             }
         }
     }
