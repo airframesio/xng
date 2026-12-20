@@ -8,7 +8,7 @@
 //! pcap (a saved file, stdin, a FIFO, or a sniffer command's stdout) and
 //! puts the packets on the bus as the `ble5` and `ble` modes would.
 
-use super::extern_cmd::{finish_outputs, spawn_outputs};
+use super::extern_cmd::{finish_outputs, runtime, spawn_outputs};
 use crate::bus::MessageBus;
 use crate::runtime::OutputConfig;
 use chrono::{DateTime, TimeZone, Utc};
@@ -163,7 +163,7 @@ fn open(opts: &BleSniffOpts) -> anyhow::Result<(Box<dyn Read + Send>, Option<std
 pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> anyhow::Result<()> {
     let station = StationIdentity::new(station_ident);
     let (src, mut child) = open(&opts)?;
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = runtime()?;
     let result = rt.block_on(async {
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
@@ -241,6 +241,8 @@ pub fn run(opts: BleSniffOpts, station_ident: String, outputs: OutputConfig) -> 
         }
         Ok(())
     });
+    // An output stuck in a write can't be cancelled; do not wait for it.
+    rt.shutdown_background();
     if let Some(c) = &mut child {
         let _ = c.kill();
         let _ = c.wait();

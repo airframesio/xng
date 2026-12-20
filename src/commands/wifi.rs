@@ -6,7 +6,7 @@
 //! The SDR route to the same decoders is `xng listen --mode rid-wifi`.
 
 use crate::bus::MessageBus;
-use crate::commands::extern_cmd::{finish_outputs, spawn_outputs};
+use crate::commands::extern_cmd::{finish_outputs, runtime, spawn_outputs};
 use crate::runtime::OutputConfig;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -196,8 +196,8 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
     let station = StationIdentity::new(station_ident);
     let source =
         Provenance { station: station.clone(), app: AppInfo::xng(), sdr: None, channel: None };
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
+    let rt = runtime()?;
+    let result = rt.block_on(async {
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
         let stop = Arc::new(AtomicBool::new(false));
@@ -236,5 +236,8 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
         let summary = result.map_err(|e| anyhow::anyhow!("wifi worker failed: {e}"))??;
         tracing::info!("wifi session: {summary}");
         Ok(())
-    })
+    });
+    // An output stuck in a write can't be cancelled; do not wait for it.
+    rt.shutdown_background();
+    result
 }

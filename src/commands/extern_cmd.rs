@@ -195,6 +195,13 @@ pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &
     }
 }
 
+/// A runtime for a wrapped input or a capture: at least two workers, so an
+/// output stuck in a write doesn't stop the timers and signals on one CPU.
+pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread().worker_threads(cpus.max(2)).enable_all().build()
+}
+
 /// How long the outputs get, together, to send what is left once the input
 /// has ended. SondeHub uploads on a 15 s interval.
 const DRAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 20 });
@@ -214,7 +221,8 @@ pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
             Ok(done) => report(done),
             Err(_) => {
                 t.abort();
-                let _ = t.await;
+                // A blocked write can't be aborted, so wait only a moment.
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), t).await;
                 tracing::warn!("{name} output did not finish within {}s; stopped", DRAIN.as_secs());
             }
         }
@@ -231,6 +239,8 @@ pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
             report(t.await);
         } else {
             t.abort();
+            // Its listener holds the address until the task is gone.
+            let _ = t.await;
         }
     }
 }
@@ -363,7 +373,7 @@ pub fn run(
     outputs: OutputConfig,
 ) -> anyhow::Result<()> {
     let station = StationIdentity::new(station_ident);
-    let rt = tokio::runtime::Runtime::new()?;
+    let rt = runtime()?;
     let result = rt.block_on(async {
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
@@ -416,7 +426,7 @@ impl ExternSession {
         let thread = std::thread::Builder::new().name("xng-extern".into()).spawn({
             let (stop, state) = (stop.clone(), state.clone());
             move || {
-                let rt = match tokio::runtime::Runtime::new() {
+                let rt = match runtime() {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.into()));
@@ -657,6 +667,39 @@ mod tests {
         assert_eq!(s.state(), EngineState::Finished);
         assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "the server closes the client");
         let _ = std::fs::remove_file(&go);
+    }
+
+    // A blocked write can't be cancelled; the drain limit still has to hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_output_stuck_in_a_write_does_not_hold_up_the_end() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let stuck: OutputTask = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+            Ok(())
+        });
+        started.await.unwrap();
+        let outputs = Outputs { tasks: vec![("stuck", stuck)], servers: vec![] };
+        let limit = DRAIN + std::time::Duration::from_secs(3);
+        let done = tokio::time::timeout(limit, finish_outputs(MessageBus::new(), outputs)).await;
+        drop(release);
+        done.expect("the drain did not end");
+    }
+
+    // A listener left behind would fail the next session's bind.
+    #[tokio::test]
+    async fn a_server_is_gone_when_the_outputs_are_finished() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server: OutputTask = tokio::spawn(async move {
+            loop {
+                listener.accept().await?;
+            }
+        });
+        let outputs = Outputs { tasks: vec![], servers: vec![server] };
+        finish_outputs(MessageBus::new(), outputs).await;
+        std::net::TcpListener::bind(addr).expect("the server still holds its address");
     }
 
     /// Run `f` on its own thread, so a hang fails the test instead of it.
