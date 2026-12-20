@@ -12,6 +12,7 @@
 pub mod demod;
 pub mod frame;
 pub mod modulate;
+pub mod multi;
 pub mod packet;
 
 use chrono::Utc;
