@@ -210,8 +210,12 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
                 match (&opts.pcap, &opts.iface) {
                     (Some(path), _) if path.as_os_str() == "-" => {
                         tracing::info!("reading a pcap stream from stdin");
-                        let reader = PcapReader::new(std::io::stdin().lock())?;
-                        replay(reader, &opts, &mut decoders, &source, &bus, &stop)?;
+                        match PcapReader::new(xng_sdr::file::StoppableStdin::new()) {
+                            Ok(reader) => replay(reader, &opts, &mut decoders, &source, &bus, &stop)?,
+                            // Stopped before the header arrived: not a bad capture.
+                            Err(_) if stop.load(Ordering::Relaxed) => {}
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                     (Some(path), _) => {
                         let reader = PcapReader::open(path).map_err(|e| {

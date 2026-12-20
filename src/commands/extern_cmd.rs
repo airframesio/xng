@@ -340,8 +340,20 @@ async fn pump_child(
         let _ = child.kill().await;
         return Ok((count?, None));
     }
-    let status = child.wait().await.ok();
-    Ok((count?, status))
+    // A decoder can close its output and keep running, so watch `stop` here too.
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            status = child.wait() => return Ok((count?, status.ok())),
+            _ = poll.tick() => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = child.kill().await;
+    Ok((count?, None))
 }
 
 pub fn run(
@@ -721,6 +733,16 @@ mod tests {
         });
         within_secs(15, move || wait(&mqtt_session(1, "true", &addr)));
         rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the broker got no PUBLISH");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_a_decoder_that_closed_its_output() {
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "exec >&-; exec sleep 60".to_string()];
+        let s = ExternSession::start(ExternFormat::Acarsdec, cmd, "XX-TEST".into(), quiet()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!s.is_finished());
+        within_secs(10, move || drop(s));
     }
 
     #[test]
