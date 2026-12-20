@@ -48,6 +48,11 @@ fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.to_string())
 }
 
+/// The input ended inside a record.
+fn cut(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg.to_string())
+}
+
 fn u32_at(b: &[u8], o: usize, be: bool) -> u32 {
     let a: [u8; 4] = b[o..o + 4].try_into().unwrap();
     if be { u32::from_be_bytes(a) } else { u32::from_le_bytes(a) }
@@ -100,7 +105,7 @@ impl<R: Read> PcapReader<R> {
             [0x0a, 0x0d, 0x0d, 0x0a] => {
                 let mut len_word = [0u8; 4];
                 if !read_full(&mut r, &mut len_word)? {
-                    return Err(bad("truncated pcapng section header"));
+                    return Err(cut("truncated pcapng section header"));
                 }
                 let big_endian = Self::section_header(&mut r, len_word)?;
                 Format::Pcapng { big_endian, ifaces: Vec::new() }
@@ -113,7 +118,7 @@ impl<R: Read> PcapReader<R> {
     fn pcap_header(r: &mut R, big_endian: bool, nanos: bool) -> io::Result<Format> {
         let mut h = [0u8; 20];
         if !read_full(r, &mut h)? {
-            return Err(bad("truncated pcap header"));
+            return Err(cut("truncated pcap header"));
         }
         // The upper bits of the network field can carry FCS-length hints.
         let linktype = u32_at(&h, 16, big_endian) & 0x0fff_ffff;
@@ -125,7 +130,7 @@ impl<R: Read> PcapReader<R> {
     fn section_header(r: &mut R, len_word: [u8; 4]) -> io::Result<bool> {
         let mut bom = [0u8; 4];
         if !read_full(r, &mut bom)? {
-            return Err(bad("truncated pcapng section header"));
+            return Err(cut("truncated pcapng section header"));
         }
         let big_endian = match bom {
             [0x1a, 0x2b, 0x3c, 0x4d] => true,
@@ -138,7 +143,7 @@ impl<R: Read> PcapReader<R> {
         }
         let mut rest = vec![0u8; total - 12];
         if !read_full(r, &mut rest)? {
-            return Err(bad("truncated pcapng section header"));
+            return Err(cut("truncated pcapng section header"));
         }
         Ok(big_endian)
     }
@@ -159,7 +164,7 @@ impl<R: Read> PcapReader<R> {
                     }
                     let mut data = vec![0u8; caplen];
                     if caplen > 0 && !read_full(&mut self.r, &mut data)? {
-                        return Err(bad("truncated pcap packet"));
+                        return Err(cut("truncated pcap packet"));
                     }
                     let frac = u32_at(&h, 4, be) as u64;
                     let timestamp =
@@ -186,7 +191,7 @@ impl<R: Read> PcapReader<R> {
                     }
                     let mut body = vec![0u8; total - 8];
                     if !read_full(&mut self.r, &mut body)? {
-                        return Err(bad("truncated pcapng block"));
+                        return Err(cut("truncated pcapng block"));
                     }
                     body.truncate(total - 12); // drop trailing length
                     match block_type {
@@ -476,5 +481,28 @@ mod tests {
         // Other link types are skipped rather than misparsed.
         let file = pcap(false, false, 1, &[&m]);
         assert!(PcapReader::new(&file[..]).unwrap().next_frame().unwrap().is_none());
+    }
+
+    // A cut between a record's header and its body is still a cut.
+    #[test]
+    fn a_cut_after_a_record_header_is_an_unexpected_eof() {
+        let cut_kind = |file: &[u8]| {
+            PcapReader::new(file).unwrap().next_packet().map(|_| ()).unwrap_err().kind()
+        };
+        let m = mpdu();
+        let mut file = pcap(false, false, LINKTYPE_IEEE802_11, &[&m]);
+        file.truncate(file.len() - m.len());
+        assert_eq!(cut_kind(&file), io::ErrorKind::UnexpectedEof, "pcap packet");
+
+        let mut shb = 0x1a2b3c4du32.to_le_bytes().to_vec();
+        shb.extend_from_slice(&[1, 0, 0, 0]);
+        shb.extend_from_slice(&[0xff; 8]);
+        let section = block(0x0a0d0d0a, &shb);
+        // A block cut after its type and length, then a second section cut
+        // after its length and after its byte-order magic.
+        for (next, keep) in [(block(5, &[0; 12]), 8), (section.clone(), 8), (section.clone(), 12)] {
+            let file = [&section[..], &next[..keep]].concat();
+            assert_eq!(cut_kind(&file), io::ErrorKind::UnexpectedEof, "pcapng, {keep} byte(s)");
+        }
     }
 }
