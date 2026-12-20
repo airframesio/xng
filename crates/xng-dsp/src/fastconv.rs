@@ -225,6 +225,11 @@ impl FastConvDdc {
         offsets: &[f64],
         passband_hz: f64,
     ) -> Result<Self, String> {
+        // Each block must bring new input: with the overlap a whole block
+        // (or more) the stream never advances (or `n − v` underflows).
+        if plan.v >= plan.n {
+            return Err(format!("a {}-sample block can't overlap {} samples", plan.n, plan.v));
+        }
         if offsets.is_empty() {
             return Err("FastConvDdc needs at least one channel".into());
         }
@@ -754,6 +759,20 @@ mod tests {
                 assert_eq!(&g[..k], &w[..k], "at {r} S/s");
             }
         }
+    }
+
+    /// A plan built by hand whose overlap is the whole block, or more, is
+    /// refused: such a front end would never take new input.
+    #[test]
+    fn a_plan_overlapping_its_whole_block_is_refused() {
+        for v in [20_000, 20_001, 40_000] {
+            let plan = FastConvPlan { input_rate: 2_400_000.0, n: 20_000, v };
+            let r = FastConvDdc::with_plan(plan, 24_000.0, &[0.0], 5_000.0);
+            assert!(r.is_err(), "v = {v} accepted");
+        }
+        // The planner's own choice still builds.
+        let plan = FastConvPlan { input_rate: 2_400_000.0, n: 20_000, v: 5_000 };
+        assert!(FastConvDdc::with_plan(plan, 24_000.0, &[0.0], 5_000.0).is_ok());
     }
 
     #[test]
