@@ -33,6 +33,8 @@ WORKDIR /usr/src/app
 #
 # /opt/xng-build-env holds the per-architecture settings; both cargo steps
 # below source it, so the dependencies and xng are built the same way. The
+# Bookworm's soapysdr-module-all includes Airspy R2/Mini, but no HF+
+# driver. Enable native HF+ in both the cross and native builds.
 # armv7 settings mirror packaging/build-linux-release.sh (armhf).
 ARG TARGETARCH
 RUN set -e; \
@@ -41,7 +43,7 @@ RUN set -e; \
         apt-get update; \
         apt-get install -y --no-install-recommends \
             gcc-arm-linux-gnueabihf g++-arm-linux-gnueabihf \
-            libsoapysdr-dev:armhf libopus-dev:armhf; \
+            libsoapysdr-dev:armhf libairspyhf-dev:armhf libopus-dev:armhf; \
         rm -rf /var/lib/apt/lists/*; \
         rustup target add armv7-unknown-linux-gnueabihf; \
         mkdir -p /opt/libopus/lib; \
@@ -55,15 +57,15 @@ RUN set -e; \
             echo 'export PKG_CONFIG_ALLOW_CROSS=1'; \
             echo 'export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig'; \
             echo 'export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="--target=arm-linux-gnueabihf --sysroot=/usr/arm-linux-gnueabihf -idirafter /usr/include"'; \
-            echo 'CARGO_ARGS="--target armv7-unknown-linux-gnueabihf"'; \
+            echo 'CARGO_ARGS="--features airspyhf --target armv7-unknown-linux-gnueabihf"'; \
             echo 'OUT=target/armv7-unknown-linux-gnueabihf/release/xng'; \
         } > /opt/xng-build-env; \
     else \
         apt-get update; \
-        apt-get install -y --no-install-recommends libsoapysdr-dev; \
+        apt-get install -y --no-install-recommends libsoapysdr-dev libairspyhf-dev; \
         rm -rf /var/lib/apt/lists/*; \
         { \
-            echo 'CARGO_ARGS="--features sherpa"'; \
+            echo 'CARGO_ARGS="--features sherpa,airspyhf"'; \
             echo 'OUT=target/release/xng'; \
         } > /opt/xng-build-env; \
     fi
@@ -79,6 +81,7 @@ RUN . /opt/xng-build-env && \
 COPY . .
 RUN . /opt/xng-build-env && \
     cargo build --release --bin xng $CARGO_ARGS && \
+    readelf -d "$OUT" | grep -F 'libairspyhf.so' && \
     cp "$OUT" /usr/local/bin/xng
 
 # SoapySDR module for SDRplay RSPs (SoapySDRPlay3, MIT license), built for
@@ -114,7 +117,7 @@ FROM debian:bookworm-slim
 
 # curl fetches SDRplay's API on devices that accept its license.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsoapysdr0.8 soapysdr-module-all ca-certificates curl \
+    libsoapysdr0.8 libairspyhf1 soapysdr-module-all ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/xng /usr/local/bin/xng
