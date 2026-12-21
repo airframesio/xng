@@ -302,7 +302,10 @@ impl AirframesToml {
                     }
                 }
                 // `gateway://` sends to the feed gateway whatever host it names.
-                if p == Proto::Gateway && t.host != AIRFRAMES_HOST && Some(t.host.as_str()) != gateway {
+                if p == Proto::Gateway
+                    && !t.host.eq_ignore_ascii_case(AIRFRAMES_HOST)
+                    && !gateway.is_some_and(|g| t.host.eq_ignore_ascii_case(g))
+                {
                     let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
                     return Err(format!(
                         "{at}: `gateway://` sends to the feed gateway, not to {}; use {usable}",
@@ -1337,6 +1340,16 @@ mode = "sonde"
         let lab = "quic-endpoint = \"gw.lab:5580\"";
         check_sonde(lab, "gateway://gw.lab:5580").unwrap();
         assert!(check_sonde(lab, "gateway://192.168.1.20:5573").is_err());
+    }
+
+    #[test]
+    fn a_gateway_host_is_matched_without_regard_to_case() {
+        // Host names are case-insensitive, and the target keeps the case it was written in.
+        check_sonde("", "gateway://FEED.AIRFRAMES.IO:5573").unwrap();
+        check_sonde("quic-endpoint = \"GW.LAB:5580\"", "gateway://gw.lab:5580").unwrap();
+        check_sonde("quic-endpoint = \"gw.lab:5580\"", "gateway://GW.LAB:5580").unwrap();
+        assert!(check_sonde("", "gateway://OTHER.EXAMPLE:5573").is_err());
+        assert!(check_sonde("quic-endpoint = \"GW.LAB:5580\"", "gateway://other.lab:5580").is_err());
     }
 
     #[test]
