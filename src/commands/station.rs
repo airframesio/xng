@@ -291,7 +291,11 @@ impl AirframesToml {
                         self.quic_insecure,
                     );
                     match uplink {
-                        Ok(Some(_)) => {}
+                        Ok(Some(q)) => {
+                            if let Err(e) = q.validate() {
+                                return Err(format!("{at}: `gateway://` needs the feed gateway: {e:#}"));
+                            }
+                        }
                         Ok(None) => {
                             let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
                             return Err(format!(
@@ -1295,6 +1299,14 @@ mode = "sonde"
         toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
     }
 
+    /// A CA file with one certificate, as a path a TOML string can hold.
+    fn ca_file() -> String {
+        let path = std::env::temp_dir().join(format!("xng-station-ca-{}.pem", std::process::id()));
+        let cert = rcgen::generate_simple_self_signed(vec!["gw.lab".to_string()]).unwrap();
+        std::fs::write(&path, cert.cert.pem()).unwrap();
+        path.to_string_lossy().replace('\\', "/")
+    }
+
     #[test]
     fn a_disabled_airframes_block_is_not_checked() {
         check_sonde("enabled = false", "http://h:1").unwrap();
@@ -1320,7 +1332,7 @@ mode = "sonde"
         let err = check_sonde("quic-ca = \"ca.pem\"\nquic-insecure = true", gateway).unwrap_err();
         assert!(err.contains("[outputs.airframes.sonde]") && err.contains("mutually exclusive"), "{err}");
         // Each of the two alone makes one, as does every named transport.
-        check_sonde("quic-ca = \"ca.pem\"", gateway).unwrap();
+        check_sonde(&format!("quic-ca = \"{}\"", ca_file()), gateway).unwrap();
         check_sonde("quic-insecure = true", gateway).unwrap();
         for ok in ["quic", "quic-only", "tls"] {
             check_sonde(&format!("transport = \"{ok}\""), gateway).unwrap();
@@ -1340,6 +1352,24 @@ mode = "sonde"
         let lab = "quic-endpoint = \"gw.lab:5580\"";
         check_sonde(lab, "gateway://gw.lab:5580").unwrap();
         assert!(check_sonde(lab, "gateway://192.168.1.20:5573").is_err());
+    }
+
+    // The router builds the uplink from these, and the uplink refuses an
+    // endpoint that is not host:port and a CA file it cannot read, when it
+    // starts: every gateway message is then dropped, with only a log line.
+    #[test]
+    fn a_gateway_target_needs_an_uplink_that_can_start() {
+        let gateway = "gateway://feed.airframes.io:5573";
+        for bad in ["https://feed.airframes.io:5573", "feed.airframes.io", "feed.airframes.io:port"] {
+            let err = check_sonde(&format!("quic-endpoint = \"{bad}\""), gateway).unwrap_err();
+            assert!(err.contains("host:port"), "{bad}: {err}");
+        }
+        let err = check_sonde("quic-ca = \"/nonexistent/xng-ca.pem\"", gateway).unwrap_err();
+        assert!(err.contains("cannot read CA file"), "{err}");
+        // The insecure mode reads no file, and a CA file that reads is fine.
+        check_sonde("quic-insecure = true", gateway).unwrap();
+        check_sonde(&format!("quic-ca = \"{}\"", ca_file()), gateway).unwrap();
+        check_sonde("quic-endpoint = \"[::1]:5580\"", "gateway://[::1]:5580").unwrap();
     }
 
     #[test]
