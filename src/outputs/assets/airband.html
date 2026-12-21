@@ -236,7 +236,8 @@ function render() {
   draw();
   if (key) {
     const again = [...document.querySelectorAll('main button')].find(b => b.getAttribute('onclick') === key);
-    if (again) again.focus();
+    // Polling must not pull a listener back to a channel they scrolled past.
+    if (again) again.focus({ preventScroll: true });
   }
 }
 
