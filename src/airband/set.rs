@@ -75,12 +75,15 @@ pub struct AirbandSet {
 }
 
 impl AirbandSet {
+    /// With `plan` (the radio's captures are cut into blocks other sessions
+    /// share), several channels read the shared transform when they can.
     pub fn new(
         sample_rate: f64,
         capture_center: u64,
         freqs: &[u64],
         cfg: &AirbandConfig,
         sdr: Option<String>,
+        plan: Option<xng_dsp::FastConvPlan>,
     ) -> Result<Self, String> {
         cfg.validate().map_err(|e| e.to_string())?;
         let offsets: Vec<f64> = freqs.iter().map(|&f| f as f64 - capture_center as f64).collect();
@@ -104,7 +107,13 @@ impl AirbandSet {
             chans.push(Chan { meta, tx: 0, open_at: None, open_level: f32::NEG_INFINITY });
             cfgs.push(c);
         }
-        let dec = AirbandMultiChannelDecoder::new(sample_rate, &offsets, cfgs)?;
+        let dec = match plan.filter(|_| freqs.len() > 1) {
+            Some(p) => AirbandMultiChannelDecoder::new_on_plan(p, &offsets, cfgs.clone()).or_else(|e| {
+                tracing::warn!("airband: the radio's shared transform is unavailable ({e})");
+                AirbandMultiChannelDecoder::new(sample_rate, &offsets, cfgs)
+            })?,
+            None => AirbandMultiChannelDecoder::new(sample_rate, &offsets, cfgs)?,
+        };
         Ok(Self {
             dec,
             chans,
@@ -135,6 +144,25 @@ impl AirbandSet {
     pub fn process(&mut self, iq: &[Complex<f32>], prov: impl Fn(usize, u64) -> Provenance) -> Vec<ChannelResult> {
         let per = self.dec.process(iq);
         self.handle(per, prov)
+    }
+
+    /// Decode one shared block from its transform (see
+    /// [`AirbandMultiChannelDecoder::process_spectrum`]); `prov` as for
+    /// [`Self::process`].
+    pub fn process_spectrum(
+        &mut self,
+        index: u64,
+        bins: &[Complex<f32>],
+        new_samples: usize,
+        prov: impl Fn(usize, u64) -> Provenance,
+    ) -> Result<Vec<ChannelResult>, String> {
+        let per = self.dec.process_spectrum(index, bins, new_samples)?;
+        Ok(self.handle(per, prov))
+    }
+
+    /// The channels' decoder, for its front end.
+    pub fn decoder(&self) -> &AirbandMultiChannelDecoder {
+        &self.dec
     }
 
     /// End of input: close the transmissions still open (they ran to the

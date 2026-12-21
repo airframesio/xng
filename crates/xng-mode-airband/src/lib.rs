@@ -38,11 +38,12 @@ use carrier::{CarrierDetector, CarrierReading};
 use ctcss::CtcssGate;
 use filters::{Biquad, Deemphasis};
 use num_complex::Complex;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use squelch::{Squelch, SquelchMode, Transition};
 use std::collections::VecDeque;
 use std::f64::consts::TAU;
-use xng_dsp::{lowpass_taps, ChannelizedDdc, Ddc, Fir, Oversample, SharedDdc};
+use xng_dsp::{lowpass_taps, ChannelizedDdc, Ddc, FastConvDdc, FastConvPlan, Fir, Oversample, SharedDdc};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// Audio and channel sample rate (Hz). Airband voice has no content above
@@ -59,6 +60,21 @@ const BLOCK_LEN: usize = (CHANNEL_RATE * BLOCK_S) as usize;
 /// runtime uses it to check that a channel fits inside the capture, so every
 /// layout it accepts can be built.
 pub const FRONT_PASSBAND_HZ: f64 = 7_000.0;
+/// Rate the fast-convolution front end delivers each channel at. Cutting
+/// ±7 kHz straight to 16 kHz takes a 2 kHz transition, a filter 2.5 times
+/// longer than ACARS's, and the overlap (so the block) of every session on
+/// the radio would grow to hold it. At twice the rate the filter is shorter
+/// than ACARS's, and each channel makes the sharp cut itself, cheaply.
+const WIDE_RATE: f64 = 2.0 * CHANNEL_RATE;
+/// Cutoff of that wide cut: flat past [`FRONT_PASSBAND_HZ`]'s own flat part
+/// (±6 kHz), down before ±16 kHz.
+const WIDE_PASSBAND_HZ: f64 = 10_000.0;
+/// Parallel jobs per input block for the channels' demods, at most, the
+/// fewest channels worth one, and the fewest samples per channel worth waking
+/// threads for (4 ms: less than a shared block brings).
+const MAX_JOBS: usize = 4;
+const MIN_CHANNELS_PER_JOB: usize = 8;
+const MIN_PARALLEL_SAMPLES: usize = (CHANNEL_RATE * 0.004) as usize;
 /// AFC correction limit per 10 ms block (Hz): pulls in 2.5 kHz in 1 s.
 const AFC_MAX_STEP_HZ: f64 = 25.0;
 /// A carrier gap at least this long (blocks) followed by a carrier this far
@@ -771,13 +787,45 @@ impl AirbandChannelDecoder {
     }
 }
 
-/// Shared multi-channel front end (same contract as the ACARS one): a
-/// polyphase channelizer when the channel set allows it, else a shared
-/// decimation, else (one channel) a plain DDC inside the channel decoder.
+/// Shared multi-channel front end (same contract as the ACARS one): the
+/// radio's shared fast-convolution transform when other sessions read it
+/// too, else a polyphase channelizer when the channel set allows it, else a
+/// shared decimation, else (one channel) a plain DDC inside the channel
+/// decoder.
 enum Front {
+    FastConv(FastConvFront),
     Channelized(ChannelizedDdc),
     Shared(SharedDdc),
     PerChannel,
+}
+
+/// Every channel cut from a block's spectrum at [`WIDE_RATE`], then halved
+/// to [`CHANNEL_RATE`] behind the same ±7 kHz filter the other front ends use.
+struct FastConvFront {
+    fc: FastConvDdc,
+    /// Capture samples fed, and channel samples delivered for them.
+    fed: u64,
+    delivered: u64,
+    wide: Vec<Vec<Complex<f32>>>,
+    halve: Vec<Ddc>,
+}
+
+impl FastConvFront {
+    /// Bring the wide channels in `self.wide` down to the channel rate, after
+    /// `new` more capture samples. What the zeros padding the end of a stream
+    /// bring past the filter's delay is dropped: that silence would drag the
+    /// noise floor down and run on past the capture.
+    fn narrow(&mut self, new: usize, bufs: &mut [Vec<Complex<f32>>]) {
+        self.fed += new as u64;
+        let end = (self.fed + self.fc.delay() as u64) as f64 * CHANNEL_RATE / self.fc.plan().input_rate;
+        let room = (end.ceil() as u64).saturating_sub(self.delivered) as usize;
+        for ((d, w), b) in self.halve.iter_mut().zip(&self.wide).zip(bufs.iter_mut()) {
+            b.clear();
+            d.process(w, b);
+            b.truncate(room);
+        }
+        self.delivered += bufs.first().map_or(0, Vec::len) as u64;
+    }
 }
 
 /// Several airband channels out of one capture. The wideband work is done
@@ -787,9 +835,31 @@ pub struct AirbandMultiChannelDecoder {
     front: Front,
     chans: Vec<AirbandChannelDecoder>,
     bufs: Vec<Vec<Complex<f32>>>,
+    /// Threads for a long channel list's demods, of this decoder's own: on the
+    /// global pool, live audio would wait behind a batch decoder's jobs (an
+    /// FT8 slot, say). None for a short list, or a one-thread pool.
+    pool: Option<rayon::ThreadPool>,
 }
 
 impl AirbandMultiChannelDecoder {
+    /// What the shared transform must deliver: 32 kHz channels, ±10 kHz.
+    pub const FASTCONV_USE: (f64, f64) = (WIDE_RATE, WIDE_PASSBAND_HZ);
+
+    /// On a block geometry shared with other sessions on the radio: feed it
+    /// with [`Self::process_spectrum`]. Arguments as for [`Self::new`].
+    pub fn new_on_plan(plan: FastConvPlan, offsets: &[f64], cfgs: Vec<ChannelConfig>) -> Result<Self, String> {
+        if offsets.is_empty() || offsets.len() != cfgs.len() {
+            return Err("need one config per channel".into());
+        }
+        let fc = FastConvDdc::with_plan(plan, WIDE_RATE, offsets, WIDE_PASSBAND_HZ)?;
+        let halve = offsets
+            .iter()
+            .map(|_| Ddc::new(WIDE_RATE, CHANNEL_RATE, 0.0, FRONT_PASSBAND_HZ))
+            .collect::<Result<_, _>>()?;
+        let wide = vec![Vec::new(); offsets.len()];
+        Self::with_front(Front::FastConv(FastConvFront { fc, fed: 0, delivered: 0, wide, halve }), cfgs)
+    }
+
     /// `offsets[i]` is channel `i` relative to the capture center; `cfgs[i]`
     /// its settings.
     pub fn new(input_rate: f64, offsets: &[f64], cfgs: Vec<ChannelConfig>) -> Result<Self, String> {
@@ -801,20 +871,36 @@ impl AirbandMultiChannelDecoder {
         }
         if offsets.len() == 1 {
             let chans = vec![AirbandChannelDecoder::new(input_rate, offsets[0], cfgs[0].clone())?];
-            return Ok(Self { front: Front::PerChannel, chans, bufs: vec![Vec::new()] });
+            return Ok(Self { front: Front::PerChannel, chans, bufs: vec![Vec::new()], pool: None });
         }
         // The front end keeps ±7 kHz around each channel (bins and decimation
         // sized for that), so nothing outside the 16 kHz channel rate can
         // alias in; each channel's own low-pass then sets the selectivity.
         // A narrower front lets a strong neighbour 8.33 kHz away fold back.
-        let passband = FRONT_PASSBAND_HZ;
-        let front = Self::front(input_rate, offsets, passband)?;
+        Self::with_front(Self::front(input_rate, offsets, FRONT_PASSBAND_HZ)?, cfgs)
+    }
+
+    fn with_front(front: Front, cfgs: Vec<ChannelConfig>) -> Result<Self, String> {
         let chans = cfgs
             .into_iter()
-            .map(|c| AirbandChannelDecoder::at_channel_rate(c, passband))
+            .map(|c| AirbandChannelDecoder::at_channel_rate(c, FRONT_PASSBAND_HZ))
             .collect::<Result<Vec<_>, _>>()?;
-        let bufs = offsets.iter().map(|_| Vec::new()).collect();
-        Ok(Self { front, chans, bufs })
+        let bufs = vec![Vec::new(); chans.len()];
+        let threads = (chans.len() / MIN_CHANNELS_PER_JOB).min(MAX_JOBS).min(rayon::current_num_threads());
+        // Without its threads (none to spare, or the OS refused) the session's
+        // own does the work.
+        let pool = (threads > 1)
+            .then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|_| "xng-airband".into()).build().ok())
+            .flatten();
+        Ok(Self { front, chans, bufs, pool })
+    }
+
+    /// The fast-convolution front end, if that is what this decoder has.
+    pub fn fastconv(&self) -> Option<&FastConvDdc> {
+        match &self.front {
+            Front::FastConv(f) => Some(&f.fc),
+            _ => None,
+        }
     }
 
     /// Pick the front end. The critically sampled bank is the cheapest, but
@@ -850,6 +936,7 @@ impl AirbandMultiChannelDecoder {
     /// The front end in use, for logs and benchmarks.
     pub fn describe_front(&self) -> String {
         match &self.front {
+            Front::FastConv(f) => format!("fastconv {}", f.fc.describe()),
             Front::Channelized(c) => format!("channelizer {}", c.describe()),
             Front::Shared(_) => "shared decimation".into(),
             Front::PerChannel => "single channel".into(),
@@ -868,25 +955,72 @@ impl AirbandMultiChannelDecoder {
         &mut self.chans[i]
     }
 
-    /// Feed capture IQ; returns each channel's events (index-aligned).
     /// End of input: close every channel whose squelch is still open, so a
-    /// call that runs to the end of a recording is still reported.
+    /// call that runs to the end of a recording is still reported. A
+    /// fast-convolution front end that was fed samples first gives up the
+    /// partial block it holds; one fed shared spectra holds none (the shared
+    /// blocks are padded at the end for every session).
     pub fn finish(&mut self) -> Vec<Vec<AirbandEvent>> {
-        self.chans.iter_mut().map(|d| d.finish().into_iter().collect()).collect()
+        let mut out = match &mut self.front {
+            Front::FastConv(f) => {
+                f.fc.flush(&mut f.wide);
+                f.narrow(0, &mut self.bufs);
+                self.run_channels()
+            }
+            _ => vec![Vec::new(); self.chans.len()],
+        };
+        for (ev, d) in out.iter_mut().zip(&mut self.chans) {
+            ev.extend(d.finish());
+        }
+        out
     }
 
+    /// Feed capture IQ; returns each channel's events (index-aligned).
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Vec<AirbandEvent>> {
         match &mut self.front {
-            Front::PerChannel => vec![self.chans[0].process(input)],
-            Front::Channelized(c) => {
-                c.process(input, &mut self.bufs);
-                self.chans.iter_mut().zip(&self.bufs).map(|(d, b)| d.process_baseband(b)).collect()
+            Front::PerChannel => return vec![self.chans[0].process(input)],
+            Front::FastConv(f) => {
+                f.fc.process(input, &mut f.wide);
+                f.narrow(input.len(), &mut self.bufs);
             }
-            Front::Shared(s) => {
-                s.process(input, &mut self.bufs);
-                self.chans.iter_mut().zip(&self.bufs).map(|(d, b)| d.process_baseband(b)).collect()
-            }
+            Front::Channelized(c) => c.process(input, &mut self.bufs),
+            Front::Shared(s) => s.process(input, &mut self.bufs),
         }
+        self.run_channels()
+    }
+
+    /// One shared block's transform in (see [`FastConvDdc::process_bins`]):
+    /// block `index` of the stream, its [`FastConvDdc::transform`], and how
+    /// many capture samples it added (fewer than a hop only in the padded
+    /// blocks that end a stream). Errors when the front end isn't a fast
+    /// convolution.
+    pub fn process_spectrum(
+        &mut self,
+        index: u64,
+        bins: &[Complex<f32>],
+        new_samples: usize,
+    ) -> Result<Vec<Vec<AirbandEvent>>, String> {
+        let Front::FastConv(f) = &mut self.front else {
+            return Err("process_spectrum needs a fast-convolution front end".into());
+        };
+        f.fc.process_bins(index, bins, &mut f.wide);
+        f.narrow(new_samples, &mut self.bufs);
+        Ok(self.run_channels())
+    }
+
+    fn run_channels(&mut self) -> Vec<Vec<AirbandEvent>> {
+        // Voice demods are most of a long channel list's work, so it is spread
+        // over threads; a short list, or run of samples, costs less than
+        // waking them does.
+        let (chans, bufs) = (&mut self.chans, &self.bufs);
+        let long = bufs.first().is_some_and(|b| b.len() >= MIN_PARALLEL_SAMPLES);
+        let Some(pool) = self.pool.as_ref().filter(|_| long) else {
+            return chans.iter_mut().zip(bufs).map(|(d, b)| d.process_baseband(b)).collect();
+        };
+        let per_job = chans.len().div_ceil(pool.current_num_threads());
+        pool.install(|| {
+            chans.par_iter_mut().zip(bufs.par_iter()).with_min_len(per_job).map(|(d, b)| d.process_baseband(b)).collect()
+        })
     }
 }
 
@@ -1328,6 +1462,121 @@ mod tests {
         let start = t[0].0 as f64 / CHANNEL_RATE;
         assert!((start - 1.8).abs() < 0.05, "{start}");
         assert_eq!(m.channel(0).transmissions(), 1);
+    }
+
+    /// Fed the radio's shared transform, the channels hear the calls the
+    /// channelizer hears, at the same times and levels.
+    #[test]
+    fn shared_transform_hears_the_channelizers_calls() {
+        let step = 25_000.0 / 3.0;
+        let mut iq = am_capture(RATE, 3.0, -50_000.0, &[burst(0.5, 1.0, 0.05)], 1e-5, 21);
+        let strong = am_capture(RATE, 3.0, 25_000.0, &[burst(1.8, 0.7, 0.03)], 0.0, 22);
+        for (a, b) in iq.iter_mut().zip(strong) {
+            *a += b;
+        }
+        let offsets = [-50_000.0, 0.0, 25_000.0, 25_000.0 + step];
+        let narrow = ChannelConfig { bandwidth_hz: Some(5_600.0), ..Default::default() };
+        let cfgs = vec![ChannelConfig::default(), ChannelConfig::default(), narrow.clone(), narrow];
+
+        let mut bank = AirbandMultiChannelDecoder::new(RATE, &offsets, cfgs.clone()).unwrap();
+        assert!(bank.fastconv().is_none() && bank.process_spectrum(0, &[], 0).is_err());
+        let mut want: Vec<Vec<AirbandEvent>> = vec![Vec::new(); 4];
+        for chunk in iq.chunks(24_000) {
+            for (w, ev) in want.iter_mut().zip(bank.process(chunk)) {
+                w.extend(ev);
+            }
+        }
+
+        let plan = FastConvPlan::for_channels(RATE, &[AirbandMultiChannelDecoder::FASTCONV_USE], &offsets).unwrap();
+        let (n, v) = (plan.n, plan.v);
+        let mut shared = AirbandMultiChannelDecoder::new_on_plan(plan, &offsets, cfgs).unwrap();
+        // The stream as shared blocks: V zeros of history, then hops of N - V.
+        let mut stream = vec![Complex::new(0.0, 0.0); v];
+        stream.extend_from_slice(&iq);
+        let mut got: Vec<Vec<AirbandEvent>> = vec![Vec::new(); 4];
+        for (index, start) in (0..=stream.len() - n).step_by(n - v).enumerate() {
+            let bins = shared.fastconv().unwrap().transform(&stream[start..start + n]);
+            for (g, ev) in got.iter_mut().zip(shared.process_spectrum(index as u64, &bins, n - v).unwrap()) {
+                g.extend(ev);
+            }
+        }
+
+        for (k, (w, g)) in want.iter().zip(&got).enumerate() {
+            let ((w, _), (g, _)) = (collect(w), collect(g));
+            assert_eq!(w.len(), usize::from(k == 0 || k == 2), "channelizer, channel {k}");
+            assert_eq!(g.len(), w.len(), "channel {k}");
+            for (w, g) in w.iter().zip(&g) {
+                let ms = |a: u64, b: u64| (a as f64 - b as f64).abs() / CHANNEL_RATE * 1e3;
+                assert!(ms(w.0, g.0) <= 20.0, "channel {k} starts at {} not {}", g.0, w.0);
+            }
+        }
+        for k in [0, 2] {
+            let peak = |ev: &[AirbandEvent]| {
+                ev.iter().find_map(|e| if let AirbandEvent::End { peak_dbfs, .. } = e { Some(*peak_dbfs) } else { None })
+            };
+            let (w, g) = (peak(&want[k]).unwrap(), peak(&got[k]).unwrap());
+            assert!((w - g).abs() < 0.3, "channel {k}: {g} dBFS, channelizer {w}");
+        }
+    }
+
+    /// Fed samples, the front end holds up to a block: a call running to the
+    /// end of the input keeps its tail, and is reported.
+    #[test]
+    fn finish_gives_up_the_block_the_front_end_holds() {
+        let iq = am_capture(RATE, 2.0, 25_000.0, &[burst(0.5, 1.5, 0.05)], 1e-5, 24);
+        let offsets = [25_000.0, -50_000.0];
+        let plan = FastConvPlan::for_channels(RATE, &[AirbandMultiChannelDecoder::FASTCONV_USE], &offsets).unwrap();
+        // End the input 100 samples short of completing a block.
+        let iq = &iq[..iq.len() / plan.hop() * plan.hop() - 100];
+        let mut m = AirbandMultiChannelDecoder::new_on_plan(plan, &offsets, vec![ChannelConfig::default(); 2]).unwrap();
+        let mut events = m.process(iq);
+        let held = m.channel(0).position();
+        for (e, tail) in events.iter_mut().zip(m.finish()) {
+            e.extend(tail);
+        }
+        let want = (iq.len() as f64 * CHANNEL_RATE / RATE) as u64;
+        assert!(held < want && m.channel(0).position() >= want, "{held} then {} of {want}", m.channel(0).position());
+        assert_eq!((collect(&events[0]).0.len(), collect(&events[1]).0.len()), (1, 0));
+        // The padding behind the last sample is not heard as a quiet channel.
+        let past = m.channel(0).position() - want;
+        assert!(past < BLOCK_LEN as u64, "{past} samples of padding demodulated");
+        assert!(m.channel(1).noise_dbfs() > -100.0, "noise {}", m.channel(1).noise_dbfs());
+    }
+
+    /// Channel lists long enough to be spread over the pool give each channel
+    /// what it gives alone, in channel order.
+    #[test]
+    fn a_long_channel_list_decodes_like_its_channels_alone() {
+        let iq = am_capture(RATE, 2.0, 25_000.0, &[burst(0.5, 1.0, 0.05)], 1e-5, 25);
+        let offsets: Vec<f64> = (0..24).map(|i| (i as f64 - 12.0) * 8_000.0 + 1_000.0 * f64::from(i == 15)).collect();
+        assert_eq!(offsets[15], 25_000.0);
+        let build = |o: &[f64]| {
+            let plan = FastConvPlan::for_channels(RATE, &[AirbandMultiChannelDecoder::FASTCONV_USE], &offsets).unwrap();
+            AirbandMultiChannelDecoder::new_on_plan(plan, o, vec![ChannelConfig::default(); o.len()]).unwrap()
+        };
+        let mut all = build(&offsets);
+        let got = all.process(&iq);
+        for k in [0, 15, 23] {
+            let want = build(&offsets[k..k + 1]).process(&iq);
+            assert_eq!(collect(&got[k]), collect(&want[0]), "channel {k}");
+        }
+        assert_eq!(all.channel(15).transmissions(), 1);
+    }
+
+    /// A strong call one 8.33 kHz step away stays out of a silent channel
+    /// (the wide cut and the halving filter leave nothing of it to fold in).
+    #[test]
+    fn shared_transform_keeps_a_strong_neighbour_out() {
+        let step = 25_000.0 / 3.0;
+        let iq = am_capture(RATE, 2.0, 25_000.0, &[burst(0.5, 1.0, 0.5)], 1e-5, 23);
+        let offsets = [25_000.0, 25_000.0 + step];
+        let cfgs = vec![ChannelConfig { bandwidth_hz: Some(5_600.0), ..Default::default() }; 2];
+        let plan = FastConvPlan::for_channels(RATE, &[AirbandMultiChannelDecoder::FASTCONV_USE], &offsets).unwrap();
+        let mut m = AirbandMultiChannelDecoder::new_on_plan(plan, &offsets, cfgs).unwrap();
+        for chunk in iq.chunks(24_000) {
+            m.process(chunk);
+        }
+        assert_eq!((m.channel(0).transmissions(), m.channel(1).transmissions()), (1, 0));
     }
 
     #[test]

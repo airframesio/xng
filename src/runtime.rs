@@ -1363,8 +1363,11 @@ impl ModeChannel {
     ) {
         if let Self::AirbandSet(set) = self {
             // Every channel comes back each chunk, in channel order.
-            let results =
-                set.process(iq, |k, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE));
+            let prov = |k: usize, freq| base.for_channel(base_index + k, freq, xng_mode_airband::CHANNEL_RATE);
+            let results = match shared_spectrum(block, set.decoder().fastconv()) {
+                Some((b, bins)) => set.process_spectrum(b.index, bins, b.real, prov).expect("fast-convolution front end"),
+                None => set.process(iq, prov),
+            };
             for (_k, freq, level, msgs, seen, ok) in results {
                 out.push(ChannelOut { freq, level, msgs, seen, ok });
             }
@@ -2143,7 +2146,7 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
     }
     let n_channels = decoders.len();
     decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, source.block_plan());
-    decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)?;
+    decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg, source.block_plan())?;
     decoders = add_sonde_scanner(decoders, sample_rate, capture_center, &cfg)?;
     tracing::info!(
         "{} session: {} channel(s) from a {:.0} S/s capture centered at {:.3} MHz",
@@ -2579,7 +2582,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
         }
         let n_channels = decoders.len();
         decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, source.block_plan());
-        decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)
+        decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg, source.block_plan())
             .map_err(|e| anyhow::anyhow!("[{}] {e}", cfg.mode))?;
         decoders = match add_sonde_scanner(decoders, sample_rate, capture_center, &cfg) {
             Ok(d) => d,
@@ -2899,7 +2902,7 @@ pub(crate) fn build_decoders(
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, None);
-    let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg)?;
+    let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg, None)?;
     add_sonde_scanner(decoders, sample_rate, capture_center, cfg)
 }
 
@@ -3041,12 +3044,14 @@ fn add_sonde_scanner(
 
 /// Fold an airband session's per-channel placeholders into one
 /// [`ModeChannel::AirbandSet`] group: every channel behind one shared front
-/// end, with the session's per-channel settings. Other modes pass through.
+/// end (the radio's shared transform on a capture cut into `blocks`), with
+/// the session's per-channel settings. Other modes pass through.
 fn collapse_airband(
     decoders: Vec<ChannelGroup>,
     sample_rate: f64,
     capture_center: u64,
     cfg: &SessionConfig,
+    blocks: Option<(usize, usize)>,
 ) -> anyhow::Result<Vec<ChannelGroup>> {
     if cfg.mode != Mode::Airband || decoders.is_empty() {
         return Ok(decoders);
@@ -3057,10 +3062,17 @@ fn collapse_airband(
         anyhow::bail!("airband channel {:.3} MHz is listed twice", *f as f64 / 1e6);
     }
     let sdr = cfg.sdr.as_ref().map(|s| s.serial.clone().unwrap_or_else(|| s.id.clone()));
-    let set = crate::airband::set::AirbandSet::new(sample_rate, capture_center, &freqs, &cfg.airband, sdr)
+    let plan = blocks.map(|(n, v)| xng_dsp::FastConvPlan { input_rate: sample_rate, n, v });
+    let set = crate::airband::set::AirbandSet::new(sample_rate, capture_center, &freqs, &cfg.airband, sdr, plan)
         .map_err(|e| anyhow::anyhow!("airband: {e}"))?;
     if freqs.len() > 1 {
-        tracing::info!("airband: {} channels share one downconverter front end", freqs.len());
+        let dec = set.decoder();
+        tracing::info!(
+            "airband: {} channels share one downconverter front end ({}{})",
+            freqs.len(),
+            dec.describe_front(),
+            if dec.fastconv().is_some() { ", the radio's shared transform" } else { "" }
+        );
     }
     Ok(vec![ChannelGroup { freqs, base_index: 0, dec: ModeChannel::AirbandSet(Box::new(set)) }])
 }

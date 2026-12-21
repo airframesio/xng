@@ -332,6 +332,11 @@ impl FastConvDdc {
         self.blocks = index + 1;
     }
 
+    /// The channel filter's delay, in input samples.
+    pub fn delay(&self) -> usize {
+        (self.taps - 1) / 2
+    }
+
     /// Geometry for logs: block size, overlap, bins per channel, filter
     /// taps, and how many channels need a residual mixer.
     pub fn describe(&self) -> String {

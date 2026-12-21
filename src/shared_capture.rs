@@ -333,21 +333,29 @@ pub fn plan(
 }
 
 /// Overlap-save block geometry `(N, V)` for a shared capture whose
-/// multi-channel ACARS, VDL2, Aero and STD-C sessions read one
+/// multi-channel ACARS, VDL2, Aero, STD-C and airband sessions read one
 /// fast-convolution transform, or None when fewer
 /// than two would (one gains nothing from sharing). `XNG_SHARED_FFT=0`
 /// turns sharing off (each session transforms the capture itself, for A/B
-/// runs), as does `XNG_FASTCONV=0` (no fast convolution at all).
+/// runs; airband, which has no transform of its own, goes back to its
+/// channelizer), as does `XNG_FASTCONV=0` (no fast convolution at all).
 pub fn fastconv_blocks(members: &[Member], plan: &SharedPlan) -> Option<(usize, usize)> {
     if !xng_dsp::fastconv::enabled() || std::env::var("XNG_SHARED_FFT").as_deref() == Ok("0") {
         return None;
     }
+    // Airband settles for its own channelizer at a rate no block serves it
+    // together with the others, rather than cost them their shared transform.
+    blocks_for(members, plan, |_| true).or_else(|| blocks_for(members, plan, |mode| mode != Mode::Airband))
+}
+
+/// [`fastconv_blocks`] for the sessions whose mode `takes_part`.
+fn blocks_for(members: &[Member], plan: &SharedPlan, takes_part: impl Fn(Mode) -> bool) -> Option<(usize, usize)> {
     let mut uses = Vec::new();
     let mut offsets = Vec::new();
     for (m, chans) in members.iter().zip(&plan.channels) {
         // Only sessions that collapse into a multi-channel decoder read the
         // spectrum; the rest take the blocks' samples as plain IQ.
-        if chans.len() < 2 {
+        if chans.len() < 2 || !takes_part(m.mode) {
             continue;
         }
         let u = match m.mode {
@@ -355,9 +363,15 @@ pub fn fastconv_blocks(members: &[Member], plan: &SharedPlan) -> Option<(usize, 
             Mode::Vdl2 => xng_mode_vdl2::Vdl2MultiChannelDecoder::fastconv_use(plan.sample_rate),
             Mode::AeroL => xng_mode_aero::multi::AeroMultiChannelDecoder::FASTCONV_USE,
             Mode::StdC => xng_mode_stdc::multi::StdcMultiChannelDecoder::FASTCONV_USE,
+            Mode::Airband => xng_mode_airband::AirbandMultiChannelDecoder::FASTCONV_USE,
             _ => continue,
         };
         uses.push(u);
+        // Blocks are picked to put channels on bins. 8.33 kHz airband channels
+        // rarely can be, and must not cost the other sessions theirs.
+        if m.mode == Mode::Airband {
+            continue;
+        }
         offsets.extend(chans.iter().map(|&f| f as f64 - plan.center_hz as f64));
     }
     if uses.len() < 2 {
@@ -1109,6 +1123,39 @@ mod tests {
 
         // ACARS alone on the radio (the VDL2 session not a reader of it).
         assert_eq!(fastconv_blocks(&members[..1], &p), None);
+    }
+
+    /// An airband session reads the ACARS and VDL2 sessions' transform
+    /// without making their blocks any longer.
+    #[test]
+    fn airband_joins_the_acars_and_vdl2_blocks_without_growing_them() {
+        let khz = |v: &[u64]| -> Vec<u64> { v.iter().map(|f| f * 1_000).collect() };
+        let atc = khz(&[132_100, 133_425, 134_000, 135_325]);
+        let members = [
+            m(Mode::AcarsPoa, &khz(&[129_350, 130_025, 131_550, 131_725])),
+            m(Mode::Vdl2, &khz(&[136_650, 136_975])),
+            m(Mode::Airband, &atc),
+        ];
+        let caps = RateCaps::Discrete(vec![2_500_000, 10_000_000]);
+        let p = plan(&members, &caps, 10e6, 16, Fixed::default()).unwrap();
+        let (n, v) = fastconv_blocks(&members, &p).expect("shared geometry");
+        assert_eq!(Some((n, v)), fastconv_blocks(&members[..2], &p));
+        let fc = xng_dsp::FastConvPlan { input_rate: p.sample_rate, n, v };
+        let offs: Vec<f64> = p.channels[2].iter().map(|&f| f as f64 - p.center_hz as f64).collect();
+        assert_eq!(offs.len(), atc.len());
+        let cfgs = vec![Default::default(); offs.len()];
+        xng_mode_airband::AirbandMultiChannelDecoder::new_on_plan(fc, &offs, cfgs).unwrap();
+
+        // An 8.33 kHz channel, which no block puts on a bin, doesn't move the
+        // others off theirs.
+        let mut p833 = p.clone();
+        p833.channels[2][0] = 132_108_333;
+        assert_eq!(fastconv_blocks(&members, &p833), Some((n, v)));
+
+        // Airband and one other mode are enough to share.
+        let tail = |k: usize| SharedPlan { channels: p.channels[k..].to_vec(), ..p.clone() };
+        assert!(fastconv_blocks(&members[1..], &tail(1)).is_some());
+        assert_eq!(fastconv_blocks(&members[2..], &tail(2)), None);
     }
 
     /// Aero and STD-C on one L-band radio read one transform too: the block
