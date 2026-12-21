@@ -2519,6 +2519,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
                 )
             }));
         }
+        let mut failed = None;
         for (t, mode) in decode_tasks.into_iter().zip(task_modes) {
             match t.await? {
                 Ok(stats) => {
@@ -2535,7 +2536,10 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
                         }
                     }
                 }
-                Err(e) => tracing::warn!("session ended with error: {e}"),
+                Err(e) => {
+                    tracing::warn!("session ended with error: {e}");
+                    failed.get_or_insert(anyhow::anyhow!("[{mode}] session ended with error: {e}"));
+                }
             }
         }
 
@@ -2545,9 +2549,11 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
                 tracing::warn!("output error: {e}");
             }
         }
-        Ok::<(), anyhow::Error>(())
-    })?;
-    Ok(())
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Size the global decode worker pool (parallel channelization / burst
@@ -3157,6 +3163,78 @@ mod tests {
             self.pos += n;
             Ok(n)
         }
+    }
+
+    /// A radio that is gone: the first read fails.
+    struct DeadSource;
+
+    impl IqSource for DeadSource {
+        fn sample_rate(&self) -> f64 {
+            2_400_000.0
+        }
+        fn center_freq_hz(&self) -> u64 {
+            1_090_000_000
+        }
+        fn read(&mut self, _: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            Err(SdrError::Device("unplugged".into()))
+        }
+    }
+
+    #[test]
+    fn a_failed_station_session_fails_the_station() {
+        let cfg = || SessionConfig {
+            mode: Mode::Adsb,
+            center_hz: 1_090_000_000,
+            channels_hz: vec![1_090_000_000],
+            station_ident: "XX-TEST".into(),
+            sdr: None,
+            outputs: OutputConfig {
+                console: ConsoleFormat::Off,
+                jsonl: None,
+                udp: vec![],
+                hfdl: vec![],
+                metrics: None,
+                sbs: None,
+                beast: None,
+                nmea_tcp: None,
+                nmea_udp: None,
+                nmea_tag_blocks: false,
+                gsmtap: None,
+                iridium_satmap: None,
+                http: None,
+                map: Default::default(),
+                mqtt: None,
+                mqtt_topic: "xng".into(),
+                zmq: vec![],
+                airframes: None,
+                own_ship_mmsi: None,
+                airband: Default::default(),
+                sonde: Default::default(),
+            },
+            receiver_pos: None,
+            airband: Default::default(),
+            label_filter: Default::default(),
+            ais_filter: Default::default(),
+            demod_effort: DemodEffort::Live,
+            max_ppm: None,
+            sonde: Default::default(),
+            fpv: Default::default(),
+        };
+        let healthy = MemSource {
+            iq: vec![Complex::default(); 240_000],
+            pos: 0,
+            rate: 2_400_000.0,
+            center: 1_090_000_000,
+        };
+        let sessions: Vec<(Box<dyn IqSource>, SessionConfig)> =
+            vec![(Box::new(DeadSource), cfg()), (Box::new(healthy), cfg())];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(run_station(sessions)));
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("station never returned"));
+        let err = result.expect_err("station reported success");
+        assert!(err.to_string().contains("unplugged"), "{err}");
     }
 
     /// A simulated 20 MS/s radio over a 5.8 GHz scene: every read renders
