@@ -2322,7 +2322,10 @@ pub(crate) fn decode_loop(
     // on a shared radio.
     let block_mode = source.block_plan().is_some();
     let lends = !block_mode && source.lends();
-    while !stop.load(Ordering::Relaxed) {
+    // The splitter owns both the queued blocks and the unfinished hop.
+    // Let it stop reading and send the tail before flushing the decoders.
+    let drain = block_mode && source.drain_on_stop(stop.clone());
+    while drain || !stop.load(Ordering::Relaxed) {
         let blk: Option<std::sync::Arc<xng_sdr::SharedBlock>>;
         let read: Result<&[Complex<f32>], SdrError> = if block_mode {
             match source.read_block() {
@@ -3406,6 +3409,32 @@ mod tests {
             self.pos += n;
             Ok(n)
         }
+    }
+
+    #[test]
+    fn stopped_session_consumes_queued_blocks_through_the_radio_meter() {
+        let src = MemSource { iq: vec![Complex::default(); 1750], pos: 0, rate: TEST_RATE, center: TEST_CENTER };
+        let (src, radio) = crate::radio_stats::tap(Box::new(src), "test-drain", "test");
+        let mut handles = crate::shared_capture::split(src, 2, true, "test".into(), Some((1000, 250)));
+        // Wait for EOF on one reader so all blocks are queued on the other.
+        let mut witness = handles.pop().unwrap();
+        while witness.read_block().is_ok() {}
+        let mut source = crate::radio_stats::meter(handles.pop().unwrap(), &radio, "aero");
+        let live = LiveState::new();
+        decode_loop(
+            &mut *source,
+            vec![],
+            StationIdentity::new("XX-TEST"),
+            None,
+            MessageBus::new(),
+            Arc::new(AtomicBool::new(true)),
+            Some((live.clone(), TEST_CENTER, TEST_RATE)),
+            None,
+            LabelFilter::default(),
+            AisFilter::default(),
+        )
+        .unwrap();
+        assert_eq!(live.samples.load(Ordering::Relaxed), 1750);
     }
 
     /// A radio that is gone: the first read fails.

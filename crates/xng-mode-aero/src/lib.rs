@@ -107,6 +107,8 @@ struct RateChain {
 struct Framer {
     decoder: frame::FrameDecoder,
     shift: u32,
+    /// Only contiguous bits can form a unique word after suspension.
+    shift_bits: u8,
     /// When collecting: soft bits gathered after the UW (header + coded).
     collecting: Option<Vec<f32>>,
     reasm: su::Reassembler,
@@ -139,6 +141,7 @@ impl Framer {
         Self {
             decoder: frame::FrameDecoder::new(rate),
             shift: 0,
+            shift_bits: 0,
             collecting: None,
             reasm: su::Reassembler::new(),
             su_events: Vec::new(),
@@ -155,6 +158,8 @@ impl Framer {
     /// drop the half-collected frame and partial messages, which the gap
     /// makes stale, so the chain hunts afresh when it runs again.
     fn suspend(&mut self) {
+        self.shift_bits = 0;
+        self.lock = state::SuperframeLockStateMachine::new();
         self.collecting = None;
         self.reasm = su::Reassembler::new();
         self.bits_since_uw = usize::MAX / 2;
@@ -208,6 +213,10 @@ impl Framer {
         }
         self.shift = (self.shift << 1) | hard as u32;
         self.bits_since_uw = self.bits_since_uw.saturating_add(1);
+        self.shift_bits = self.shift_bits.saturating_add(1);
+        if self.shift_bits < 32 {
+            return;
+        }
         // Tolerate a couple of UW bit errors (off-air bits are not clean;
         // a false trigger costs one frame and dies at the SU CRCs).
         // Flywheel: where the next UW is due (one frame after the last),
@@ -803,6 +812,20 @@ mod rate_lock_tests {
     use super::{Locked, RateLock, LOCK_AFTER, UNLOCK_AFTER_S};
 
     const FS: f64 = 48_000.0;
+
+    #[test]
+    fn unique_word_cannot_span_suspension() {
+        let mut f = super::Framer::new(600);
+        let mut users = Vec::new();
+        for k in (0..32).rev() {
+            if k == 15 {
+                f.suspend();
+            }
+            let bit = ((super::frame::UW >> k) & 1) as u8;
+            f.push(0.0, bit, &mut users);
+        }
+        assert!(f.collecting.is_none());
+    }
 
     #[test]
     fn one_chain_decoding_alone_locks_the_channel_to_it() {

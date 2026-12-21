@@ -9,7 +9,8 @@
 
 use std::collections::VecDeque;
 use std::sync::mpsc::{sync_channel, Receiver, SyncSender, TrySendError};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use num_complex::Complex;
 use xng_sdr::{IqSource, SdrError, SharedBlock};
@@ -400,6 +401,8 @@ struct Handle {
     rate: f64,
     center: u64,
     blocks: Option<(usize, usize)>,
+    // The station creates its stop flag after opening the shared capture.
+    stop: Arc<OnceLock<Arc<AtomicBool>>>,
     /// Set when the reader stopped on an error (otherwise end of stream).
     failure: Arc<Mutex<Option<String>>>,
 }
@@ -461,6 +464,9 @@ impl IqSource for Handle {
     }
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.blocks
+    }
+    fn drain_on_stop(&mut self, stop: Arc<AtomicBool>) -> bool {
+        self.blocks.is_some() && Arc::ptr_eq(self.stop.get_or_init(|| stop.clone()), &stop)
     }
     fn read_block(&mut self) -> Result<Arc<SharedBlock>, SdrError> {
         match self.rx.recv() {
@@ -543,6 +549,7 @@ pub fn split(
 ) -> Vec<Box<dyn IqSource>> {
     let rate = source.sample_rate();
     let center = source.center_freq_hz();
+    let stop = Arc::new(OnceLock::new());
     let failure = Arc::new(Mutex::new(None));
     let mut txs: Vec<Option<SyncSender<Chunk>>> = Vec::with_capacity(n);
     let mut out: Vec<Box<dyn IqSource>> = Vec::with_capacity(n);
@@ -555,6 +562,7 @@ pub fn split(
             rate,
             center,
             blocks,
+            stop: stop.clone(),
             failure: failure.clone(),
         }));
     }
@@ -572,10 +580,13 @@ pub fn split(
             let keep = txs.len() * (QUEUE + 2) + 2;
             let mut sent: VecDeque<Arc<Vec<Complex<f32>>>> = VecDeque::with_capacity(keep + 1);
             let mut spare: Option<Vec<Complex<f32>>> = None;
+            let stopping = || stop.get().is_some_and(|flag| flag.load(Ordering::Relaxed));
             let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| {
                 for (k, slot) in txs.iter_mut().enumerate() {
                     let Some(tx) = slot else { continue };
-                    let gone = if lossless {
+                    // Once stopping, readers drain to EOF. Wait for queue space
+                    // so a full live queue cannot discard the final blocks.
+                    let gone = if lossless || stopping() {
                         tx.send(chunk.clone()).is_err()
                     } else {
                         match tx.try_send(chunk.clone()) {
@@ -601,6 +612,10 @@ pub fn split(
             };
             let mut ended = false;
             loop {
+                if stopping() {
+                    ended = true;
+                    break;
+                }
                 let mut buf = spare.take().unwrap_or_else(|| {
                     match sent.front().is_some_and(|c| Arc::strong_count(c) == 1) {
                         // Only this thread hands out clones, so a count of 1
@@ -657,8 +672,7 @@ pub fn split(
                     break;
                 }
             }
-            // A stream that ended (a file, or a radio that stopped answering)
-            // gives up its last samples too.
+            // Flush on EOF, sustained read failure or graceful stop.
             if let (true, Some(b)) = (ended, &mut blocker) {
                 b.finish(&mut |blk| send(Chunk::Block(blk), &mut txs));
             }
@@ -903,6 +917,55 @@ mod tests {
             self.n += k;
             self.left -= k;
             Ok(k)
+        }
+    }
+
+    #[test]
+    fn graceful_stop_drains_a_full_live_queue_and_the_partial_hop() {
+        // Hold the first read until the readers register. Stop during that
+        // read, with enough samples to fill both queues and a partial hop.
+        struct LastRead(Ramp, Receiver<()>, Arc<AtomicBool>);
+        impl IqSource for LastRead {
+            fn sample_rate(&self) -> f64 {
+                self.0.sample_rate()
+            }
+            fn center_freq_hz(&self) -> u64 {
+                self.0.center_freq_hz()
+            }
+            fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+                self.1.recv().map_err(|_| SdrError::Config("unexpected extra read".into()))?;
+                self.2.store(true, Ordering::Relaxed);
+                self.0.read(buf)
+            }
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = sync_channel(0);
+        let total = QUEUE * 24 + 7;
+        let src = LastRead(Ramp { n: 0, left: total }, rx, stop.clone());
+        let mut handles = split(Box::new(src), 2, false, "test".into(), Some((32, 8)));
+        for h in &mut handles {
+            assert!(h.drain_on_stop(stop.clone()));
+        }
+        tx.send(()).unwrap();
+        drop(tx);
+        // Leave the second queue full until the first gets the partial block.
+        let mut readers = handles.iter_mut();
+        let first = readers.next().unwrap();
+        let second = readers.next().unwrap();
+        for index in 0..QUEUE {
+            assert_eq!(first.read_block().unwrap().index, index as u64);
+        }
+        let tail = first.read_block().unwrap();
+        assert_eq!(tail.real, 7);
+        let mut got = Vec::new();
+        for _ in 0..=QUEUE {
+            let b = second.read_block().unwrap();
+            got.extend(b.new_samples().iter().map(|s| s.re as usize));
+        }
+        assert_eq!(got, (0..total).collect::<Vec<_>>());
+        for h in [first, second] {
+            assert_eq!(h.read_block().unwrap().real, 0);
+            assert!(matches!(h.read_block(), Err(SdrError::EndOfStream)));
         }
     }
 

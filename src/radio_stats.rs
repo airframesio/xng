@@ -407,6 +407,9 @@ impl IqSource for Meter {
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.source.block_plan()
     }
+    fn drain_on_stop(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.source.drain_on_stop(stop)
+    }
     fn read_block(&mut self) -> Result<std::sync::Arc<xng_sdr::SharedBlock>, SdrError> {
         if let Some(t) = self.returned_at.take() {
             self.load

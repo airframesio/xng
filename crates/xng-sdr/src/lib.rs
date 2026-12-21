@@ -74,6 +74,12 @@ pub trait IqSource: Send {
     fn block_plan(&self) -> Option<(usize, usize)> {
         None
     }
+    /// Opt into draining on graceful stop. Returning true means the producer
+    /// observes this flag, flushes buffered blocks and closes the stream.
+    /// Readers must then keep consuming until end of stream.
+    fn drain_on_stop(&mut self, _stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        false
+    }
     /// The next block, for sources with a [`Self::block_plan`]. A reader
     /// uses either this or [`Self::read`], not both.
     fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {

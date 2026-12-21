@@ -482,6 +482,8 @@ pub struct HrFramer {
     decoder: FrameDecoder,
     /// Rolling 64-bit window of hard bits.
     shift: u64,
+    /// Only contiguous bits can form a unique word after suspension.
+    shift_bits: u8,
     /// When collecting: (soft bits after UW, rail inversion masks).
     collecting: Option<(Vec<f32>, [f32; 2])>,
     pub reasm: su::Reassembler,
@@ -535,6 +537,7 @@ impl HrFramer {
         Self {
             decoder: FrameDecoder::new(BIT_RATE),
             shift: 0,
+            shift_bits: 0,
             collecting: None,
             reasm: su::Reassembler::new(),
             su_events: Vec::new(),
@@ -549,6 +552,7 @@ impl HrFramer {
     /// Drop the half-collected frame and partial messages, made stale by a
     /// gap in the input (the chain was skipped).
     pub fn suspend(&mut self) {
+        self.shift_bits = 0;
         self.collecting = None;
         self.reasm = su::Reassembler::new();
         self.bits_since_uw = usize::MAX / 2;
@@ -584,6 +588,10 @@ impl HrFramer {
         }
         self.shift = (self.shift << 1) | hard as u64;
         self.bits_since_uw = self.bits_since_uw.saturating_add(1);
+        self.shift_bits = self.shift_bits.saturating_add(1);
+        if self.shift_bits < 64 {
+            return;
+        }
         if self.collecting.is_none() {
             // Flywheel: where the next UW is due, accept a noisier match.
             // A third of weak frames otherwise miss their UW while the
@@ -722,6 +730,21 @@ mod demod_tests {
             best = best.min(errs as f64 / total as f64);
         }
         best
+    }
+
+    #[test]
+    fn unique_word_cannot_span_suspension() {
+        let mut f = HrFramer::new();
+        let mut users = Vec::new();
+        for k in (0..32).rev() {
+            if k == 15 {
+                f.suspend();
+            }
+            let bit = ((UW32 >> k) & 1) as u8;
+            f.push(0.0, bit, &mut users);
+            f.push(0.0, bit, &mut users);
+        }
+        assert!(f.collecting.is_none());
     }
 
     #[test]
