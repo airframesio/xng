@@ -3176,15 +3176,17 @@ async function tick() {
 }
 
 // Own aircraft win where both receivers hear one and the feed fills their gaps,
-// except position and altitude, which follow the newer position.
+// except position and altitude, which follow the newer position. The age is
+// that of the newest message from either, whichever position is shown.
 function withRemote(local, remote) {
   const left = new Map(remote.map(r => [r.icao, r]));
   const out = local.map(a => {
     const r = left.get(a.icao);
     left.delete(a.icao);
-    if (!((r?.pos_seen ?? 0) > (a.pos_seen ?? 0))) return { ...r, ...a };
+    const seen = Math.max(a.seen ?? 0, r?.seen ?? 0);
+    if (!((r?.pos_seen ?? 0) > (a.pos_seen ?? 0))) return { ...r, ...a, seen };
     const { lat, lon, trail, pos_seen } = r;
-    return { ...r, ...a, lat, lon, trail, pos_seen, alt: r.alt ?? a.alt, pos_remote: true };
+    return { ...r, ...a, seen, lat, lon, trail, pos_seen, alt: r.alt ?? a.alt, pos_remote: true };
   });
   return out.concat([...left.values()].map(r => ({ ...r, remote: true })));
 }

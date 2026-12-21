@@ -2881,6 +2881,47 @@ mod tests {
         }
     }
 
+    /// The dashboard's `withRemote`, run under node on three aircraft: the
+    /// remote message is newer and carries a newer position, newer without one,
+    /// and older than the local one. `None` when node is not installed.
+    fn merged_ages() -> Option<Vec<Value>> {
+        use std::io::Write;
+        let start = PAGE.find("function withRemote(")?;
+        let end = start + PAGE[start..].find("\n}")? + 2;
+        let script = format!(
+            "{}\nconst row = (icao, seen, pos_seen, lat) => ({{ icao, seen, pos_seen, lat, lon: lat }});\n\
+             const local = [row('A', 100, 100, 1), row('B', 100, 100, 1), row('C', 300, 300, 1)];\n\
+             const remote = [row('A', 340, 340, 2), row('B', 340, 50, 2), row('C', 100, 100, 2)];\n\
+             console.log(JSON.stringify(withRemote(local, remote)));",
+            &PAGE[start..end]
+        );
+        let mut node = std::process::Command::new("node")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        node.stdin.take()?.write_all(script.as_bytes()).ok()?;
+        let out = node.wait_with_output().ok()?;
+        assert!(out.status.success(), "withRemote did not run");
+        serde_json::from_slice(&out.stdout).ok()
+    }
+
+    #[test]
+    fn a_merged_aircraft_is_as_new_as_its_newest_message() {
+        let Some(rows) = merged_ages() else {
+            eprintln!("skipped: node is not installed");
+            return;
+        };
+        let at = |i: usize| (rows[i]["seen"].as_u64(), rows[i]["pos_seen"].as_u64(), rows[i]["lat"].as_u64());
+        // A newer remote position: its age, position and time.
+        assert_eq!(at(0), (Some(340), Some(340), Some(2)));
+        // A newer remote message without a position: the age moves, the position does not.
+        assert_eq!(at(1), (Some(340), Some(100), Some(1)));
+        // An older remote message changes nothing.
+        assert_eq!(at(2), (Some(300), Some(300), Some(1)));
+    }
+
     #[test]
     fn remote_emergencies_are_not_kept() {
         let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
