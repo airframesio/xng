@@ -129,6 +129,9 @@ struct Framer {
     lock: state::SuperframeLockStateMachine,
     /// Bits since the last unique word (drives the demod's DCD).
     bits_since_uw: usize,
+    /// CRC-valid SUs decoded so far, fill included (wrapping): what the
+    /// rate lock counts, since a fill SU emits no event.
+    su_ok: u32,
 }
 
 impl Framer {
@@ -144,7 +147,17 @@ impl Framer {
             resolver: satellite::SatelliteResolver::new(),
             lock: state::SuperframeLockStateMachine::new(),
             bits_since_uw: usize::MAX / 2,
+            su_ok: 0,
         }
+    }
+
+    /// The chain is skipped while the channel is locked to another rate:
+    /// drop the half-collected frame and partial messages, which the gap
+    /// makes stale, so the chain hunts afresh when it runs again.
+    fn suspend(&mut self) {
+        self.collecting = None;
+        self.reasm = su::Reassembler::new();
+        self.bits_since_uw = usize::MAX / 2;
     }
 
     /// Unique words are arriving (JAERO's data carrier detect): true
@@ -175,6 +188,7 @@ impl Framer {
                 self.last_fec_corrected = Some(self.decoder.last_fec_corrected());
                 for su_bytes in bytes.chunks_exact(su::SU_LEN) {
                     if su::su_crc_ok(su_bytes) {
+                        self.su_ok = self.su_ok.wrapping_add(1);
                         if let Some(a) = su::parse_p_su(su_bytes) {
                             // Feed the resolver every structured SU so the
                             // system-table broadcasts (0x0C/0x07/0x05)
@@ -268,7 +282,8 @@ impl RateLock {
         matches!(self.locked, None | Some(Locked::Hr))
     }
 
-    /// After a block of `n` input samples: units decoded per chain.
+    /// After a block of `n` input samples: CRC-valid signal units (fill
+    /// included) decoded per chain.
     fn update(&mut self, n: usize, units: [u32; 3]) {
         if !self.enabled {
             return;
@@ -391,9 +406,10 @@ impl AeroChannelDecoder {
         let mut out = Vec::new();
         for (k, chain) in self.chains.iter_mut().enumerate() {
             if !self.rate.runs_low(k) {
+                chain.framer.suspend();
                 continue;
             }
-            let before = out.len();
+            let su_before = chain.framer.su_ok;
             chain.bits.clear();
             chain.demod.process(channel, &mut chain.bits);
             let mut users = Vec::new();
@@ -431,13 +447,16 @@ impl AeroChannelDecoder {
                 e.lock = Some(lock.clone());
                 out.push(e);
             }
-            units[k] = (out.len() - before) as u32;
+            units[k] = chain.framer.su_ok.wrapping_sub(su_before);
         }
 
         // 10.5 kbps OQPSK chain.
         let runs_hr = self.rate.runs_hr();
+        if let Some(hr) = self.hr.as_mut().filter(|_| !runs_hr) {
+            hr.framer.suspend();
+        }
         if let Some(hr) = self.hr.as_mut().filter(|_| runs_hr) {
-            let before = out.len();
+            let su_before = hr.framer.su_ok;
             let hr_channel: &[Complex<f32>] = match &mut hr.ddc {
                 Some(ddc) => {
                     hr.buf.clear();
@@ -480,7 +499,7 @@ impl AeroChannelDecoder {
                 e.fec_corrected = fec_corrected;
                 out.push(e);
             }
-            units[2] = (out.len() - before) as u32;
+            units[2] = hr.framer.su_ok.wrapping_sub(su_before);
         }
         self.rate.update(input.len(), units);
         out
@@ -838,5 +857,27 @@ mod rate_lock_tests {
         r.enabled = false;
         r.update(4096, [LOCK_AFTER * 2, 0, 0]);
         assert_eq!(r.locked, None);
+    }
+
+    #[test]
+    fn a_suspended_framer_drops_its_half_collected_frame_and_partial_messages() {
+        use super::{frame, su, Framer};
+        let mut f = Framer::new(600);
+        let mut users = Vec::new();
+        for k in (0..32).rev() {
+            let b = ((frame::UW >> k) & 1) as u8;
+            f.push(if b == 1 { 1.0 } else { -1.0 }, b, &mut users);
+        }
+        assert!(f.collecting.is_some(), "a unique word starts a frame");
+        // The first SU of a multi-SU message, left waiting for the rest.
+        let user = vec![0xAA; 40];
+        let isus = su::build_isu_chain(0xA1B2C3, 0x44, 1, 7, &user);
+        assert!(isus.len() > 1 && f.reasm.push(&isus[0]).is_none());
+        f.suspend();
+        assert!(f.collecting.is_none());
+        assert!(!f.dcd());
+        for s in &isus[1..] {
+            assert!(f.reasm.push(s).is_none(), "nothing completes across the gap");
+        }
     }
 }
