@@ -396,13 +396,16 @@ pub fn run(
         let stop = Arc::new(AtomicBool::new(false));
         // A second Ctrl-C quits if an output cannot drain.
         crate::runtime::spawn_interrupt_handler(stop.clone(), "extern");
-        let count = if command.is_empty() {
+        let pumped = if command.is_empty() {
             tracing::info!("reading external decoder JSON from stdin");
-            pump_lines(tokio::io::stdin(), format, &station, &bus, &stop).await?
+            pump_lines(tokio::io::stdin(), format, &station, &bus, &stop).await
         } else {
-            pump_child(spawn_child(command, false)?, format, &station, &bus, &stop).await?.0
+            pump_child(spawn_child(command, false)?, format, &station, &bus, &stop).await.map(|(count, _)| count)
         };
+        // What was read before an input error is still delivered; the error
+        // then fails the run.
         finish_outputs(bus, tasks).await;
+        let count = pumped?;
         tracing::info!("extern session: {count} message(s) normalized");
         Ok(())
     });
