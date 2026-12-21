@@ -3162,11 +3162,12 @@ mod tests {
 
     /// The dashboard's `withRemote`, run under node on three aircraft: the
     /// remote message is newer and carries a newer position, newer without one,
-    /// and older than the local one. `None` when node is not installed.
+    /// and older than the local one. `None` only when node is not installed;
+    /// anything else that goes wrong fails the test.
     fn merged_ages() -> Option<Vec<Value>> {
         use std::io::Write;
-        let start = PAGE.find("function withRemote(")?;
-        let end = start + PAGE[start..].find("\n}")? + 2;
+        let start = PAGE.find("function withRemote(").expect("the page defines withRemote");
+        let end = start + PAGE[start..].find("\n}").expect("withRemote ends at a closing brace in column 0") + 2;
         let script = format!(
             "{}\nconst row = (icao, seen, pos_seen, lat) => ({{ icao, seen, pos_seen, lat, lon: lat }});\n\
              const local = [row('A', 100, 100, 1), row('B', 100, 100, 1), row('C', 300, 300, 1)];\n\
@@ -3180,8 +3181,8 @@ mod tests {
             .stdout(std::process::Stdio::piped())
             .spawn()
             .ok()?;
-        node.stdin.take()?.write_all(script.as_bytes()).ok()?;
-        let out = node.wait_with_output().ok()?;
+        node.stdin.take().expect("piped stdin").write_all(script.as_bytes()).expect("write the script to node");
+        let out = node.wait_with_output().expect("wait for node");
         assert!(out.status.success(), "withRemote did not run");
         Some(serde_json::from_slice(&out.stdout).expect("withRemote printed JSON"))
     }
