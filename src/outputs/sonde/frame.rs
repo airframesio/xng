@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use xng_types::{Message, MessageBody};
 
-use crate::outputs::sonde_summary::gps_to_utc;
+use crate::outputs::sonde_summary::{gps_clock, gps_to_utc};
 
 /// A decoded sonde frame with a usable position.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -23,6 +23,9 @@ pub struct SondeFrame {
     pub frame: Option<u64>,
     /// The sonde's own (GPS) time, else when xng heard it.
     pub time: DateTime<Utc>,
+    /// Native RS41 clock for SondeHub only. Never substitute receiver time.
+    #[serde(skip)]
+    pub rs41_clock: Option<(DateTime<Utc>, &'static str)>,
     /// When xng heard the frame.
     pub received: DateTime<Utc>,
     pub lat: f64,
@@ -155,17 +158,20 @@ impl SondeFrame {
         }
         let alt = num(pos, "alt_m")?;
         // The sonde's own time: an ISO datetime, else GPS week + TOW.
-        let time = details
-            .get("datetime")
-            .and_then(Value::as_str)
-            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-            .map(|t| t.with_timezone(&Utc))
-            .or_else(|| {
-                let t = details.get("gps_time")?;
-                let (week, tow) = (t.get("week")?.as_u64()?, t.get("tow_ms")?.as_u64()?);
-                (week > 0).then(|| gps_to_utc(week, tow)).flatten()
+        let utc = details.get("datetime").and_then(Value::as_str)
+            .and_then(|s| s.parse::<DateTime<Utc>>().ok());
+        let gps = details.get("gps_time").and_then(|t| {
+            Some((t.get("week")?.as_u64()?, t.get("tow_ms")?.as_u64()?))
+        });
+        let time = utc.or_else(|| gps.and_then(|(w, t)| gps_to_utc(w, t))).unwrap_or(msg.timestamp);
+        let rs41_clock = if kind_lc == "rs41" {
+            utc.map(|t| (t, "UTC")).or_else(|| {
+                let (week, tow) = gps?;
+                Some((gps_clock(week, tow)?, "GPS"))
             })
-            .unwrap_or(msg.timestamp);
+        } else {
+            None
+        };
         let temp = num(details, "temp_c");
         let humidity = num(details, "humidity_pct");
         let dewpoint = num(details, "dewpoint_c").or_else(|| Some(dewpoint_c(temp?, humidity?)));
@@ -175,6 +181,7 @@ impl SondeFrame {
             subtype: details.get("subtype").and_then(Value::as_str).map(str::to_string),
             frame: details.get("frame_num").and_then(Value::as_u64),
             time,
+            rs41_clock,
             received: msg.timestamp,
             lat,
             lon,

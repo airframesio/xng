@@ -69,6 +69,7 @@ pub struct DfmDecoder {
     frames: u64,
     packets: [Option<Packet>; 9],
     meas: [Option<u32>; 9],
+    inverted: bool,
     serial: SerialState,
     battery_v: Option<f64>,
     prev_cnt_diff: Option<u8>,
@@ -135,6 +136,7 @@ impl DfmDecoder {
             frames: 0,
             packets: Default::default(),
             meas: [None; 9],
+            inverted: false,
             serial: SerialState::default(),
             battery_v: None,
             prev_cnt_diff: None,
@@ -227,7 +229,7 @@ impl DfmDecoder {
         let index = self.symbols_seen / (2 * FRAME_BITS as u64);
         let raw = frame::decode_soft(&soft)?;
         self.frames = index;
-        self.handle_frame(&raw)
+        self.handle_with_polarity(&raw, inverted)
     }
 
     /// Decode one 280-bit frame (header included). `index` is the frame's
@@ -240,6 +242,10 @@ impl DfmDecoder {
 
     /// Process one deinterleaved, FEC-corrected frame.
     pub fn handle_frame(&mut self, raw: &RawFrame) -> Option<SondeReport> {
+        self.handle_with_polarity(raw, false)
+    }
+
+    fn handle_with_polarity(&mut self, raw: &RawFrame, inverted: bool) -> Option<SondeReport> {
         // A random bit pattern passes one 7-codeword block's Hamming check
         // about 2% of the time, but a 13-codeword data block with at most
         // MAX_CORRECTED corrections almost never. Each data block counts on
@@ -251,6 +257,7 @@ impl DfmDecoder {
             return None;
         }
         self.frame_good = true;
+        self.inverted = inverted;
         if raw.conf.ok() {
             self.handle_conf(&raw.conf);
         }
@@ -340,11 +347,13 @@ impl DfmDecoder {
     }
 
     fn subtype(&self) -> Option<&'static str> {
-        let (_, ch) = self.serial.serial.as_ref()?;
+        let (sn, ch) = self.serial.serial.as_ref()?;
         Some(match ch {
             0x6 => "DFM06",
             0x7 | 0x8 if self.serial.sn6 != 0 => "DFM06P",
             0x7 | 0x8 => "PS15",
+            // rs1729 dfm09mod: channel A is shared. Polarity alone depends on the SDR.
+            0xA if self.inverted && sn.parse::<u32>().is_ok_and(|n| n >= 23_000_000) => "DFM17",
             0xA => "DFM09",
             0xB => "DFM17",
             0xC if self.pressure_sensor() => "DFM09P",
@@ -528,7 +537,7 @@ impl DfmDecoder {
             return None;
         }
         // DFM-17 uses a 332 kOhm reference, DFM-09 220 kOhm.
-        let rf = if (ch == 0xB || ch == 0xC) && !p || ch >= 0xD {
+        let rf = if matches!(self.subtype(), Some("DFM17" | "DFM17P")) {
             332e3
         } else {
             220e3
@@ -576,6 +585,36 @@ mod tests {
 
     fn nibbles(hex: &str) -> Vec<u8> {
         hex.chars().map(|c| c.to_digit(16).unwrap() as u8).collect()
+    }
+
+    #[test]
+    fn channel_a_requires_both_serial_and_polarity_for_dfm17() {
+        let dat = encode_block(&[0; 13]);
+        for (sn, inverted, expected) in [
+            (22_999_999u32, true, "DFM09"),
+            (23_000_000, true, "DFM17"),
+            (23_000_000, false, "DFM09"),
+        ] {
+            let mut d = DfmDecoder::new();
+            for half in [0, 1, 0, 1] {
+                let value = if half == 0 { sn >> 16 } else { sn & 0xffff };
+                let conf = nibbles(&format!("AC{value:04X}{half}"));
+                let mut bits = HEADER.to_vec();
+                bits.extend(encode_block(&conf));
+                bits.extend_from_slice(&dat);
+                bits.extend_from_slice(&dat);
+                let symbols: Vec<_> = bits
+                    .into_iter()
+                    .flat_map(|bit| {
+                        let v = if (bit == 1) ^ inverted { 1.0 } else { -1.0 };
+                        [-v, v]
+                    })
+                    .collect();
+                d.process(&symbols);
+            }
+            assert_eq!(d.serial.serial, Some((sn.to_string(), 0xA)));
+            assert_eq!(d.subtype(), Some(expected));
+        }
     }
 
     #[test]

@@ -46,6 +46,12 @@ pub fn telemetry(f: &SondeFrame, s: &SondeHubSettings) -> Option<Value> {
     if (f.time - f.received).num_seconds().abs() > MAX_CLOCK_SKEW_S {
         return None;
     }
+    let (datetime, reference) = if model == "RS41" {
+        let (native, reference) = f.rs41_clock?;
+        (native, Some(reference))
+    } else {
+        (f.time, None)
+    };
     let mut v = json!({
         "software_name": "xng",
         "software_version": software_version(),
@@ -56,13 +62,16 @@ pub fn telemetry(f: &SondeFrame, s: &SondeHubSettings) -> Option<Value> {
         "serial": f.serial,
         // Frame counter; the GPS time stands in where a type has none.
         "frame": f.frame.unwrap_or(f.time.timestamp() as u64),
-        "datetime": f.time.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
+        "datetime": datetime.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
         "lat": f.lat,
         "lon": f.lon,
         "alt": f.alt,
         "frequency": (f.freq_mhz * 1000.0).round() / 1000.0,
     });
     let o = v.as_object_mut().expect("object");
+    if let Some(reference) = reference {
+        o.insert("ref_datetime".into(), json!(reference));
+    }
     let mut put = |k: &str, x: Option<f64>| {
         if let Some(x) = x {
             o.insert(k.into(), json!(x));
@@ -345,6 +354,34 @@ mod tests {
             dev: false,
             url: DEFAULT_URL.into(),
         }
+    }
+
+    #[test]
+    fn rs41_upload_preserves_native_clock_across_midnight() {
+        let received = "2025-11-22T23:59:42.370Z".parse::<DateTime<Utc>>().unwrap();
+        let mut m = msg("S1234567", received, 47.1, 8.2, 5000.0, 5.0);
+        let upload = |m: &Message| {
+            let f = SondeFrame::from_message(m).unwrap();
+            assert_eq!(f.time, received);
+            telemetry(&f, &settings())
+        };
+        let utc = upload(&m).unwrap();
+        assert_eq!(utc["ref_datetime"], "UTC");
+        assert_eq!(utc["datetime"], "2025-11-22T23:59:42.370000Z");
+        let xng_types::MessageBody::Sonde { details, .. } = &mut m.body else { unreachable!() };
+        details["datetime"] = Value::Null;
+        assert!(upload(&m).is_none());
+        for tow in [604_800_000, 370] {
+            let xng_types::MessageBody::Sonde { details, .. } = &mut m.body else { unreachable!() };
+            details["gps_time"] = json!({"week":2394,"tow_ms":tow});
+            if tow == 604_800_000 {
+                assert!(upload(&m).is_none());
+            }
+        }
+        let gps = upload(&m).unwrap();
+        assert_eq!(gps["ref_datetime"], "GPS");
+        assert_eq!(gps["datetime"], "2025-11-23T00:00:00.370000Z");
+        assert_eq!(gps["time_received"], utc["time_received"]);
     }
 
     #[test]

@@ -13,9 +13,17 @@ const GPS_UTC_LEAP_SECONDS: i64 = 18;
 
 /// UTC time of a GPS week + time of week (ms).
 pub fn gps_to_utc(week: u64, tow_ms: u64) -> Option<DateTime<Utc>> {
+    gps_clock(week, tow_ms)?.checked_sub_signed(Duration::seconds(GPS_UTC_LEAP_SECONDS))
+}
+
+/// Calendar representation of the GPS clock, without leap-second correction.
+pub(super) fn gps_clock(week: u64, tow_ms: u64) -> Option<DateTime<Utc>> {
+    if week == 0 || tow_ms >= 604_800_000 {
+        return None;
+    }
     let epoch = Utc.with_ymd_and_hms(1980, 1, 6, 0, 0, 0).single()?;
     let ms = i64::try_from(week.checked_mul(604_800_000)?.checked_add(tow_ms)?).ok()?;
-    Some(epoch + Duration::milliseconds(ms) - Duration::seconds(GPS_UTC_LEAP_SECONDS))
+    epoch.checked_add_signed(Duration::try_milliseconds(ms)?)
 }
 
 /// A radiosonde's GPS fix, read from a SONDE message's `details`.
@@ -111,6 +119,10 @@ pub fn format_payload_summary(msg: &Message, station_id: &str) -> Option<Value> 
         .and_then(|t| Some((t.get("week")?.as_u64()?, t.get("tow_ms")?.as_u64()?)))
         .filter(|(week, _)| *week > 0)
         .and_then(|(week, tow)| gps_to_utc(week, tow))
+        .or_else(|| {
+            if !kind.eq_ignore_ascii_case("rs41") { return None; }
+            details.get("datetime")?.as_str()?.parse::<DateTime<Utc>>().ok()
+        })
         .unwrap_or(msg.timestamp);
     let model = kind.to_ascii_uppercase();
     let mhz = msg.frequency_hz as f64 / 1e6;

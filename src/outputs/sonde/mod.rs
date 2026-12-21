@@ -515,6 +515,7 @@ mod tests {
                 subtype: Some("RS41-SGP".into()),
                 frame: Some(t.timestamp() as u64 % 100_000),
                 time: t,
+                rs41_clock: None,
                 received: t,
                 lat,
                 lon,

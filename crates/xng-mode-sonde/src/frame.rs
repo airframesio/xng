@@ -160,7 +160,8 @@ pub struct GpsPos {
     /// Vertical speed (climb positive), m/s.
     pub climb_ms: f64,
     /// Number of satellites used in the navigation solution.
-    pub num_sv: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_sv: Option<u8>,
     /// Position dilution of precision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdop: Option<f32>,
@@ -275,7 +276,12 @@ pub struct Rs41Frame {
     pub battery_v: f32,
     /// GPS time, when the GPS-INFO sub-block CRC checks.
     pub gps_time: Option<GpsTime>,
-    /// GPS position, when the GPS-POS sub-block CRC checks.
+    /// Calendar time from POSDATETIME (0x82), already UTC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datetime: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_datetime: Option<String>,
+    /// Position from GPS-POS or POSDATETIME.
     pub gps_pos: Option<GpsPos>,
     /// PTU measurements, when the PTU sub-block CRC checks.
     pub ptu: Option<Ptu>,
@@ -558,7 +564,7 @@ pub fn decode_frame(frame: &[u8]) -> Result<Rs41Frame, DecodeError> {
             PCK_GPS_POS => {
                 out.crc.gps_pos = b.crc_ok;
                 if b.crc_ok {
-                    out.gps_pos = decode_gps_pos(b.body);
+                    out.gps_pos = decode_gps_pos(b.body).filter(|p| p.num_sv.is_some());
                 }
             }
             PCK_GPS_RAW => {
@@ -616,7 +622,42 @@ pub fn decode_frame(frame: &[u8]) -> Result<Rs41Frame, DecodeError> {
         });
     }
 
+    // Keep position and time together. A year byte is not a satellite count.
+    if let Some((pos, utc)) = chain
+        .iter()
+        .filter(|b| b.id == 0x82 && b.crc_ok && b.body.len() == 0x26)
+        .find_map(|b| pos_datetime(b.body))
+    {
+        out.gps_pos = Some(pos);
+        out.datetime = Some(utc);
+        out.gps_time = None;
+        out.ref_datetime = Some("UTC".into());
+    } else if out
+        .gps_time
+        .is_some_and(|t| t.week > 0 && t.tow_ms < 604_800_000)
+    {
+        out.ref_datetime = Some("GPS".into());
+    }
     Ok(out)
+}
+
+fn pos_datetime(b: &[u8]) -> Option<(GpsPos, chrono::DateTime<chrono::Utc>)> {
+    // Chrono permits an extra second at :59, but this byte is hundredths.
+    if b[25] >= 100 {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(u16le(b, 18)?.into(), b[20].into(), b[21].into())?;
+    let utc = date.and_hms_milli_opt(
+        b[22].into(),
+        b[23].into(),
+        b[24].into(),
+        u32::from(b[25]) * 10,
+    )?;
+    let pos = decode_gps_pos(&b[..18])?;
+    if !(-1000.0..=80000.0).contains(&pos.alt_m) {
+        return None;
+    }
+    Some((pos, utc.and_utc()))
 }
 
 /// Sonde serial: 8 ASCII bytes, trailing NULs trimmed.
@@ -650,7 +691,7 @@ fn decode_gps_pos(b: &[u8]) -> Option<GpsPos> {
         course_deg += 360.0;
     }
 
-    let num_sv = *b.get(18)?;
+    let num_sv = b.get(18).copied();
 
     Some(GpsPos {
         lat,

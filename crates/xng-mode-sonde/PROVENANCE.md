@@ -541,3 +541,16 @@ re-implemented). radiosonde_auto_rx's own decoders (GPL) were only built
 outside this repository and run as external programs on the same noisy
 files (`bench/sonde-weak.sh`, which needs their paths); nothing of theirs is
 vendored or copied.
+
+### RS41 clock reference and DFM channel A
+
+- [SondeHub telemetry validation](https://github.com/projecthorus/sondehub-infra/wiki/Sonde-Telemetry-Validation#common-telemetry-problems)
+  specifies native GPS for RS41 GPS-INFO and UTC for POSDATETIME. The
+  0x8226 offsets follow [rs41mod.c](https://github.com/rs1729/RS/blob/master/demod/mod/rs41mod.c)
+  (`get_posdatetime`). The test combines the published legacy example's
+  ECEF fields with a synthetic UTC date. Satellite count is unknown in this block.
+- [dfm09mod.c](https://github.com/rs1729/RS/blob/master/demod/mod/dfm09mod.c)
+  uses inverted Manchester polarity and a serial of at least 23000000
+  to recognize DFM-17 on channel A. Receiver inversion can affect this
+  heuristic. Tests cover synthetic symbols on either side of the cutoff.
+  The DFM-09 bit fixture has already lost the original polarity.
