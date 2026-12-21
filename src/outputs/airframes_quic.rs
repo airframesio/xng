@@ -365,11 +365,6 @@ fn offers_telemetry(ingests: Option<&[(String, String)]>) -> bool {
 impl Declared {
     // ACARS and telemetry share a receiver identity but have separate
     // formats and stream keys. Refresh both on UUID correction/reconnect.
-    fn represented(&self, feeds: &HashMap<String, Arc<Feed>>) -> bool {
-        feeds.contains_key(&self.key) || (self.mode == Mode::Iridium
-            && feeds.contains_key(&format!("{}:telemetry", self.key)))
-    }
-
     fn specs(&self, ingests: Option<&[(String, String)]>) -> Vec<FeedSpec> {
         let mut specs = Vec::new();
         if let Some(format) = choose_format(self.mode, ingests) {
@@ -810,11 +805,24 @@ impl Shared {
             .collect();
         // Feeds this process runs that are not on the connection (it is
         // down, or the gateway does not take their mode).
+        let ingests = self.ingests.lock().unwrap().clone();
         for d in self.declared.lock().unwrap().iter() {
-            if !d.represented(&feeds) {
+            let specs = d.specs(ingests.as_deref());
+            if specs.is_empty() && !feeds.contains_key(&d.key) {
                 list.push(json!({
                     "key": d.key,
                     "state": if link.connected { "not_taken" } else { "disconnected" },
+                    "mode": d.mode.as_str(),
+                    "station_ident": d.station_ident,
+                    "station_uuid": d.station_uuid,
+                }));
+            }
+            // A forgotten stream is retried on the next declaration. Keep
+            // the missing format visible even if its sibling is still open.
+            for spec in specs.iter().filter(|s| !feeds.contains_key(&s.key)) {
+                list.push(json!({
+                    "key": spec.key, "format": spec.format,
+                    "state": if link.connected { "opening" } else { "disconnected" },
                     "mode": d.mode.as_str(),
                     "station_ident": d.station_ident,
                     "station_uuid": d.station_uuid,
@@ -2048,11 +2056,14 @@ mod tests {
         assert_eq!(only.len(), 1);
         assert_eq!(only[0].key, format!("{}:telemetry", d.key));
         let feeds = HashMap::from([(only[0].key.clone(), Arc::new(Feed::new(only[0].clone())))]);
-        assert!(d.represented(&feeds), "no phantom not_taken row on telemetry-only gateways");
+        assert!(only.iter().all(|s| feeds.contains_key(&s.key)));
         assert_eq!(d.specs(None)[0].format, "iridium-toolkit");
         d.station_uuid = Some("corrected".into());
         let both = d.specs(Some(&[native, telemetry]));
         assert_eq!(both.len(), 2);
+        let missing: Vec<_> = both.iter().filter(|s| !feeds.contains_key(&s.key)).collect();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].format, "iridium-toolkit");
         assert_eq!(both[0].key, d.key);
         assert_eq!(both[1].key, only[0].key);
         assert!(both.iter().all(|s| s.station_uuid == d.station_uuid));
