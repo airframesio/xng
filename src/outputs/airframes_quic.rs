@@ -724,6 +724,14 @@ impl Uplink {
         choose_format(mode, self.shared.ingests.lock().unwrap().as_deref())
     }
 
+    /// Iridium telemetry needs an explicit advertisement, even when the
+    /// native toolkit feed for the same receiver is already open.
+    pub fn takes_iridium_telemetry(&self) -> bool {
+        self.shared.ingests.lock().unwrap().as_ref().is_some_and(|list| {
+            list.iter().any(|(f, m)| f == XNG_FORMAT && m == "iridium")
+        })
+    }
+
     /// The (format, mode) pairs the gateway last listed.
     pub fn ingests(&self) -> Option<Vec<(String, String)>> {
         self.shared.ingests.lock().unwrap().clone()

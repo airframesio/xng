@@ -538,6 +538,13 @@ Each mode goes to its own Airframes ingest in the format that ingest reads:
 | Iridium | TCP `:5590` | iridium-toolkit ACARS JSON |
 | Radiosonde | UDP `:5573` | radiosonde_auto_rx payload summary JSON (one per frame with a GPS fix) |
 
+Iridium also sends decoded channel metadata when the gateway advertises
+`xng:iridium`. This separate stream uses the same station and carries satellite
+positions, beam and timing information, channel types and reception quality.
+For private traffic it reports frame categories and selected counters only.
+Raw frames, subscriber IDs, pager contents, terminal positions, voice and IP
+payloads stay local. The direct TCP feed remains ACARS-only.
+
 Each block (`[outputs.airframes.acars]`, `.vdl2`, `.hfdl`, `.ais`, `.aero`,
 `.iridium`, `.sonde`) takes `enabled`, `station-id`, `station-uuid`, `host` and `port`. Modes
 with no per-port ingest (STD-C, SARSAT, DSC, NAVTEX, ...) reach Airframes

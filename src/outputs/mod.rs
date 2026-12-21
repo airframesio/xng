@@ -24,6 +24,7 @@ pub mod hfdl_output;
 pub mod statsd;
 pub mod tls_trust;
 pub mod http;
+mod iridium_telemetry;
 pub mod iridium_toolkit_json;
 pub mod jaero_json;
 pub mod jsonl;
