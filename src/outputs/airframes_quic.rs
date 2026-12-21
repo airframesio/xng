@@ -125,13 +125,13 @@ impl QuicSettings {
         }))
     }
 
-    /// What the uplink would refuse when it starts, found now instead: an
-    /// endpoint that is not `host:port`, or a CA file it cannot read.
+    /// What would stop the uplink or fail every connect, found now instead:
+    /// an endpoint that is not `host:port`, or a CA file it cannot read.
     pub fn validate(&self) -> anyhow::Result<()> {
         let shaped = self
             .endpoint
             .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && !host.contains("://") && port.parse::<u16>().is_ok());
+            .is_some_and(|(host, port)| !host.is_empty() && !host.contains("://") && port.parse::<u16>().is_ok_and(|p| p != 0));
         anyhow::ensure!(shaped, "quic-endpoint must be host:port, got {:?}", self.endpoint);
         // The insecure mode reads no file; the others build their trust here
         // as the dialer does.

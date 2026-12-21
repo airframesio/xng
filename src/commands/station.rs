@@ -1301,7 +1301,10 @@ mode = "sonde"
 
     /// A CA file with one certificate, as a path a TOML string can hold.
     fn ca_file() -> String {
-        let path = std::env::temp_dir().join(format!("xng-station-ca-{}.pem", std::process::id()));
+        // One file per call: the tests run on parallel threads.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("xng-station-ca-{}-{n}.pem", std::process::id()));
         let cert = rcgen::generate_simple_self_signed(vec!["gw.lab".to_string()]).unwrap();
         std::fs::write(&path, cert.cert.pem()).unwrap();
         path.to_string_lossy().replace('\\', "/")
@@ -1354,9 +1357,9 @@ mode = "sonde"
         assert!(check_sonde(lab, "gateway://192.168.1.20:5573").is_err());
     }
 
-    // The router builds the uplink from these, and the uplink refuses an
-    // endpoint that is not host:port and a CA file it cannot read, when it
-    // starts: every gateway message is then dropped, with only a log line.
+    // The router builds the uplink from these. A CA file it cannot read stops
+    // the uplink at start, and an endpoint that is not host:port fails every
+    // connect: every gateway message is then dropped, with only a log line.
     #[test]
     fn a_gateway_target_needs_an_uplink_that_can_start() {
         let gateway = "gateway://feed.airframes.io:5573";
