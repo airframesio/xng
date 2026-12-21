@@ -274,7 +274,7 @@ function draw() {
     const id = `clip:${t.freq_hz}:${t.tx}`, on = playing === id;
     const lbl = esc((t.label || mhz(t.freq_hz)) + ' ' + new Date(t.start).toLocaleTimeString()).replace(/'/g, '');
     const btn = t.audio
-      ? `<button class="${on ? 'on' : ''}" title="${on ? 'stop' : 'play this transmission'}" data-focus-key="${id}" onclick="replay(${t.freq_hz}, ${t.tx}, '${lbl}')">${on ? '■ ' + clipProgress() : '▶'}</button><a href="/airband/clip?s=${t.freq_hz}&tx=${t.tx}" download="${esc(mhz(t.freq_hz) + '_' + t.start.replace(/[:.]/g, '-'))}.wav" title="download WAV">wav</a>`
+      ? `<button class="${on ? 'on' : ''}" title="${on ? 'stop' : 'play this transmission'}" data-focus-key="${id}:${esc(t.start)}" onclick="replay(${t.freq_hz}, ${t.tx}, '${lbl}')">${on ? '■ ' + clipProgress() : '▶'}</button><a href="/airband/clip?s=${t.freq_hz}&tx=${t.tx}" download="${esc(mhz(t.freq_hz) + '_' + t.start.replace(/[:.]/g, '-'))}.wav" title="download WAV">wav</a>`
       : `<button disabled title="this transmission's audio is no longer kept">▶</button>`;
     return `<tr class="${on ? 'replaying' : ''}">
     <td>${new Date(t.start).toLocaleTimeString()}</td>
