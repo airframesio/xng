@@ -3302,6 +3302,7 @@ mod tests {
                 metrics: None,
                 sbs: None,
                 beast: None,
+                beast_in: None,
                 nmea_tcp: None,
                 nmea_udp: None,
                 nmea_tag_blocks: false,
