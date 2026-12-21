@@ -281,11 +281,25 @@ impl AirframesToml {
             }
             for t in targets {
                 let Some(p) = t.proto else { continue };
-                if p == Proto::Gateway && self.transport.as_deref() == Some("ports") {
-                    let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
-                    return Err(format!(
-                        "{at}: `gateway://` needs the feed gateway, which `transport = \"ports\"` turns off; use {usable}"
-                    ));
+                if p == Proto::Gateway {
+                    // The router builds its uplink from these; if they are
+                    // refused it feeds per port, and this target gets nothing.
+                    let uplink = crate::outputs::airframes_quic::QuicSettings::for_transport(
+                        self.transport.as_deref(),
+                        self.quic_endpoint.clone(),
+                        self.quic_ca.clone(),
+                        self.quic_insecure,
+                    );
+                    match uplink {
+                        Ok(Some(_)) => {}
+                        Ok(None) => {
+                            let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
+                            return Err(format!(
+                                "{at}: `gateway://` needs the feed gateway, which `transport = \"ports\"` turns off; use {usable}"
+                            ));
+                        }
+                        Err(e) => return Err(format!("{at}: `gateway://` needs the feed gateway, but {e:#}")),
+                    }
                 }
                 // `gateway://` sends to the feed gateway whatever host it names.
                 if p == Proto::Gateway && t.host != AIRFRAMES_HOST && Some(t.host.as_str()) != gateway {
@@ -1291,6 +1305,27 @@ mode = "sonde"
         assert!(check_sonde(ports, "gateway://feed.airframes.io:5573").is_err());
         check_sonde(ports, "udp://192.168.1.20:5573").unwrap();
         check_sonde("transport = \"quic-only\"", "gateway://feed.airframes.io:5573").unwrap();
+    }
+
+    // The router builds its uplink from these settings; when they are refused
+    // it logs that and feeds per port, so a gateway target would get nothing.
+    #[test]
+    fn a_gateway_target_needs_settings_that_make_an_uplink() {
+        let gateway = "gateway://feed.airframes.io:5573";
+        let err = check_sonde("transport = \"tcp\"", gateway).unwrap_err();
+        assert!(err.contains("[outputs.airframes.sonde]") && err.contains("transport"), "{err}");
+        let err = check_sonde("quic-ca = \"ca.pem\"\nquic-insecure = true", gateway).unwrap_err();
+        assert!(err.contains("[outputs.airframes.sonde]") && err.contains("mutually exclusive"), "{err}");
+        // Each of the two alone makes one, as does every named transport.
+        check_sonde("quic-ca = \"ca.pem\"", gateway).unwrap();
+        check_sonde("quic-insecure = true", gateway).unwrap();
+        for ok in ["quic", "quic-only", "tls"] {
+            check_sonde(&format!("transport = \"{ok}\""), gateway).unwrap();
+        }
+        // A target that is not the gateway does not use them, nor does a
+        // disabled block.
+        check_sonde("transport = \"tcp\"", "udp://192.168.1.20:5573").unwrap();
+        check_sonde("enabled = false\ntransport = \"tcp\"", gateway).unwrap();
     }
 
     #[test]
