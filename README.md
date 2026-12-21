@@ -236,6 +236,11 @@ finds it on `PATH`, in its default install folder, or under
 `SOAPY_SDR_ROOT`. An RTL-SDR also needs the WinUSB driver (Zadig). Without
 PothosSDR, `xng.exe` still runs and decodes IQ recordings.
 
+Docker builds include native Airspy HF+ support on amd64, arm64 and armv7.
+Use `driver=airspyhf,serial=0123456789ABCDEF` with your own hexadecimal
+serial. Omit the USB label prefix and leave off `backend=soapy`, since
+the image's Soapy modules do not include HF+.
+
 Multi-arch Docker images (amd64/arm64/armv7) are published per tag:
 
 ```bash
