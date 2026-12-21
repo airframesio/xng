@@ -4435,6 +4435,7 @@ version = "0.43.0"
 dependencies = [
  "chrono",
  "num-complex",
+ "rayon",
  "rustfft",
  "serde",
  "serde_json",

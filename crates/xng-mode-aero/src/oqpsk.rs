@@ -497,6 +497,8 @@ pub struct HrFramer {
     pub resolver: crate::satellite::SatelliteResolver,
     /// Bits since the last UW (flywheel timing).
     bits_since_uw: usize,
+    /// CRC-valid SUs decoded so far, fill included (wrapping).
+    pub su_ok: u32,
 }
 
 /// Check a 64-bit window: even-position bits = one rail's 32-bit UW,
@@ -540,7 +542,16 @@ impl HrFramer {
             last_fec_corrected: None,
             resolver: crate::satellite::SatelliteResolver::new(),
             bits_since_uw: usize::MAX / 2,
+            su_ok: 0,
         }
+    }
+
+    /// Drop the half-collected frame and partial messages, made stale by a
+    /// gap in the input (the chain was skipped).
+    pub fn suspend(&mut self) {
+        self.collecting = None;
+        self.reasm = su::Reassembler::new();
+        self.bits_since_uw = usize::MAX / 2;
     }
 
     pub fn push(&mut self, soft: f32, hard: u8, out: &mut Vec<su::AeroUserData>) {
@@ -558,6 +569,7 @@ impl HrFramer {
                 self.last_fec_corrected = Some(self.decoder.last_fec_corrected());
                 for su_bytes in bytes.chunks_exact(su::SU_LEN) {
                     if su::su_crc_ok(su_bytes) {
+                        self.su_ok = self.su_ok.wrapping_add(1);
                         if let Some(a) = su::parse_p_su(su_bytes) {
                             self.resolver.observe(&a);
                             self.su_events.push(a);

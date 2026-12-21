@@ -11,10 +11,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use xng_mode_acars::{AcarsChannelDecoder, AcarsMultiChannelDecoder};
 use xng_mode_adsb::AdsbDecoder;
+use xng_mode_aero::multi::AeroMultiChannelDecoder;
 use xng_mode_aero::{AeroBurstDecoder, AeroChannelDecoder};
 use xng_mode_ais::AisChannelDecoder;
 use xng_mode_hfdl::HfdlChannelDecoder;
 use xng_mode_iridium::{IridiumChannelDecoder, IridiumWidebandDecoder};
+use xng_mode_stdc::multi::StdcMultiChannelDecoder;
 use xng_mode_stdc::StdcChannelDecoder;
 use xng_mode_vdl2::{Vdl2ChannelDecoder, Vdl2MultiChannelDecoder};
 // New-mode decode cores (IQ demod + ChannelDecoder + to_message per crate).
@@ -405,7 +407,12 @@ pub(crate) enum ModeChannel {
     Vdl2Shared(Vdl2MultiChannelDecoder),
     Aero(AeroChannelDecoder),
     AeroBurst(AeroBurstDecoder),
+    /// Several Aero L-band P-channels through one front end, their back
+    /// ends decoded in parallel; driven by `run` like `AcarsShared`.
+    AeroShared(Box<AeroMultiChannelDecoder>),
     StdC(StdcChannelDecoder),
+    /// Several STD-C carriers through one front end; as `AeroShared`.
+    StdCShared(Box<StdcMultiChannelDecoder>),
     Hfdl(HfdlChannelDecoder),
     Iridium(IridiumChannelDecoder),
     IridiumWide(IridiumWidebandDecoder),
@@ -765,7 +772,8 @@ impl ModeChannel {
             Self::Vdl2(dec) => dec.channel_rate(),
             Self::Vdl2Shared(dec) => dec.channel_rate(),
             Self::Aero(_) | Self::AeroBurst(_) => xng_mode_aero::CHANNEL_RATE,
-            Self::StdC(_) => xng_mode_stdc::CHANNEL_RATE,
+            Self::AeroShared(_) => xng_mode_aero::oqpsk::CHANNEL_RATE_HR,
+            Self::StdC(_) | Self::StdCShared(_) => xng_mode_stdc::CHANNEL_RATE,
             Self::Hfdl(_) => xng_mode_hfdl::CHANNEL_RATE,
             Self::Iridium(_) => xng_mode_iridium::CHANNEL_RATE,
             Self::IridiumWide(_) => xng_mode_iridium::CHANNEL_RATE,
@@ -820,8 +828,15 @@ impl ModeChannel {
                 if dec.num_channels() > 0 { dec.level_dbfs(0) } else { f32::NEG_INFINITY }
             }
             Self::Aero(d) => d.level_dbfs(),
+            // Same as `AcarsShared`: not reached via `run`; channel 0 only.
+            Self::AeroShared(dec) => {
+                if dec.num_channels() > 0 { dec.level_dbfs(0) } else { f32::NEG_INFINITY }
+            }
             Self::AeroBurst(d) => d.level_dbfs(),
             Self::StdC(d) => d.level_dbfs(),
+            Self::StdCShared(dec) => {
+                if dec.num_channels() > 0 { dec.level_dbfs(0) } else { f32::NEG_INFINITY }
+            }
             Self::Hfdl(d) => d.level_dbfs(),
             Self::Iridium(d) => d.level_dbfs(),
             Self::IridiumWide(d) => d.level_dbfs(),
@@ -867,11 +882,15 @@ impl ModeChannel {
     /// still buffers instead of taking `iq`.
     fn process(&mut self, iq: &[Complex<f32>], freq: u64, prov: &Provenance, end: bool) -> (Vec<Message>, u64, u64) {
         match self {
-            // Shared ACARS/VDL2 spans many channels and cannot be tagged with one
+            // A shared multi-channel decoder spans many channels and cannot be tagged with one
             // freq/provenance; `run` drives it directly and never gets here.
-            Self::AcarsShared(_) | Self::Vdl2Shared(_) | Self::AirbandSet(_) | Self::AirbandPending | Self::SondeScan(_) => {
-                (Vec::new(), 0, 0)
-            }
+            Self::AcarsShared(_)
+            | Self::Vdl2Shared(_)
+            | Self::AeroShared(_)
+            | Self::StdCShared(_)
+            | Self::AirbandSet(_)
+            | Self::AirbandPending
+            | Self::SondeScan(_) => (Vec::new(), 0, 0),
             Self::Fpv(det) => {
                 let events = det.process(iq);
                 let msgs = fpv_messages(det, &events, freq, prov);
@@ -1393,6 +1412,22 @@ impl ModeChannel {
             vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
+        if let Self::AeroShared(dec) = self {
+            let decoded = match shared_spectrum(block, dec.fastconv()) {
+                Some((b, bins)) => dec.process_spectrum(b.index, bins).expect("fast-convolution front end"),
+                None => dec.process(iq),
+            };
+            aero_shared_out(dec, decoded, freqs, base_index, base, out);
+            return;
+        }
+        if let Self::StdCShared(dec) = self {
+            let decoded = match shared_spectrum(block, dec.fastconv()) {
+                Some((b, bins)) => dec.process_spectrum(b.index, bins).expect("fast-convolution front end"),
+                None => dec.process(iq),
+            };
+            stdc_shared_out(dec, decoded, freqs, base_index, base, out);
+            return;
+        }
         let freq = freqs[0];
         let prov = base.for_channel(base_index, freq, self.channel_rate());
         let (msgs, seen, ok) = self.process(iq, freq, &prov, false);
@@ -1439,6 +1474,45 @@ fn acars_shared_out(
             .iter()
             .map(|f| xng_mode_acars::to_message(f, freq, level, noise, prov.clone()))
             .collect();
+        out.push(ChannelOut { freq, level, msgs, seen, ok });
+    }
+}
+
+/// One `ChannelOut` per channel of a multi-channel Aero decoder, which
+/// returns every channel, in channel order, each block.
+fn aero_shared_out(
+    dec: &AeroMultiChannelDecoder,
+    decoded: Vec<Vec<xng_mode_aero::AeroEvent>>,
+    freqs: &[u64],
+    base_index: usize,
+    base: &SharedProvenance,
+    out: &mut Vec<ChannelOut>,
+) {
+    for (k, (events, &freq)) in decoded.into_iter().zip(freqs).enumerate() {
+        let level = dec.level_dbfs(k);
+        let prov = base.for_channel(base_index + k, freq, xng_mode_aero::oqpsk::CHANNEL_RATE_HR);
+        let seen = events.len() as u64;
+        let ok = events.iter().filter(|e| e.acars.as_ref().map(|a| a.crc_ok).unwrap_or(true)).count() as u64;
+        let msgs = events.iter().map(|e| xng_mode_aero::to_message(e, freq, level, prov.clone())).collect();
+        out.push(ChannelOut { freq, level, msgs, seen, ok });
+    }
+}
+
+/// As [`aero_shared_out`], for a multi-channel STD-C decoder.
+fn stdc_shared_out(
+    dec: &StdcMultiChannelDecoder,
+    decoded: Vec<Vec<xng_mode_stdc::packet::StdcPacket>>,
+    freqs: &[u64],
+    base_index: usize,
+    base: &SharedProvenance,
+    out: &mut Vec<ChannelOut>,
+) {
+    for (k, (packets, &freq)) in decoded.into_iter().zip(freqs).enumerate() {
+        let level = dec.level_dbfs(k);
+        let prov = base.for_channel(base_index + k, freq, xng_mode_stdc::CHANNEL_RATE);
+        let seen = packets.len() as u64;
+        let ok = packets.iter().filter(|p| p.checksum_ok).count() as u64;
+        let msgs = packets.iter().map(|p| xng_mode_stdc::to_message(p, freq, level, prov.clone())).collect();
         out.push(ChannelOut { freq, level, msgs, seen, ok });
     }
 }
@@ -1534,6 +1608,17 @@ impl ModeChannel {
         if let Self::Vdl2Shared(dec) = self {
             let decoded = dec.finish();
             vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
+            return;
+        }
+        // Multi-channel Aero and STD-C: the front end's last partial block.
+        if let Self::AeroShared(dec) = self {
+            let decoded = dec.finish();
+            aero_shared_out(dec, decoded, freqs, base_index, base, out);
+            return;
+        }
+        if let Self::StdCShared(dec) = self {
+            let decoded = dec.finish();
+            stdc_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
         if let Self::IridiumWide(dec) = self {
@@ -2977,9 +3062,10 @@ fn collapse_airband(
     Ok(vec![ChannelGroup { freqs, base_index: 0, dec: ModeChannel::AirbandSet(Box::new(set)) }])
 }
 
-/// When an ACARS or VDL2 session has more than one channel, replace the N
-/// independent per-channel groups with a single shared group
-/// (`AcarsShared` / `Vdl2Shared`) that uses one shared downconverter front end
+/// When an ACARS, VDL2, Aero (L-band P-channel) or STD-C session has more
+/// than one channel, replace the N independent per-channel groups with a
+/// single shared group (`AcarsShared` / `Vdl2Shared` / `AeroShared` /
+/// `StdCShared`) that uses one shared downconverter front end
 /// (the CPU optimization). A single channel, or any other mode, is returned
 /// unchanged. `max_ppm` is the session's VDL2 carrier-search limit, applied to
 /// the shared VDL2 decoder exactly as `ModeChannel::new` applies it per channel.
@@ -3062,6 +3148,62 @@ fn collapse_shared_front_ends(
                 }
                 Err(e) => {
                     tracing::warn!("shared VDL2 front end unavailable ({e}); using per-channel DDCs");
+                    decoders
+                }
+            }
+        }
+        Mode::AeroL if single(|d| matches!(d, ModeChannel::Aero(_))) => {
+            let built = match &plan {
+                Some(p) => AeroMultiChannelDecoder::new_on_plan(p.clone(), &offsets).or_else(|e| {
+                    tracing::warn!("Aero: the radio's shared transform is unavailable ({e})");
+                    AeroMultiChannelDecoder::new(sample_rate, &offsets)
+                }),
+                None => AeroMultiChannelDecoder::new(sample_rate, &offsets),
+            };
+            match built {
+                Ok(dec) => {
+                    tracing::info!(
+                        "Aero: {} channels share one front end ({}{}), decoded in parallel",
+                        freqs.len(),
+                        dec.describe_front(),
+                        if plan.is_some() && dec.fastconv().is_some_and(|f| Some(f.plan()) == plan.as_ref()) {
+                            ", the radio's shared transform"
+                        } else {
+                            ""
+                        }
+                    );
+                    vec![ChannelGroup { freqs, base_index: 0, dec: ModeChannel::AeroShared(Box::new(dec)) }]
+                }
+                Err(e) => {
+                    tracing::warn!("shared Aero front end unavailable ({e}); using per-channel DDCs");
+                    decoders
+                }
+            }
+        }
+        Mode::StdC if single(|d| matches!(d, ModeChannel::StdC(_))) => {
+            let built = match &plan {
+                Some(p) => StdcMultiChannelDecoder::new_on_plan(p.clone(), &offsets).or_else(|e| {
+                    tracing::warn!("STD-C: the radio's shared transform is unavailable ({e})");
+                    StdcMultiChannelDecoder::new(sample_rate, &offsets)
+                }),
+                None => StdcMultiChannelDecoder::new(sample_rate, &offsets),
+            };
+            match built {
+                Ok(dec) => {
+                    tracing::info!(
+                        "STD-C: {} carriers share one front end ({}{})",
+                        freqs.len(),
+                        dec.describe_front(),
+                        if plan.is_some() && dec.fastconv().is_some_and(|f| Some(f.plan()) == plan.as_ref()) {
+                            ", the radio's shared transform"
+                        } else {
+                            ""
+                        }
+                    );
+                    vec![ChannelGroup { freqs, base_index: 0, dec: ModeChannel::StdCShared(Box::new(dec)) }]
+                }
+                Err(e) => {
+                    tracing::warn!("shared STD-C front end unavailable ({e}); using per-channel DDCs");
                     decoders
                 }
             }
@@ -3707,6 +3849,35 @@ mod tests {
             *s += Complex::new(n() * 0.01, n() * 0.01);
         }
         iq
+    }
+
+    /// Several Aero or STD-C channels collapse into one multi-channel group
+    /// in config order; a single channel keeps its own decoder.
+    #[test]
+    fn aero_and_stdc_sessions_collapse_into_one_shared_group() {
+        let center = 1_545_500_000u64;
+        let rate = 2_000_000.0;
+        for (mode, freqs) in [
+            (Mode::AeroL, vec![1_545_075_000u64, 1_545_020_000, 1_546_062_500]),
+            (Mode::StdC, vec![1_545_700_000u64, 1_545_525_000]),
+        ] {
+            let groups = |fs: &[u64]| -> Vec<ChannelGroup> {
+                fs.iter()
+                    .enumerate()
+                    .map(|(k, &f)| ChannelGroup {
+                        freqs: vec![f],
+                        base_index: k,
+                        dec: ModeChannel::new(mode, rate, f as f64 - center as f64, f, Default::default(), None).unwrap(),
+                    })
+                    .collect()
+            };
+            let shared = collapse_shared_front_ends(groups(&freqs), rate, center, mode, None, None);
+            assert_eq!(shared.len(), 1, "{mode}");
+            assert_eq!(shared[0].freqs, freqs, "{mode}: config order");
+            assert!(matches!(shared[0].dec, ModeChannel::AeroShared(_) | ModeChannel::StdCShared(_)), "{mode}");
+            let one = collapse_shared_front_ends(groups(&freqs[..1]), rate, center, mode, None, None);
+            assert!(matches!(one[0].dec, ModeChannel::Aero(_) | ModeChannel::StdC(_)), "{mode}: one channel stays single");
+        }
     }
 
     #[test]
