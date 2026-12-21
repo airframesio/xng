@@ -482,6 +482,8 @@ pub struct HrFramer {
     decoder: FrameDecoder,
     /// Rolling 64-bit window of hard bits.
     shift: u64,
+    /// Only contiguous bits can form a unique word after suspension.
+    shift_bits: u8,
     /// When collecting: (soft bits after UW, rail inversion masks).
     collecting: Option<(Vec<f32>, [f32; 2])>,
     pub reasm: su::Reassembler,
@@ -497,6 +499,8 @@ pub struct HrFramer {
     pub resolver: crate::satellite::SatelliteResolver,
     /// Bits since the last UW (flywheel timing).
     bits_since_uw: usize,
+    /// CRC-valid SUs decoded so far, fill included (wrapping).
+    pub su_ok: u32,
 }
 
 /// Check a 64-bit window: even-position bits = one rail's 32-bit UW,
@@ -533,6 +537,7 @@ impl HrFramer {
         Self {
             decoder: FrameDecoder::new(BIT_RATE),
             shift: 0,
+            shift_bits: 0,
             collecting: None,
             reasm: su::Reassembler::new(),
             su_events: Vec::new(),
@@ -540,7 +545,17 @@ impl HrFramer {
             last_fec_corrected: None,
             resolver: crate::satellite::SatelliteResolver::new(),
             bits_since_uw: usize::MAX / 2,
+            su_ok: 0,
         }
+    }
+
+    /// Drop the half-collected frame and partial messages, made stale by a
+    /// gap in the input (the chain was skipped).
+    pub fn suspend(&mut self) {
+        self.shift_bits = 0;
+        self.collecting = None;
+        self.reasm = su::Reassembler::new();
+        self.bits_since_uw = usize::MAX / 2;
     }
 
     pub fn push(&mut self, soft: f32, hard: u8, out: &mut Vec<su::AeroUserData>) {
@@ -558,6 +573,7 @@ impl HrFramer {
                 self.last_fec_corrected = Some(self.decoder.last_fec_corrected());
                 for su_bytes in bytes.chunks_exact(su::SU_LEN) {
                     if su::su_crc_ok(su_bytes) {
+                        self.su_ok = self.su_ok.wrapping_add(1);
                         if let Some(a) = su::parse_p_su(su_bytes) {
                             self.resolver.observe(&a);
                             self.su_events.push(a);
@@ -572,6 +588,10 @@ impl HrFramer {
         }
         self.shift = (self.shift << 1) | hard as u64;
         self.bits_since_uw = self.bits_since_uw.saturating_add(1);
+        self.shift_bits = self.shift_bits.saturating_add(1);
+        if self.shift_bits < 64 {
+            return;
+        }
         if self.collecting.is_none() {
             // Flywheel: where the next UW is due, accept a noisier match.
             // A third of weak frames otherwise miss their UW while the
@@ -710,6 +730,21 @@ mod demod_tests {
             best = best.min(errs as f64 / total as f64);
         }
         best
+    }
+
+    #[test]
+    fn unique_word_cannot_span_suspension() {
+        let mut f = HrFramer::new();
+        let mut users = Vec::new();
+        for k in (0..32).rev() {
+            if k == 15 {
+                f.suspend();
+            }
+            let bit = ((UW32 >> k) & 1) as u8;
+            f.push(0.0, bit, &mut users);
+            f.push(0.0, bit, &mut users);
+        }
+        assert!(f.collecting.is_none());
     }
 
     #[test]

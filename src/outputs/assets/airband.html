@@ -221,9 +221,9 @@ function channelCard(c) {
     <div class="row" style="margin-top:4px"><span>${s.transmissions ?? 0} tx · ${dur(s.airtime_s || 0)} on air</span>
       <span>${s.afc_hz ? `AFC ${s.afc_hz > 0 ? '+' : ''}${Math.round(s.afc_hz)} Hz` : ''}</span></div>
     <div class="btns">
-      <button class="${playing === id ? 'on' : ''}" onclick="listen('${id}', '${esc(name(c)).replace(/'/g, '')}')">${playing === id ? '■ stop' : '▶ listen'}</button>
-      ${scan ? `<button class="warn${pinned ? ' on' : ''}" onclick="scanCtl('pin=${pinned ? 'off' : id}')">${pinned ? 'unpin' : 'pin scan'}</button>
-      <button onclick="scanCtl('lockout=${id}&on=${c.locked_out ? 0 : 1}')">${c.locked_out ? 'unlock' : 'lock out'}</button>` : ''}
+      <button class="${playing === id ? 'on' : ''}" data-focus-key="listen:${id}" onclick="listen('${id}', '${esc(name(c)).replace(/'/g, '')}')">${playing === id ? '■ stop' : '▶ listen'}</button>
+      ${scan ? `<button class="warn${pinned ? ' on' : ''}" data-focus-key="pin:${id}" onclick="scanCtl('pin=${pinned ? 'off' : id}')">${pinned ? 'unpin' : 'pin scan'}</button>
+      <button data-focus-key="lock:${id}" onclick="scanCtl('lockout=${id}&on=${c.locked_out ? 0 : 1}')">${c.locked_out ? 'unlock' : 'lock out'}</button>` : ''}
     </div>
   </div>`;
 }
@@ -232,11 +232,15 @@ function channelCard(c) {
 // equivalent one (same action) so tabbing through the page survives polls.
 function render() {
   const f = document.activeElement;
-  const key = f && f.tagName === 'BUTTON' && f.closest('main') ? f.getAttribute('onclick') : null;
+  const key = f && f.tagName === 'BUTTON' && f.closest('main') ? f.dataset.focusKey : null;
   draw();
   if (key) {
-    const again = [...document.querySelectorAll('main button')].find(b => b.getAttribute('onclick') === key);
-    if (again) again.focus();
+    const buttons = [...document.querySelectorAll('main button[data-focus-key]')];
+    // Resume disappears once the scanner is unpinned.
+    const again = buttons.find(b => b.dataset.focusKey === key) ??
+      (key === 'resume' && buttons.find(b => b.dataset.focusKey === 'scan'));
+    // Polling must not pull a listener back to a channel they scrolled past.
+    if (again) again.focus({ preventScroll: true });
   }
 }
 
@@ -254,13 +258,13 @@ function draw() {
       <div class="top"><span class="name">Scanner</span><span class="sub">${pinned ? '<span class="badge pin">PINNED</span>' : 'scanning'}</span></div>
       <div class="scanbig">${sel ? esc(name(sel)) + `<span class="f">${mhz(sel.freq_hz)}</span>` : '<span class="sub">quiet</span>'}</div>
       <div class="meta">${state.scan.locked_out.length} locked out · ${pinned ? 'held on one channel' : 'follows the active channel'}</div>
-      <div class="btns"><button class="${playing === 'scan' ? 'on' : ''}" onclick="listen('scan', 'Scanner')">${playing === 'scan' ? '■ stop' : '▶ listen'}</button>
-      ${pinned ? `<button onclick="scanCtl('pin=off')">resume scanning</button>` : ''}</div></div>`);
+      <div class="btns"><button class="${playing === 'scan' ? 'on' : ''}" data-focus-key="scan" onclick="listen('scan', 'Scanner')">${playing === 'scan' ? '■ stop' : '▶ listen'}</button>
+      ${pinned ? `<button data-focus-key="resume" onclick="scanCtl('pin=off')">resume scanning</button>` : ''}</div></div>`);
   }
   if (state.mix) {
     streams.push(`<div class="card${open ? ' open' : ''}"><div class="top"><span class="name">Mix</span><span class="sub">${open} on air</span></div>
       <div class="meta" style="margin-top:8px">every channel summed into one stream</div>
-      <div class="btns"><button class="${playing === 'mix' ? 'on' : ''}" onclick="listen('mix', 'Mix')">${playing === 'mix' ? '■ stop' : '▶ listen'}</button></div></div>`);
+      <div class="btns"><button class="${playing === 'mix' ? 'on' : ''}" data-focus-key="mix" onclick="listen('mix', 'Mix')">${playing === 'mix' ? '■ stop' : '▶ listen'}</button></div></div>`);
   }
   $('streamsec').hidden = !streams.length;
   $('streams').innerHTML = streams.join('');
@@ -270,7 +274,7 @@ function draw() {
     const id = `clip:${t.freq_hz}:${t.tx}`, on = playing === id;
     const lbl = esc((t.label || mhz(t.freq_hz)) + ' ' + new Date(t.start).toLocaleTimeString()).replace(/'/g, '');
     const btn = t.audio
-      ? `<button class="${on ? 'on' : ''}" title="${on ? 'stop' : 'play this transmission'}" onclick="replay(${t.freq_hz}, ${t.tx}, '${lbl}')">${on ? '■ ' + clipProgress() : '▶'}</button><a href="/airband/clip?s=${t.freq_hz}&tx=${t.tx}" download="${esc(mhz(t.freq_hz) + '_' + t.start.replace(/[:.]/g, '-'))}.wav" title="download WAV">wav</a>`
+      ? `<button class="${on ? 'on' : ''}" title="${on ? 'stop' : 'play this transmission'}" data-focus-key="${id}:${esc(t.start)}" onclick="replay(${t.freq_hz}, ${t.tx}, '${lbl}')">${on ? '■ ' + clipProgress() : '▶'}</button><a href="/airband/clip?s=${t.freq_hz}&tx=${t.tx}" download="${esc(mhz(t.freq_hz) + '_' + t.start.replace(/[:.]/g, '-'))}.wav" title="download WAV">wav</a>`
       : `<button disabled title="this transmission's audio is no longer kept">▶</button>`;
     return `<tr class="${on ? 'replaying' : ''}">
     <td>${new Date(t.start).toLocaleTimeString()}</td>

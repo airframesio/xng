@@ -718,9 +718,28 @@ pub fn build(
             shared.sample_rate,
             shared.center_hz as f64 / 1e6
         );
-        let (src, backend) = open_sdr(&sdr, shared.sample_rate, shared.center_hz, gain)?;
+        let blocks = crate::shared_capture::fastconv_blocks(&members, &shared);
+        if let Some((n, v)) = blocks {
+            tracing::info!("{label}: multi-channel sessions share one fast-convolution transform (N={n}, V={v})");
+        }
+        // Evaluation aid: replay a raw Airspy recording (u16r) as this radio.
+        let replay = std::env::var("XNG_SHARED_REPLAY").ok().filter(|_| cfg!(feature = "airspy"));
+        let (src, backend): (Box<dyn xng_sdr::IqSource>, &'static str) = match &replay {
+            #[cfg(feature = "airspy")]
+            Some(path) => (
+                Box::new(xng_sdr::FileIqSource::open(
+                    path,
+                    xng_sdr::IqFormat::U16r,
+                    shared.sample_rate,
+                    shared.center_hz,
+                )?),
+                "file",
+            ),
+            _ => open_sdr(&sdr, shared.sample_rate, shared.center_hz, gain)?,
+        };
         let (src, radio) = crate::radio_stats::tap(src, &sdr, backend);
-        let handles = crate::shared_capture::split(src, group.len(), false, sdr.clone());
+        let handles =
+            crate::shared_capture::split(src, group.len(), replay.is_some(), sdr.clone(), blocks);
         for (k, (handle, channels)) in handles.into_iter().zip(shared.channels).enumerate() {
             let i = group[k];
             let handle = crate::radio_stats::meter(handle, &radio, members[k].mode.as_str());

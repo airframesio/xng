@@ -880,6 +880,19 @@ fn adsl_update(d: &mut Dash, m: &Message, kind: &str, details: &Value) {
     o.insert("msgs".into(), json!(msgs + 1));
 }
 
+/// Like [`push_trail`], but only once the point is `min_deg` from the last.
+fn push_trail_spaced(o: &mut serde_json::Map<String, Value>, lat: f64, lon: f64, min_deg: f64) {
+    let far = o
+        .get("trail")
+        .and_then(Value::as_array)
+        .and_then(|a| a.last())
+        .and_then(trail_lat_lon)
+        .is_none_or(|(pl, po)| (pl - lat).abs().max(((po - lon + 540.0) % 360.0 - 180.0).abs()) >= min_deg);
+    if far {
+        push_trail(o, lat, lon);
+    }
+}
+
 fn push_trail(o: &mut serde_json::Map<String, Value>, lat: f64, lon: f64) {
     let trail = o.entry("trail").or_insert_with(|| json!([]));
     let arr = trail.as_array_mut().unwrap();
@@ -1535,6 +1548,49 @@ fn update(d: &mut Dash, m: &Message) {
                 merge_aircraft(d, &mode, AcIds { icao, flight, reg }, c, pos);
             }
         }
+        // Iridium broadcast (IBC) frames say whether each beam takes new
+        // connections (sv_blocking) and which user classes may acquire it;
+        // the beam map greys out restricted beams.
+        MessageBody::Iridium { kind, details } if kind == "broadcast" => {
+            let get = |k: &str| details.get(k).and_then(Value::as_u64);
+            if let (Some(sat), Some(beam), Some(blk), Some(cls)) =
+                (get("sat"), get("beam"), get("sv_blocking"), get("acq_classes"))
+            {
+                if let (Ok(beam), Ok(cls)) = (u8::try_from(beam), u16::try_from(cls)) {
+                    d.beams.access(sat, beam, blk != 0, cls, m.timestamp.timestamp_millis() as f64 / 1000.0);
+                }
+            }
+            // Type-7 records carry the broadcasting satellite's ECEF position
+            // (4 km units, as in ring alerts): a fix in every IBC frame.
+            if let Some(sat) = get("sat") {
+                // The first record whose position is a plausible satellite
+                // (altitude on the ring alert's 6355 km convention): a
+                // garbled one ahead of it must not hide a good one.
+                let pos = details.get("assignments").and_then(Value::as_array).and_then(|a| {
+                    a.iter().filter(|r| r["type"] == 7 && r["subtype"] == 4).find_map(|r| {
+                        let ecef =
+                            [r["x"].as_i64()? as f64 * 4.0, r["y"].as_i64()? as f64 * 4.0, r["z"].as_i64()? as f64 * 4.0];
+                        let alt = (ecef[0] * ecef[0] + ecef[1] * ecef[1] + ecef[2] * ecef[2]).sqrt() - 6355.0;
+                        matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Satellite).then_some((ecef, alt))
+                    })
+                });
+                if let Some((ecef, alt)) = pos {
+                    {
+                        d.beams.observe(sat, alt, ecef, 0, m.timestamp.timestamp_millis() as f64 / 1000.0);
+                        let (lat, lon) = crate::beam::display_satellite(ecef);
+                        let e = d.iridium_sats.entry(sat).or_insert_with(|| json!({}));
+                        let o = e.as_object_mut().unwrap();
+                        o.insert("sat".into(), json!(sat));
+                        o.insert("lat".into(), json!(lat));
+                        o.insert("lon".into(), json!(lon));
+                        o.insert("alt".into(), json!(alt.round()));
+                        o.insert("seen".into(), json!(now_s()));
+                        // Keep the trail's spacing near the ring alert's (~4 s).
+                        push_trail_spaced(o, lat, lon, 0.25);
+                    }
+                }
+            }
+        }
         // Iridium ring alerts carry the broadcasting satellite's geocentric
         // position; split into satellite positions (high altitude) and
         // targeted ground beam footprints (low altitude) for the map.
@@ -1547,21 +1603,38 @@ fn update(d: &mut Dash, m: &Message) {
             let sat = details.get("sat").and_then(Value::as_u64);
             if let (Some(lat), Some(lon), Some(alt), Some(sat)) = (lat, lon, alt, sat) {
                 let beam = details.get("beam").and_then(Value::as_u64).unwrap_or(0);
-                // Feed the 48-beam reconstructor with the raw ECEF position
+                // Feed the 48-beam projector with the raw ECEF position
                 // (details carry x/y/z in units of 4 km).
-                if let (Some(x), Some(y), Some(z)) = (
+                let ecef = match (
                     details.get("x").and_then(Value::as_i64),
                     details.get("y").and_then(Value::as_i64),
                     details.get("z").and_then(Value::as_i64),
                 ) {
-                    let ecef = [x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0];
-                    d.beams.observe(sat, alt, ecef, beam as u8, m.timestamp.timestamp() as f64);
+                    (Some(x), Some(y), Some(z)) => Some([x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0]),
+                    _ => None,
+                };
+                if let Some(ecef) = ecef {
+                    let t = m.timestamp.timestamp_millis() as f64 / 1000.0;
+                    d.beams.observe(sat, alt, ecef, beam as u8, t);
+                    // RAI 0 (no next ring alert) or no broadcast sub-band: the
+                    // beam is draining, about to be switched off (9523 firmware:
+                    // not acquirable). Seen as this beam's final ring alert.
+                    if let (Some(rai), Ok(b)) =
+                        (details.get("ra_interval").and_then(Value::as_u64), u8::try_from(beam))
+                    {
+                        let no_bcch = details.get("bc_sub_band").and_then(Value::as_u64) == Some(0);
+                        if !matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Implausible) {
+                            d.beams.ring_interval(sat, b, if no_bcch { 0 } else { rai }, t);
+                        }
+                    }
                 }
                 // Same altitude classifier the reconstructor uses, so a
                 // garbage decode (implausible altitude) never plants a
                 // phantom satellite marker or ground footprint.
                 match crate::beam::classify_altitude(alt) {
                     crate::beam::AltClass::Satellite => {
+                        // Map (geodetic) position; the decoded lat/lon is geocentric.
+                        let (lat, lon) = ecef.map_or((lat, lon), crate::beam::display_satellite);
                         let e = d.iridium_sats.entry(sat).or_insert_with(|| json!({}));
                         let o = e.as_object_mut().unwrap();
                         o.insert("sat".into(), json!(sat));
@@ -1576,6 +1649,7 @@ fn update(d: &mut Dash, m: &Message) {
                         push_trail(o, lat, lon); // satellite ground track
                     }
                     crate::beam::AltClass::Footprint => {
+                        let (lat, lon) = ecef.map_or((lat, lon), crate::beam::display_beam_centre);
                         let e =
                             d.iridium_rings.entry(format!("{sat}-{beam}")).or_insert_with(|| json!({}));
                         let o = e.as_object_mut().unwrap();
@@ -1600,6 +1674,17 @@ fn update(d: &mut Dash, m: &Message) {
                 details.get("lat").and_then(Value::as_f64),
                 details.get("lon").and_then(Value::as_f64),
             ) {
+                // Map (geodetic) position from the reported X/Y/Z (4 km units).
+                let (lat, lon) = match (
+                    details.get("x").and_then(Value::as_i64),
+                    details.get("y").and_then(Value::as_i64),
+                    details.get("z").and_then(Value::as_i64),
+                ) {
+                    (Some(x), Some(y), Some(z)) => {
+                        crate::beam::display_terminal([x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0])
+                    }
+                    _ => (lat, lon),
+                };
                 let key = format!("{lat:.2},{lon:.2}");
                 let e = d.iridium_devices.entry(key).or_insert_with(|| json!({}));
                 let o = e.as_object_mut().unwrap();
@@ -1984,7 +2069,12 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
         "iridium_rings": d.iridium_rings.values().collect::<Vec<_>>(),
         "iridium_devices": d.iridium_devices.values().collect::<Vec<_>>(),
         "iridium_terminals": d.iridium_terminals.values().collect::<Vec<_>>(),
-        "iridium_beam_cells": d.beams.project(now_s() as f64, SAT_EXPIRE_S as f64),
+        "iridium_beam_cells": d.beams.project(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64()),
+            SAT_EXPIRE_S as f64,
+        ),
         "messages": if include_messages {
             d.recent.iter().rev().take(RECENT_SENT).collect::<Vec<_>>()
         } else {
@@ -2647,6 +2737,195 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn broadcast_sv_blocking_greys_out_that_beam() {
+        let mut d = Dash::default();
+        // A northbound satellite: orbital ring alerts over the last 50 s.
+        let now = chrono::Utc::now();
+        for k in 0..=10 {
+            let (lat, lon, r) = ((35.0 + 0.0663 * (5 * k) as f64).to_radians(), (10.0f64).to_radians(), 6371.0 + 795.0);
+            let mut m = iridium(
+                "ring-alert",
+                json!({"sat": 7, "beam": 0, "alt_km": 795.0, "lat": lat.to_degrees(), "lon": lon.to_degrees(),
+                       "x": (r * lat.cos() * lon.cos() / 4.0).round() as i64,
+                       "y": (r * lat.cos() * lon.sin() / 4.0).round() as i64, "z": (r * lat.sin() / 4.0).round() as i64}),
+            );
+            m.timestamp = now - chrono::Duration::seconds(50 - 5 * k);
+            update(&mut d, &m);
+        }
+        let ibc = |blk: u8, cls: u32| {
+            iridium("broadcast", json!({"bc_type": 0, "sat": 7, "beam": 40, "sv_blocking": blk, "acq_classes": cls}))
+        };
+        let cell = |d: &mut Dash, b: u64| {
+            let snap = snapshot_value(d, false);
+            snap["iridium_beam_cells"].as_array().unwrap().iter().find(|c| c["sat"] == 7 && c["beam"] == b).unwrap().clone()
+        };
+        update(&mut d, &ibc(1, 65535));
+        assert_eq!(cell(&mut d, 40)["blocked"], false, "one frame is not enough");
+        update(&mut d, &ibc(1, 65535));
+        assert_eq!(cell(&mut d, 40)["blocked"], true);
+        assert_eq!(cell(&mut d, 41)["blocked"], false);
+        assert!(cell(&mut d, 41).get("classes_open").is_none());
+        update(&mut d, &ibc(0, 0x6C00));
+        update(&mut d, &ibc(0, 0x6C00));
+        let c = cell(&mut d, 40);
+        assert_eq!(c["blocked"], false);
+        assert_eq!(c["classes_open"], json!([10, 11, 13, 14]));
+    }
+
+    /// Offline replay: XNG_REPLAY=<capture.jsonl> cargo test --release --lib replay_capture -- --ignored --nocapture
+    /// Feeds every message through `update` in order; at each ground ring
+    /// alert, before feeding it, compares the dot the dashboard draws with the
+    /// cell the projector gives for that sat+beam at the alert's own time.
+    #[test]
+    #[ignore]
+    #[cfg(unix)] // compares file identities (device, inode) to protect the capture
+    fn replay_capture() {
+        use std::io::{BufRead, Write};
+        use std::os::unix::fs::MetadataExt;
+        let Ok(path) = std::env::var("XNG_REPLAY") else { return };
+        let out = std::env::var("XNG_REPLAY_OUT").unwrap_or_else(|_| "/dev/null".into());
+        // Open the capture first, and never write the report over it: open
+        // the report without truncating, and empty it only once it is known
+        // to be another file (a link of any kind to the capture is refused).
+        let input = std::fs::File::open(&path).unwrap();
+        let mut w = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&out)
+            .unwrap();
+        let om = w.metadata().unwrap();
+        let im = input.metadata().unwrap();
+        let same = (im.dev(), im.ino()) == (om.dev(), om.ino());
+        assert!(!same, "XNG_REPLAY_OUT names the capture itself: {out}");
+        if om.is_file() {
+            w.set_len(0).unwrap();
+        }
+        // East-west difference in degrees, the short way round.
+        let dlon = |a: f64, b: f64| (a - b + 540.0).rem_euclid(360.0) - 180.0;
+        let mut d = Dash::default();
+        let (mut n, mut pairs) = (0u64, 0u64);
+        for line in std::io::BufReader::new(input).lines() {
+            let Ok(m) = serde_json::from_str::<Message>(&line.unwrap()) else { continue };
+            n += 1;
+            if let MessageBody::Iridium { kind, details } = &m.body {
+                let g = |k: &str| details.get(k).and_then(Value::as_i64);
+                if let (true, Some(sat), Some(beam), Some(alt), Some(x), Some(y), Some(z)) = (
+                    kind == "ring-alert",
+                    g("sat"),
+                    g("beam"),
+                    details.get("alt_km").and_then(Value::as_f64),
+                    g("x"),
+                    g("y"),
+                    g("z"),
+                ) {
+                    if matches!(crate::beam::classify_altitude(alt), crate::beam::AltClass::Footprint)
+                        && (1..=48).contains(&beam)
+                    {
+                        let t = m.timestamp.timestamp_millis() as f64 / 1000.0;
+                        let ecef = [x as f64 * 4.0, y as f64 * 4.0, z as f64 * 4.0];
+                        let (dl, dn) = crate::beam::display_beam_centre(ecef);
+                        let cells = d.beams.project(t, SAT_EXPIRE_S as f64);
+                        if let Some(c) = cells.iter().find(|c| c.sat == sat as u64 && c.beam == beam as u8) {
+                            // the satellite's heading: north if the cell pattern's
+                            // beam 30 (forward) lies north of beam 47 (inner)
+                            let fwd = cells.iter().find(|q| q.sat == sat as u64 && q.beam == 30).map(|q| q.lat);
+                            let back = cells.iter().find(|q| q.sat == sat as u64 && q.beam == 46).map(|q| q.lat);
+                            let north = matches!((fwd, back), (Some(f), Some(b)) if f > b);
+                            let dn_km = (dl - c.lat) * 111.2;
+                            let de_km = dlon(dn, c.lon) * 111.2 * c.lat.to_radians().cos();
+                            // the same cell projected 1 s and 2 s later (a live poll's lag)
+                            let later = |dt: f64| {
+                                d.beams
+                                    .project(t + dt, SAT_EXPIRE_S as f64)
+                                    .into_iter()
+                                    .find(|q| q.sat == sat as u64 && q.beam == beam as u8)
+                                    .map_or((f64::NAN, f64::NAN), |q| {
+                                        ((dl - q.lat) * 111.2, dlon(dn, q.lon) * 111.2 * q.lat.to_radians().cos())
+                                    })
+                            };
+                            let (n1, e1) = later(1.0);
+                            let (n2, e2) = later(2.0);
+                            writeln!(w, "{t:.3}\t{sat}\t{beam}\t{}\t{dn_km:.2}\t{de_km:.2}\t{dl:.4}\t{dn:.4}\t{:.4}\t{:.4}\t{n1:.2}\t{e1:.2}\t{n2:.2}\t{e2:.2}",
+                                     if north { "N" } else { "S" }, c.lat, c.lon).unwrap();
+                            pairs += 1;
+                        }
+                    }
+                }
+            }
+            update(&mut d, &m);
+        }
+        eprintln!("replayed {n} messages, {pairs} dot/cell pairs");
+    }
+
+    #[test]
+    fn broadcast_position_records_track_a_satellite_without_ring_alerts() {
+        let mut d = Dash::default();
+        let now = chrono::Utc::now();
+        // IBC frames only: a northbound satellite's type-7 position, 2 per s.
+        for k in 0..=100 {
+            let (lat, lon, r) = ((35.0 + 0.0663 * k as f64 * 0.5).to_radians(), (10.0f64).to_radians(), 6355.0 + 795.0);
+            // The first record is garbled to (0, 0, 0): the good one after it
+            // must still be used.
+            let rec = |i: u8| {
+                if i == 0 {
+                    return json!({"type": 7, "subtype": 4, "x": 0, "y": 0, "z": 0});
+                }
+                json!({"type": 7, "subtype": 4, "x": (r * lat.cos() * lon.cos() / 4.0).round() as i64,
+                       "y": (r * lat.cos() * lon.sin() / 4.0).round() as i64, "z": (r * lat.sin() / 4.0).round() as i64})
+            };
+            let mut m = iridium(
+                "broadcast",
+                json!({"bc_type": 0, "sat": 9, "beam": 30, "sv_blocking": 0, "acq_classes": 65535,
+                       "assignments": [rec(0), rec(1)]}),
+            );
+            m.timestamp = now - chrono::Duration::milliseconds(50_000 - 500 * k);
+            update(&mut d, &m);
+        }
+        let snap = snapshot_value(&mut d, false);
+        let sat = snap["iridium_sats"].as_array().unwrap().iter().find(|s| s["sat"] == 9).expect("satellite marker");
+        assert!((sat["lat"].as_f64().unwrap() - 38.5).abs() < 0.1, "{sat}"); // last fix, geodetic
+        let trail = sat["trail"].as_array().unwrap().len();
+        assert!((8..=20).contains(&trail), "trail spaced like ring alerts, got {trail} points");
+        let cells = snap["iridium_beam_cells"].as_array().unwrap();
+        assert_eq!(cells.iter().filter(|c| c["sat"] == 9).count(), 48, "pattern projected from IBC fixes alone");
+    }
+
+    #[test]
+    fn final_ring_alert_marks_the_beam_switched_off() {
+        let mut d = Dash::default();
+        let now = chrono::Utc::now();
+        let ira = |lat: f64, alt: f64, beam: u64, rai: u64, sb: u64, ago: i64| {
+            let (la, lo, r) = (lat.to_radians(), (10.0f64).to_radians(), 6355.0 + alt);
+            let mut m = iridium(
+                "ring-alert",
+                json!({"sat": 7, "beam": beam, "alt_km": alt, "lat": lat, "lon": 10.0, "ra_interval": rai,
+                       "bc_sub_band": sb, "x": (r * la.cos() * lo.cos() / 4.0).round() as i64,
+                       "y": (r * la.cos() * lo.sin() / 4.0).round() as i64, "z": (r * la.sin() / 4.0).round() as i64}),
+            );
+            m.timestamp = now - chrono::Duration::seconds(ago);
+            m
+        };
+        for k in 0..=10 {
+            update(&mut d, &ira(35.0 + 0.0663 * (5 * k) as f64, 795.0, 1, 48, 20, 50 - 5 * k));
+        }
+        let off = |d: &mut Dash, b: u64| {
+            let snap = snapshot_value(d, false);
+            snap["iridium_beam_cells"].as_array().unwrap().iter().find(|c| c["sat"] == 7 && c["beam"] == b).unwrap()
+                ["off_for_s"]
+                .as_f64()
+        };
+        assert_eq!(off(&mut d, 5), None);
+        update(&mut d, &ira(45.0, 10.0, 5, 0, 20, 3)); // final ring alert on beam 5
+        assert!(off(&mut d, 5).is_some_and(|s| (2.0..5.0).contains(&s)));
+        update(&mut d, &ira(44.0, 10.0, 6, 48, 0, 1)); // no broadcast sub-band: draining too
+        assert!(off(&mut d, 6).is_some());
+        assert_eq!(off(&mut d, 7), None);
+        update(&mut d, &ira(45.0, 10.0, 5, 48, 20, 0)); // heard again
+        assert_eq!(off(&mut d, 5), None);
     }
 
     #[test]

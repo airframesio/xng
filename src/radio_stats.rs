@@ -141,6 +141,7 @@ pub fn tap(
         stats: stats.clone(),
         analyzer: Analyzer::new(rate),
         second: None,
+        health: None,
     };
     (Box::new(tap), stats)
 }
@@ -185,6 +186,8 @@ struct Tap {
     analyzer: Analyzer,
     /// Start of the current one-second accounting window and samples in it.
     second: Option<(Instant, u64)>,
+    /// The backend's own loss counts at the last window, when it has them.
+    health: Option<xng_sdr::StreamHealth>,
 }
 
 impl IqSource for Tap {
@@ -237,6 +240,32 @@ impl Tap {
         let expected = self.stats.sample_rate * elapsed;
         let got_f = *got as f64;
         let short = expected - got_f;
+        // A backend that counts its own losses (device drops, transfers it
+        // dropped) is believed over the wall clock: reads arrive in blocks,
+        // so a one-second window can come up short (and the next one long)
+        // with nothing lost.
+        if let Some(h) = self.source.stream_health() {
+            let prev = self.health.replace(h.clone()).unwrap_or_default();
+            let lost = h.dropped_samples.saturating_sub(prev.dropped_samples);
+            let overruns = h.overruns.saturating_sub(prev.overruns);
+            let mut inner = self.stats.inner.lock().unwrap();
+            inner.achieved_rate = Some(got_f / elapsed);
+            if lost > 0 {
+                self.stats.dropped.fetch_add(lost, Ordering::Relaxed);
+                inner.recent_dropped.push_back((now, lost));
+            }
+            // Every overrun counts in the total; the recent window holds a
+            // timestamp per event, so it takes at most a thousand a window.
+            self.stats.overflows.fetch_add(overruns, Ordering::Relaxed);
+            for _ in 0..overruns.min(1000) {
+                inner.recent_overflows.push_back(now);
+            }
+            trim(&mut inner.recent_dropped, now, |e| e.0);
+            trim(&mut inner.recent_overflows, now, |t| *t);
+            drop(inner);
+            self.second = Some((now, 0));
+            return;
+        }
         let mut inner = self.stats.inner.lock().unwrap();
         inner.achieved_rate = Some(got_f / elapsed);
         if short > expected * SHORTFALL_TOLERANCE {
@@ -371,6 +400,41 @@ impl IqSource for Meter {
         let res = self.source.read(buf);
         if let Ok(n) = &res {
             self.load.samples.fetch_add(*n as u64, Ordering::Relaxed);
+        }
+        self.returned_at = Some(Instant::now());
+        res
+    }
+    fn block_plan(&self) -> Option<(usize, usize)> {
+        self.source.block_plan()
+    }
+    fn drain_on_stop(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> bool {
+        self.source.drain_on_stop(stop)
+    }
+    fn read_block(&mut self) -> Result<std::sync::Arc<xng_sdr::SharedBlock>, SdrError> {
+        if let Some(t) = self.returned_at.take() {
+            self.load
+                .busy_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let res = self.source.read_block();
+        if let Ok(b) = &res {
+            self.load.samples.fetch_add(b.real as u64, Ordering::Relaxed);
+        }
+        self.returned_at = Some(Instant::now());
+        res
+    }
+    fn lends(&self) -> bool {
+        self.source.lends()
+    }
+    fn read_borrowed(&mut self) -> Result<&[Complex<f32>], SdrError> {
+        if let Some(t) = self.returned_at.take() {
+            self.load
+                .busy_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+        let res = self.source.read_borrowed();
+        if let Ok(run) = &res {
+            self.load.samples.fetch_add(run.len() as u64, Ordering::Relaxed);
         }
         self.returned_at = Some(Instant::now());
         res
@@ -557,6 +621,29 @@ fn trim<T>(q: &mut VecDeque<T>, now: Instant, at: impl Fn(&T) -> Instant) {
     }
 }
 
+/// Total power and the number of clipped samples (either rail within 2% of
+/// full scale) in `s`. Eight independent lanes, so the compiler vectorises
+/// it; the power sum is associated differently from a sample-by-sample sum
+/// (last-bit differences only).
+fn power_and_clips(s: &[Complex<f32>]) -> (f32, u64) {
+    let mut pow = [0.0f32; 8];
+    let mut clip = [0u32; 8];
+    let (blocks, rest) = s.as_chunks::<8>();
+    for b in blocks {
+        for (j, x) in b.iter().enumerate() {
+            pow[j] += x.re * x.re + x.im * x.im;
+            clip[j] += (x.re.abs().max(x.im.abs()) >= 0.98) as u32;
+        }
+    }
+    let mut p: f32 = pow.iter().sum();
+    let mut c: u64 = clip.iter().map(|&v| v as u64).sum();
+    for x in rest {
+        p += x.norm_sqr();
+        c += (x.re.abs().max(x.im.abs()) >= 0.98) as u64;
+    }
+    (p, c)
+}
+
 /// One second of samples.
 struct Block {
     spectrum: Vec<f32>,
@@ -633,12 +720,17 @@ impl Analyzer {
     }
 
     fn feed(&mut self, samples: &[Complex<f32>]) {
-        for &s in samples {
-            if s.re.abs() >= 0.98 || s.im.abs() >= 0.98 {
-                self.cur.clipped += 1;
-            }
-            self.frame_pow += s.norm_sqr();
-            self.frame_n += 1;
+        // A frame's worth (or what is left of one) at a time, summed without
+        // per-sample branches: this runs on every sample the radio delivers.
+        let mut rest = samples;
+        while !rest.is_empty() {
+            let take = (FRAME_LEN - self.frame_n).min(rest.len());
+            let (part, later) = rest.split_at(take);
+            rest = later;
+            let (pow, clipped) = power_and_clips(part);
+            self.cur.clipped += clipped;
+            self.frame_pow += pow;
+            self.frame_n += take;
             if self.frame_n == FRAME_LEN {
                 let p = self.frame_pow / FRAME_LEN as f32;
                 self.frames.push(p);
@@ -810,6 +902,81 @@ fn analyse_spectrum(db: &[f32], rate: f64) -> (f32, f32, u32) {
 
 #[cfg(test)]
 mod tests {
+    /// Delivers 1 000 samples per read at about half its nominal rate, and
+    /// reports `health` when it has one.
+    struct Slow {
+        health: Option<Arc<std::sync::Mutex<xng_sdr::StreamHealth>>>,
+    }
+    impl IqSource for Slow {
+        fn sample_rate(&self) -> f64 {
+            1e6
+        }
+        fn center_freq_hz(&self) -> u64 {
+            100_000_000
+        }
+        fn read(&mut self, buf: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let n = buf.len().min(1000);
+            buf[..n].fill(Complex::new(0.1, 0.0));
+            Ok(n)
+        }
+        fn stream_health(&self) -> Option<xng_sdr::StreamHealth> {
+            self.health.as_ref().map(|h| h.lock().unwrap().clone())
+        }
+    }
+
+    fn run_for(src: &mut Box<dyn IqSource>, secs: f64) {
+        let mut buf = vec![Complex::new(0.0, 0.0); 1000];
+        let t = Instant::now();
+        while t.elapsed().as_secs_f64() < secs {
+            src.read(&mut buf).unwrap();
+        }
+    }
+
+    /// A backend that counts its own losses is believed: short wall-clock
+    /// windows book nothing until it reports a loss, then exactly that.
+    /// Without counts, the wall clock is all there is.
+    #[test]
+    fn backend_loss_counts_beat_the_wall_clock() {
+        let health = Arc::new(std::sync::Mutex::new(xng_sdr::StreamHealth::default()));
+        let (mut src, stats) = tap(Box::new(Slow { health: Some(health.clone()) }), "test", "test");
+        run_for(&mut src, 1.3);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 0);
+        health.lock().unwrap().dropped_samples = 5_000;
+        run_for(&mut src, 1.2);
+        assert_eq!(stats.dropped.load(Ordering::Relaxed), 5_000);
+
+        // Overruns of unknown size: every one counts in the total, however
+        // many arrive in one window.
+        health.lock().unwrap().overruns = 1_001;
+        run_for(&mut src, 1.2);
+        assert_eq!(stats.overflows.load(Ordering::Relaxed), 1_001);
+
+        let (mut src, stats) = tap(Box::new(Slow { health: None }), "test", "test");
+        run_for(&mut src, 1.3);
+        assert!(stats.dropped.load(Ordering::Relaxed) > 100_000);
+    }
+
+    #[test]
+    fn power_and_clips_matches_a_sample_by_sample_count() {
+        use num_complex::Complex;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            (x >> 40) as f32 / 8_388_608.0 - 1.0
+        };
+        for len in [0usize, 1, 7, 8, 9, 511, 512, 4099] {
+            let s: Vec<Complex<f32>> = (0..len).map(|_| Complex::new(rnd(), rnd())).collect();
+            let (p, c) = super::power_and_clips(&s);
+            let want_c = s.iter().filter(|v| v.re.abs() >= 0.98 || v.im.abs() >= 0.98).count() as u64;
+            let want_p: f64 = s.iter().map(|v| v.norm_sqr() as f64).sum();
+            assert_eq!(c, want_c, "len {len}");
+            assert!((p as f64 - want_p).abs() <= 1e-5 * want_p.max(1.0), "len {len}: {p} vs {want_p}");
+        }
+    }
+
     use super::*;
 
     /// Gaussian-ish noise from a small LCG (sum of uniforms).

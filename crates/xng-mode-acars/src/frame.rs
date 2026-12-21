@@ -32,6 +32,7 @@
 //! demod's phase loop, which inverts everything after it, i.e. a stretch that
 //! runs to the end of the block. The repair still covers that.
 
+use std::collections::VecDeque;
 use crate::fec;
 use xng_dsp::checksum::acars_crc;
 
@@ -52,8 +53,14 @@ const SYNC_MAX_ERRORS: u32 = 1;
 const HEADER_LEN: usize = 12;
 /// Header + STX + max text (220) + suffix, with margin.
 const MAX_CHARS: usize = 250;
-/// Most bad-parity characters the corrector will attempt to repair.
+/// Most bad-parity characters the brute-force parity search will repair.
 const MAX_CORRECTABLE: usize = 3;
+/// Most bad-parity characters the soft-decision Chase repair will attempt
+/// (2 least-reliable bits in `k-1` suspects + O(1) CRC syndrome for the last).
+const CHASE_MAX_SUSPECTS: usize = 8;
+/// Soft-reliability ceiling for Chase bit flips (clean coherent MSK bits sit
+/// around 5.0; genuinely uncertain decisions fall well below this).
+const CHASE_MAX_SOFT: f32 = 3.0;
 /// Frames that fail CRC with more parity errors than this are discarded as
 /// noise (tolerant sync makes false frame starts more common).
 const MAX_REPORTED_PARITY_ERRORS: usize = 8;
@@ -119,6 +126,28 @@ pub struct Deframer {
     shelved: Option<Box<Deframer>>,
     /// False for a shelved block, which collects as if no sync had appeared.
     restart_on_sync: bool,
+    /// Filtered-stream sample position where the current sync matched.
+    sync_pos: u64,
+    /// Filtered-stream window `(sync_pos, end_pos)` of the most recent failed
+    /// or silently dropped block, consumed by [`Self::take_failed_window`].
+    failed_window: Option<(u64, u64)>,
+    /// Sync position of the block behind the most recently returned frame
+    /// (see [`Self::emitted_sync_pos`]).
+    emitted_sync: u64,
+    /// A CRC-failed block held back at a bad-parity terminator while
+    /// collection runs on for the real one, with its `(sync_pos, end_pos)`:
+    /// returned (and retried) after all if the block then runs away.
+    withheld: Option<(AcarsFrame, (u64, u64))>,
+    /// Blocks held back that way and then lost behind a restart, oldest
+    /// first, each with its window (see [`Self::take_orphan`]).
+    orphans: VecDeque<(AcarsFrame, (u64, u64))>,
+    /// Failures a restart replaced while a shelf was open, newer than the
+    /// shelved block: released after the shelf's own outcome, or dropped if
+    /// the shelf ends valid (they started on syncs inside a real block).
+    behind_shelf: Vec<(AcarsFrame, (u64, u64))>,
+    /// Collections started so far, so a restart is told from a completion
+    /// without relying on positions (public callers pass none).
+    starts: u64,
 }
 
 impl Deframer {
@@ -134,6 +163,13 @@ impl Deframer {
             soft: Vec::new(),
             shelved: None,
             restart_on_sync: true,
+            sync_pos: 0,
+            failed_window: None,
+            emitted_sync: 0,
+            withheld: None,
+            orphans: VecDeque::new(),
+            behind_shelf: Vec::new(),
+            starts: 0,
         }
     }
 
@@ -167,49 +203,171 @@ impl Deframer {
     /// offset, so the old block is shelved, not dropped: it keeps collecting
     /// beside the restart, and whichever ends with a valid CRC first is kept.
     pub fn push_bit_soft(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
+        self.push_bit_soft_pos(bit, soft, 0)
+    }
+
+    /// Take the filtered-stream `(sync_pos, end_pos)` window of the most recent
+    /// CRC-failed, dropped, or runaway block (for burst-buffered timing retry).
+    pub(crate) fn take_failed_window(&mut self) -> Option<(u64, u64)> {
+        self.failed_window.take()
+    }
+
+    /// Filtered-stream sync position of the block behind the frame the last
+    /// [`Self::push_bit_soft_pos`] returned, so a caller can tie the frame to
+    /// one transmission.
+    pub(crate) fn emitted_sync_pos(&self) -> u64 {
+        self.emitted_sync
+    }
+
+    /// A CRC-failed block the deframer held back at a bad-parity terminator
+    /// (to collect on for the real end) and then lost behind a restart: the
+    /// shelf holding it ended without a valid CRC, the restart beside it
+    /// ended with one, or another restart replaced it. It was a block heard,
+    /// and it came before whatever the last push returned.
+    ///
+    /// A push can return only one frame, so callers of [`Self::push_bit`] and
+    /// [`Self::push_bit_soft`] should drain this after every push, oldest
+    /// first, and report what it gives ahead of the pushed result.
+    pub fn take_orphan(&mut self) -> Option<AcarsFrame> {
+        self.orphans.pop_front().map(|(f, _)| f)
+    }
+
+    /// End of input: every failure still held back comes out through
+    /// [`Self::take_orphan`], oldest first (the shelved block's, those waiting
+    /// behind it, then this collector's own), and the deframer goes back to
+    /// hunting. A block cut off mid-way without a terminator is not a frame.
+    pub fn end_stream(&mut self) {
+        if let Some(mut old) = self.shelved.take() {
+            if let Some(h) = old.withheld.take() {
+                self.orphans.push_back(h);
+            }
+            self.release_behind_shelf(false);
+        }
+        if let Some(h) = self.withheld.take() {
+            self.orphans.push_back(h);
+        }
+        self.state = State::Hunt;
+    }
+
+    /// The window of the next failure [`Self::take_orphan_window`] would give.
+    pub(crate) fn next_orphan_window(&self) -> Option<(u64, u64)> {
+        self.orphans.front().map(|(_, w)| *w)
+    }
+
+    /// [`Self::take_orphan`] with the block's filtered-stream window, for the
+    /// timing retry.
+    pub(crate) fn take_orphan_window(&mut self) -> Option<(AcarsFrame, (u64, u64))> {
+        self.orphans.pop_front()
+    }
+
+    /// [`Self::push_bit_soft`] with the bit's filtered-stream sample position,
+    /// recorded in a failed block's window.
+    pub(crate) fn push_bit_soft_pos(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
+        // With a shelf already occupied, a restart isn't shelved: a failure
+        // this collector is holding back would be lost with it.
+        let held_unshelved = if self.shelved.is_some() { self.withheld.clone() } else { None };
         if self.shelved.is_none() && self.restart_on_sync && !self.parity_bad.is_empty() {
             if let State::Collect { .. } = self.state {
                 let w = ((self.shift >> 1) | ((bit as u32) << 23)) & SYNC_MASK;
                 if w == SYNC_PATTERN || w == SYNC_PATTERN ^ SYNC_MASK {
                     let mut old = self.clone();
                     old.restart_on_sync = false;
+                    old.orphans.clear();
                     self.shelved = Some(Box::new(old));
                 }
             }
         }
-        let shelved_frame = match self.shelved.as_mut() {
+        let (shelved_frame, shelved_window, shelved_sync) = match self.shelved.as_mut() {
             Some(old) => {
-                let f = old.step(bit, soft);
+                let held = old.withheld.clone();
+                let f = old.step(bit, soft, pos);
+                let mut w = old.failed_window.take();
+                let sync = old.sync_pos;
                 if !old.is_collecting() {
                     self.shelved = None;
+                    let valid = f.as_ref().is_some_and(|f| f.crc_ok);
+                    // Ended without a valid CRC past a block it held back:
+                    // that block is the failure to report and retry.
+                    if let Some(h) = held.filter(|_| !valid) {
+                        self.orphans.push_back(h);
+                        w = None;
+                    }
+                    self.release_behind_shelf(valid);
                 }
-                f
+                (f, w, sync)
             }
-            None => None,
+            None => (None, None, 0),
         };
-        let frame = self.step(bit, soft);
+        let starts = self.starts;
+        let frame = self.step(bit, soft, pos);
+        if let Some(h) = held_unshelved.filter(|_| self.starts != starts) {
+            // Restarted on a new sync: the held block was heard, after the
+            // shelved one if that is still open.
+            if self.shelved.is_some() {
+                self.behind_shelf.push(h);
+            } else {
+                self.orphans.push_back(h);
+            }
+        }
         if let Some(f) = shelved_frame.filter(|f| f.crc_ok) {
             // The shelved block was real; the sync inside it was a bit error.
             self.state = State::Hunt;
+            self.withheld = None;
+            self.emitted_sync = shelved_sync;
             return Some(f);
         }
+        if let Some(f) = frame.as_ref().filter(|f| !f.crc_ok && self.shelved.is_some()) {
+            // A failure that ends while the shelf is still open is newer than
+            // the shelved block: it waits behind it with its window, so
+            // failures come out oldest first (and go if the shelf is valid).
+            let w = self.failed_window.take().unwrap_or((self.sync_pos, pos));
+            self.behind_shelf.push((f.clone(), w));
+            if self.failed_window.is_none() {
+                self.failed_window = shelved_window;
+            }
+            return None;
+        }
+        if frame.is_some() {
+            self.emitted_sync = self.sync_pos;
+        }
         if frame.as_ref().is_some_and(|f| f.crc_ok) {
-            self.shelved = None;
+            // A failure the shelf was holding back is still a block heard.
+            if let Some(mut old) = self.shelved.take() {
+                if let Some(h) = old.withheld.take() {
+                    self.orphans.push_back(h);
+                }
+                self.release_behind_shelf(false);
+            }
+        }
+        // A shelved block that failed is retried like any other, unless the
+        // restart failed on the same bit.
+        if self.failed_window.is_none() {
+            self.failed_window = shelved_window;
         }
         frame
     }
 
-    fn step(&mut self, bit: u8, soft: f32) -> Option<AcarsFrame> {
+    /// The shelf has ended: what waited behind it follows its outcome into
+    /// the orphans, unless the shelved block was valid.
+    fn release_behind_shelf(&mut self, shelf_valid: bool) {
+        if shelf_valid {
+            self.behind_shelf.clear();
+        } else {
+            self.orphans.extend(self.behind_shelf.drain(..));
+        }
+    }
+
+    fn step(&mut self, bit: u8, soft: f32, pos: u64) -> Option<AcarsFrame> {
         self.shift = (self.shift >> 1) | ((bit as u32) << 23);
 
         match self.state {
             State::Hunt => {
                 let w = self.shift & SYNC_MASK;
                 if (w ^ SYNC_PATTERN).count_ones() <= SYNC_MAX_ERRORS {
-                    self.start_collect(0);
+                    self.start_collect(0, pos);
                 } else if (w ^ SYNC_PATTERN ^ SYNC_MASK).count_ones() <= SYNC_MAX_ERRORS {
                     // Differential polarity flipped: decode inverted.
-                    self.start_collect(1);
+                    self.start_collect(1, pos);
                 }
                 None
             }
@@ -219,11 +377,11 @@ impl Deframer {
                 if self.restart_on_sync && !self.parity_bad.is_empty() {
                     let w = self.shift & SYNC_MASK;
                     if w == SYNC_PATTERN {
-                        self.start_collect(0);
+                        self.start_collect(0, pos);
                         return None;
                     }
                     if w == SYNC_PATTERN ^ SYNC_MASK {
-                        self.start_collect(1);
+                        self.start_collect(1, pos);
                         return None;
                     }
                 }
@@ -244,8 +402,36 @@ impl Deframer {
                         self.state = State::Collect { suffix_seen: true, bcs_remaining: 1 };
                         return None;
                     }
+                    let n = self.chars.len();
+                    let etx_bad_parity = n >= 3 && self.chars[n - 3].count_ones().is_multiple_of(2);
                     let frame = self.finish();
+                    if frame.as_ref().is_some_and(|f| f.crc_ok) {
+                        self.state = State::Hunt;
+                        self.withheld = None;
+                        return frame;
+                    }
+                    // A corrupted payload character can alias onto ETX/ETB and
+                    // end the block early; when that byte itself broke odd
+                    // parity and CRC failed, keep collecting for the real end.
+                    if etx_bad_parity && n + 3 < MAX_CHARS {
+                        // Hold this failure back; it is still the answer if
+                        // no later terminator turns up (see the runaway case).
+                        if let Some(f) = frame {
+                            self.withheld = Some((f, (self.sync_pos, pos)));
+                        }
+                        for idx in (n - 2)..n {
+                            if self.chars[idx].count_ones().is_multiple_of(2) {
+                                self.parity_bad.push(idx);
+                            }
+                        }
+                        self.state = State::Collect { suffix_seen: false, bcs_remaining: 0 };
+                        return None;
+                    }
+                    if pos > self.sync_pos {
+                        self.failed_window = Some((self.sync_pos, pos));
+                    }
                     self.state = State::Hunt;
+                    self.withheld = None;
                     return frame;
                 }
 
@@ -262,13 +448,22 @@ impl Deframer {
                 } else if self.chars.len() >= MAX_CHARS {
                     // Runaway (false sync or lost suffix): back to hunting.
                     self.state = State::Hunt;
+                    // A block held back at a bad-parity terminator ended
+                    // there after all: report it, and retry that window.
+                    if let Some((f, w)) = self.withheld.take() {
+                        self.failed_window = Some(w);
+                        return Some(f);
+                    }
+                    if pos > self.sync_pos {
+                        self.failed_window = Some((self.sync_pos, pos));
+                    }
                 }
                 None
             }
         }
     }
 
-    fn start_collect(&mut self, invert: u8) {
+    fn start_collect(&mut self, invert: u8, sync_pos: u64) {
         self.state = State::Collect { suffix_seen: false, bcs_remaining: 0 };
         self.invert = invert;
         self.cur = 0;
@@ -276,6 +471,9 @@ impl Deframer {
         self.chars.clear();
         self.parity_bad.clear();
         self.soft.clear();
+        self.sync_pos = sync_pos;
+        self.withheld = None;
+        self.starts += 1;
     }
 
     fn finish(&mut self) -> Option<AcarsFrame> {
@@ -289,11 +487,28 @@ impl Deframer {
         let mut fixed_bits = 0u32;
         let mut crc_ok = acars_crc(&chars) == 0;
         if !crc_ok {
-            if let Some(fixed) = correct_errors(&mut chars, &self.parity_bad) {
+            // A repair is kept only if the repaired block is also well formed
+            // (see `valid_acars_structure`). A CRC match on a garbled block can
+            // be a miscorrection; one that leaves control bytes in the header
+            // or text almost always is. A rejected repair falls through to the
+            // next method, and if none holds the block is still reported, as
+            // a CRC failure.
+            let received = chars.clone();
+            if let Some(fixed) =
+                well_formed(correct_errors(&mut chars, &self.parity_bad), &mut chars, &received)
+            {
                 fixed_bits = fixed;
                 parity_errors = 0;
                 crc_ok = true;
-            } else if let Some(fixed) = correct_tone_errors(&mut chars, &self.soft, self.parity_bad.len()) {
+            } else if let Some(fixed) = well_formed(
+                correct_tone_errors(&mut chars, &self.soft, self.parity_bad.len()),
+                &mut chars,
+                &received,
+            ) {
+                fixed_bits = fixed;
+                parity_errors = 0;
+                crc_ok = true;
+            } else if let Some(fixed) = correct_soft_chase(&mut chars, &self.parity_bad, &self.soft) {
                 fixed_bits = fixed;
                 parity_errors = 0;
                 crc_ok = true;
@@ -502,6 +717,259 @@ fn correct_tone_errors(chars: &mut [u8], soft: &[f32], parity_errors: usize) -> 
     None
 }
 
+/// Keep a repair (`fixed` bits changed in `chars`) only if the repaired block
+/// passes [`valid_acars_structure`]; otherwise put `received` back.
+fn well_formed(fixed: Option<u32>, chars: &mut [u8], received: &[u8]) -> Option<u32> {
+    let fixed = fixed?;
+    if valid_acars_structure(chars) {
+        Some(fixed)
+    } else {
+        chars.copy_from_slice(received);
+        None
+    }
+}
+
+/// Structure check for repaired blocks: rejects CRC matches that a
+/// miscorrection left malformed. Looser than ARINC 618 where real traffic is:
+/// 618 allows no control characters in text, but maintenance downlinks (H1
+/// CFB/DFB reports) carry some, and CR, LF and tab are common everywhere. In
+/// 3.9 million CRC-clean off-air ACARS blocks, 0.01% fail this check; those
+/// are reported as CRC failures only if they also needed repair.
+fn valid_acars_structure(c: &[u8]) -> bool {
+    let n = c.len();
+    if n < HEADER_LEN + 3 {
+        return false;
+    }
+    if !c[..n - 2].iter().all(|o| o.count_ones() % 2 == 1) {
+        return false;
+    }
+    if !matches!(c[n - 3] & 0x7F, ETX | ETB) {
+        return false;
+    }
+    if n - 3 > HEADER_LEN {
+        if c[HEADER_LEN] & 0x7F != STX {
+            return false;
+        }
+        if c[HEADER_LEN + 1..n - 3].iter().any(|o| matches!(o & 0x7F, ETX | ETB)) {
+            return false;
+        }
+    }
+    // Mode character.
+    if !(0x20..=0x7E).contains(&(c[0] & 0x7F)) {
+        return false;
+    }
+    // Aircraft address, NUL-padded. (c[8], the acknowledgement, may be NAK.)
+    for &b in &c[1..8] {
+        let v = b & 0x7F;
+        if v != 0 && !(0x20..=0x7E).contains(&v) {
+            return false;
+        }
+    }
+    // Label; its second character may be DEL.
+    for &b in &c[9..11] {
+        let v = b & 0x7F;
+        if v != DEL && !(0x20..=0x7E).contains(&v) {
+            return false;
+        }
+    }
+    // Text: printable, plus CR, LF, tab and NUL.
+    if n - 3 > HEADER_LEN + 1 {
+        for &b in &c[HEADER_LEN + 1..n - 3] {
+            let v = b & 0x7F;
+            if !((0x20..=0x7E).contains(&v) || matches!(v, 0x0A | 0x0D | 0x09 | 0x00)) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Soft-decision Chase repair guided by per-bit coherent MSK reliabilities and
+/// the O(1) CRC-16 syndrome table.
+///
+/// Covers three cases beyond [`correct_errors`]:
+/// 1. `4..=CHASE_MAX_SUSPECTS` bad-parity characters: tries the 2 least
+///    reliable bits (`soft <= CHASE_MAX_SOFT`) in `k - 1` suspects and uses
+///    [`fec::locate_single_bit_error`] for the final suspect (≤128 lookups).
+/// 2. `0` bad-parity characters with 2 bit flips inside the same body
+///    character (odd parity preserved): tries the least reliable body bits and
+///    requires the syndrome to land in the exact same byte.
+/// 3. `1..=2` bad-parity characters plus 1 bit flip in the parity-less 16-bit
+///    BCS: tries the least reliable BCS bits and resolves the remaining body
+///    suspect(s) via the syndrome table.
+///
+/// Every candidate that restores the CRC and passes [`valid_acars_structure`]
+/// is weighed by the summed reliability of the bits it flips, and the least
+/// costly one is kept: the search order is not a cost order, so the first
+/// valid candidate need not be the likeliest.
+fn correct_soft_chase(chars: &mut [u8], suspects: &[usize], soft: &[f32]) -> Option<u32> {
+    let n = chars.len();
+    if n < HEADER_LEN + 3 || soft.len() != n * 8 || !soft.iter().all(|s| s.is_finite()) {
+        return None;
+    }
+
+    // The least costly valid repair so far: (summed flip reliability, chars).
+    let mut best: Option<(f32, Vec<u8>)> = None;
+    let mut keep = |cost: f32, trial: &[u8]| {
+        if acars_crc(trial) == 0
+            && valid_acars_structure(trial)
+            && best.as_ref().is_none_or(|(c, _)| cost < *c)
+        {
+            best = Some((cost, trial.to_vec()));
+        }
+    };
+
+    let k = suspects.len();
+    if (4..=CHASE_MAX_SUSPECTS).contains(&k) {
+        let mut sus_bits: Vec<(usize, [u8; 8], f32)> = Vec::with_capacity(k);
+        for &idx in suspects {
+            let mut order = [0u8, 1, 2, 3, 4, 5, 6, 7];
+            order.sort_by(|&a, &b| soft[idx * 8 + a as usize].total_cmp(&soft[idx * 8 + b as usize]));
+            let gap = soft[idx * 8 + order[2] as usize] - soft[idx * 8 + order[0] as usize];
+            sus_bits.push((idx, order, gap));
+        }
+        // Leave the most ambiguous suspect for the O(1) syndrome lookup (which
+        // checks all 8 of its bits at once).
+        sus_bits.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let last_idx = sus_bits[k - 1].0;
+        let fixed_sus = &sus_bits[..k - 1];
+
+        // Collect 1 or 2 candidate bits (<= CHASE_MAX_SOFT) per fixed suspect.
+        let mut cands: Vec<(usize, [u8; 2], usize)> = Vec::with_capacity(k - 1);
+        for &(idx, order, _) in fixed_sus {
+            if soft[idx * 8 + order[0] as usize] > CHASE_MAX_SOFT {
+                return None;
+            }
+            let len = if soft[idx * 8 + order[1] as usize] <= CHASE_MAX_SOFT { 2 } else { 1 };
+            cands.push((idx, [order[0], order[1]], len));
+        }
+
+        let mut trial = chars.to_vec();
+        let mut combo = [0usize; CHASE_MAX_SUSPECTS];
+        'combos: loop {
+            let mut cost = 0.0;
+            for (i, &(idx, bits, _)) in cands.iter().enumerate() {
+                trial[idx] ^= 1 << bits[combo[i]];
+                cost += soft[idx * 8 + bits[combo[i]] as usize];
+            }
+            if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                if locus.dist_from_end < n {
+                    let idx = n - 1 - locus.dist_from_end;
+                    let s = soft[idx * 8 + locus.bit as usize];
+                    if idx == last_idx && s <= CHASE_MAX_SOFT {
+                        trial[idx] ^= 1 << locus.bit;
+                        keep(cost + s, &trial);
+                        trial[idx] ^= 1 << locus.bit;
+                    }
+                }
+            }
+            for (i, &(idx, bits, _)) in cands.iter().enumerate() {
+                trial[idx] ^= 1 << bits[combo[i]];
+            }
+            let mut p = 0;
+            loop {
+                if p == cands.len() {
+                    break 'combos;
+                }
+                combo[p] += 1;
+                if combo[p] < cands[p].2 {
+                    break;
+                }
+                combo[p] = 0;
+                p += 1;
+            }
+        }
+        return best.map(|(_, t)| {
+            chars.copy_from_slice(&t);
+            k as u32
+        });
+    }
+
+    let mut trial = chars.to_vec();
+    if suspects.is_empty() {
+        // Two bit flips in the same body character preserve odd parity.
+        let body_bits = (n - 2) * 8;
+        let mut order: Vec<usize> =
+            (0..body_bits).filter(|&i| soft[i] <= CHASE_MAX_SOFT).collect();
+        if order.len() < 2 {
+            return None;
+        }
+        let top = 24.min(order.len());
+        order.select_nth_unstable_by(top - 1, |&a, &b| soft[a].total_cmp(&soft[b]));
+        for &pos in &order[..top] {
+            let bi = pos / 8;
+            let bit = pos % 8;
+            trial[bi] ^= 1 << bit;
+            if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                if locus.dist_from_end < n {
+                    let bi2 = n - 1 - locus.dist_from_end;
+                    let s = soft[bi2 * 8 + locus.bit as usize];
+                    if bi2 == bi && s <= CHASE_MAX_SOFT {
+                        trial[bi2] ^= 1 << locus.bit;
+                        keep(soft[pos] + s, &trial);
+                        trial[bi2] ^= 1 << locus.bit;
+                    }
+                }
+            }
+            trial[bi] ^= 1 << bit;
+        }
+        return best.map(|(_, t)| {
+            chars.copy_from_slice(&t);
+            2
+        });
+    }
+
+    if suspects.len() <= 2 {
+        // 1 bit error in the parity-less 16-bit BCS + 1 error per body suspect.
+        let bcs_start = (n - 2) * 8;
+        let mut bcs_order: Vec<usize> =
+            (0..16).filter(|&b| soft[bcs_start + b] <= CHASE_MAX_SOFT).collect();
+        bcs_order.sort_by(|&a, &b| soft[bcs_start + a].total_cmp(&soft[bcs_start + b]));
+        for &b in bcs_order.iter().take(8) {
+            let bi = (n - 2) + (b / 8);
+            let bit = b % 8;
+            let bcs_cost = soft[bcs_start + b];
+            trial[bi] ^= 1 << bit;
+            if suspects.len() == 1 {
+                let s0 = suspects[0];
+                if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                    let s = soft[s0 * 8 + locus.bit as usize];
+                    if locus.dist_from_end < n && n - 1 - locus.dist_from_end == s0 && s <= CHASE_MAX_SOFT {
+                        trial[s0] ^= 1 << locus.bit;
+                        keep(bcs_cost + s, &trial);
+                        trial[s0] ^= 1 << locus.bit;
+                    }
+                }
+            } else {
+                let (s0, s1) = (suspects[0], suspects[1]);
+                let mut o0: Vec<u8> =
+                    (0..8u8).filter(|&bit0| soft[s0 * 8 + bit0 as usize] <= CHASE_MAX_SOFT).collect();
+                o0.sort_by(|&a, &b| soft[s0 * 8 + a as usize].total_cmp(&soft[s0 * 8 + b as usize]));
+                for &b0 in o0.iter().take(4) {
+                    trial[s0] ^= 1 << b0;
+                    if let Some(locus) = fec::locate_single_bit_error(acars_crc(&trial)) {
+                        let s = soft[s1 * 8 + locus.bit as usize];
+                        if locus.dist_from_end < n && n - 1 - locus.dist_from_end == s1 && s <= CHASE_MAX_SOFT {
+                            trial[s1] ^= 1 << locus.bit;
+                            keep(bcs_cost + soft[s0 * 8 + b0 as usize] + s, &trial);
+                            trial[s1] ^= 1 << locus.bit;
+                        }
+                    }
+                    trial[s0] ^= 1 << b0;
+                }
+            }
+            trial[bi] ^= 1 << bit;
+        }
+        let fixed = suspects.len() as u32 + 1;
+        return best.map(|(_, t)| {
+            chars.copy_from_slice(&t);
+            fixed
+        });
+    }
+
+    None
+}
+
 impl Default for Deframer {
     fn default() -> Self {
         Self::new()
@@ -608,6 +1076,318 @@ mod tests {
             }
         }
         assert!(lost.is_empty(), "blocks lost to one bit error: {lost:?}");
+    }
+
+    #[test]
+    fn a_failed_shelved_block_is_handed_to_the_timing_retry() {
+        // As above, bit 4 of the '2' in "AB2 " leaves an exact sync inside a
+        // real block, so the block is shelved behind a restart. Two flipped
+        // bits in one flight character keep its parity and break the CRC, so
+        // no repair can save it. Its window must still reach the timing
+        // retry, not vanish with the shelf.
+        let mut o = frame_octets(&FrameSpec { text: "AB2 ", ..downlink_spec() });
+        let at = |o: &[u8], pat: &[u8]| {
+            o.windows(pat.len()).position(|w| w.iter().zip(pat).all(|(c, p)| c & 0x7F == *p)).unwrap()
+        };
+        let two = at(&o, b"AB2 ") + 2;
+        o[two] ^= 1 << 4;
+        let flight = at(&o, b"XG0042");
+        o[flight] ^= 0b11;
+
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        let sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&o));
+        bits.extend(vec![1u8; 32]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut windows) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            windows.extend(d.take_failed_window());
+        }
+        assert!(!frames.iter().any(|f| f.crc_ok), "the block must fail for this test: {frames:?}");
+        assert!(windows.iter().any(|&(s, _)| s == sync), "no window from the real sync at {sync}: {windows:?}");
+    }
+
+    #[test]
+    fn a_block_held_at_a_bad_parity_terminator_is_reported_if_it_runs_away() {
+        // A text character hit into a bad-parity ETX ends the block early,
+        // so collection runs on for the real terminator. Here none follows:
+        // the block runs away, and the failure held at the ETX must still be
+        // reported, with that window for the timing retry.
+        let mut o = frame_octets(&FrameSpec { text: "ABCDEFGH", ..downlink_spec() });
+        let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+        o.truncate(at);
+        o.push(ETX); // 0x03: even parity, so a bad-parity terminator
+        o.extend([0x31, 0x32]); // not its BCS
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        let sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&o));
+        let held_end = bits.len() as u64 - 1;
+        // Good-parity text with no terminator, past MAX_CHARS.
+        bits.extend(bits_lsb_first(&vec![b'A' | 0x80; MAX_CHARS]));
+
+        let mut d = Deframer::new();
+        let (mut frames, mut windows) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            windows.extend(d.take_failed_window());
+        }
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(!frames[0].crc_ok);
+        assert_eq!(frames[0].text, "ABC");
+        assert_eq!(windows, vec![(sync, held_end)]);
+    }
+
+    #[test]
+    fn a_held_block_ended_by_a_good_one_is_still_reported() {
+        // As above, a block held at a bad-parity terminator, but this time a
+        // good block follows before it runs away: the good block ends the
+        // shelved collector holding it, and the held failure must come out
+        // after all (as an orphan), with its window for the retry.
+        let mut o = frame_octets(&FrameSpec { text: "ABCDEFGH", ..downlink_spec() });
+        let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+        o.truncate(at);
+        o.push(ETX);
+        o.extend([0x31, 0x32]);
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        let sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&o));
+        let held_end = bits.len() as u64 - 1;
+        bits.extend(vec![1u8; 64]);
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            orphans.extend(d.take_orphan_window());
+            assert_eq!(d.take_failed_window(), None, "only the orphan's window is retried");
+        }
+        assert_eq!(frames.len(), 1, "{frames:?}");
+        assert!(frames[0].crc_ok && frames[0].text == "TEST MESSAGE");
+        assert_eq!(orphans.len(), 1, "{orphans:?}");
+        let (f, w) = &orphans[0];
+        assert!(!f.crc_ok && f.text == "ABC", "{f:?}");
+        assert_eq!(*w, (sync, held_end));
+    }
+
+    #[test]
+    fn a_held_block_replaced_by_a_second_restart_is_still_reported() {
+        // Block A fails parity, and an exact sync inside it starts block B
+        // (A is shelved). B is held at a bad-parity terminator, and a second
+        // exact sync inside B restarts on block C while A's shelf is still
+        // occupied, so B can't be shelved. B's held failure must come out.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut a = frame_octets(&FrameSpec { text: "ABCDEFGHIJKLMNOP", ..downlink_spec() });
+        a[3] ^= 0x80; // a tail character with bad parity
+        let mut held = frame_octets(&FrameSpec { text: "WXYZ1234", ..downlink_spec() });
+        let at = held.iter().position(|c| c & 0x7F == b'Z').unwrap();
+        held.truncate(at);
+        held.push(ETX);
+        held.extend([0x31, 0x32]);
+
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&a[..8]));
+        bits.extend([1, 0, 1]); // off A's character boundary
+        sync(&mut bits);
+        let b_sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&held));
+        let b_end = bits.len() as u64 - 1;
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+        bits.extend(vec![1u8; 16]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            orphans.extend(d.take_orphan_window());
+        }
+        assert!(frames.iter().any(|f| f.crc_ok && f.text == "TEST MESSAGE"), "{frames:?}");
+        assert!(
+            orphans.iter().any(|(f, w)| !f.crc_ok && f.text == "WXY" && *w == (b_sync, b_end)),
+            "{orphans:?}"
+        );
+    }
+
+    /// A block cut at a bad-parity ETX after `upto`, with junk where its
+    /// block check would be: the deframer holds it back as a failure.
+    fn held_block(text: &str, upto: char) -> Vec<u8> {
+        let mut o = frame_octets(&FrameSpec { text, ..downlink_spec() });
+        let at = o.iter().position(|c| c & 0x7F == upto as u8).unwrap();
+        o.truncate(at);
+        o.push(ETX);
+        o.extend([0x31, 0x32]);
+        o
+    }
+
+    #[test]
+    fn held_failures_come_out_oldest_first_across_a_shelf() {
+        // A is held at a bad-parity terminator and shelved by a sync inside
+        // it; B, started there, is held too and lost to a third sync while
+        // A's shelf is open. A is the older block, so it comes out first.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("ABCDEFGH", 'F')));
+        bits.extend([1, 0, 1]); // off A's character boundary
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("WXYZ1234", 'Z')));
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&frame_octets(&downlink_spec())));
+        bits.extend(vec![1u8; 16]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for (pos, &b) in bits.iter().enumerate() {
+            frames.extend(d.push_bit_soft_pos(b, f32::INFINITY, pos as u64));
+            orphans.extend(d.take_orphan());
+        }
+        assert!(frames.iter().any(|f| f.crc_ok && f.text == "TEST MESSAGE"), "{frames:?}");
+        let held: Vec<_> = orphans.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(held, ["ABCDE", "WXY"], "{orphans:?}");
+    }
+
+    #[test]
+    fn a_failure_ending_under_an_open_shelf_comes_out_after_the_older_ones() {
+        // As above, but C fails CRC (two flipped bits keep its parity) and
+        // A's shelf runs on until it runs away. A and B came first.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut c = frame_octets(&FrameSpec { text: "QRSTUVWX", ..downlink_spec() });
+        let at = c.iter().position(|o| o & 0x7F == b'T').unwrap();
+        c[at] ^= 0x03;
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("ABCDEFGH", 'F')));
+        bits.extend([1, 0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("WXYZ1234", 'Z')));
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        let c_sync = bits.len() as u64 - 1;
+        bits.extend(bits_lsb_first(&c));
+        bits.extend(vec![1u8; MAX_CHARS * 8 + 64]);
+
+        let mut d = Deframer::new();
+        let mut out = Vec::new();
+        for (pos, &b) in bits.iter().enumerate() {
+            let f = d.push_bit_soft_pos(b, f32::INFINITY, pos as u64);
+            // A channel reports orphans ahead of the step's own frame.
+            while let Some((o, w)) = d.take_orphan_window() {
+                out.push((o, Some(w)));
+            }
+            out.extend(f.map(|f| (f, None)));
+        }
+        let texts: Vec<_> = out.iter().map(|(f, _)| f.text.as_str()).collect();
+        assert_eq!(texts.first(), Some(&"ABCDE"), "{texts:?}");
+        assert_eq!(texts.get(1), Some(&"WXY"), "{texts:?}");
+        let c_out = out.iter().position(|(f, _)| f.text.starts_with("QRS")).expect("C is reported");
+        assert!(c_out >= 2, "{texts:?}");
+        // C keeps its own window for the retry.
+        assert_eq!(out[c_out].1.map(|w| w.0), Some(c_sync), "{out:?}");
+        assert!(out.iter().all(|(f, _)| !f.crc_ok), "{texts:?}");
+    }
+
+    #[test]
+    fn the_end_of_input_releases_failures_still_held_behind_a_shelf() {
+        // As above, but the input stops while A's shelf is still open: A, B
+        // and C all come out, oldest first, once the stream ends.
+        let sync = |b: &mut Vec<u8>| b.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        let mut c = frame_octets(&FrameSpec { text: "QRSTUVWX", ..downlink_spec() });
+        let at = c.iter().position(|o| o & 0x7F == b'T').unwrap();
+        c[at] ^= 0x03;
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A]));
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("ABCDEFGH", 'F')));
+        bits.extend([1, 0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&held_block("WXYZ1234", 'Z')));
+        bits.extend([0, 1]);
+        sync(&mut bits);
+        bits.extend(bits_lsb_first(&c));
+        bits.extend(vec![1u8; 32]); // far short of the shelf running away
+
+        let mut d = Deframer::new();
+        let mut out = Vec::new();
+        for (pos, &b) in bits.iter().enumerate() {
+            let f = d.push_bit_soft_pos(b, f32::INFINITY, pos as u64);
+            out.extend(std::iter::from_fn(|| d.take_orphan()));
+            out.extend(f);
+        }
+        assert!(out.is_empty(), "nothing is out while the shelf is open: {out:?}");
+        d.end_stream();
+        let texts: Vec<_> = std::iter::from_fn(|| d.take_orphan()).map(|f| f.text).collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert_eq!(&texts[..2], ["ABCDE", "WXY"]);
+        assert!(texts[2].starts_with("QRS"), "{texts:?}");
+        assert!(!d.is_collecting());
+    }
+
+    #[test]
+    fn a_held_block_repaired_under_a_shelf_is_not_reported_through_the_public_api() {
+        // A fails parity and a sync inside it starts B (A is shelved). B
+        // hits an early bad-parity ETX (held), then repairs at its real one.
+        // The public calls carry no positions: B is one valid frame, and
+        // its held partial is not a block heard.
+        let clean = frame_octets(&FrameSpec { text: "ABCDEFGHIJKL", ..downlink_spec() });
+        let mut b = clean.clone();
+        let c_idx = b.iter().skip(HEADER_LEN + 1).position(|&c| c & 0x7F == b'C').unwrap()
+            + HEADER_LEN
+            + 1;
+        b[c_idx] ^= 0x40;
+        assert_eq!(b[c_idx], ETX);
+        let mut a = frame_octets(&FrameSpec { text: "MNOPQRSTUVWX", ..downlink_spec() });
+        a[3] ^= 0x80;
+
+        let mut bits = vec![1u8; 64];
+        bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&a[..8]));
+        bits.extend([1, 0, 1]);
+        bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&b));
+        bits.extend(vec![1u8; 16]);
+
+        let mut d = Deframer::new();
+        let (mut frames, mut orphans) = (Vec::new(), Vec::new());
+        for &bit in &bits {
+            frames.extend(d.push_bit_soft(bit, f32::INFINITY));
+            orphans.extend(d.take_orphan());
+        }
+        assert!(frames.iter().any(|f| f.crc_ok && f.raw == clean), "{frames:?}");
+        assert!(orphans.is_empty(), "{orphans:?}");
+    }
+
+    #[test]
+    fn emitted_sync_pos_names_the_block_behind_the_frame() {
+        let o = frame_octets(&downlink_spec());
+        let mut bits = Vec::new();
+        let mut syncs = Vec::new();
+        for _ in 0..2 {
+            bits.extend(vec![1u8; 64]);
+            bits.extend(bits_lsb_first(&[0xAB, 0x2A, SYN, SYN, SOH]));
+            syncs.push(bits.len() as u64 - 1);
+            bits.extend(bits_lsb_first(&o));
+        }
+        let mut d = Deframer::new();
+        let mut got = Vec::new();
+        for (pos, &b) in bits.iter().enumerate() {
+            if d.push_bit_soft_pos(b, f32::INFINITY, pos as u64).is_some_and(|f| f.crc_ok) {
+                got.push(d.emitted_sync_pos());
+            }
+        }
+        assert_eq!(got, syncs);
     }
 
     #[test]
@@ -900,5 +1680,143 @@ mod tests {
         println!("blocks {blocks}, tone fixed {tone_fixed}, tone wrong {tone_wrong}, search wrong {search_wrong}");
         assert!(blocks > 15_000 && tone_fixed > 0);
         assert_eq!(tone_wrong, 0);
+    }
+
+    #[test]
+    fn structure_check_rejects_control_bytes_but_not_line_breaks() {
+        let ok = frame_octets(&FrameSpec { text: "LINE ONE\r\nLINE TWO\tEND", ..downlink_spec() });
+        assert!(valid_acars_structure(&ok));
+        let with_parity = |c: u8| if c.count_ones() % 2 == 0 { c | 0x80 } else { c };
+        let mut bad_mode = ok.clone();
+        bad_mode[0] = with_parity(0x13);
+        assert!(!valid_acars_structure(&bad_mode));
+        let mut bad_text = ok.clone();
+        bad_text[HEADER_LEN + 12] = with_parity(0x01);
+        assert!(!valid_acars_structure(&bad_text));
+    }
+
+    #[test]
+    fn soft_chase_repairs_five_bad_parity_chars() {
+        let clean = frame_octets(&FrameSpec { text: "POSN41530W076562,REBBL,213000,360", ..downlink_spec() });
+        let mut octets = clean.clone();
+        let flips = [(2usize, 1u8), (7, 5), (15, 2), (24, 6), (33, 0)];
+        for &(byte, bit) in &flips {
+            octets[byte] ^= 1 << bit;
+        }
+        let data = bits_lsb_first(&octets);
+        let mut soft = vec![5.0f32; data.len()];
+        for &(byte, bit) in &flips {
+            soft[byte * 8 + bit as usize] = 0.2;
+            soft[byte * 8 + ((bit + 3) % 8) as usize] = 0.5;
+        }
+        let lead: Vec<u8> = [vec![1u8; 40], bits_lsb_first(&[SYN, SYN, SOH])].concat();
+        let mut d = Deframer::new();
+        for &b in &lead {
+            d.push_bit(b);
+        }
+        let frames: Vec<AcarsFrame> =
+            data.iter().zip(&soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].raw, clean);
+        assert_eq!(frames[0].fixed_bits, 5);
+    }
+
+    #[test]
+    fn soft_chase_keeps_the_least_costly_repair_not_the_first_found() {
+        // Eight bad-parity characters where two repairs restore the CRC and
+        // the structure: the counter order reaches a costly one that turns
+        // four `A`s into `B`s before the cheap one that restores the block.
+        let text = "A".repeat(100);
+        let clean = frame_octets(&FrameSpec { label: "H1", text: &text, ..downlink_spec() });
+        let sus = [35usize, 50, 58, 78, 88, 89, 103, 108];
+        let mut chars = clean.clone();
+        let mut soft = vec![5.0f32; chars.len() * 8];
+        for (j, &idx) in sus.iter().enumerate() {
+            chars[idx] ^= if idx == 58 { 1 << 1 } else { 1 };
+            soft[idx * 8] = 0.1;
+            soft[idx * 8 + 1] = if j == 2 { 0.2 } else { 2.0 };
+            for bit in 2..8 {
+                soft[idx * 8 + bit] = 5.0 - 0.1 * j as f32;
+            }
+        }
+        let suspects: Vec<usize> =
+            (0..chars.len() - 2).filter(|&i| chars[i].count_ones().is_multiple_of(2)).collect();
+        assert_eq!(suspects, sus);
+        assert_eq!(correct_soft_chase(&mut chars, &suspects, &soft), Some(8));
+        assert_eq!(chars, clean, "the cheapest repair is the transmitted block");
+    }
+
+    #[test]
+    fn soft_chase_repairs_two_errors_in_same_char_and_bcs_plus_body() {
+        let clean = frame_octets(&downlink_spec());
+        let lead: Vec<u8> = [vec![1u8; 40], bits_lsb_first(&[SYN, SYN, SOH])].concat();
+
+        // 1) Two errors in the same body char (odd parity preserved).
+        let mut octets = clean.clone();
+        let bi = HEADER_LEN + 3;
+        octets[bi] ^= (1 << 1) | (1 << 5);
+        let data = bits_lsb_first(&octets);
+        let mut soft = vec![5.0f32; data.len()];
+        soft[bi * 8 + 1] = 0.2;
+        soft[bi * 8 + 5] = 0.3;
+        let mut d = Deframer::new();
+        for &b in &lead {
+            d.push_bit(b);
+        }
+        let frames: Vec<AcarsFrame> =
+            data.iter().zip(&soft).filter_map(|(&b, &s)| d.push_bit_soft(b, s)).collect();
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].raw, clean);
+        assert_eq!(frames[0].fixed_bits, 2);
+
+        // 2) One body error + one BCS error.
+        let mut octets2 = clean.clone();
+        let n = octets2.len();
+        octets2[3] ^= 1 << 4;
+        octets2[n - 1] ^= 1 << 2;
+        let data2 = bits_lsb_first(&octets2);
+        let mut soft2 = vec![5.0f32; data2.len()];
+        soft2[3 * 8 + 4] = 0.25;
+        soft2[(n - 1) * 8 + 2] = 0.2;
+        let mut d2 = Deframer::new();
+        for &b in &lead {
+            d2.push_bit(b);
+        }
+        let frames2: Vec<AcarsFrame> =
+            data2.iter().zip(&soft2).filter_map(|(&b, &s)| d2.push_bit_soft(b, s)).collect();
+        assert_eq!(frames2.len(), 1);
+        assert!(frames2[0].crc_ok);
+        assert_eq!(frames2[0].raw, clean);
+        assert_eq!(frames2[0].fixed_bits, 2);
+    }
+
+    #[test]
+    fn early_bad_parity_etx_continues_to_real_suffix() {
+        // Flip a payload byte into ETX (0x03) with even parity (0x03 has 2 ones):
+        // deframer must see CRC fail on the bad-parity ETX, keep collecting,
+        // and recover the full block at the real ETX.
+        let clean = frame_octets(&FrameSpec { text: "ABCDEFGHIJKL", ..downlink_spec() });
+        let mut octets = clean.clone();
+        // Turn the payload's 'C' (0x43, odd parity) into ETX (0x03, even
+        // parity) with one bit flip.
+        let c_idx = clean[HEADER_LEN + 1..clean.len() - 3]
+            .iter()
+            .position(|&b| (b & 0x7F) == b'C')
+            .unwrap()
+            + HEADER_LEN
+            + 1;
+        octets[c_idx] ^= 0x40;
+        assert_eq!(octets[c_idx] & 0x7F, ETX);
+        assert_eq!(octets[c_idx].count_ones() % 2, 0);
+
+        let mut bits = vec![1u8; 40];
+        bits.extend(bits_lsb_first(&[SYN, SYN, SOH]));
+        bits.extend(bits_lsb_first(&octets));
+        let frames = run(&bits);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].crc_ok);
+        assert_eq!(frames[0].raw, clean);
     }
 }

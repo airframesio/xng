@@ -14,6 +14,7 @@ pub mod demod;
 pub mod oqpsk;
 pub mod frame;
 pub mod modulate;
+pub mod multi;
 pub mod msk;
 pub mod satellite;
 pub mod state;
@@ -106,6 +107,8 @@ struct RateChain {
 struct Framer {
     decoder: frame::FrameDecoder,
     shift: u32,
+    /// Only contiguous bits can form a unique word after suspension.
+    shift_bits: u8,
     /// When collecting: soft bits gathered after the UW (header + coded).
     collecting: Option<Vec<f32>>,
     reasm: su::Reassembler,
@@ -128,6 +131,9 @@ struct Framer {
     lock: state::SuperframeLockStateMachine,
     /// Bits since the last unique word (drives the demod's DCD).
     bits_since_uw: usize,
+    /// CRC-valid SUs decoded so far, fill included (wrapping): what the
+    /// rate lock counts, since a fill SU emits no event.
+    su_ok: u32,
 }
 
 impl Framer {
@@ -135,6 +141,7 @@ impl Framer {
         Self {
             decoder: frame::FrameDecoder::new(rate),
             shift: 0,
+            shift_bits: 0,
             collecting: None,
             reasm: su::Reassembler::new(),
             su_events: Vec::new(),
@@ -143,7 +150,19 @@ impl Framer {
             resolver: satellite::SatelliteResolver::new(),
             lock: state::SuperframeLockStateMachine::new(),
             bits_since_uw: usize::MAX / 2,
+            su_ok: 0,
         }
+    }
+
+    /// The chain is skipped while the channel is locked to another rate:
+    /// drop the half-collected frame and partial messages, which the gap
+    /// makes stale, so the chain hunts afresh when it runs again.
+    fn suspend(&mut self) {
+        self.shift_bits = 0;
+        self.lock = state::SuperframeLockStateMachine::new();
+        self.collecting = None;
+        self.reasm = su::Reassembler::new();
+        self.bits_since_uw = usize::MAX / 2;
     }
 
     /// Unique words are arriving (JAERO's data carrier detect): true
@@ -174,6 +193,7 @@ impl Framer {
                 self.last_fec_corrected = Some(self.decoder.last_fec_corrected());
                 for su_bytes in bytes.chunks_exact(su::SU_LEN) {
                     if su::su_crc_ok(su_bytes) {
+                        self.su_ok = self.su_ok.wrapping_add(1);
                         if let Some(a) = su::parse_p_su(su_bytes) {
                             // Feed the resolver every structured SU so the
                             // system-table broadcasts (0x0C/0x07/0x05)
@@ -193,6 +213,10 @@ impl Framer {
         }
         self.shift = (self.shift << 1) | hard as u32;
         self.bits_since_uw = self.bits_since_uw.saturating_add(1);
+        self.shift_bits = self.shift_bits.saturating_add(1);
+        if self.shift_bits < 32 {
+            return;
+        }
         // Tolerate a couple of UW bit errors (off-air bits are not clean;
         // a false trigger costs one frame and dies at the SU CRCs).
         // Flywheel: where the next UW is due (one frame after the last),
@@ -218,6 +242,94 @@ pub struct AeroChannelDecoder {
     /// 10.5 kbps OQPSK chain on its own 48 kHz channel (only when the
     /// input rate can carry it).
     hr: Option<HrChain>,
+    rate: RateLock,
+}
+
+/// Which chain a channel is locked to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Locked {
+    /// Index into `chains` (600 or 1200 bps).
+    Low(usize),
+    /// The 10.5 kbps OQPSK chain.
+    Hr,
+}
+
+/// Rate locking. A P-channel is a continuous carrier at one rate, but the
+/// decoder cannot know which, so it starts by running every chain (600,
+/// 1200, 10.5k: JAERO's "try every rate" model). Running all three forever
+/// costs about three times the demod work a channel needs. Once one chain
+/// has decoded [`LOCK_AFTER`] signal units and no other chain any, only that
+/// chain runs (plus the downconversion it needs); after [`UNLOCK_AFTER_S`]
+/// of input without a unit from it, every chain runs again.
+struct RateLock {
+    enabled: bool,
+    locked: Option<Locked>,
+    /// Units seen per chain while searching: `chains` order, then hr.
+    counts: [u32; 3],
+    /// Input samples since the locked chain's last unit.
+    quiet: u64,
+    input_rate: f64,
+}
+
+/// Signal units a chain must decode, with no other chain decoding any, to
+/// lock the channel to its rate.
+pub const LOCK_AFTER: u32 = 3;
+/// Seconds without a unit from the locked chain before searching again (a
+/// 600 bps P-channel sends about one and a half a second, fill included).
+pub const UNLOCK_AFTER_S: f64 = 30.0;
+
+impl RateLock {
+    fn new(input_rate: f64) -> Self {
+        Self { enabled: true, locked: None, counts: [0; 3], quiet: 0, input_rate }
+    }
+
+    fn runs_low(&self, k: usize) -> bool {
+        self.locked.is_none_or(|l| l == Locked::Low(k))
+    }
+
+    fn runs_hr(&self) -> bool {
+        matches!(self.locked, None | Some(Locked::Hr))
+    }
+
+    /// After a block of `n` input samples: CRC-valid signal units (fill
+    /// included) decoded per chain.
+    fn update(&mut self, n: usize, units: [u32; 3]) {
+        if !self.enabled {
+            return;
+        }
+        match self.locked {
+            Some(l) => {
+                let k = match l {
+                    Locked::Low(k) => k,
+                    Locked::Hr => 2,
+                };
+                if units[k] > 0 {
+                    self.quiet = 0;
+                } else {
+                    self.quiet += n as u64;
+                    if self.quiet as f64 >= UNLOCK_AFTER_S * self.input_rate {
+                        self.locked = None;
+                        self.counts = [0; 3];
+                        self.quiet = 0;
+                    }
+                }
+            }
+            None => {
+                for (c, u) in self.counts.iter_mut().zip(units) {
+                    *c += u;
+                }
+                let busy: Vec<usize> = (0..3).filter(|&k| self.counts[k] > 0).collect();
+                if busy.len() == 1 && self.counts[busy[0]] >= LOCK_AFTER {
+                    self.locked = Some(if busy[0] == 2 { Locked::Hr } else { Locked::Low(busy[0]) });
+                    self.quiet = 0;
+                } else if busy.len() > 1 {
+                    // Two rates decoding at once: not a single-rate carrier
+                    // (or a fluke); keep searching from scratch.
+                    self.counts = [0; 3];
+                }
+            }
+        }
+    }
 }
 
 struct HrChain {
@@ -268,20 +380,45 @@ impl AeroChannelDecoder {
         } else {
             None
         };
-        Ok(Self { ddc, chains, channel_buf: Vec::new(), hr })
+        Ok(Self { ddc, chains, channel_buf: Vec::new(), hr, rate: RateLock::new(input_rate) })
+    }
+
+    /// Turn rate locking off (every chain always runs) or back on.
+    pub fn set_rate_lock(&mut self, on: bool) {
+        self.rate.enabled = on;
+        if !on {
+            self.rate.locked = None;
+            self.rate.counts = [0; 3];
+        }
+    }
+
+    /// The bit rate the channel is locked to, if it is.
+    pub fn locked_bit_rate(&self) -> Option<u32> {
+        match self.rate.locked? {
+            Locked::Low(k) => Some(self.chains[k].rate),
+            Locked::Hr => Some(oqpsk::BIT_RATE),
+        }
     }
 
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<AeroEvent> {
+        let mut units = [0u32; 3];
+        let any_low = (0..self.chains.len()).any(|k| self.rate.runs_low(k));
         let channel: &[Complex<f32>] = match &mut self.ddc {
-            Some(ddc) => {
+            Some(ddc) if any_low => {
                 self.channel_buf.clear();
                 ddc.process(input, &mut self.channel_buf);
                 &self.channel_buf
             }
+            Some(_) => &[],
             None => input,
         };
         let mut out = Vec::new();
-        for chain in &mut self.chains {
+        for (k, chain) in self.chains.iter_mut().enumerate() {
+            if !self.rate.runs_low(k) {
+                chain.framer.suspend();
+                continue;
+            }
+            let su_before = chain.framer.su_ok;
             chain.bits.clear();
             chain.demod.process(channel, &mut chain.bits);
             let mut users = Vec::new();
@@ -319,10 +456,16 @@ impl AeroChannelDecoder {
                 e.lock = Some(lock.clone());
                 out.push(e);
             }
+            units[k] = chain.framer.su_ok.wrapping_sub(su_before);
         }
 
         // 10.5 kbps OQPSK chain.
-        if let Some(hr) = &mut self.hr {
+        let runs_hr = self.rate.runs_hr();
+        if let Some(hr) = self.hr.as_mut().filter(|_| !runs_hr) {
+            hr.framer.suspend();
+        }
+        if let Some(hr) = self.hr.as_mut().filter(|_| runs_hr) {
+            let su_before = hr.framer.su_ok;
             let hr_channel: &[Complex<f32>] = match &mut hr.ddc {
                 Some(ddc) => {
                     hr.buf.clear();
@@ -365,12 +508,18 @@ impl AeroChannelDecoder {
                 e.fec_corrected = fec_corrected;
                 out.push(e);
             }
+            units[2] = hr.framer.su_ok.wrapping_sub(su_before);
         }
+        self.rate.update(input.len(), units);
         out
     }
 
     pub fn level_dbfs(&self) -> f32 {
-        self.chains[0].demod.level_dbfs()
+        match (self.rate.locked, &self.hr) {
+            (Some(Locked::Hr), Some(hr)) => hr.demod.level_dbfs(),
+            (Some(Locked::Low(k)), _) => self.chains[k].demod.level_dbfs(),
+            _ => self.chains[0].demod.level_dbfs(),
+        }
     }
 }
 
@@ -655,5 +804,103 @@ pub fn to_message(e: &AeroEvent, frequency_hz: u64, level_dbfs: f32, source: Pro
         body,
         raw: Some(e.user.data.clone()),
         source,
+    }
+}
+
+#[cfg(test)]
+mod rate_lock_tests {
+    use super::{Locked, RateLock, LOCK_AFTER, UNLOCK_AFTER_S};
+
+    const FS: f64 = 48_000.0;
+
+    #[test]
+    fn unique_word_cannot_span_suspension() {
+        let mut f = super::Framer::new(600);
+        let mut users = Vec::new();
+        for k in (0..32).rev() {
+            if k == 15 {
+                f.suspend();
+            }
+            let bit = ((super::frame::UW >> k) & 1) as u8;
+            f.push(0.0, bit, &mut users);
+        }
+        assert!(f.collecting.is_none());
+    }
+
+    #[test]
+    fn one_chain_decoding_alone_locks_the_channel_to_it() {
+        let mut r = RateLock::new(FS);
+        for _ in 0..LOCK_AFTER - 1 {
+            r.update(4096, [1, 0, 0]);
+            assert_eq!(r.locked, None, "not before {LOCK_AFTER} units");
+        }
+        r.update(4096, [1, 0, 0]);
+        assert_eq!(r.locked, Some(Locked::Low(0)));
+        assert!(r.runs_low(0) && !r.runs_low(1) && !r.runs_hr());
+    }
+
+    #[test]
+    fn two_rates_decoding_keep_every_chain_running() {
+        let mut r = RateLock::new(FS);
+        r.update(4096, [2, 0, 0]);
+        r.update(4096, [0, 0, 1]);
+        assert_eq!(r.locked, None);
+        assert_eq!(r.counts, [0; 3], "a second rate restarts the count");
+        for _ in 0..LOCK_AFTER {
+            r.update(4096, [0, 0, 1]);
+        }
+        assert_eq!(r.locked, Some(Locked::Hr));
+        assert!(r.runs_hr() && !r.runs_low(0) && !r.runs_low(1));
+    }
+
+    #[test]
+    fn a_locked_chain_that_goes_quiet_releases_the_lock() {
+        let mut r = RateLock::new(FS);
+        r.update(4096, [0, LOCK_AFTER, 0]);
+        assert_eq!(r.locked, Some(Locked::Low(1)));
+        let block = 4800; // 0.1 s
+        let blocks = (UNLOCK_AFTER_S * FS) as usize / block;
+        for _ in 0..blocks - 1 {
+            r.update(block, [0, 0, 0]);
+        }
+        assert_eq!(r.locked, Some(Locked::Low(1)), "still inside the quiet allowance");
+        r.update(block, [0, 1, 0]);
+        r.update(block, [0, 0, 0]);
+        assert_eq!(r.locked, Some(Locked::Low(1)), "a unit restarts the allowance");
+        for _ in 0..blocks {
+            r.update(block, [0, 0, 0]);
+        }
+        assert_eq!(r.locked, None);
+        assert!(r.runs_low(0) && r.runs_low(1) && r.runs_hr());
+    }
+
+    #[test]
+    fn with_locking_off_every_chain_always_runs() {
+        let mut r = RateLock::new(FS);
+        r.enabled = false;
+        r.update(4096, [LOCK_AFTER * 2, 0, 0]);
+        assert_eq!(r.locked, None);
+    }
+
+    #[test]
+    fn a_suspended_framer_drops_its_half_collected_frame_and_partial_messages() {
+        use super::{frame, su, Framer};
+        let mut f = Framer::new(600);
+        let mut users = Vec::new();
+        for k in (0..32).rev() {
+            let b = ((frame::UW >> k) & 1) as u8;
+            f.push(if b == 1 { 1.0 } else { -1.0 }, b, &mut users);
+        }
+        assert!(f.collecting.is_some(), "a unique word starts a frame");
+        // The first SU of a multi-SU message, left waiting for the rest.
+        let user = vec![0xAA; 40];
+        let isus = su::build_isu_chain(0xA1B2C3, 0x44, 1, 7, &user);
+        assert!(isus.len() > 1 && f.reasm.push(&isus[0]).is_none());
+        f.suspend();
+        assert!(f.collecting.is_none());
+        assert!(!f.dcd());
+        for s in &isus[1..] {
+            assert!(f.reasm.push(s).is_none(), "nothing completes across the gap");
+        }
     }
 }

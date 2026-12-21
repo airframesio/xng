@@ -23,7 +23,8 @@ pub struct SdrArgs {
     pub force_soapy: bool,
     /// `antenna=NAME`: RX antenna port (SoapySDR).
     pub antenna: Option<String>,
-    /// `ppm=N`: frequency correction in ppm (SoapySDR).
+    /// `ppm=N`: frequency correction in ppm (SoapySDR, and the native HackRF
+    /// backend, which corrects the tuning and the sample rate).
     pub ppm: Option<f64>,
     /// `offset=FREQ`: added to every tuned frequency, for an upconverter
     /// (e.g. `offset=120M` for a SpyVerter, `offset=125M` for a Ham It Up;

@@ -69,17 +69,15 @@ fn offair_ibc_matches_toolkit() {
     // Exactly four 42-bit blocks (descriptor + info + 2 assignments) -> no
     // {LONG}/{SHORT} block-count anomaly.
     assert!(d.get("block_trailer").is_none());
-    // Channel-assignment block(s) decoded. iridium-parser.py:
+    // Two typed records follow. iridium-parser.py (an older build that read
+    // every record as a grant) printed them as
     //   [111 Rid:153 ts:4 ul_sb:31 dl_sb:22 access:6 dtoa:212 dfoa:17 10] (x2)
+    // but bits 0..2 = 111 make them type-7 records, not channel grants (the
+    // 9523 firmware and current toolkit parse only type 0 as a grant).
     assert_eq!(d["assignments"].as_array().unwrap().len(), 2);
     let a = &d["assignments"][0];
-    assert_eq!(a["random_id"], 153);
-    assert_eq!(a["timeslot"], 4);
-    assert_eq!(a["uplink_sub_band"], 31);
-    assert_eq!(a["downlink_sub_band"], 22);
-    assert_eq!(a["access"], 6);
-    assert_eq!(a["dtoa"], 212);
-    assert_eq!(a["dfoa"], 17);
+    assert_eq!(a["type"], 7);
+    assert!(a.get("random_id").is_none());
 }
 
 #[test]
@@ -94,16 +92,16 @@ fn offair_ibc_tmsi_expiry_time() {
     // burst (its bit layout, BCH-corrected). That raw counter is the stable,
     // re-epoch-independent fact this off-air vector pins.
     assert_eq!(d["tmsi_expiry"], 32768);
-    // The `_unix` value applies the *currently active* Iridium era (IRID-8:
-    // the counter restarts at each re-epoch, so the era is chosen from the
+    // The `_unix` value applies the era being broadcast at receive time (the
+    // counter restarts at each re-epoch, so the era is chosen from the
     // receive-time clock, not the counter). Decoded live in the ERA2 window it
-    // reproduces toolkit `fmt_iritime(32768)` == 1399821184.12 exactly; under a
-    // later era the same counter maps onto that era's base. Assert it equals
-    // base + 32768*0.09 for whichever era is in force, never the broken
-    // counter-only interpretation.
+    // reproduces toolkit `fmt_iritime(32768)` == 1399821184.12 exactly; since
+    // the 2026-01-14 switchover it maps onto ERA3's base
+    // (2025-02-14T18:14:17Z). Assert it equals base + 32768*0.09 for one of
+    // the two, never the broken counter-only interpretation.
     let ux = d["tmsi_expiry_unix"].as_f64().unwrap();
     let offset = 32768.0 * 0.09; // 2949.12 s
-    let era_bases = [1_399_821_184.12f64, 1_739_491_200.0 + offset, 1_768_414_080.0 + offset];
+    let era_bases = [1_399_821_184.12f64, 1_739_556_857.0 + offset];
     assert!(
         era_bases.iter().any(|&b| (ux - b).abs() < 1.0),
         "tmsi_expiry_unix={ux} matched no known Iridium era base + {offset}"
@@ -119,12 +117,20 @@ fn offair_u3_lcw_handoff() {
     assert_eq!(f.details["frame_ft"], 3);
     assert_eq!(f.details["lcw"]["type"], "hndof");
     // iridium-parser.py: LCW(3,T:hndof,C:handoff_cand,34c,120,...). The
-    // handoff candidate carries an 11-bit + a 10-bit lcw3 field that the
-    // toolkit prints as 0x34c / 0x120; surface both rather than dropping them.
+    // toolkit prints the 21 bits as 0x34c / 0x120; they are one handoff
+    // candidate list entry: 0 1 101 001100 0 10010 0000 = bit 1 set,
+    // index 5, beam 12, slot flag 0, BCCH sub-band 18, location 0.
     let code = &f.details["lcw"]["code"];
     assert_eq!(code["code"], "handoff_cand");
-    assert_eq!(code["cand_a"], 0x34c); // 844
-    assert_eq!(code["cand_b"], 0x120); // 288
+    assert_eq!(code["raw"], format!("{:06x}", (0x34c << 10) | 0x120));
+    assert_eq!(code["bit1"], 1);
+    assert_eq!(code["index"], 5);
+    assert_eq!(code["empty"], false);
+    assert_eq!(code["beam"], 12);
+    assert_eq!(code["slot_flag"], 0);
+    assert_eq!(code["bcch_sub_band"], 18);
+    assert_eq!(code["location"], 0);
+    assert_eq!(code["location_name"], "Same_SV");
     // iridium-parser.py decoded this one as IU3 (RS did not correct).
     assert_eq!(f.details["u3_type"], "IU3");
 }

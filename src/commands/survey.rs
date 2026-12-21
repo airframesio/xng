@@ -132,6 +132,32 @@ fn survey_order(mode: xng_types::Mode, mut groups: Vec<(u64, Vec<u64>)>) -> Vec<
     groups
 }
 
+/// The capture rate a survey runs at when none is given, and why it isn't
+/// the plan's. A HackRF gets the floor auto-tune applies to it (8 MS/s, 10
+/// for Iridium; see sdr_defaults), whichever backend opens the radio; every
+/// other radio starts from the plan's rate.
+fn survey_rate(sdr: &str, mode: Mode, plan_rate: f64) -> (f64, Option<String>) {
+    use crate::sdr_defaults::{auto_rate_floor, family_of, Family};
+    let floor = if family_of(sdr) == Family::HackRf {
+        auto_rate_floor(sdr, mode, plan_rate)
+    } else {
+        plan_rate
+    };
+    let caps = crate::sdr_open::probe_rate_caps(sdr);
+    let r = scan::choose_rate(&caps, mode, floor);
+    let why = if floor > plan_rate {
+        Some(format!(
+            "using {} S/s instead of the plan's {} S/s: this radio needs captures of at least {} S/s",
+            r as u64, plan_rate as u64, floor as u64
+        ))
+    } else if r != plan_rate {
+        Some(scan::rate_change_reason(&caps, mode, r, plan_rate))
+    } else {
+        None
+    };
+    (r, why)
+}
+
 /// The survey behind `xng survey`, reporting progress through `rep` and
 /// returning the report. Cancelling `rep` ends the survey early; the report
 /// then covers what was measured up to that point.
@@ -142,19 +168,18 @@ pub fn run_with(rep: &Reporter, opts: SurveyOpts) -> anyhow::Result<SurveyReport
     let device_gain = crate::sdr_open::device_gain(&opts.sdr);
     if let (true, Some(g)) = (opts.tune_gain, &device_gain) {
         anyhow::bail!(
-            "--tune-gain sweeps the gain in dB, but the --sdr string sets the Airspy gain ({g}), which would override every step: drop one"
+            "--tune-gain sweeps the gain in dB, but the --sdr string sets the radio's gain ({g}), which would override every step: drop one"
         );
     }
     if let (Some(g), Some(db)) = (&device_gain, opts.gain) {
-        say!(rep, "note: the --sdr string sets the Airspy gain ({g}); --gain {db} dB is ignored");
+        say!(rep, "note: the --sdr string sets the radio's gain ({g}); --gain {db} dB is ignored");
     }
     let rate = match opts.sample_rate {
         Some(r) => r,
         None => {
-            let caps = crate::sdr_open::probe_rate_caps(&opts.sdr);
-            let r = scan::choose_rate(&caps, mode, plan_rate);
-            if r != plan_rate {
-                say!(rep, "{}", scan::rate_change_reason(&caps, mode, r, plan_rate));
+            let (r, why) = survey_rate(&opts.sdr, mode, plan_rate);
+            if let Some(why) = why {
+                say!(rep, "{why}");
             }
             if let Some(hint) = scan::rate_choice_hint(mode, r, plan_rate) {
                 say!(rep, "note: {hint}");
@@ -929,6 +954,24 @@ mod tests {
         let rep = Reporter::new(|_| {}, Arc::new(AtomicBool::new(false)));
         let e = run_with(&rep, opts).unwrap_err().to_string();
         assert!(e.contains("--tune-gain") && e.contains("sensitivity 18"), "{e}");
+    }
+
+    #[test]
+    fn a_hackrf_survey_runs_at_the_rate_auto_tune_would() {
+        let (plan, _) = scan::plan(Mode::AcarsPoa);
+        let (r, why) = survey_rate("driver=hackrf,serial=none", Mode::AcarsPoa, plan);
+        assert_eq!(r, 8_000_000.0);
+        assert!(why.is_some_and(|w| w.contains("at least 8000000")));
+    }
+
+    #[test]
+    fn other_radios_survey_at_the_plan_rate() {
+        let (plan, _) = scan::plan(Mode::AcarsPoa);
+        for sdr in ["driver=sdrplay,serial=none", "driver=rtlsdr,serial=none"] {
+            let (r, why) = survey_rate(sdr, Mode::AcarsPoa, plan);
+            assert_eq!(r, plan, "{sdr}");
+            assert!(why.is_none(), "{sdr}: {why:?}");
+        }
     }
 
     #[test]

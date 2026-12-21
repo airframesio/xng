@@ -117,7 +117,7 @@ impl Rs41Session {
         let fix = f
             .gps_pos
             .as_ref()
-            .filter(|p| p.num_sv > 0 && (-90.0..=90.0).contains(&p.lat))
+            .filter(|p| p.num_sv != Some(0) && (-90.0..=90.0).contains(&p.lat))
             .map(|p| p.alt_m);
 
         // Calibrated weather.
@@ -151,9 +151,7 @@ impl Rs41Session {
             }
         }
 
-        // Flight tracking on GPS time.
-        if let (Some(alt), Some(t)) = (fix, f.gps_time.filter(|t| t.week > 0)) {
-            let secs = t.week as f64 * 604_800.0 + t.tow_ms as f64 / 1000.0;
+        if let (Some(alt), Some(secs)) = (fix, tracker_seconds(f)) {
             let flags = f.status.unwrap_or_default();
             let s = st
                 .tracker
@@ -165,6 +163,24 @@ impl Rs41Session {
         }
         true
     }
+}
+
+// Keep both formats on the same UTC timeline. The GPS offset matches
+// the output tracker for modern sondes (18 seconds since 2017).
+fn tracker_seconds(f: &Rs41Frame) -> Option<f64> {
+    const GPS_EPOCH_UNIX: i64 = 315_964_800;
+    const GPS_MINUS_UTC: i64 = 18;
+    let ms = if let Some(utc) = f.datetime {
+        utc.timestamp_millis()
+    } else {
+        let t = f
+            .gps_time
+            .filter(|t| t.week > 0 && t.tow_ms < 604_800_000)?;
+        (GPS_EPOCH_UNIX - GPS_MINUS_UTC) * 1000
+            + i64::from(t.week) * 604_800_000
+            + i64::from(t.tow_ms)
+    };
+    Some(ms as f64 / 1000.0)
 }
 
 fn round2(v: f64) -> f64 {
@@ -192,6 +208,25 @@ pub fn pressure_altitude(p_hpa: f64) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tracker_clock_survives_format_changes() {
+        let gps = Rs41Frame {
+            gps_time: Some(crate::frame::GpsTime {
+                week: 2394,
+                tow_ms: 370,
+            }),
+            ..Default::default()
+        };
+        let utc = Rs41Frame {
+            datetime: Some("2025-11-22T23:59:43.370Z".parse().unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(
+            tracker_seconds(&utc).unwrap() - tracker_seconds(&gps).unwrap(),
+            1.0
+        );
+    }
 
     #[test]
     fn pressure_altitude_round_trips() {

@@ -16,6 +16,8 @@ soapy = ["dep:soapysdr", "dep:tracing"]
 airspy = []
 # Native Airspy HF+ / Discovery capture via libairspyhf.
 airspyhf = []
+# Native HackRF One / Pro capture via libhackrf (no SoapyHackRF needed).
+hackrf = []
 
 [dependencies]
 num-complex.workspace = true

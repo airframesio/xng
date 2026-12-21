@@ -15,7 +15,7 @@
 pub(crate) mod conv;
 
 use crate::pump::{SamplePump, sample_channel};
-use crate::{IqSource, SdrError};
+use crate::{IqSource, SdrError, StreamHealth};
 use num_complex::Complex;
 use std::os::raw::{c_int, c_void};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -205,6 +205,8 @@ struct StreamStats {
     usb_dropped: AtomicU64,
     /// Transfers dropped because our consumer channel was full.
     chan_dropped: AtomicU64,
+    /// IQ samples in those transfers.
+    chan_dropped_samples: AtomicU64,
     /// Transfers that arrived essentially all-zero (a device stall).
     near_zero: AtomicU64,
 }
@@ -238,8 +240,10 @@ unsafe extern "C" fn rx_callback(transfer: *mut ffi::Transfer) -> c_int {
         }
         // Drop the transfer if the consumer is behind; stalling the USB
         // thread only moves the overflow into the device.
+        let n = samples.len() as u64;
         if ctx.tx.try_send(samples).is_err() {
             ctx.stats.chan_dropped.fetch_add(1, Ordering::Relaxed);
+            ctx.stats.chan_dropped_samples.fetch_add(n, Ordering::Relaxed);
         }
     }
     0
@@ -414,6 +418,23 @@ impl IqSource for AirspyIqSource {
 
     fn center_freq_hz(&self) -> u64 {
         self.center_freq_hz
+    }
+
+    /// libairspy's own count of samples it dropped (in the transfer's real
+    /// samples, two per IQ sample) and the samples in transfers dropped
+    /// because the reader fell behind.
+    fn stream_health(&self) -> Option<StreamHealth> {
+        let s = &self.stats;
+        let usb = s.usb_dropped.load(Ordering::Relaxed);
+        let chan = s.chan_dropped_samples.load(Ordering::Relaxed);
+        Some(StreamHealth {
+            dropped_samples: usb / 2 + chan,
+            overruns: 0,
+            detail: Some(format!(
+                "airspy usb_dropped={usb} real samples, chan_dropped={} transfers",
+                s.chan_dropped.load(Ordering::Relaxed)
+            )),
+        })
     }
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {

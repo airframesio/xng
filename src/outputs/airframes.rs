@@ -14,6 +14,7 @@
 //! - Aero-L  UDP  `:5571`  JAERO JDUMP JSON
 //! - Aero-C  UDP  `:5561`  JAERO JDUMP JSON
 //! - Iridium TCP  `:5590`  iridium-toolkit ACARS JSON, one object per line
+//! - Iridium channel telemetry: gateway only, on a separate xng stream
 //! - Sonde   UDP  `:5573`  radiosonde_auto_rx payload summary JSON (the sonde
 //!   intake next to the aggregator, ms-importer-sondehub)
 //!
@@ -907,7 +908,11 @@ fn send_waiting(
 fn message_feed_key(msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget) -> String {
     // xng extern feeds are named for the decoder they wrap, so one instance
     // running xng and acarsdec on the same mode keeps two feeds.
-    let decoder_tag = if msg.source.app.name == "xng" { String::new() } else { format!(":{}", msg.source.app.name) };
+    let mut decoder_tag = if msg.source.app.name == "xng" { String::new() } else { format!(":{}", msg.source.app.name) };
+    // Iridium telemetry is a separate xng stream next to the ACARS one.
+    if matches!(&msg.body, xng_types::MessageBody::Iridium { .. }) {
+        decoder_tag.push_str(":telemetry");
+    }
     feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag)
 }
 
@@ -966,8 +971,21 @@ fn declared_feeds(router: &AirframesRouter) -> Vec<crate::outputs::airframes_qui
 /// `hold`: a gateway-only mode, kept until the gateway decides on its feed.
 fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> bool {
     use crate::outputs::airframes_quic::{xng_payload, FeedSpec, XNG_FORMAT};
-    let Some(format) = up.wire_format(msg.mode) else { return false };
-    let bytes = if format == XNG_FORMAT {
+    // A receiver may have simultaneous ACARS and telemetry streams. Never
+    // pass a full Iridium body to the unrestricted xng serializer.
+    let telemetry = matches!(&msg.body, xng_types::MessageBody::Iridium { .. });
+    let format = if telemetry {
+        if !up.takes_iridium_telemetry() { return false; }
+        XNG_FORMAT
+    } else {
+        let Some(format) = up.wire_format(msg.mode) else { return false };
+        if msg.mode == Mode::Iridium && format == XNG_FORMAT { return false; }
+        format
+    };
+    let bytes = if telemetry {
+        let Some(b) = super::iridium_telemetry::payload(msg, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        b
+    } else if format == XNG_FORMAT {
         let Some(b) = xng_payload(msg, &target.station_id) else { return false };
         b
     } else if msg.mode == Mode::Ais {
@@ -989,7 +1007,7 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
         decoder: (app.name.clone(), app.version.clone()),
     };
     let capture_us = msg.timestamp.timestamp_micros().max(0) as u64;
-    up.send(&spec, capture_us, bytes, hold)
+    up.send(&spec, capture_us, bytes, hold || telemetry)
 }
 
 /// Routes for modes that have no per-port ingest but can go through the
@@ -1020,6 +1038,24 @@ mod tests {
         assert!(via_gateway(&t("", Proto::Gateway)));
         assert!(!via_gateway(&t("acars.example.net", Proto::Udp)));
         assert!(!via_gateway(&t("10.0.0.5", Proto::Tcp)));
+    }
+
+    // An Iridium message goes to the telemetry stream, a feed of its own next
+    // to the receiver's ACARS one; the queue and the room check name it so.
+    #[test]
+    fn an_iridium_message_has_the_telemetry_feed_key() {
+        let mut telemetry: Message = serde_json::from_value(serde_json::json!({
+            "mode": "iridium", "timestamp": "2026-12-02T07:50:00Z", "frequency_hz": 1626270000,
+            "signal": {"rssi_db": -41.0}, "decode": {"crc_ok": true},
+            "body": {"type": "iridium", "kind": "ring-alert", "details": {}},
+            "source": {"app": {"name": "xng", "version": "test"}, "station": {"ident": "LOCAL", "id": "00000000-0000-0000-0000-000000000000"}}
+        }))
+        .unwrap();
+        let target = AirframesTarget { host: String::new(), port: 0, proto: Proto::Gateway, station_id: "XX-TEST".into(), station_uuid: None };
+        assert_eq!(message_feed_key(&telemetry, Some("sdr0"), &target), "sdr0:iridium:XX-TEST:telemetry");
+        // Any other body of the same mode keeps the plain key.
+        telemetry.body = xng_types::MessageBody::Hfdl { kind: "test".into(), details: serde_json::json!({}) };
+        assert_eq!(message_feed_key(&telemetry, Some("sdr0"), &target), "sdr0:iridium:XX-TEST");
     }
 
     #[test]

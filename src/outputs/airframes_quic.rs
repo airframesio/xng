@@ -358,7 +358,28 @@ pub struct Declared {
     pub decoder: (String, String),
 }
 
+fn offers_telemetry(ingests: Option<&[(String, String)]>) -> bool {
+    ingests.is_some_and(|list| list.iter().any(|(f, m)| f == XNG_FORMAT && m == "iridium"))
+}
+
 impl Declared {
+    // ACARS and telemetry share a receiver identity but have separate
+    // formats and stream keys. Refresh both on UUID correction/reconnect.
+    fn specs(&self, ingests: Option<&[(String, String)]>) -> Vec<FeedSpec> {
+        let mut specs = Vec::new();
+        if let Some(format) = choose_format(self.mode, ingests) {
+            if self.mode != Mode::Iridium || format != XNG_FORMAT {
+                specs.push(self.spec(format));
+            }
+        }
+        if self.mode == Mode::Iridium && offers_telemetry(ingests) {
+            let mut spec = self.spec(XNG_FORMAT);
+            spec.key.push_str(":telemetry");
+            specs.push(spec);
+        }
+        specs
+    }
+
     fn spec(&self, format: &'static str) -> FeedSpec {
         FeedSpec {
             key: self.key.clone(),
@@ -737,9 +758,8 @@ impl Uplink {
         if !self.shared.connected.load(Ordering::Relaxed) {
             return; // opened by the session once connected
         }
-        for d in feeds {
-            let Some(format) = self.wire_format(d.mode) else { continue };
-            let spec = d.spec(format);
+        let ingests = self.ingests();
+        for spec in feeds.iter().flat_map(|d| d.specs(ingests.as_deref())) {
             let mut map = self.shared.feeds.lock().unwrap();
             if let Some(f) = map.get(&spec.key) {
                 f.restation(&spec.station_ident, spec.station_uuid.as_deref());
@@ -757,6 +777,12 @@ impl Uplink {
     /// native formats.
     pub fn wire_format(&self, mode: Mode) -> Option<&'static str> {
         choose_format(mode, self.shared.ingests.lock().unwrap().as_deref())
+    }
+
+    /// Iridium telemetry needs an explicit advertisement, even when the
+    /// native toolkit feed for the same receiver is already open.
+    pub fn takes_iridium_telemetry(&self) -> bool {
+        offers_telemetry(self.shared.ingests.lock().unwrap().as_deref())
     }
 
     /// The (format, mode) pairs the gateway last listed.
@@ -814,11 +840,24 @@ impl Shared {
             .collect();
         // Feeds this process runs that are not on the connection (it is
         // down, or the gateway does not take their mode).
+        let ingests = self.ingests.lock().unwrap().clone();
         for d in self.declared.lock().unwrap().iter() {
-            if !feeds.contains_key(&d.key) {
+            let specs = d.specs(ingests.as_deref());
+            if specs.is_empty() && !feeds.contains_key(&d.key) {
                 list.push(json!({
                     "key": d.key,
                     "state": if link.connected { "not_taken" } else { "disconnected" },
+                    "mode": d.mode.as_str(),
+                    "station_ident": d.station_ident,
+                    "station_uuid": d.station_uuid,
+                }));
+            }
+            // A forgotten stream is retried on the next declaration. Keep
+            // the missing format visible even if its sibling is still open.
+            for spec in specs.iter().filter(|s| !feeds.contains_key(&s.key)) {
+                list.push(json!({
+                    "key": spec.key, "format": spec.format,
+                    "state": if link.connected { "opening" } else { "disconnected" },
                     "mode": d.mode.as_str(),
                     "station_ident": d.station_ident,
                     "station_uuid": d.station_uuid,
@@ -1424,9 +1463,7 @@ async fn session(
     // (connected, nothing heard yet) before its first message.
     let declared = shared.declared.lock().unwrap().clone();
     let ingests = shared.ingests.lock().unwrap().clone();
-    for d in declared {
-        let Some(format) = choose_format(d.mode, ingests.as_deref()) else { continue };
-        let spec = d.spec(format);
+    for spec in declared.iter().flat_map(|d| d.specs(ingests.as_deref())) {
         let feed = {
             let mut map = shared.feeds.lock().unwrap();
             if map.contains_key(&spec.key) {
@@ -2277,6 +2314,29 @@ mod tests {
         assert_eq!(u64::from_be_bytes(p[..8].try_into().unwrap()), 42);
         assert_eq!(u64::from_be_bytes(p[8..16].try_into().unwrap()), 100);
         assert!(u64::from_be_bytes(p[16..24].try_into().unwrap()) >= 100);
+    }
+
+    #[test]
+    fn iridium_declarations_follow_both_formats_and_station_updates() {
+        let mut d = test_declared();
+        d.mode = Mode::Iridium;
+        let telemetry = ("xng".to_string(), "iridium".to_string());
+        let native = ("iridium-toolkit".to_string(), "iridium".to_string());
+        let only = d.specs(Some(std::slice::from_ref(&telemetry)));
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].key, format!("{}:telemetry", d.key));
+        let feeds = HashMap::from([(only[0].key.clone(), Arc::new(Feed::new(only[0].clone())))]);
+        assert!(only.iter().all(|s| feeds.contains_key(&s.key)));
+        assert_eq!(d.specs(None)[0].format, "iridium-toolkit");
+        d.station_uuid = Some("corrected".into());
+        let both = d.specs(Some(&[native, telemetry]));
+        assert_eq!(both.len(), 2);
+        let missing: Vec<_> = both.iter().filter(|s| !feeds.contains_key(&s.key)).collect();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].format, "iridium-toolkit");
+        assert_eq!(both[0].key, d.key);
+        assert_eq!(both[1].key, only[0].key);
+        assert!(both.iter().all(|s| s.station_uuid == d.station_uuid));
     }
 
     #[test]

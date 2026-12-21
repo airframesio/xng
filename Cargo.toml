@@ -6,7 +6,7 @@ exclude = ["legacy", "desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.42.3"
+version = "0.43.2"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/airframesio/xng"
@@ -126,6 +126,8 @@ soapy = ["xng-sdr/soapy"]
 airspy = ["xng-sdr/airspy"]
 # Native Airspy HF+ / Discovery support (libairspyhf).
 airspyhf = ["xng-sdr/airspyhf"]
+# Native HackRF One / Pro support (libhackrf).
+hackrf = ["xng-sdr/hackrf"]
 
 [dependencies]
 anyhow.workspace = true

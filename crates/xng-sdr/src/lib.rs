@@ -11,9 +11,11 @@
 pub mod airspy;
 #[cfg(feature = "airspyhf")]
 pub mod airspyhf;
+#[cfg(feature = "hackrf")]
+pub mod hackrf;
 pub mod audio;
 pub mod file;
-#[cfg(any(feature = "airspy", feature = "airspyhf"))]
+#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf"))]
 mod pump;
 #[cfg(feature = "soapy")]
 pub mod soapy;
@@ -37,6 +39,20 @@ pub enum SdrError {
     Config(String),
 }
 
+/// What a radio backend knows about its own losses, counted since it
+/// opened. Backends that can see them (the device's own drop counter, or
+/// transfers dropped because the reader fell behind) report them, so the
+/// radio stats need not estimate loss from the wall clock.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamHealth {
+    /// Samples known lost, exactly.
+    pub dropped_samples: u64,
+    /// Overrun events of unknown size (e.g. the device found its buffer full).
+    pub overruns: u64,
+    /// Free-form detail for logs.
+    pub detail: Option<String>,
+}
+
 /// A source of complex baseband samples at a known rate and center frequency.
 pub trait IqSource: Send {
     /// Sample rate in Hz.
@@ -52,6 +68,64 @@ pub trait IqSource: Send {
     /// period. Sources that cannot retune (files, shared captures) refuse.
     fn retune(&mut self, _center_hz: u64) -> Result<(), SdrError> {
         Err(SdrError::Config("this source cannot retune".into()))
+    }
+    /// `(N, V)` when the source hands out [`SharedBlock`]s: block size and
+    /// the overlap each block repeats from the one before.
+    fn block_plan(&self) -> Option<(usize, usize)> {
+        None
+    }
+    /// Opt into draining on graceful stop. Returning true means the producer
+    /// observes this flag, flushes buffered blocks and closes the stream.
+    /// Readers must then keep consuming until end of stream.
+    fn drain_on_stop(&mut self, _stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+        false
+    }
+    /// The next block, for sources with a [`Self::block_plan`]. A reader
+    /// uses either this or [`Self::read`], not both.
+    fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {
+        Err(SdrError::Config("this source does not hand out blocks".into()))
+    }
+    /// Losses the backend has counted itself; `None` when it can't tell
+    /// (the radio stats then estimate loss from the delivered rate).
+    fn stream_health(&self) -> Option<StreamHealth> {
+        None
+    }
+    /// Whether [`Self::read_borrowed`] works: the source already holds its
+    /// samples in memory (a shared capture's chunks) and can lend them
+    /// instead of copying them into a caller's buffer.
+    fn lends(&self) -> bool {
+        false
+    }
+    /// Borrow the next run of samples (valid until the next call), for a
+    /// source whose [`Self::lends`] is true; others use [`Self::read`].
+    fn read_borrowed(&mut self) -> Result<&[Complex<f32>], SdrError> {
+        Err(SdrError::Config("this source cannot lend its samples; use read".into()))
+    }
+}
+
+/// One block of a shared capture cut for overlap-save fast convolution: the
+/// last `overlap` samples of the previous block, then `N − overlap` new
+/// ones. Every session on the radio gets the same block, so its forward
+/// transform is computed once, by whichever session needs it first, and
+/// sessions reading plain IQ take the new samples without a copy of their
+/// own.
+pub struct SharedBlock {
+    /// Block number from the start of the stream (hop `N − overlap`); the
+    /// stream starts with `overlap` zeros of history.
+    pub index: u64,
+    pub samples: Vec<Complex<f32>>,
+    pub overlap: usize,
+    /// How many of the new samples came from the radio: fewer than
+    /// `N − overlap` only in the zero-padded blocks that end a stream.
+    pub real: usize,
+    /// The block's forward transform, filled on first use.
+    pub spectrum: std::sync::OnceLock<Vec<Complex<f32>>>,
+}
+
+impl SharedBlock {
+    /// The radio samples this block adds to the stream.
+    pub fn new_samples(&self) -> &[Complex<f32>] {
+        &self.samples[self.overlap..self.overlap + self.real]
     }
 }
 
@@ -103,6 +177,10 @@ impl<S: IqSource> IqSource for OffsetSource<S> {
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
         self.inner.retune(Self::tuned_hz(center_hz, self.offset_hz)?)
+    }
+
+    fn stream_health(&self) -> Option<StreamHealth> {
+        self.inner.stream_health()
     }
 }
 
