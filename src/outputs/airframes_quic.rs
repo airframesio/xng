@@ -1802,7 +1802,7 @@ mod tests {
     }
 
     /// [`mock_gateway_with`] that never answers the OPEN of a feed whose
-    /// key contains `never_open`, and that takes `open_after` to answer the others.
+    /// key contains `never_open`, and that takes `open_after` to answer the others (the whole connection waits, not only that feed).
     async fn mock_gateway_opening(
         delay: Duration,
         ingests: Value,
@@ -1953,8 +1953,10 @@ mod tests {
         let (endpoint, mut seen) = mock_gateway_opening(Duration::ZERO, ingests, None, Duration::from_millis(500)).await;
         let (tx, rx) = tokio::sync::broadcast::channel(2048);
         let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "tcp")));
-        // Connected, with nothing waiting.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        // Connected, with nothing waiting: the gateway has the hello, and the
+        // welcome is on its way back.
+        while next_frame(&mut seen).await.0 != HELLO {}
+        tokio::time::sleep(Duration::from_millis(500)).await;
         for n in 0..300 {
             tx.send(test_message_n(Mode::Ble, n)).unwrap();
         }
