@@ -51,7 +51,7 @@ fn decodes_clean_standard_frame() {
     close(p.lat, 46.050_263, 1e-5);
     close(p.lon, 16.110_771, 1e-5);
     close(p.alt_m, 28_410.02, 0.1);
-    assert_eq!(p.num_sv, 8);
+    assert_eq!(p.num_sv, Some(8));
 
     // PTU sub-block: 12 raw 24-bit channels + this frame's cal sub-frame.
     let ptu = f.ptu.as_ref().expect("ptu");
@@ -83,7 +83,7 @@ fn decodes_extended_frame_after_rs_correction() {
     close(p.lat, 52.442_021, 1e-5);
     close(p.lon, 0.462_852, 1e-5);
     close(p.alt_m, 10_021.71, 0.1);
-    assert_eq!(p.num_sv, 9);
+    assert_eq!(p.num_sv, Some(9));
 
     let ptu = f.ptu.as_ref().expect("ptu");
     assert_eq!(
@@ -163,4 +163,45 @@ fn rejects_uncorrectable_frame() {
         *b = 0xAA;
     }
     assert!(decode_dewhitened(&bad).is_err());
+}
+
+#[test]
+fn posdatetime_is_a_single_crc_checked_utc_fix() {
+    use xng_mode_sonde::{crc::crc16, frame::decode_frame};
+    let mut bytes = hex(FRAME1_HEX);
+    assert_eq!(
+        decode_frame(&bytes).unwrap().ref_datetime.as_deref(),
+        Some("GPS")
+    );
+    // Replace the legacy GPS blocks with a synthetic 0x8226 carrying the
+    // same ECEF position and velocity followed by the UTC calendar fields.
+    let start = 0x93;
+    bytes.copy_within(0x114..0x126, start + 2);
+    bytes[start..start + 2].copy_from_slice(&[0x82, 0x26]);
+    bytes[start + 20..start + 28].copy_from_slice(&[0xea, 7, 12, 20, 23, 59, 58, 37]);
+    bytes[start + 28..].fill(0);
+    let seal = |b: &mut [u8]| {
+        let crc = crc16(&b[start + 2..start + 40]);
+        b[start + 40..start + 42].copy_from_slice(&crc.to_le_bytes());
+    };
+    seal(&mut bytes);
+    let f = decode_frame(&bytes).unwrap();
+    let p = f.gps_pos.unwrap();
+    close(p.alt_m, 28_410.02, 0.1);
+    assert_eq!((p.num_sv, p.speed_acc, p.pdop), (None, None, None));
+    assert_eq!(f.ref_datetime.as_deref(), Some("UTC"));
+    assert_eq!(
+        f.datetime.unwrap().to_rfc3339(),
+        "2026-12-20T23:59:58.370+00:00"
+    );
+    assert!(f.gps_time.is_none());
+    bytes[start + 27] = 38;
+    assert!(decode_frame(&bytes).unwrap().gps_pos.is_none());
+    for (offset, value) in [(27, 100), (22, 13)] {
+        bytes[start + 27] = 37;
+        bytes[start + offset] = value;
+        seal(&mut bytes);
+        let invalid = decode_frame(&bytes).unwrap();
+        assert!(invalid.datetime.is_none() && invalid.gps_pos.is_none());
+    }
 }

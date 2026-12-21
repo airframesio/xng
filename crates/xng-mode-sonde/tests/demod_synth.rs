@@ -13,9 +13,7 @@
 //! (whitening / RS / sub-block parse) remains oracle-anchored by
 //! `frame_decode.rs`. Tests here are named `*_synth_iq`. See PROVENANCE.md.
 
-use xng_mode_sonde::{
-    modulate, to_message, whitening, SondeChannelDecoder, CHANNEL_RATE,
-};
+use xng_mode_sonde::{modulate, to_message, whitening, SondeChannelDecoder, CHANNEL_RATE};
 
 /// rs41.txt example (1): clean 320-byte standard frame, sonde K1930293
 /// (de-whitened form, header `86 35 F4 40 …`). Same vector as
@@ -79,7 +77,7 @@ fn channel_decoder_recovers_oracle_frame_synth_iq() {
     assert!((p.lat - 46.050_263).abs() < 1e-5);
     assert!((p.lon - 16.110_771).abs() < 1e-5);
     assert!((p.alt_m - 28_410.02).abs() < 0.1);
-    assert_eq!(p.num_sv, 8);
+    assert_eq!(p.num_sv, Some(8));
 
     // The recovered de-whitened wire frame equals the oracle bytes.
     assert_eq!(d.wire_bytes, dewhitened);

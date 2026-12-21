@@ -284,8 +284,8 @@ impl SoftDecoder {
                     let perfect = d.rs.ok()
                         && d.frame.crc.status
                         && d.frame.crc.ptu
-                        && d.frame.crc.gps_info
-                        && d.frame.crc.gps_pos;
+                        && (d.frame.datetime.is_some()
+                            || (d.frame.crc.gps_info && d.frame.crc.gps_pos));
                     best = Some(d);
                     if perfect {
                         return best;
@@ -300,7 +300,13 @@ impl SoftDecoder {
 /// Rank candidates: CRCs passed, then both codewords valid.
 fn score(d: &Decoded) -> u32 {
     let c = &d.frame.crc;
-    let crcs = c.status as u32 * 4 + c.ptu as u32 + c.gps_info as u32 + c.gps_pos as u32;
+    let crcs = c.status as u32 * 4
+        + c.ptu as u32
+        + if d.frame.datetime.is_some() {
+            2
+        } else {
+            c.gps_info as u32 + c.gps_pos as u32
+        };
     crcs * 2 + d.rs.ok() as u32 + 1
 }
 

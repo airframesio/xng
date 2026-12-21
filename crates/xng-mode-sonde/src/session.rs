@@ -117,7 +117,7 @@ impl Rs41Session {
         let fix = f
             .gps_pos
             .as_ref()
-            .filter(|p| p.num_sv > 0 && (-90.0..=90.0).contains(&p.lat))
+            .filter(|p| p.num_sv != Some(0) && (-90.0..=90.0).contains(&p.lat))
             .map(|p| p.alt_m);
 
         // Calibrated weather.
@@ -151,9 +151,16 @@ impl Rs41Session {
             }
         }
 
-        // Flight tracking on GPS time.
-        if let (Some(alt), Some(t)) = (fix, f.gps_time.filter(|t| t.week > 0)) {
-            let secs = t.week as f64 * 604_800.0 + t.tow_ms as f64 / 1000.0;
+        // The tracker uses elapsed seconds within a single sonde's clock.
+        let seconds = f
+            .datetime
+            .map(|t| t.timestamp_millis() as f64 / 1000.0)
+            .or_else(|| {
+                f.gps_time
+                    .filter(|t| t.week > 0 && t.tow_ms < 604_800_000)
+                    .map(|t| t.week as f64 * 604_800.0 + t.tow_ms as f64 / 1000.0)
+            });
+        if let (Some(alt), Some(secs)) = (fix, seconds) {
             let flags = f.status.unwrap_or_default();
             let s = st
                 .tracker
