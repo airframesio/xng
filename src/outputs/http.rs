@@ -2904,7 +2904,7 @@ mod tests {
         node.stdin.take()?.write_all(script.as_bytes()).ok()?;
         let out = node.wait_with_output().ok()?;
         assert!(out.status.success(), "withRemote did not run");
-        serde_json::from_slice(&out.stdout).ok()
+        Some(serde_json::from_slice(&out.stdout).expect("withRemote printed JSON"))
     }
 
     #[test]
