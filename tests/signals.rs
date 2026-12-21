@@ -116,3 +116,66 @@ fn one_sigterm_ends_wifi_on_a_quiet_capture_pipe() {
         drop(pipe);
     }
 }
+
+/// A valid ACARS line, then a line that is not UTF-8, wrapped by `xng extern`
+/// (read from stdin, or from a decoder named after `--`), with a broker that
+/// takes 500 ms to answer the CONNECT. The first message must still reach the
+/// broker, and the input error must still fail the run.
+fn extern_delivers_what_came_before_an_input_error(decoder: Option<&[&str]>) {
+    use std::io::Read;
+    let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = broker.local_addr().unwrap().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut sock, _) = broker.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        sock.read(&mut buf).unwrap(); // CONNECT
+        std::thread::sleep(Duration::from_millis(500));
+        sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap(); // CONNACK
+        let mut got = Vec::new();
+        while let Ok(n @ 1..) = sock.read(&mut buf) {
+            got.extend_from_slice(&buf[..n]);
+            if got.windows(6).any(|w| w == b"XX0001") {
+                let _ = tx.send(());
+                break;
+            }
+        }
+    });
+    let line = r#"{"timestamp":1717000123,"freq":131.55,"channel":0,"level":-20,"error":0,"mode":"2","label":"H1","tail":"N1","flight":"XX0001","text":"T"}"#;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xng"));
+    cmd.args(["extern", "--format", "acarsdec", "--mqtt"]).arg(format!("mqtt://{addr}"));
+    if let Some(decoder) = decoder {
+        cmd.arg("--").args(decoder);
+    }
+    let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    if decoder.is_none() {
+        stdin.write_all(line.as_bytes()).unwrap();
+        stdin.write_all(b"\n\xff\xfe\n").unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("extern did not end");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(stdin);
+    assert!(!child.wait().unwrap().success(), "an input error is a failed run");
+    rx.recv_timeout(Duration::from_secs(5)).expect("the broker got no PUBLISH");
+}
+
+#[test]
+fn extern_delivers_what_came_before_an_input_error_on_stdin() {
+    extern_delivers_what_came_before_an_input_error(None);
+}
+
+#[test]
+fn extern_delivers_what_came_before_an_input_error_from_a_decoder() {
+    let script = format!(
+        "printf '%s\\n' '{}'; printf '\\377\\376\\n'; sleep 5",
+        r#"{"timestamp":1717000123,"freq":131.55,"channel":0,"level":-20,"error":0,"mode":"2","label":"H1","tail":"N1","flight":"XX0001","text":"T"}"#
+    );
+    extern_delivers_what_came_before_an_input_error(Some(&["sh", "-c", &script]));
+}
