@@ -1258,15 +1258,16 @@ fn is_link_housekeeping(m: &Message) -> bool {
 fn update_remote(d: &mut Dash, m: &Message) {
     if let Some(remote) = &mut d.remote {
         remote.by_address = true;
-        update(remote, m);
-        // Remote alerts are never shown, and nothing would expire them.
-        remote.alerts.clear();
-        // `snapshot_value` expires too, but an unattended station is never polled.
+        // `snapshot_value` expires too, but an unattended station is never
+        // polled. Sweep first: a report must not renew an expired row.
         let now = now_s();
         if now.saturating_sub(remote.swept) >= 60 {
             expire_aircraft(remote, now.saturating_sub(EXPIRE_S));
             remote.swept = now;
         }
+        update(remote, m);
+        // Remote alerts are never shown, and nothing would expire them.
+        remote.alerts.clear();
     }
 }
 
@@ -3141,6 +3142,21 @@ mod tests {
         let left: Vec<&String> = d.remote.as_ref().unwrap().aircraft.keys().collect();
         assert_eq!(left, ["222222"]);
         assert!(d.aircraft.contains_key("AAAAAA"), "the local store is left to the poll");
+    }
+
+    // After a quiet spell, the first report of an expired aircraft must not
+    // renew its row (and the old position and trail) before the sweep looks.
+    #[test]
+    fn a_report_after_a_quiet_spell_does_not_renew_an_expired_track() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        update_remote(&mut d, &mode_s("111111", Some((10.0, 20.0))));
+        let remote = d.remote.as_mut().unwrap();
+        assert_eq!(remote.aircraft["111111"]["lat"], 10.0);
+        remote.aircraft.get_mut("111111").unwrap()["seen"] = json!(now_s() - EXPIRE_S - 1);
+        remote.swept = now_s() - 60;
+        update_remote(&mut d, &mode_s("111111", None));
+        let row = &d.remote.as_ref().unwrap().aircraft["111111"];
+        assert!(row.get("lat").is_none(), "the old position came back: {row}");
     }
 
     #[test]
