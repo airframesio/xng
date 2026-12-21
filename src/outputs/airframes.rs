@@ -686,6 +686,16 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                     router.resolve_all(msg.mode, sdr_id).into_iter().cloned().collect();
                 for target in &targets {
                     if let (Some(up), true) = (&uplink, via_gateway(target)) {
+                        // A gateway-only mode has no other way to go: behind
+                        // what waits (to keep the order) or before the gateway
+                        // is connected, it waits too.
+                        if target.proto == Proto::Gateway
+                            && (!waiting.is_empty() || !up.connected())
+                            && waiting.len() < WAITING_MAX
+                        {
+                            waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
+                            continue;
+                        }
                         if quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
                             via_quic += 1;
                             continue;
@@ -694,14 +704,8 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                     let endpoint = target.endpoint();
                     let delivered = match target.proto {
                         Proto::Gateway => {
-                            // Gateway-only mode: the gateway does not take it
-                            // (now), or is not connected yet.
-                            match &uplink {
-                                Some(up) if !up.connected() && waiting.len() < WAITING_MAX => {
-                                    waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone()));
-                                }
-                                _ => gateway_dropped += 1,
-                            }
+                            // Gateway-only mode the gateway does not take (now).
+                            gateway_dropped += 1;
                             continue;
                         }
                         Proto::Udp | Proto::Tcp => {
@@ -756,11 +760,15 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
     // The input ended: give a gateway that is still connecting a moment, for
     // what waits on it.
     if let Some(up) = uplink.as_ref().filter(|_| !waiting.is_empty()) {
+        up.input_ended();
         let until = tokio::time::Instant::now() + GATEWAY_WAIT;
-        while !up.connected() && tokio::time::Instant::now() < until {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        loop {
+            send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
+            if waiting.is_empty() || tokio::time::Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
         if !waiting.is_empty() {
             tracing::warn!(
                 "airframes output: {} message(s) for the feed gateway not sent: it did not connect within {}s",
@@ -846,15 +854,20 @@ fn via_gateway(target: &AirframesTarget) -> bool {
 
 /// A message that waits for the gateway: with its session's SDR id and the
 /// target it is for.
-type Waiting = (Arc<Message>, Option<String>, AirframesTarget);
+type Waiting = (Arc<Message>, Option<String>, AirframesTarget, std::time::Instant);
+
+/// A message that has waited longer than this is stale (a live session whose
+/// gateway was down for a long while): it is dropped, not sent late.
+const WAITING_STALE: Duration = Duration::from_secs(60);
 
 /// How many messages may wait for the gateway to connect.
 const WAITING_MAX: usize = 4096;
 
 /// How long the end of the input waits for a gateway that is still
-/// connecting, so that an exit with no network is held up by that much and
-/// no more.
-const GATEWAY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+/// connecting, and for the feed to take what waits, so that an exit with no
+/// network is held up by that much and no more. Under the 20 s that `wifi`
+/// and `extern` give their outputs to finish.
+const GATEWAY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
 /// Send what waited, once the gateway is connected.
 fn send_waiting(
@@ -866,13 +879,32 @@ fn send_waiting(
     if waiting.is_empty() || !up.connected() {
         return;
     }
-    while let Some((msg, sdr_id, target)) = waiting.pop_front() {
+    while let Some((msg, sdr_id, target, queued)) = waiting.front() {
+        if queued.elapsed() > WAITING_STALE {
+            *dropped += 1;
+            waiting.pop_front();
+            continue;
+        }
+        // The feed holds only so many before the gateway opens it: the rest
+        // stay, in order, for the next call.
+        if !up.has_room(&message_feed_key(msg, sdr_id.as_deref(), target)) {
+            return;
+        }
+        let (msg, sdr_id, target, _) = waiting.pop_front().expect("just seen");
         if quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
             *via_quic += 1;
         } else {
             *dropped += 1;
         }
     }
+}
+
+/// The key of the feed a message goes to (see [`quic_send`]).
+fn message_feed_key(msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget) -> String {
+    // xng extern feeds are named for the decoder they wrap, so one instance
+    // running xng and acarsdec on the same mode keeps two feeds.
+    let decoder_tag = if msg.source.app.name == "xng" { String::new() } else { format!(":{}", msg.source.app.name) };
+    feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag)
 }
 
 /// How long after start the feeds are first named to the uplink, and how
@@ -942,12 +974,9 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
         let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return false };
         b
     };
-    // xng extern feeds are named for the decoder they wrap, so one instance
-    // running xng and acarsdec on the same mode keeps two feeds.
     let app = &msg.source.app;
-    let decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
     let spec = FeedSpec {
-        key: feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag),
+        key: message_feed_key(msg, sdr_id, target),
         mode: msg.mode,
         format,
         station_ident: target.station_id.clone(),

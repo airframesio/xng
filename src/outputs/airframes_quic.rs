@@ -582,6 +582,9 @@ struct Shared {
     /// QUIC feed stream writers, awaited at shutdown so what they queued is
     /// sent (and acknowledged) before the connection closes.
     writers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The input is over: do not spend time on QUIC attempts when TLS over
+    /// TCP is the fallback (see [`Uplink::input_ended`]).
+    input_ended: AtomicBool,
 }
 
 impl Shared {
@@ -613,6 +616,7 @@ impl Uplink {
             endpoint: settings.endpoint.clone(),
             started: Instant::now(),
             writers: Mutex::new(Vec::new()),
+            input_ended: AtomicBool::new(false),
         });
         *current().lock().unwrap() = Arc::downgrade(&shared);
         spawn_clock_watch(shared.clone());
@@ -636,6 +640,26 @@ impl Uplink {
     /// message.
     pub fn connected(&self) -> bool {
         self.shared.connected.load(Ordering::Relaxed)
+    }
+
+    /// The input has ended and messages still wait for the gateway. With the
+    /// default transport (QUIC, then TLS over TCP after two failures) the
+    /// next attempt goes straight to TLS, which a network that blocks UDP
+    /// would otherwise reach only after two QUIC timeouts.
+    pub fn input_ended(&self) {
+        self.shared.input_ended.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the feed for `key` can take a message now: it does not exist
+    /// yet (the first message creates it), or holds and queues less than it
+    /// can. A caller with many messages sends while this is true.
+    pub fn has_room(&self, key: &str) -> bool {
+        let Some(feed) = self.shared.feeds.lock().unwrap().get(key).cloned() else { return true };
+        match feed.state.load(Ordering::Relaxed) {
+            OPEN_OK => feed.writer.lock().unwrap().as_ref().is_none_or(|(tx, _)| tx.capacity() > 0),
+            PENDING => feed.held.lock().unwrap().len() < HOLD_MAX,
+            _ => true,
+        }
     }
 
     /// Writes one message to its feed. Returns true once the feed's writer
@@ -1140,7 +1164,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
         let use_quic = match s.transport.as_str() {
             "tcp" => false,
             "quic" => true,
-            _ => quic_failures < 2,
+            _ => quic_failures < 2 && !shared.input_ended.load(Ordering::Relaxed),
         };
         let (mut link, mut incoming) = match dial(&dialer, use_quic).await {
             Ok(l) => l,
@@ -1819,53 +1843,63 @@ mod tests {
         })
     }
 
+    /// Every DATA frame the gateway got once `output` has ended.
+    async fn data_frames(output: tokio::task::JoinHandle<std::io::Result<()>>, seen: &mut mpsc::UnboundedReceiver<(u8, Vec<u8>)>) -> Vec<Vec<u8>> {
+        tokio::time::timeout(Duration::from_secs(30), output).await.expect("the output did not end").unwrap().unwrap();
+        let mut data = Vec::new();
+        while let Ok(Some((t, p))) = tokio::time::timeout(Duration::from_millis(500), seen.recv()).await {
+            if t == STREAM && p[2] == DATA {
+                data.push(p);
+            }
+        }
+        data
+    }
+
     // A capture can end before the gateway has even connected, and a mode only
     // the gateway takes has nowhere else to go: its messages must wait.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_short_replay_is_sent_once_a_late_gateway_connects() {
-        use crate::outputs::airframes::{run, AirframesRouter, AirframesTarget, Proto, Route};
         let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
-        let (endpoint, mut seen) = mock_gateway_with(Duration::from_millis(1500), ingests).await;
-        let dir = std::env::temp_dir().join(format!("xng-feed-test-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let router = AirframesRouter {
-            routes: vec![Route {
-                sdr_id: None,
-                mode: Mode::Ble,
-                target: AirframesTarget {
-                    host: String::new(),
-                    port: 0,
-                    proto: Proto::Gateway,
-                    station_id: "XX-TEST".into(),
-                    station_uuid: None,
-                },
-            }],
-            quic: Some(QuicSettings {
-                endpoint,
-                transport: "tcp".into(),
-                insecure: true,
-                credentials: Some(dir.join("credentials.json")),
-                ..Default::default()
-            }),
-            links: Vec::new(),
-        };
+        let (endpoint, mut seen) = mock_gateway_with(Duration::from_secs(1), ingests).await;
         let (tx, rx) = tokio::sync::broadcast::channel(16);
-        let output = tokio::spawn(run(rx, router));
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "tcp")));
         tx.send(test_message(Mode::Ble)).unwrap();
         drop(tx); // the capture ended before the handshake did
-        tokio::time::timeout(Duration::from_secs(30), output).await.expect("the output did not end").unwrap().unwrap();
-        let mut data = None;
-        while let Ok(Some((t, p))) = tokio::time::timeout(Duration::from_millis(300), seen.recv()).await {
-            if t == STREAM && p[2] == DATA {
-                data = Some(p);
-            }
+        let data = data_frames(output, &mut seen).await;
+        assert_eq!(data.len(), 1, "the first detection never reached the gateway");
+        assert!(String::from_utf8_lossy(&data[0]).contains("XX-TEST"));
+    }
+
+    // More than a feed holds while the gateway decides on it, and all of it
+    // there before the gateway is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_long_replay_keeps_its_tail() {
+        let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
+        let (endpoint, mut seen) = mock_gateway_with(Duration::from_secs(1), ingests).await;
+        let (tx, rx) = tokio::sync::broadcast::channel(2048);
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "tcp")));
+        for _ in 0..600 {
+            tx.send(test_message(Mode::Ble)).unwrap();
         }
-        let data = data.expect("the first detection never reached the gateway");
-        assert!(String::from_utf8_lossy(&data).contains("XX-TEST"));
+        drop(tx);
+        assert_eq!(data_frames(output, &mut seen).await.len(), 600);
+    }
+
+    // The default transport tries QUIC first, twice, before TLS over TCP. A
+    // replay that has ended does not wait for that.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replay_that_ended_skips_quic_for_a_gateway_reached_over_tls() {
+        let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
+        let (endpoint, mut seen) = mock_gateway_with(Duration::ZERO, ingests).await;
+        let (tx, rx) = tokio::sync::broadcast::channel(16);
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "auto")));
+        tx.send(test_message(Mode::Ble)).unwrap();
+        drop(tx);
+        assert_eq!(data_frames(output, &mut seen).await.len(), 1);
     }
 
     /// A router with one gateway-only route for `Mode::Ble`, uplinked to `endpoint`.
-    fn gateway_only_router(endpoint: String) -> crate::outputs::airframes::AirframesRouter {
+    fn gateway_only_router(endpoint: String, transport: &str) -> crate::outputs::airframes::AirframesRouter {
         use crate::outputs::airframes::{AirframesRouter, AirframesTarget, Proto, Route};
         let dir = std::env::temp_dir().join(format!("xng-feed-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1883,7 +1917,7 @@ mod tests {
             }],
             quic: Some(QuicSettings {
                 endpoint,
-                transport: "tcp".into(),
+                transport: transport.into(),
                 insecure: true,
                 credentials: Some(dir.join("credentials.json")),
                 ..Default::default()
@@ -1899,7 +1933,7 @@ mod tests {
         let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
         let (endpoint, mut seen) = mock_gateway_with(Duration::from_millis(500), ingests).await;
         let (tx, rx) = tokio::sync::broadcast::channel(16);
-        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint)));
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "tcp")));
         tx.send(test_message(Mode::Ble)).unwrap();
         // The bus stays open: the data must arrive anyway.
         let data = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1923,12 +1957,14 @@ mod tests {
     async fn an_unreachable_gateway_holds_up_the_end_for_a_bounded_time() {
         let (tx, rx) = tokio::sync::broadcast::channel(16);
         // Port 1 refuses.
-        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router("localhost:1".into())));
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router("localhost:1".into(), "tcp")));
         tx.send(test_message(Mode::Ble)).unwrap();
         drop(tx);
         let started = Instant::now();
         tokio::time::timeout(Duration::from_secs(30), output).await.expect("the output did not end").unwrap().unwrap();
-        assert!(started.elapsed() < Duration::from_secs(15), "{:?}", started.elapsed());
+        // It waited, and not for ever.
+        let took = started.elapsed();
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(15), "{took:?}");
     }
 
     /// The point of declaring feeds: the gateway has a station's feed, and

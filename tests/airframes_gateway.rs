@@ -2,7 +2,6 @@
 //! detections must still arrive. Against the real binary and a mock gateway
 //! that starts its handshake late.
 
-use std::io::Write as _;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -81,16 +80,24 @@ fn mock_gateway(delay: Duration) -> (String, mpsc::Receiver<(u8, Vec<u8>)>) {
 }
 
 /// Run `xng <args>` with the Airframes feed pointed at a gateway that
-/// connects late, and return the DATA frames it got.
-fn data_frames_from(args: &[&str]) -> Vec<Vec<u8>> {
+/// connects late, and return the DATA frames it got and how many messages
+/// the command decoded (its own JSONL output).
+fn data_frames_from(args: &[&str]) -> (Vec<Vec<u8>>, usize) {
     let (endpoint, seen) = mock_gateway(Duration::from_secs(2));
     let state = std::env::temp_dir().join(format!("xng-gateway-test-{}-{}", std::process::id(), args[0]));
     std::fs::create_dir_all(&state).unwrap();
+    let jsonl = state.join("decoded.jsonl");
     let mut child = Command::new(env!("CARGO_BIN_EXE_xng"))
         .args(args)
+        .arg("--jsonl")
+        .arg(&jsonl)
         .args(["--feed-airframes", "--station-id", "XX-TEST", "--airframes-drones"])
         .args(["--airframes-transport", "tls", "--airframes-quic-insecure", "--airframes-quic-endpoint", &endpoint])
         .env("XNG_STATE_DIR", &state)
+        // The uplink keeps an instance id under the config directory.
+        .env("XDG_CONFIG_HOME", &state)
+        .env("APPDATA", &state)
+        .env("HOME", &state)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -107,22 +114,30 @@ fn data_frames_from(args: &[&str]) -> Vec<Vec<u8>> {
         std::thread::sleep(Duration::from_millis(50));
     };
     assert!(status.success(), "{}: {status}", args[0]);
-    let _ = std::io::stdout().flush();
-    let data = seen.try_iter().filter(|(t, p)| *t == STREAM && p[2] == DATA).map(|(_, p)| p).collect();
+    // The mock hands frames over from its own thread.
+    let mut data = Vec::new();
+    while let Ok((t, p)) = seen.recv_timeout(Duration::from_millis(500)) {
+        if t == STREAM && p[2] == DATA {
+            data.push(p);
+        }
+    }
+    let decoded = std::fs::read_to_string(&jsonl).unwrap_or_default().lines().count();
     let _ = std::fs::remove_dir_all(&state);
-    data
+    (data, decoded)
 }
 
 #[test]
 fn a_short_wifi_capture_reaches_a_gateway_that_connects_late() {
     let pcap = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/xng-wifi/tests/data/odid_wifi_sample.pcap");
-    let data = data_frames_from(&["wifi", "--pcap", pcap]);
-    assert!(!data.is_empty(), "no detection reached the gateway");
+    let (data, decoded) = data_frames_from(&["wifi", "--pcap", pcap]);
+    assert!(decoded > 0, "the capture decoded nothing");
+    assert_eq!(data.len(), decoded, "detections that reached the gateway, of those decoded");
 }
 
 #[test]
 fn a_short_bluetooth_capture_reaches_a_gateway_that_connects_late() {
     let pcapng = concat!(env!("CARGO_MANIFEST_DIR"), "/crates/xng-mode-rid-bt/tests/data/odid_bt5_lr_sample.pcapng");
-    let data = data_frames_from(&["decode", "--mode", "rid-bt", pcapng]);
-    assert!(!data.is_empty(), "no detection reached the gateway");
+    let (data, decoded) = data_frames_from(&["decode", "--mode", "rid-bt", pcapng]);
+    assert!(decoded > 0, "the capture decoded nothing");
+    assert_eq!(data.len(), decoded, "detections that reached the gateway, of those decoded");
 }
