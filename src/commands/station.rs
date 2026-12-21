@@ -298,7 +298,7 @@ impl AirframesToml {
                                 "{at}: `gateway://` needs the feed gateway, which `transport = \"ports\"` turns off; use {usable}"
                             ));
                         }
-                        Err(e) => return Err(format!("{at}: `gateway://` needs the feed gateway, but {e:#}")),
+                        Err(e) => return Err(format!("{at}: `gateway://` needs the feed gateway: {e:#}")),
                     }
                 }
                 // `gateway://` sends to the feed gateway whatever host it names.
@@ -1313,7 +1313,7 @@ mode = "sonde"
     fn a_gateway_target_needs_settings_that_make_an_uplink() {
         let gateway = "gateway://feed.airframes.io:5573";
         let err = check_sonde("transport = \"tcp\"", gateway).unwrap_err();
-        assert!(err.contains("[outputs.airframes.sonde]") && err.contains("transport"), "{err}");
+        assert!(err.contains("[outputs.airframes.sonde]") && err.contains("got \"tcp\""), "{err}");
         let err = check_sonde("quic-ca = \"ca.pem\"\nquic-insecure = true", gateway).unwrap_err();
         assert!(err.contains("[outputs.airframes.sonde]") && err.contains("mutually exclusive"), "{err}");
         // Each of the two alone makes one, as does every named transport.
