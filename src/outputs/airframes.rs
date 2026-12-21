@@ -675,10 +675,6 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
             // --hfdl-corrupted-pdus) are for local outputs, never the feed.
             Ok(msg) if matches!(&msg.body, xng_types::MessageBody::Hfdl { kind, .. } if xng_mode_hfdl::is_diagnostic_kind(kind)) => {}
             Ok(msg) => {
-                // Those that waited go first.
-                if let Some(up) = &uplink {
-                    send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
-                }
                 let sdr_id = msg.source.sdr.as_ref().map(|s| s.id.as_str());
                 // Targets under one station id share one serialization.
                 let mut line: Option<(String, Option<String>, Option<Vec<u8>>)> = None;
@@ -860,13 +856,14 @@ type Waiting = (Arc<Message>, Option<String>, AirframesTarget, std::time::Instan
 /// gateway was down for a long while): it is dropped, not sent late.
 const WAITING_STALE: Duration = Duration::from_secs(60);
 
-/// How many messages may wait for the gateway to connect.
-const WAITING_MAX: usize = 4096;
+/// How many messages may wait for the gateway to connect: a replay of a
+/// capture file has its whole length waiting while the gateway dials.
+const WAITING_MAX: usize = 16384;
 
 /// How long the end of the input waits for a gateway that is still
 /// connecting, and for the feed to take what waits, so that an exit with no
-/// network is held up by that much and no more. Under the 20 s that `wifi`
-/// and `extern` give their outputs to finish.
+/// network is held up by that much and no more. Longer than the path from a
+/// UDP-blocked network to TLS over TCP (about 10 s), and bounded.
 const GATEWAY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
 
 /// Send what waited, once the gateway is connected.
@@ -876,27 +873,31 @@ fn send_waiting(
     via_quic: &mut u64,
     dropped: &mut u64,
 ) {
+    // Stale ones go whether or not the gateway is up, so a gateway that does
+    // not come back does not keep them.
+    let before = waiting.len();
+    waiting.retain(|(.., queued)| queued.elapsed() <= WAITING_STALE);
+    *dropped += (before - waiting.len()) as u64;
     if waiting.is_empty() || !up.connected() {
         return;
     }
-    while let Some((msg, sdr_id, target, queued)) = waiting.front() {
-        if queued.elapsed() > WAITING_STALE {
-            *dropped += 1;
-            waiting.pop_front();
-            continue;
-        }
-        // The feed holds only so many before the gateway opens it: the rest
-        // stay, in order, for the next call.
-        if !up.has_room(&message_feed_key(msg, sdr_id.as_deref(), target)) {
-            return;
-        }
-        let (msg, sdr_id, target, _) = waiting.pop_front().expect("just seen");
-        if quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
+    // The feed holds only so many before the gateway opens it. A message for a
+    // feed with no room stays, in order, for the next call, and does not hold
+    // back those for other feeds.
+    let mut full = std::collections::HashSet::new();
+    let mut kept = std::collections::VecDeque::with_capacity(waiting.len());
+    for (msg, sdr_id, target, queued) in waiting.drain(..) {
+        let key = message_feed_key(&msg, sdr_id.as_deref(), &target);
+        if full.contains(&key) || !up.has_room(&key) {
+            full.insert(key);
+            kept.push_back((msg, sdr_id, target, queued));
+        } else if quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
             *via_quic += 1;
         } else {
             *dropped += 1;
         }
     }
+    *waiting = kept;
 }
 
 /// The key of the feed a message goes to (see [`quic_send`]).

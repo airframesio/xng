@@ -585,6 +585,8 @@ struct Shared {
     /// The input is over: do not spend time on QUIC attempts when TLS over
     /// TCP is the fallback (see [`Uplink::input_ended`]).
     input_ended: AtomicBool,
+    /// Wakes a QUIC dial that is under way when the input ends.
+    ended: tokio::sync::Notify,
 }
 
 impl Shared {
@@ -617,6 +619,7 @@ impl Uplink {
             started: Instant::now(),
             writers: Mutex::new(Vec::new()),
             input_ended: AtomicBool::new(false),
+            ended: tokio::sync::Notify::new(),
         });
         *current().lock().unwrap() = Arc::downgrade(&shared);
         spawn_clock_watch(shared.clone());
@@ -645,9 +648,11 @@ impl Uplink {
     /// The input has ended and messages still wait for the gateway. With the
     /// default transport (QUIC, then TLS over TCP after two failures) the
     /// next attempt goes straight to TLS, which a network that blocks UDP
-    /// would otherwise reach only after two QUIC timeouts.
+    /// would otherwise reach only after two QUIC timeouts. A QUIC dial that
+    /// is under way is given up for it.
     pub fn input_ended(&self) {
         self.shared.input_ended.store(true, Ordering::Relaxed);
+        self.shared.ended.notify_one();
     }
 
     /// Whether the feed for `key` can take a message now: it does not exist
@@ -1166,7 +1171,16 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
             "quic" => true,
             _ => quic_failures < 2 && !shared.input_ended.load(Ordering::Relaxed),
         };
-        let (mut link, mut incoming) = match dial(&dialer, use_quic).await {
+        let dialed = if use_quic && s.transport == "auto" {
+            tokio::select! {
+                r = dial(&dialer, true) => r,
+                // Not a failure of QUIC: the next pass goes to TLS.
+                _ = shared.ended.notified() => continue,
+            }
+        } else {
+            dial(&dialer, use_quic).await
+        };
+        let (mut link, mut incoming) = match dialed {
             Ok(l) => l,
             Err(e) => {
                 if use_quic {
@@ -1784,6 +1798,16 @@ mod tests {
     /// [`mock_gateway`] that only starts the handshake after `delay`, and
     /// lists `ingests`.
     async fn mock_gateway_with(delay: Duration, ingests: Value) -> (String, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
+        mock_gateway_opening(delay, ingests, None).await
+    }
+
+    /// [`mock_gateway_with`] that never answers the OPEN of a feed whose
+    /// key contains `never_open`.
+    async fn mock_gateway_opening(
+        delay: Duration,
+        ingests: Value,
+        never_open: Option<&'static str>,
+    ) -> (String, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.key_pair.serialize_der().into());
@@ -1811,6 +1835,9 @@ mod tests {
                     });
                     w.write_all(&frame(WELCOME, welcome.to_string().as_bytes())).await.unwrap();
                 } else if t == STREAM && p[2] == OPEN {
+                    if never_open.is_some_and(|k| String::from_utf8_lossy(&p[6..]).contains(k)) {
+                        continue;
+                    }
                     let id = u16::from_be_bytes([p[0], p[1]]);
                     let opened = json!({ "ok": true, "feed_id": "fd_abc", "ownership": "owned" });
                     w.write_all(&stream_frame(id, OPENED, opened.to_string().as_bytes())).await.unwrap();
@@ -1826,10 +1853,15 @@ mod tests {
 
     /// A message of `mode`, for a gateway that takes it in the xng format.
     fn test_message(mode: Mode) -> Arc<xng_types::Message> {
+        test_message_n(mode, 0)
+    }
+
+    /// [`test_message`] numbered `n` (its frequency).
+    fn test_message_n(mode: Mode, n: u64) -> Arc<xng_types::Message> {
         Arc::new(xng_types::Message {
             mode,
             timestamp: chrono::Utc::now(),
-            frequency_hz: 0,
+            frequency_hz: n,
             signal: Default::default(),
             decode: xng_types::DecodeQuality { crc_ok: true, fec_corrected: None, errors: None },
             body: xng_types::MessageBody::Hfdl { kind: "test".into(), details: json!({}) },
@@ -1878,11 +1910,37 @@ mod tests {
         let (endpoint, mut seen) = mock_gateway_with(Duration::from_secs(1), ingests).await;
         let (tx, rx) = tokio::sync::broadcast::channel(2048);
         let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "tcp")));
-        for _ in 0..600 {
-            tx.send(test_message(Mode::Ble)).unwrap();
+        for n in 0..600 {
+            tx.send(test_message_n(Mode::Ble, n)).unwrap();
         }
         drop(tx);
-        assert_eq!(data_frames(output, &mut seen).await.len(), 600);
+        let sent: Vec<u64> = data_frames(output, &mut seen).await.iter().map(|p| numbered(p)).collect();
+        assert_eq!(sent, (0..600).collect::<Vec<u64>>(), "every message, in order");
+    }
+
+    /// The number a [`test_message_n`] carries, from a DATA frame (stream id,
+    /// kind and length, then the capture time and the message).
+    fn numbered(frame: &[u8]) -> u64 {
+        let v: Value = serde_json::from_slice(&frame[6 + 8..]).unwrap();
+        v["message"]["frequency_hz"].as_u64().unwrap()
+    }
+
+    // One feed the gateway never opens holds 256 and then has no room; the
+    // messages of the feeds behind it in the queue must still go.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_with_no_room_does_not_hold_back_the_others() {
+        let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
+        let (endpoint, mut seen) = mock_gateway_opening(Duration::from_millis(500), ingests, Some("XX-STUCK")).await;
+        let router = gateway_only_router_for(endpoint, "tcp", &["XX-STUCK", "XX-FREE"]);
+        let (tx, rx) = tokio::sync::broadcast::channel(2048);
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, router));
+        for n in 0..300 {
+            tx.send(test_message_n(Mode::Ble, n)).unwrap();
+        }
+        drop(tx);
+        let data = data_frames(output, &mut seen).await;
+        let free = data.iter().filter(|p| String::from_utf8_lossy(p).contains("XX-FREE")).count();
+        assert_eq!(free, 300, "the free feed got {free} of 300");
     }
 
     // The default transport tries QUIC first, twice, before TLS over TCP. A
@@ -1893,6 +1951,8 @@ mod tests {
         let (endpoint, mut seen) = mock_gateway_with(Duration::ZERO, ingests).await;
         let (tx, rx) = tokio::sync::broadcast::channel(16);
         let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "auto")));
+        // The first dial, over QUIC, is under way when the input ends.
+        tokio::time::sleep(Duration::from_millis(300)).await;
         tx.send(test_message(Mode::Ble)).unwrap();
         drop(tx);
         assert_eq!(data_frames(output, &mut seen).await.len(), 1);
@@ -1900,21 +1960,29 @@ mod tests {
 
     /// A router with one gateway-only route for `Mode::Ble`, uplinked to `endpoint`.
     fn gateway_only_router(endpoint: String, transport: &str) -> crate::outputs::airframes::AirframesRouter {
+        gateway_only_router_for(endpoint, transport, &["XX-TEST"])
+    }
+
+    /// [`gateway_only_router`] with one target (so one feed) per station id.
+    fn gateway_only_router_for(endpoint: String, transport: &str, stations: &[&str]) -> crate::outputs::airframes::AirframesRouter {
         use crate::outputs::airframes::{AirframesRouter, AirframesTarget, Proto, Route};
         let dir = std::env::temp_dir().join(format!("xng-feed-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         AirframesRouter {
-            routes: vec![Route {
-                sdr_id: None,
-                mode: Mode::Ble,
-                target: AirframesTarget {
-                    host: String::new(),
-                    port: 0,
-                    proto: Proto::Gateway,
-                    station_id: "XX-TEST".into(),
-                    station_uuid: None,
-                },
-            }],
+            routes: stations
+                .iter()
+                .map(|station| Route {
+                    sdr_id: None,
+                    mode: Mode::Ble,
+                    target: AirframesTarget {
+                        host: String::new(),
+                        port: 0,
+                        proto: Proto::Gateway,
+                        station_id: (*station).into(),
+                        station_uuid: None,
+                    },
+                })
+                .collect(),
             quic: Some(QuicSettings {
                 endpoint,
                 transport: transport.into(),
