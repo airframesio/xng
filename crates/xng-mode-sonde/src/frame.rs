@@ -642,6 +642,10 @@ pub fn decode_frame(frame: &[u8]) -> Result<Rs41Frame, DecodeError> {
 }
 
 fn pos_datetime(b: &[u8]) -> Option<(GpsPos, chrono::DateTime<chrono::Utc>)> {
+    // Chrono permits an extra second at :59, but this byte is hundredths.
+    if b[25] >= 100 {
+        return None;
+    }
     let date = chrono::NaiveDate::from_ymd_opt(u16le(b, 18)?.into(), b[20].into(), b[21].into())?;
     let utc = date.and_hms_milli_opt(
         b[22].into(),

@@ -178,7 +178,7 @@ fn posdatetime_is_a_single_crc_checked_utc_fix() {
     let start = 0x93;
     bytes.copy_within(0x114..0x126, start + 2);
     bytes[start..start + 2].copy_from_slice(&[0x82, 0x26]);
-    bytes[start + 20..start + 28].copy_from_slice(&[0xea, 7, 12, 20, 23, 59, 58, 37]);
+    bytes[start + 20..start + 28].copy_from_slice(&[0xea, 7, 12, 20, 23, 59, 59, 37]);
     bytes[start + 28..].fill(0);
     let seal = |b: &mut [u8]| {
         let crc = crc16(&b[start + 2..start + 40]);
@@ -192,7 +192,7 @@ fn posdatetime_is_a_single_crc_checked_utc_fix() {
     assert_eq!(f.ref_datetime.as_deref(), Some("UTC"));
     assert_eq!(
         f.datetime.unwrap().to_rfc3339(),
-        "2026-12-20T23:59:58.370+00:00"
+        "2026-12-20T23:59:59.370+00:00"
     );
     assert!(f.gps_time.is_none());
     bytes[start + 27] = 38;
