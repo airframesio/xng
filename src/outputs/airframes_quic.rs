@@ -1798,15 +1798,16 @@ mod tests {
     /// [`mock_gateway`] that only starts the handshake after `delay`, and
     /// lists `ingests`.
     async fn mock_gateway_with(delay: Duration, ingests: Value) -> (String, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
-        mock_gateway_opening(delay, ingests, None).await
+        mock_gateway_opening(delay, ingests, None, Duration::ZERO).await
     }
 
     /// [`mock_gateway_with`] that never answers the OPEN of a feed whose
-    /// key contains `never_open`.
+    /// key contains `never_open`, and that takes `open_after` to answer the others.
     async fn mock_gateway_opening(
         delay: Duration,
         ingests: Value,
         never_open: Option<&'static str>,
+        open_after: Duration,
     ) -> (String, mpsc::UnboundedReceiver<(u8, Vec<u8>)>) {
         let _ = rustls::crypto::ring::default_provider().install_default();
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -1838,6 +1839,7 @@ mod tests {
                     if never_open.is_some_and(|k| String::from_utf8_lossy(&p[6..]).contains(k)) {
                         continue;
                     }
+                    tokio::time::sleep(open_after).await;
                     let id = u16::from_be_bytes([p[0], p[1]]);
                     let opened = json!({ "ok": true, "feed_id": "fd_abc", "ownership": "owned" });
                     w.write_all(&stream_frame(id, OPENED, opened.to_string().as_bytes())).await.unwrap();
@@ -1930,7 +1932,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_feed_with_no_room_does_not_hold_back_the_others() {
         let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
-        let (endpoint, mut seen) = mock_gateway_opening(Duration::from_millis(500), ingests, Some("XX-STUCK")).await;
+        let (endpoint, mut seen) = mock_gateway_opening(Duration::from_millis(500), ingests, Some("XX-STUCK"), Duration::ZERO).await;
         let router = gateway_only_router_for(endpoint, "tcp", &["XX-STUCK", "XX-FREE"]);
         let (tx, rx) = tokio::sync::broadcast::channel(2048);
         let output = tokio::spawn(crate::outputs::airframes::run(rx, router));
@@ -1941,6 +1943,24 @@ mod tests {
         let data = data_frames(output, &mut seen).await;
         let free = data.iter().filter(|p| String::from_utf8_lossy(p).contains("XX-FREE")).count();
         assert_eq!(free, 300, "the free feed got {free} of 300");
+    }
+
+    // A gateway that is connected but has not yet opened a feed takes 256
+    // messages for it; the rest wait for it, in order, and are not dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_feed_still_opening_keeps_what_does_not_fit_its_hold() {
+        let ingests = json!([{ "format": XNG_FORMAT, "mode": Mode::Ble.as_str() }]);
+        let (endpoint, mut seen) = mock_gateway_opening(Duration::ZERO, ingests, None, Duration::from_millis(500)).await;
+        let (tx, rx) = tokio::sync::broadcast::channel(2048);
+        let output = tokio::spawn(crate::outputs::airframes::run(rx, gateway_only_router(endpoint, "tcp")));
+        // Connected, with nothing waiting.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for n in 0..300 {
+            tx.send(test_message_n(Mode::Ble, n)).unwrap();
+        }
+        drop(tx);
+        let sent: Vec<u64> = data_frames(output, &mut seen).await.iter().map(|p| numbered(p)).collect();
+        assert_eq!(sent, (0..300).collect::<Vec<u64>>(), "every message, in order");
     }
 
     // The default transport tries QUIC first, twice, before TLS over TCP. A

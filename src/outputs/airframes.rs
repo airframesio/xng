@@ -683,10 +683,13 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                 for target in &targets {
                     if let (Some(up), true) = (&uplink, via_gateway(target)) {
                         // A gateway-only mode has no other way to go: behind
-                        // what waits (to keep the order) or before the gateway
-                        // is connected, it waits too.
+                        // what waits (to keep the order), before the gateway
+                        // is connected, or while its feed has no room, it
+                        // waits too.
                         if target.proto == Proto::Gateway
-                            && (!waiting.is_empty() || !up.connected())
+                            && (!waiting.is_empty()
+                                || !up.connected()
+                                || !up.has_room(&message_feed_key(&msg, sdr_id, target)))
                             && waiting.len() < WAITING_MAX
                         {
                             waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
