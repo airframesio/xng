@@ -24,7 +24,7 @@ pub mod ulcs;
 use chrono::Utc;
 use num_complex::Complex;
 use xng_dsp::rs::ReedSolomon;
-use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, Oversample, SharedDdc};
+use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, FastConvPlan, Oversample, SharedDdc};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// Internal channel rate (≈4.76 samples/symbol).
@@ -436,8 +436,11 @@ impl Vdl2MultiChannelDecoder {
     /// decimation (44/44 off-air at every tuning offset, the same 50%-decode
     /// SNR) at about half its CPU (PERF-20).
     pub fn new(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
-        if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
-            return Ok(d);
+        // `XNG_FASTCONV=0` keeps the channelizer (for A/B runs).
+        if xng_dsp::fastconv::enabled() {
+            if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
+                return Ok(d);
+            }
         }
         let channel_rate = channel_rate_for(input_rate);
         let front = match ChannelizedDdc::with_oversample(
@@ -575,6 +578,49 @@ impl Vdl2MultiChannelDecoder {
         self.samples_seen += input.len() as u64;
         self.front.process(input, &mut self.channel_bufs);
         self.run_backs()
+    }
+
+    /// What VDL2 needs from a fast-convolution front end at `input_rate`,
+    /// (output rate, passband): for planning a block geometry shared with
+    /// other modes ([`FastConvPlan::for_channels`]).
+    pub fn fastconv_use(input_rate: f64) -> (f64, f64) {
+        (channel_rate_for(input_rate), CHANNELIZER_PASSBAND_HZ)
+    }
+
+    /// Fast-convolution front end on a block geometry shared with other
+    /// consumers of the capture: feed it with [`Self::process_spectrum`].
+    pub fn new_on_plan(plan: FastConvPlan, offsets: &[f64]) -> Result<Self, String> {
+        let input_rate = plan.input_rate;
+        let channel_rate = channel_rate_for(input_rate);
+        let front = Front::FastConv(FastConvDdc::with_plan(plan, channel_rate, offsets, CHANNELIZER_PASSBAND_HZ)?);
+        Ok(Self::with_front(front, input_rate, channel_rate, offsets.len()))
+    }
+
+    /// The fast-convolution front end, when this decoder has one (to
+    /// transform a shared block for [`Self::process_spectrum`]).
+    pub fn fastconv(&self) -> Option<&FastConvDdc> {
+        match &self.front {
+            Front::FastConv(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// [`Self::process`] from a shared block's transform: block `index` of
+    /// the stream, its [`FastConvDdc::transform`], and how many radio
+    /// samples it added (for the frames' timing). Errors when the front end
+    /// isn't a fast convolution.
+    pub fn process_spectrum(
+        &mut self,
+        index: u64,
+        bins: &[Complex<f32>],
+        new_samples: usize,
+    ) -> Result<Vec<(usize, Vec<Vdl2Frame>)>, String> {
+        let Front::FastConv(f) = &mut self.front else {
+            return Err("process_spectrum needs a fast-convolution front end".into());
+        };
+        f.process_bins(index, bins, &mut self.channel_bufs);
+        self.samples_seen += new_samples as u64;
+        Ok(self.run_backs())
     }
 
     /// End of input: decode what the front end still holds (the fast

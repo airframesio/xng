@@ -63,7 +63,7 @@ use std::collections::VecDeque;
 use xng_dsp::{lowpass_taps, Fir, Nco};
 
 const BAUD: f64 = 2400.0;
-const SAMPLES_PER_BIT: usize = 10;
+pub(crate) const SAMPLES_PER_BIT: usize = 10;
 const TONE_MID_HZ: f64 = 1800.0;
 const AUDIO_LPF_CUTOFF: f64 = 1300.0;
 /// Sizing here is set by **sensitivity**, not by image rejection: 51 taps
@@ -127,6 +127,10 @@ const CAM_UPDATE: usize = 16;
 const MF_HALF: usize = SAMPLES_PER_BIT;
 /// Filtered samples kept for the matched filter (two bits plus slack).
 const HIST: usize = 64;
+/// Filtered samples kept per channel for burst-buffered timing retry on CRC
+/// failures (1.2 s at 24 kHz = ~230 KB/channel; covers the longest ~0.83 s
+/// ACARS block plus pre-key lead-in).
+const RETRY_RING: usize = 28_800;
 /// MSK phase loop gains per bit (proportional, integral). Picked on the
 /// Opflasher recording with added noise (the most frames at every level;
 /// 0.1 / 0.005 lost one frame at 40 dB and two at 0 dB). The simulated burst
@@ -253,8 +257,14 @@ impl MskDetector {
     }
 
     /// Store one filtered sample; emit the decisions whose window is now
-    /// complete.
-    fn push(&mut self, y: Complex<f32>, bits: &mut Vec<u8>, mut soft: Option<&mut Vec<f32>>) {
+    /// complete, optionally recording each bit's filtered-stream position.
+    fn push(
+        &mut self,
+        y: Complex<f32>,
+        bits: &mut Vec<u8>,
+        mut soft: Option<&mut Vec<f32>>,
+        mut pos: Option<&mut Vec<u64>>,
+    ) {
         self.hist[(self.n % HIST as u64) as usize] = y;
         self.n += 1;
         while let Some(&t) = self.pending.front() {
@@ -286,6 +296,9 @@ impl MskDetector {
             self.amp += 0.05 * (mag - self.amp);
             if let Some(soft) = soft.as_deref_mut() {
                 soft.push(u.re.abs() / self.amp.max(1e-9) * 5.0);
+            }
+            if let Some(pos) = pos.as_deref_mut() {
+                pos.push(t.round().max(0.0) as u64);
             }
             bits.push((u.re >= 0.0) as u8);
         }
@@ -323,6 +336,8 @@ pub struct MskDemod {
     squelch: Squelch,
     am: CoherentAm,
     msk: MskDetector,
+    /// Circular history of recent `filtered` samples for fixed-clock retry.
+    retry_ring: Vec<Complex<f32>>,
 }
 
 impl MskDemod {
@@ -344,6 +359,7 @@ impl MskDemod {
             squelch: Squelch::new(),
             am: CoherentAm::new(),
             msk: MskDetector::new(),
+            retry_ring: vec![Complex::new(0.0, 0.0); RETRY_RING],
         }
     }
 
@@ -372,7 +388,29 @@ impl MskDemod {
     /// burst's typical size (about 5 on a clean signal), so small means the
     /// decision was close. The deframer uses it to find the bits most likely
     /// to be wrong (see [`crate::frame`]).
-    pub fn process_soft(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>, mut soft: Option<&mut Vec<f32>>) {
+    pub fn process_soft(&mut self, input: &[Complex<f32>], bits: &mut Vec<u8>, soft: Option<&mut Vec<f32>>) {
+        self.process_soft_inner(input, bits, soft, None);
+    }
+
+    /// Like [`Self::process_soft`], also recording each bit's filtered-stream
+    /// sample index for burst-buffered timing retry.
+    pub(crate) fn process_soft_tagged(
+        &mut self,
+        input: &[Complex<f32>],
+        bits: &mut Vec<u8>,
+        soft: &mut Vec<f32>,
+        pos: &mut Vec<u64>,
+    ) {
+        self.process_soft_inner(input, bits, Some(soft), Some(pos));
+    }
+
+    fn process_soft_inner(
+        &mut self,
+        input: &[Complex<f32>],
+        bits: &mut Vec<u8>,
+        mut soft: Option<&mut Vec<f32>>,
+        mut bit_pos: Option<&mut Vec<u64>>,
+    ) {
         // Coherent AM → DC block → complex, mixed down by the tone midpoint.
         self.mixed.clear();
         for x in input {
@@ -422,7 +460,8 @@ impl MskDemod {
 
         for &y in &self.filtered {
             let pos = self.msk.n;
-            self.msk.push(y, bits, soft.as_deref_mut());
+            self.retry_ring[(pos % RETRY_RING as u64) as usize] = y;
+            self.msk.push(y, bits, soft.as_deref_mut(), bit_pos.as_deref_mut());
 
             // Frequency discriminator for the timing loop only: the imaginary
             // part of y·conj(prev) over its magnitude is sin(Δφ), whose sign
@@ -472,6 +511,55 @@ impl MskDemod {
     /// Noise-floor estimate in dBFS (envelope power over silence).
     pub fn noise_dbfs(&self) -> f32 {
         10.0 * self.noise.max(1e-12).log10()
+    }
+
+    /// Current end index of the filtered-sample stream.
+    pub(crate) fn filtered_pos(&self) -> u64 {
+        self.msk.n
+    }
+
+    /// Copy the buffered `filtered` samples spanning `[start, end)` into `out`.
+    pub(crate) fn copy_filtered_window(&self, start: u64, end: u64, out: &mut Vec<Complex<f32>>) {
+        out.clear();
+        let avail_end = self.msk.n;
+        let avail_start = avail_end.saturating_sub(RETRY_RING as u64);
+        let lo = start.max(avail_start);
+        let hi = end.min(avail_end);
+        if hi <= lo {
+            return;
+        }
+        out.reserve((hi - lo) as usize);
+        let ring_len = RETRY_RING as u64;
+        let mut idx = lo;
+        while idx < hi {
+            let off = (idx % ring_len) as usize;
+            let take = ((hi - idx) as usize).min(RETRY_RING - off);
+            out.extend_from_slice(&self.retry_ring[off..off + take]);
+            idx += take as u64;
+        }
+    }
+
+    /// Re-demodulate a buffered slice of `filtered` samples using a fresh
+    /// coherent [`MskDetector`] on a fixed `SAMPLES_PER_BIT` clock at sub-bit
+    /// phase `phase` (bypassing the noisy FM-discriminator timing loop).
+    pub(crate) fn demod_fixed_phase(
+        filtered: &[Complex<f32>],
+        phase: f64,
+        bits: &mut Vec<u8>,
+        soft: &mut Vec<f32>,
+    ) {
+        bits.clear();
+        soft.clear();
+        let mut msk = MskDetector::new();
+        let mut next_t = phase;
+        for &y in filtered {
+            let pos = msk.n as f64;
+            msk.push(y, bits, Some(soft), None);
+            if pos >= next_t {
+                msk.boundary(next_t);
+                next_t += SAMPLES_PER_BIT as f64;
+            }
+        }
     }
 }
 

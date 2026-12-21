@@ -865,7 +865,9 @@ impl ModeChannel {
 
     /// Decode a capture chunk into normalized messages.
     /// Returns (messages, frames_seen, frames_crc_ok).
-    fn process(&mut self, iq: &[Complex<f32>], freq: u64, prov: &Provenance) -> (Vec<Message>, u64, u64) {
+    /// `end` (only `finish`, for the modes it names) drains what the decoder
+    /// still buffers instead of taking `iq`.
+    fn process(&mut self, iq: &[Complex<f32>], freq: u64, prov: &Provenance, end: bool) -> (Vec<Message>, u64, u64) {
         match self {
             // Shared ACARS/VDL2 spans many channels and cannot be tagged with one
             // freq/provenance; `run` drives it directly and never gets here.
@@ -1093,7 +1095,7 @@ impl ModeChannel {
                 (msgs, seen, ok)
             }
             Self::DjiDroneid(dec) => {
-                let bursts = dec.process(iq);
+                let bursts = if end { dec.flush() } else { dec.process(iq) };
                 let seen = bursts.len() as u64;
                 let ok = bursts.iter().filter(|b| b.decoded()).count() as u64;
                 let msgs = bursts
@@ -1106,7 +1108,7 @@ impl ModeChannel {
                 // Every advertising packet on the channel counts as seen;
                 // the ones that are Remote ID and decode are the good ones.
                 let before = dec.packets_seen();
-                let msgs = dec.process(iq, prov);
+                let msgs = if end { dec.flush(prov) } else { dec.process(iq, prov) };
                 let ok = msgs.len() as u64;
                 (msgs, (dec.packets_seen() - before).max(ok), ok)
             }
@@ -1267,7 +1269,7 @@ impl ModeChannel {
             }
             Self::Ble(dec) => {
                 let seen_before = dec.frames_seen;
-                let frames = dec.process(iq);
+                let frames = if end { dec.flush() } else { dec.process(iq) };
                 let noise = dec.noise_dbfs();
                 let mut msgs: Vec<Message> = Vec::with_capacity(frames.len());
                 for f in &frames {
@@ -1281,7 +1283,7 @@ impl ModeChannel {
                 // "Seen" counts access codes of any LAP; "ok" the sightings
                 // that passed confirmation and were reported.
                 let seen_before = dec.frames_seen;
-                let sightings = dec.process(iq);
+                let sightings = if end { dec.flush() } else { dec.process(iq) };
                 let noise = dec.noise_dbfs();
                 let msgs: Vec<Message> = sightings
                     .iter()
@@ -1307,7 +1309,7 @@ impl ModeChannel {
             }
             Self::Ble5(dec) => {
                 let bad_before = dec.crc_failures;
-                let reports = dec.process(iq);
+                let reports = if end { dec.flush() } else { dec.process(iq) };
                 let ok = reports.len() as u64;
                 let seen = ok + (dec.crc_failures - bad_before);
                 let now = chrono::Utc::now();
@@ -1336,6 +1338,7 @@ impl ModeChannel {
     fn run(
         &mut self,
         iq: &[Complex<f32>],
+        block: Option<&xng_sdr::SharedBlock>,
         freqs: &[u64],
         base_index: usize,
         base: &SharedProvenance,
@@ -1371,21 +1374,46 @@ impl ModeChannel {
             out.push(ChannelOut { freq, level: scan.level_dbfs(), msgs, seen, ok });
             return;
         }
+        // On a capture cut into shared overlap-save blocks, a fast-convolution
+        // front end on the blocks' geometry reads the block's transform,
+        // computed once by whichever session needs it first.
         if let Self::AcarsShared(dec) = self {
-            let decoded = dec.process(iq);
+            let decoded = match shared_spectrum(block, dec.fastconv()) {
+                Some((b, bins)) => dec.process_spectrum(b.index, bins).expect("fast-convolution front end"),
+                None => dec.process(iq),
+            };
             acars_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
         if let Self::Vdl2Shared(dec) = self {
-            let decoded = dec.process(iq);
+            let decoded = match shared_spectrum(block, dec.fastconv()) {
+                Some((b, bins)) => {
+                    dec.process_spectrum(b.index, bins, b.real).expect("fast-convolution front end")
+                }
+                None => dec.process(iq),
+            };
             vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
         let freq = freqs[0];
         let prov = base.for_channel(base_index, freq, self.channel_rate());
-        let (msgs, seen, ok) = self.process(iq, freq, &prov);
+        let (msgs, seen, ok) = self.process(iq, freq, &prov, false);
         out.push(ChannelOut { freq, level: self.level(), msgs, seen, ok });
     }
+}
+
+/// A shared block and its transform, when `front` reads blocks of that
+/// geometry (a fallback front end with its own plan reads the samples).
+fn shared_spectrum<'b>(
+    block: Option<&'b xng_sdr::SharedBlock>,
+    front: Option<&xng_dsp::FastConvDdc>,
+) -> Option<(&'b xng_sdr::SharedBlock, &'b [Complex<f32>])> {
+    let (b, f) = (block?, front?);
+    let p = f.plan();
+    if p.n != b.samples.len() || p.v != b.overlap {
+        return None;
+    }
+    Some((b, b.spectrum.get_or_init(|| f.transform(&b.samples))))
 }
 
 /// One `ChannelOut` per channel of a multi-channel ACARS decoder from what
@@ -1465,12 +1493,34 @@ impl ModeChannel {
     /// Flush whatever a decoder holds at end of stream: DME's last pairs
     /// and an ident still being keyed, a sonde frame cut short, a navaid's
     /// last partial report interval, an EOT packet still held for its
-    /// trailer vote.
+    /// trailer vote, Bluetooth and DroneID packets not yet drained.
     fn finish(&mut self, freqs: &[u64], base_index: usize, base: &SharedProvenance, out: &mut Vec<ChannelOut>) {
+        // Bluetooth and DJI DroneID: drain what the decoder still holds, counted like a chunk.
+        if matches!(self, Self::Ble5(_) | Self::Ble(_) | Self::BtClassic(_) | Self::DjiDroneid(_) | Self::RidBt(_)) {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, self.channel_rate());
+            // Read first: flushing pads the DroneID buffer with zeros, which lowers the level.
+            let level = self.level();
+            let (msgs, seen, ok) = self.process(&[], freq, &prov, true);
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
         // Multi-channel ACARS: the fast-convolution front end's last partial block.
         if let Self::AcarsShared(dec) = self {
             let decoded = dec.finish();
             acars_shared_out(dec, decoded, freqs, base_index, base, out);
+            return;
+        }
+        // ACARS: failures the deframer still holds back.
+        if let Self::Acars(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_acars::CHANNEL_RATE);
+            let frames = dec.finish();
+            let (level, noise) = (dec.level_dbfs(), dec.noise_dbfs());
+            let seen = frames.len() as u64;
+            let ok = frames.iter().filter(|f| f.crc_ok).count() as u64;
+            let msgs = frames.iter().map(|f| xng_mode_acars::to_message(f, freq, level, noise, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
             return;
         }
         // VDL2: a timing retry, or a burst cut off, still waiting on samples.
@@ -2012,7 +2062,7 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
     let n_channels = decoders.len();
-    decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
+    decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, source.block_plan());
     decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)?;
     decoders = add_sonde_scanner(decoders, sample_rate, capture_center, &cfg)?;
     tracing::info!(
@@ -2186,11 +2236,36 @@ pub(crate) fn decode_loop(
     let mut dedup = DedupFilter::new();
     let mut ais_gate = AisGate::default();
 
+    // A shared capture cut into overlap-save blocks hands out whole blocks
+    // (their new samples are this session's IQ); a shared capture of plain
+    // chunks lends them; anything else is read into `buf`. No copy either way
+    // on a shared radio.
+    let block_mode = source.block_plan().is_some();
+    let lends = !block_mode && source.lends();
     while !stop.load(Ordering::Relaxed) {
-        let n = match source.read(&mut buf) {
-            Ok(n) => {
+        let blk: Option<std::sync::Arc<xng_sdr::SharedBlock>>;
+        let read: Result<&[Complex<f32>], SdrError> = if block_mode {
+            match source.read_block() {
+                Ok(b) => {
+                    blk = Some(b);
+                    Ok(blk.as_deref().map_or(&[][..], |b| b.new_samples()))
+                }
+                Err(e) => {
+                    blk = None;
+                    Err(e)
+                }
+            }
+        } else if lends {
+            blk = None;
+            source.read_borrowed()
+        } else {
+            blk = None;
+            source.read(&mut buf).map(|n| &buf[..n])
+        };
+        let iq: &[Complex<f32>] = match read {
+            Ok(iq) => {
                 consecutive_errors = 0;
-                n
+                iq
             }
             Err(SdrError::EndOfStream) => break,
             Err(e) => {
@@ -2205,6 +2280,7 @@ pub(crate) fn decode_loop(
                 continue;
             }
         };
+        let n = iq.len();
         if let Some((state, center_hz, sample_rate)) = &live {
             state.samples.fetch_add(n as u64, AtomOrd::Relaxed);
             chunk_count += 1;
@@ -2216,7 +2292,7 @@ pub(crate) fn decode_loop(
                     (rustfft::FftPlanner::new().plan_fft_forward(512), window)
                 });
                 fbuf.clear();
-                fbuf.extend(buf[..512].iter().zip(window.iter()).map(|(&x, &w)| x * w));
+                fbuf.extend(iq[..512].iter().zip(window.iter()).map(|(&x, &w)| x * w));
                 fft.process(&mut fbuf);
                 // FFT-shift and convert to dB.
                 let bins_db: Vec<f32> = (0..512)
@@ -2232,9 +2308,12 @@ pub(crate) fn decode_loop(
                 });
             }
         }
-        for group in &mut groups {
+        // A retune waits until every group has had this run of samples (it
+        // may be borrowed from the source).
+        let mut retune: Option<(usize, u64)> = None;
+        for (gi, group) in groups.iter_mut().enumerate() {
             out.clear();
-            group.dec.run(&buf[..n], &group.freqs, group.base_index, &base, &mut out);
+            group.dec.run(iq, blk.as_deref(), &group.freqs, group.base_index, &base, &mut out);
             for (k, co) in out.drain(..).enumerate() {
                 let row = &mut stats[group.base_index + k];
                 row.1 += co.seen;
@@ -2256,19 +2335,24 @@ pub(crate) fn decode_loop(
                 }
             }
             // A scanning detector is done with this frequency: move the
-            // radio. A source that cannot retune ends the scan, not the
-            // session.
+            // radio (below). A source that cannot retune ends the scan, not
+            // the session.
             if let ModeChannel::Fpv(det) = &mut group.dec {
                 if let Some(hz) = det.take_retune() {
-                    match source.retune(hz) {
-                        Ok(()) => det.retuned(hz),
-                        Err(e) => {
-                            tracing::warn!(
-                                "fpv scan off, watching {:.1} MHz only: {e}",
-                                det.center_hz() as f64 / 1e6
-                            );
-                            det.scan_failed();
-                        }
+                    retune = Some((gi, hz));
+                }
+            }
+        }
+        if let Some((gi, hz)) = retune {
+            if let ModeChannel::Fpv(det) = &mut groups[gi].dec {
+                match source.retune(hz) {
+                    Ok(()) => det.retuned(hz),
+                    Err(e) => {
+                        tracing::warn!(
+                            "fpv scan off, watching {:.1} MHz only: {e}",
+                            det.center_hz() as f64 / 1e6
+                        );
+                        det.scan_failed();
                     }
                 }
             }
@@ -2411,7 +2495,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
             decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
         }
         let n_channels = decoders.len();
-        decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
+        decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, source.block_plan());
         decoders = collapse_airband(decoders, sample_rate, capture_center, &cfg)
             .map_err(|e| anyhow::anyhow!("[{}] {e}", cfg.mode))?;
         decoders = match add_sonde_scanner(decoders, sample_rate, capture_center, &cfg) {
@@ -2512,6 +2596,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
                 )
             }));
         }
+        let mut failed = None;
         for (t, mode) in decode_tasks.into_iter().zip(task_modes) {
             match t.await? {
                 Ok(stats) => {
@@ -2528,7 +2613,10 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
                         }
                     }
                 }
-                Err(e) => tracing::warn!("session ended with error: {e}"),
+                Err(e) => {
+                    tracing::warn!("session ended with error: {e}");
+                    failed.get_or_insert(anyhow::anyhow!("[{mode}] session ended with error: {e}"));
+                }
             }
         }
 
@@ -2538,9 +2626,11 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
                 tracing::warn!("output error: {e}");
             }
         }
-        Ok::<(), anyhow::Error>(())
-    })?;
-    Ok(())
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    })
 }
 
 /// Size the global decode worker pool (parallel channelization / burst
@@ -2725,7 +2815,7 @@ pub(crate) fn build_decoders(
         dec.set_receiver_position(cfg.receiver_pos);
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
-    let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm);
+    let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, None);
     let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg)?;
     add_sonde_scanner(decoders, sample_rate, capture_center, cfg)
 }
@@ -2912,21 +3002,37 @@ fn collapse_shared_front_ends(
     capture_center: u64,
     mode: Mode,
     max_ppm: Option<f64>,
+    blocks: Option<(usize, usize)>,
 ) -> Vec<ChannelGroup> {
     if decoders.len() < 2 {
         return decoders;
     }
+    // On a capture cut into shared overlap-save blocks, read their transform.
+    let plan = blocks.map(|(n, v)| xng_dsp::FastConvPlan { input_rate: sample_rate, n, v });
     let single = |pred: fn(&ModeChannel) -> bool| decoders.iter().all(|g| g.freqs.len() == 1 && pred(&g.dec));
     let freqs: Vec<u64> = decoders.iter().map(|g| g.freqs[0]).collect();
     let offsets: Vec<f64> = freqs.iter().map(|&f| f as f64 - capture_center as f64).collect();
     match mode {
         // Every entry is a single-channel ACARS decoder at this point.
         Mode::AcarsPoa if single(|d| matches!(d, ModeChannel::Acars(_))) => {
-            match AcarsMultiChannelDecoder::new(sample_rate, &offsets) {
+            let built = match &plan {
+                Some(p) => AcarsMultiChannelDecoder::new_on_plan(p.clone(), &offsets).or_else(|e| {
+                    tracing::warn!("ACARS: the radio's shared transform is unavailable ({e})");
+                    AcarsMultiChannelDecoder::new(sample_rate, &offsets)
+                }),
+                None => AcarsMultiChannelDecoder::new(sample_rate, &offsets),
+            };
+            match built {
                 Ok(dec) => {
                     tracing::info!(
-                        "ACARS: {} channels share one downconverter front end",
-                        freqs.len()
+                        "ACARS: {} channels share one downconverter front end ({}{})",
+                        freqs.len(),
+                        dec.describe_front(),
+                        if plan.is_some() && dec.fastconv().is_some_and(|f| Some(f.plan()) == plan.as_ref()) {
+                            ", the radio's shared transform"
+                        } else {
+                            ""
+                        }
                     );
                     vec![ChannelGroup { freqs, base_index: 0, dec: ModeChannel::AcarsShared(dec) }]
                 }
@@ -2937,12 +3043,25 @@ fn collapse_shared_front_ends(
             }
         }
         Mode::Vdl2 if single(|d| matches!(d, ModeChannel::Vdl2(_))) => {
-            match Vdl2MultiChannelDecoder::new(sample_rate, &offsets) {
+            let built = match &plan {
+                Some(p) => Vdl2MultiChannelDecoder::new_on_plan(p.clone(), &offsets).or_else(|e| {
+                    tracing::warn!("VDL2: the radio's shared transform is unavailable ({e})");
+                    Vdl2MultiChannelDecoder::new(sample_rate, &offsets)
+                }),
+                None => Vdl2MultiChannelDecoder::new(sample_rate, &offsets),
+            };
+            match built {
                 Ok(mut dec) => {
                     dec.set_max_ppm(max_ppm);
                     tracing::info!(
-                        "VDL2: {} channels share one downconverter front end",
-                        freqs.len()
+                        "VDL2: {} channels share one downconverter front end ({}{})",
+                        freqs.len(),
+                        dec.describe_front(),
+                        if plan.is_some() && dec.fastconv().is_some_and(|f| Some(f.plan()) == plan.as_ref()) {
+                            ", the radio's shared transform"
+                        } else {
+                            ""
+                        }
                     );
                     vec![ChannelGroup { freqs, base_index: 0, dec: ModeChannel::Vdl2Shared(dec) }]
                 }
@@ -3150,6 +3269,78 @@ mod tests {
             self.pos += n;
             Ok(n)
         }
+    }
+
+    /// A radio that is gone: the first read fails.
+    struct DeadSource;
+
+    impl IqSource for DeadSource {
+        fn sample_rate(&self) -> f64 {
+            2_400_000.0
+        }
+        fn center_freq_hz(&self) -> u64 {
+            1_090_000_000
+        }
+        fn read(&mut self, _: &mut [Complex<f32>]) -> Result<usize, SdrError> {
+            Err(SdrError::Device("unplugged".into()))
+        }
+    }
+
+    #[test]
+    fn a_failed_station_session_fails_the_station() {
+        let cfg = || SessionConfig {
+            mode: Mode::Adsb,
+            center_hz: 1_090_000_000,
+            channels_hz: vec![1_090_000_000],
+            station_ident: "XX-TEST".into(),
+            sdr: None,
+            outputs: OutputConfig {
+                console: ConsoleFormat::Off,
+                jsonl: None,
+                udp: vec![],
+                hfdl: vec![],
+                metrics: None,
+                sbs: None,
+                beast: None,
+                nmea_tcp: None,
+                nmea_udp: None,
+                nmea_tag_blocks: false,
+                gsmtap: None,
+                iridium_satmap: None,
+                http: None,
+                map: Default::default(),
+                mqtt: None,
+                mqtt_topic: "xng".into(),
+                zmq: vec![],
+                airframes: None,
+                own_ship_mmsi: None,
+                airband: Default::default(),
+                sonde: Default::default(),
+            },
+            receiver_pos: None,
+            airband: Default::default(),
+            label_filter: Default::default(),
+            ais_filter: Default::default(),
+            demod_effort: DemodEffort::Live,
+            max_ppm: None,
+            sonde: Default::default(),
+            fpv: Default::default(),
+        };
+        let healthy = MemSource {
+            iq: vec![Complex::default(); 240_000],
+            pos: 0,
+            rate: 2_400_000.0,
+            center: 1_090_000_000,
+        };
+        let sessions: Vec<(Box<dyn IqSource>, SessionConfig)> =
+            vec![(Box::new(DeadSource), cfg()), (Box::new(healthy), cfg())];
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(run_station(sessions)));
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .unwrap_or_else(|_| panic!("station never returned"));
+        let err = result.expect_err("station reported success");
+        assert!(err.to_string().contains("unplugged"), "{err}");
     }
 
     /// A simulated 20 MS/s radio over a 5.8 GHz scene: every read renders
@@ -3412,7 +3603,7 @@ mod tests {
 
     #[test]
     fn decode_loop_shared_acars_tags_channels_in_config_order() {
-        let groups = collapse_shared_front_ends(per_channel_groups(), TEST_RATE, TEST_CENTER, Mode::AcarsPoa, None);
+        let groups = collapse_shared_front_ends(per_channel_groups(), TEST_RATE, TEST_CENTER, Mode::AcarsPoa, None, None);
         assert_eq!(groups.len(), 1);
         assert!(matches!(groups[0].dec, ModeChannel::AcarsShared(_)));
         assert_eq!(groups[0].freqs, TEST_CHANNELS);
@@ -3534,7 +3725,7 @@ mod tests {
                 ChannelGroup { freqs: vec![f], base_index: i, dec }
             })
             .collect();
-        let groups = collapse_shared_front_ends(per_channel, TEST_RATE, VDL2_CENTER, Mode::Vdl2, None);
+        let groups = collapse_shared_front_ends(per_channel, TEST_RATE, VDL2_CENTER, Mode::Vdl2, None, None);
         assert_eq!(groups.len(), 1);
         assert!(matches!(groups[0].dec, ModeChannel::Vdl2Shared(_)));
         assert_eq!(groups[0].freqs, VDL2_CHANNELS);
@@ -3595,5 +3786,132 @@ mod tests {
         assert_eq!(ch.frequency_hz, FREQ);
         assert_eq!(ch.sample_rate, 105_000.0);
         assert!(rx.try_recv().is_err());
+    }
+
+    /// A recording of `parts` in quiet noise that stops `tail` samples
+    /// after the last one.
+    fn recording(parts: &[&[Complex<f32>]], tail: usize) -> Vec<Complex<f32>> {
+        let gap = vec![Complex::new(0.0f32, 0.0f32); 4_000];
+        let mut iq = gap.repeat(5);
+        for (i, p) in parts.iter().enumerate() {
+            if i > 0 {
+                iq.extend_from_slice(&gap);
+            }
+            iq.extend_from_slice(p);
+        }
+        iq.resize(iq.len() + tail, Complex::new(0.0, 0.0));
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for s in &mut iq {
+            let mut n = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state as f32 / u64::MAX as f32) * 2.0 - 1.0
+            };
+            *s += Complex::new(n() * 0.008, n() * 0.008);
+        }
+        iq
+    }
+
+    /// Play a recording through `decode_loop` on one channel: its (seen, ok)
+    /// counts and the published messages.
+    fn play(mode: Mode, rate: f64, freq: u64, iq: Vec<Complex<f32>>) -> ((u64, u64), Vec<Arc<Message>>) {
+        let dec = ModeChannel::new(mode, rate, 0.0, freq, DemodEffort::Live, None).unwrap();
+        let groups = vec![ChannelGroup { freqs: vec![freq], base_index: 0, dec }];
+        let mut source = MemSource { iq, pos: 0, rate, center: freq };
+        let bus = MessageBus::new();
+        let mut rx = bus.subscribe();
+        let stats = decode_loop(
+            &mut source,
+            groups,
+            StationIdentity::new("XX-TEST"),
+            None,
+            bus,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            None,
+            LabelFilter::default(),
+            AisFilter::default(),
+        )
+        .unwrap();
+        let msgs = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        ((stats[0].1, stats[0].2), msgs)
+    }
+
+    /// A legacy advertisement on channel 37, preceded by one cut off after
+    /// its header: the demodulator still waits for the long packet's bytes
+    /// when the recording ends, with the good one queued behind it.
+    fn ble_tail(adv_data: &[u8]) -> Vec<Complex<f32>> {
+        use xng_mode_bluetooth::ble::{build_adv_pdu, demod::air_bits, PduType};
+        let packet = |data: &[u8]| {
+            let pdu = build_adv_pdu(PduType::AdvNonconnInd, true, &[0xC0, 0xFF, 0xEE, 0x12, 0x34, 0x56], data);
+            xng_mode_bluetooth::gfsk::modulate(&air_bits(37, &pdu), 4, 0.5, 0.5)
+        };
+        recording(&[&packet(&[0; 200])[..400], &packet(adv_data)], 64)
+    }
+
+    #[test]
+    fn end_of_recording_flushes_ble() {
+        let (stats, msgs) = play(Mode::Ble, 4e6, 2_402_000_000, ble_tail(&[2, 1, 6]));
+        assert_eq!(stats, (1, 1));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mode, Mode::Ble);
+    }
+
+    #[test]
+    fn end_of_recording_flushes_rid_bt() {
+        // Service data carrying one Basic ID message (serial number).
+        let mut ad = vec![0x1E, 0x16, 0xFA, 0xFF, 0x0D, 0x00, 0x02, 0x12];
+        ad.extend_from_slice(b"XNGTEST0000000001");
+        ad.resize(31, 0);
+        let (stats, msgs) = play(Mode::RidBt, 4e6, 2_402_000_000, ble_tail(&ad));
+        assert_eq!(stats, (1, 1));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mode, Mode::RidBt);
+    }
+
+    #[test]
+    fn end_of_recording_flushes_ble5() {
+        use xng_mode_ble5::{ll, modulate::modulate_adv, pdu::ExtPayload};
+        const CH: u8 = 12;
+        let packet = |len: usize| {
+            let e = ExtPayload {
+                adv_a: Some([0xC4, 0x5A, 0x10, 1, 2, 3]),
+                adi: Some((1, 0x101)),
+                adv_data: vec![7; len],
+                ..Default::default()
+            };
+            modulate_adv(&e.to_pdu(true, false), ll::Phy::Le1M, CH, 4e6)
+        };
+        // As for BLE: a long packet cut off, then a complete one.
+        let iq = recording(&[&packet(200)[..400], &packet(3)], 64);
+        let (stats, msgs) = play(Mode::Ble5, 4e6, ll::channel_freq_hz(CH).unwrap(), iq);
+        assert_eq!(stats, (1, 1));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mode, Mode::Ble5);
+    }
+
+    #[test]
+    fn end_of_recording_flushes_bt_classic() {
+        use xng_mode_bluetooth::{classic, gfsk::modulate};
+        // Two inquiry ID packets confirm each other into one sighting. The
+        // demodulator holds any packet in the last 2.8 ms.
+        let id = modulate(&classic::id_packet(classic::GIAC_LAP), 4, 0.32, 0.5);
+        let (stats, msgs) = play(Mode::BtClassic, 4e6, 2_441_000_000, recording(&[&id, &id], 64));
+        assert_eq!(stats, (2, 1));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mode, Mode::BtClassic);
+    }
+
+    #[test]
+    fn end_of_recording_flushes_dji_droneid() {
+        use xng_mode_droneid::{frame::FlightInfoBuilder, modulate::modulate_burst};
+        let frame = FlightInfoBuilder::default().frame();
+        let burst: Vec<_> = modulate_burst(&frame, true).iter().map(|s| s * 0.25).collect();
+        let iq = recording(&[&burst], 1_000);
+        let (stats, msgs) = play(Mode::DjiDroneid, xng_mode_droneid::CHANNEL_RATE, 2_414_500_000, iq);
+        assert_eq!(stats, (1, 1));
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].mode, Mode::DjiDroneid);
     }
 }

@@ -670,3 +670,131 @@ fn bursts_decode_at_every_start_offset() {
     }
     assert!(failed.len() <= 2, "{} of {TRIALS} bursts failed: {failed:?}", failed.len());
 }
+
+/// At low SNR (where the 1-sample FM discriminator jitters), burst-buffered
+/// fixed-clock timing retry strictly improves decode yield without losing any
+/// frame the single-pass demod already decoded.
+#[test]
+fn timing_retry_gains_at_low_snr_and_never_loses() {
+    const TRIALS: u64 = 120;
+    let spec = downlink("POSN 4737.2N 12218.1W,ALT 37000", "XG0042");
+    let burst = burst_iq(&spec, 24_000.0, 0.0, 0.5);
+    // Uniform half-width 0.62 -> sigma ~= 0.36 per component against 0.5 carrier.
+    let k = 0.62;
+    let mut gained = 0usize;
+    let mut lost = 0usize;
+    for trial in 0..TRIALS {
+        let offset = (trial % 10) as usize;
+        let mut noise = Noise(0xD1B5_4A32_D192_ED03 ^ (trial + 1).wrapping_mul(0x94D0_49BB_1331_11EB));
+        let mut iq = vec![Complex::new(0.0, 0.0); 2_400 + offset];
+        iq.extend(burst.iter().copied());
+        iq.extend(vec![Complex::new(0.0, 0.0); 2_400]);
+        for s in &mut iq {
+            *s += Complex::new(noise.next(), noise.next()) * k;
+        }
+        let mut d_off = AcarsChannelDecoder::new(24_000.0, 0.0).unwrap();
+        d_off.hold_squelch_open(true);
+        d_off.set_timing_retry(false);
+        let ok_off: Vec<String> = iq
+            .chunks(1024)
+            .flat_map(|c| d_off.process(c))
+            .filter(|f| f.crc_ok)
+            .map(|f| f.text)
+            .collect();
+
+        let mut d_on = AcarsChannelDecoder::new(24_000.0, 0.0).unwrap();
+        d_on.hold_squelch_open(true);
+        let ok_on: Vec<String> = iq
+            .chunks(1024)
+            .flat_map(|c| d_on.process(c))
+            .filter(|f| f.crc_ok)
+            .map(|f| f.text)
+            .collect();
+
+        assert!(ok_on.len() <= 1, "trial {trial}: duplicate emission {ok_on:?}");
+        if ok_off.len() == 1 && ok_on.is_empty() {
+            lost += 1;
+        } else if ok_off.is_empty() && ok_on.len() == 1 {
+            assert_eq!(ok_on[0], spec.text);
+            gained += 1;
+        }
+    }
+    assert_eq!(lost, 0, "timing retry must never lose a decoded burst");
+    assert!(gained >= 3, "expected clear low-SNR gain from timing retry, got +{gained}");
+}
+
+#[test]
+fn a_held_block_followed_by_a_good_one_is_reported_with_or_without_retry() {
+    use xng_mode_acars::modulate::{burst_bits, frame_octets, modulate_audio, modulate_iq};
+    // A block cut short by a character that reads as ETX with bad parity
+    // (the deframer holds it and collects on for a real terminator), then,
+    // on the same carrier, a sync and a good block. The good block must not
+    // swallow the failure ahead of it.
+    let lsb = |octets: &[u8]| -> Vec<u8> {
+        octets.iter().flat_map(|&o| (0..8).map(move |i| (o >> i) & 1)).collect()
+    };
+    let good = downlink("POSN 4737.2N 12218.1W", "XG0042");
+    let mut o = frame_octets(&downlink("ABCDEFGH", "XG0042"));
+    let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+    o.truncate(at);
+    o.extend([0x03, 0x31, 0x32]); // ETX, even parity, then two BCS bytes
+    let mut bits = vec![1u8; 128];
+    bits.extend(lsb(&[0xAB, 0x2A, 0x16, 0x16, 0x01]));
+    bits.extend(lsb(&o));
+    bits.extend(vec![1u8; 64]);
+    bits.extend(burst_bits(&good));
+    let fs = 24_000.0;
+    let mut iq = vec![Complex::new(0.0, 0.0); 500];
+    iq.extend(modulate_iq(&modulate_audio(&bits, fs), fs, 0.0, 0.5, 0.85));
+    iq.extend(vec![Complex::new(0.0, 0.0); 500]);
+
+    for retry in [true, false] {
+        let mut dec = AcarsChannelDecoder::new(fs, 0.0).unwrap();
+        dec.set_timing_retry(retry);
+        let frames: Vec<_> = iq.chunks(1024).flat_map(|c| dec.process(c)).collect();
+        let seen: Vec<_> = frames.iter().map(|f| (f.crc_ok, f.text.as_str())).collect();
+        assert_eq!(
+            seen,
+            vec![(false, "ABC"), (true, "POSN 4737.2N 12218.1W")],
+            "retry {retry}"
+        );
+    }
+}
+
+#[test]
+fn a_public_deframer_caller_gets_a_held_failure_back() {
+    use xng_mode_acars::frame::Deframer;
+    use xng_mode_acars::modulate::frame_octets;
+    // Through the public API only: a block held at a bad-parity terminator,
+    // then a good block before the held one runs away. `push_bit` returns
+    // the good block; `take_orphan` gives back the failure that came first.
+    let lsb = |octets: &[u8]| -> Vec<u8> {
+        octets.iter().flat_map(|&o| (0..8).map(move |i| (o >> i) & 1)).collect()
+    };
+    let mut o = frame_octets(&downlink("ABCDEFGH", "XG0042"));
+    let at = o.iter().position(|c| c & 0x7F == b'D').unwrap();
+    o.truncate(at);
+    o.extend([0x03, 0x31, 0x32]);
+    let mut bits = vec![1u8; 64];
+    bits.extend(lsb(&[0xAB, 0x2A, 0x16, 0x16, 0x01]));
+    bits.extend(lsb(&o));
+    bits.extend(vec![1u8; 64]);
+    bits.extend(lsb(&[0xAB, 0x2A, 0x16, 0x16, 0x01]));
+    bits.extend(lsb(&frame_octets(&downlink("POSN 4737.2N 12218.1W", "XG0042"))));
+
+    let mut d = Deframer::new();
+    let mut seen = Vec::new();
+    for &b in &bits {
+        let f = d.push_bit(b);
+        while let Some(o) = d.take_orphan() {
+            seen.push((o.crc_ok, o.text));
+        }
+        if let Some(f) = f {
+            seen.push((f.crc_ok, f.text));
+        }
+    }
+    assert_eq!(
+        seen,
+        vec![(false, "ABC".to_string()), (true, "POSN 4737.2N 12218.1W".to_string())]
+    );
+}
