@@ -1332,8 +1332,6 @@ mod tests {
     #[test]
     fn packet_capture_commands_feed_drones_to_airframes_on_opt_in() {
         use xng_types::Mode;
-        // The route saves a station UUID: keep it out of the real config directory.
-        std::env::set_var("XNG_STATE_DIR", std::env::temp_dir().join(format!("xng-test-{}", std::process::id())));
         let fed = |extra: &[&str], mode: Mode| {
             let args = ["xng", "wifi", "--pcap", "-", "--feed-airframes", "--station-id", "XX-TEST"];
             let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();

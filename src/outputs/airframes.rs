@@ -633,6 +633,12 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
     let mut declare = tokio::time::interval_at(tokio::time::Instant::now() + DECLARE_AFTER, DECLARE_EVERY);
     let mut via_quic: u64 = 0;
     let mut gateway_dropped: u64 = 0;
+    // Messages for a mode only the gateway takes that came before it was
+    // connected: nothing else can carry them, and a short capture replay is
+    // over before the handshake is, so they wait for it.
+    let mut waiting: std::collections::VecDeque<Waiting> = Default::default();
+    let mut recheck = tokio::time::interval(Duration::from_millis(100));
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Register the stations with the signed-in account; renames on the
     // website (and the station UUID Airframes answers) apply at once.
     let (renames_tx, mut renames) = tokio::sync::mpsc::unbounded_channel();
@@ -657,12 +663,22 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                 }
                 continue;
             }
+            _ = recheck.tick(), if !waiting.is_empty() => {
+                if let Some(up) = &uplink {
+                    send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
+                }
+                continue;
+            }
         };
         match next {
             // Whole MPDUs and failed PDUs (asked for with --hfdl-mpdus and
             // --hfdl-corrupted-pdus) are for local outputs, never the feed.
             Ok(msg) if matches!(&msg.body, xng_types::MessageBody::Hfdl { kind, .. } if xng_mode_hfdl::is_diagnostic_kind(kind)) => {}
             Ok(msg) => {
+                // Those that waited go first.
+                if let Some(up) = &uplink {
+                    send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
+                }
                 let sdr_id = msg.source.sdr.as_ref().map(|s| s.id.as_str());
                 // Targets under one station id share one serialization.
                 let mut line: Option<(String, Option<String>, Option<Vec<u8>>)> = None;
@@ -678,8 +694,14 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                     let endpoint = target.endpoint();
                     let delivered = match target.proto {
                         Proto::Gateway => {
-                            // Gateway-only mode the gateway does not take (now).
-                            gateway_dropped += 1;
+                            // Gateway-only mode: the gateway does not take it
+                            // (now), or is not connected yet.
+                            match &uplink {
+                                Some(up) if !up.connected() && waiting.len() < WAITING_MAX => {
+                                    waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone()));
+                                }
+                                _ => gateway_dropped += 1,
+                            }
                             continue;
                         }
                         Proto::Udp | Proto::Tcp => {
@@ -729,6 +751,23 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                 tracing::warn!("airframes output lagged, dropped {n} messages")
             }
             Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    // The input ended: give a gateway that is still connecting a moment, for
+    // what waits on it.
+    if let Some(up) = uplink.as_ref().filter(|_| !waiting.is_empty()) {
+        let until = tokio::time::Instant::now() + GATEWAY_WAIT;
+        while !up.connected() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
+        if !waiting.is_empty() {
+            tracing::warn!(
+                "airframes output: {} message(s) for the feed gateway not sent: it did not connect within {}s",
+                waiting.len(),
+                GATEWAY_WAIT.as_secs()
+            );
+            gateway_dropped += waiting.len() as u64;
         }
     }
     // Let each UDP target send what it still has queued; bounded so a stuck
@@ -803,6 +842,37 @@ fn instance_tag(router: &AirframesRouter) -> String {
 /// gateway relays only to Airframes.
 fn via_gateway(target: &AirframesTarget) -> bool {
     target.proto == Proto::Gateway || target.host == AIRFRAMES_HOST
+}
+
+/// A message that waits for the gateway: with its session's SDR id and the
+/// target it is for.
+type Waiting = (Arc<Message>, Option<String>, AirframesTarget);
+
+/// How many messages may wait for the gateway to connect.
+const WAITING_MAX: usize = 4096;
+
+/// How long the end of the input waits for a gateway that is still
+/// connecting, so that an exit with no network is held up by that much and
+/// no more.
+const GATEWAY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 10 });
+
+/// Send what waited, once the gateway is connected.
+fn send_waiting(
+    up: &crate::outputs::airframes_quic::Uplink,
+    waiting: &mut std::collections::VecDeque<Waiting>,
+    via_quic: &mut u64,
+    dropped: &mut u64,
+) {
+    if waiting.is_empty() || !up.connected() {
+        return;
+    }
+    while let Some((msg, sdr_id, target)) = waiting.pop_front() {
+        if quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
+            *via_quic += 1;
+        } else {
+            *dropped += 1;
+        }
+    }
 }
 
 /// How long after start the feeds are first named to the uplink, and how
