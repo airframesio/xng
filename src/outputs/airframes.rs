@@ -14,6 +14,7 @@
 //! - Aero-L  UDP  `:5571`  JAERO JDUMP JSON
 //! - Aero-C  UDP  `:5561`  JAERO JDUMP JSON
 //! - Iridium TCP  `:5590`  iridium-toolkit ACARS JSON, one object per line
+//! - Iridium channel telemetry: gateway only, on a separate xng stream
 //! - Sonde   UDP  `:5573`  radiosonde_auto_rx payload summary JSON (the sonde
 //!   intake next to the aggregator, ms-importer-sondehub)
 //!
@@ -860,8 +861,21 @@ fn declared_feeds(router: &AirframesRouter) -> Vec<crate::outputs::airframes_qui
 /// `hold`: a gateway-only mode, kept until the gateway decides on its feed.
 fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> bool {
     use crate::outputs::airframes_quic::{xng_payload, FeedSpec, XNG_FORMAT};
-    let Some(format) = up.wire_format(msg.mode) else { return false };
-    let bytes = if format == XNG_FORMAT {
+    // A receiver may have simultaneous ACARS and telemetry streams. Never
+    // pass a full Iridium body to the unrestricted xng serializer.
+    let telemetry = matches!(&msg.body, xng_types::MessageBody::Iridium { .. });
+    let format = if telemetry {
+        if !up.takes_iridium_telemetry() { return false; }
+        XNG_FORMAT
+    } else {
+        let Some(format) = up.wire_format(msg.mode) else { return false };
+        if msg.mode == Mode::Iridium && format == XNG_FORMAT { return false; }
+        format
+    };
+    let bytes = if telemetry {
+        let Some(b) = super::iridium_telemetry::payload(msg, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        b
+    } else if format == XNG_FORMAT {
         let Some(b) = xng_payload(msg, &target.station_id) else { return false };
         b
     } else if msg.mode == Mode::Ais {
@@ -875,7 +889,8 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
     // xng extern feeds are named for the decoder they wrap, so one instance
     // running xng and acarsdec on the same mode keeps two feeds.
     let app = &msg.source.app;
-    let decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
+    let mut decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
+    if telemetry { decoder_tag.push_str(":telemetry"); }
     let spec = FeedSpec {
         key: feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag),
         mode: msg.mode,
@@ -886,7 +901,7 @@ fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id:
         decoder: (app.name.clone(), app.version.clone()),
     };
     let capture_us = msg.timestamp.timestamp_micros().max(0) as u64;
-    up.send(&spec, capture_us, bytes, hold)
+    up.send(&spec, capture_us, bytes, hold || telemetry)
 }
 
 /// Routes for modes that have no per-port ingest but can go through the

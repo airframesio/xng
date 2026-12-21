@@ -224,9 +224,9 @@ local speech-to-text there: use `--whisper-url`). The binaries need
 `libsoapysdr` at runtime (plus `libairspy`/`libairspyhf` for native Airspy, `libhackrf` for native HackRF):
 
 ```bash
-sudo apt install ./xng-0.42.3-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
+sudo apt install ./xng-0.43.0-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
 # or
-tar xzf xng-v0.42.3-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.42.3-x86_64-unknown-linux-gnu/xng /usr/local/bin/
+tar xzf xng-v0.43.0-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.43.0-x86_64-unknown-linux-gnu/xng /usr/local/bin/
 ```
 
 On Windows, unzip the `x86_64-pc-windows-msvc` release. To use a radio,
@@ -537,6 +537,13 @@ Each mode goes to its own Airframes ingest in the format that ingest reads:
 | Aero L-band / C-band | UDP `:5571` / `:5561` | JAERO JDUMP JSON |
 | Iridium | TCP `:5590` | iridium-toolkit ACARS JSON |
 | Radiosonde | UDP `:5573` | radiosonde_auto_rx payload summary JSON (one per frame with a GPS fix) |
+
+Iridium also sends decoded channel metadata when the gateway advertises
+`xng:iridium`. This separate stream uses the same station and carries satellite
+positions, beam and timing information, channel types and reception quality.
+For private traffic it reports frame categories and selected counters only.
+Raw frames, subscriber IDs, pager contents, terminal positions, voice and IP
+payloads stay local. The direct TCP feed remains ACARS-only.
 
 Each block (`[outputs.airframes.acars]`, `.vdl2`, `.hfdl`, `.ais`, `.aero`,
 `.iridium`, `.sonde`) takes `enabled`, `station-id`, `station-uuid`, `host` and `port`. Modes
