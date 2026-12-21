@@ -56,13 +56,16 @@ first-class ACARS message.
 Broadcast-time (`iri_time` / `tmsi_expiry`) conversion follows
 iridium-toolkit `util.fmt_iritime` (90 ms ticks, the two ERA2-window
 leap seconds 2015-06-30 / 2016-12-31) but extends it for the network's
-periodic **re-epoch** (L-Band Frame Number reset), which the stock
-toolkit does not handle: the counter restarts near zero at each re-epoch
-(ERA1 2007-03-08, ERA2 2014-05-11, ERA3 2025-02-14, ERA4 2026-01-14
-18:08 UTC per the MetOcean technical bulletin / 2026 security analysis),
-so `ira::iri_time_unix` selects the era in force at the frame's
-wall-clock receive time. Without this, every post-2025 frame decoded
-~11 years into the past. The ERA2 path remains bit-identical to
+periodic **re-epoch** (L-Band Frame Number base moved), which the stock
+toolkit does not handle. Each era has a base (its counter 0) and a
+switchover (when satellites start broadcasting it); per MetOcean's
+re-epoch bulletin, ERA3's base is 2025-02-14T18:14:17Z and its switchover
+2026-01-14T18:08:00Z. That base is ERA2's LBFN 0xE1000000 less ERA2's two
+leap seconds, and live broadcast frames decode against it to within
+0.1 s of the receiver's clock. `ira::iri_time_unix` uses the era being
+broadcast at the frame's wall-clock receive time. With the toolkit's
+ERA2-only formula, every frame since the switchover decodes ~11 years
+into the past. The ERA2 path remains bit-identical to
 `fmt_iritime` (pinned in `ira::time_tests` against toolkit-generated
 values and in the off-air `tmsi_expiry` oracle).
 
