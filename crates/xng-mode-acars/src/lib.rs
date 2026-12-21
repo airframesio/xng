@@ -16,7 +16,7 @@ pub mod sublabel;
 
 use chrono::Utc;
 use num_complex::Complex;
-use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, Oversample, SharedDdc};
+use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, FastConvPlan, Oversample, SharedDdc};
 use xng_types::{
     AcarsCore, DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality,
 };
@@ -433,8 +433,11 @@ impl AcarsMultiChannelDecoder {
     /// decimation on every neighbour/offset case of the `acars_interf`
     /// harness.
     pub fn new(input_rate: f64, offsets: &[f64]) -> Result<Self, String> {
-        if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
-            return Ok(d);
+        // `XNG_FASTCONV=0` keeps the channelizer (for A/B runs).
+        if xng_dsp::fastconv::enabled() {
+            if let Ok(d) = Self::new_fastconv(input_rate, offsets) {
+                return Ok(d);
+            }
         }
         let front = match ChannelizedDdc::with_oversample(
             input_rate,
@@ -472,6 +475,44 @@ impl AcarsMultiChannelDecoder {
         let backs = offsets.iter().map(|_| ChannelBack::new()).collect();
         let channel_bufs = offsets.iter().map(|_| Vec::new()).collect();
         Ok(Self { front, backs, channel_bufs })
+    }
+
+    /// What ACARS needs from a fast-convolution front end, (output rate,
+    /// passband): for planning a block geometry shared with other modes
+    /// ([`FastConvPlan::for_channels`]).
+    pub const FASTCONV_USE: (f64, f64) = (CHANNEL_RATE, CHANNEL_PASSBAND_HZ);
+
+    /// Fast-convolution front end on a block geometry shared with other
+    /// consumers of the capture: feed it with [`Self::process_spectrum`].
+    pub fn new_on_plan(plan: FastConvPlan, offsets: &[f64]) -> Result<Self, String> {
+        let front = Front::FastConv(FastConvDdc::with_plan(plan, CHANNEL_RATE, offsets, CHANNEL_PASSBAND_HZ)?);
+        let backs = offsets.iter().map(|_| ChannelBack::new()).collect();
+        let channel_bufs = offsets.iter().map(|_| Vec::new()).collect();
+        Ok(Self { front, backs, channel_bufs })
+    }
+
+    /// The fast-convolution front end, when this decoder has one (to
+    /// transform a shared block for [`Self::process_spectrum`]).
+    pub fn fastconv(&self) -> Option<&FastConvDdc> {
+        match &self.front {
+            Front::FastConv(f) => Some(f),
+            _ => None,
+        }
+    }
+
+    /// [`Self::process`] from a shared block's transform: block `index` of
+    /// the stream and its [`FastConvDdc::transform`]. Errors when the front
+    /// end isn't a fast convolution.
+    pub fn process_spectrum(
+        &mut self,
+        index: u64,
+        bins: &[Complex<f32>],
+    ) -> Result<Vec<(usize, Vec<frame::AcarsFrame>)>, String> {
+        let Front::FastConv(f) = &mut self.front else {
+            return Err("process_spectrum needs a fast-convolution front end".into());
+        };
+        f.process_bins(index, bins, &mut self.channel_bufs);
+        Ok(self.run_backs())
     }
 
     /// Build with the shared-decimation front end explicitly (the fallback
