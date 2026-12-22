@@ -247,6 +247,47 @@ fn default_true() -> bool {
 }
 
 impl AirframesToml {
+    /// The checks that read from disk, to run once relative paths are
+    /// resolved (against the station file's folder, for an app that opens it
+    /// from elsewhere): a CA file the gateway uplink could not read.
+    pub fn check_files(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for (name, block, _) in self.blocks() {
+            let Some(b) = block.as_ref().filter(|b| b.enabled != Some(false)) else { continue };
+            let gateway = b.targets.iter().flatten().any(|t| t.proto == Some(Proto::Gateway));
+            if !gateway {
+                continue;
+            }
+            let uplink = crate::outputs::airframes_quic::QuicSettings::for_transport(
+                self.transport.as_deref(),
+                self.quic_endpoint.clone(),
+                self.quic_ca.clone(),
+                self.quic_insecure,
+            );
+            if let Ok(Some(q)) = uplink {
+                q.validate_trust()
+                    .map_err(|e| format!("[outputs.airframes.{name}]: `gateway://` needs the feed gateway: {e:#}"))?;
+            }
+            // One uplink serves every block.
+            break;
+        }
+        Ok(())
+    }
+
+    fn blocks(&self) -> [(&'static str, &Option<AirframesModeToml>, Mode); 7] {
+        [
+            ("acars", &self.acars, Mode::AcarsPoa),
+            ("vdl2", &self.vdl2, Mode::Vdl2),
+            ("hfdl", &self.hfdl, Mode::Hfdl),
+            ("ais", &self.ais, Mode::Ais),
+            ("aero", &self.aero, Mode::AeroL),
+            ("iridium", &self.iridium, Mode::Iridium),
+            ("sonde", &self.sonde, Mode::Sonde),
+        ]
+    }
+
     /// Catch the `targets` mistakes the schema can't: giving it together with
     /// `host`/`port`, an empty list, or a transport the mode's format can't
     /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP),
@@ -257,16 +298,7 @@ impl AirframesToml {
             return Ok(());
         }
         let gateway = self.quic_endpoint.as_deref().and_then(|e| e.rsplit_once(':')).map(|(host, _)| host);
-        let blocks = [
-            ("acars", &self.acars, Mode::AcarsPoa),
-            ("vdl2", &self.vdl2, Mode::Vdl2),
-            ("hfdl", &self.hfdl, Mode::Hfdl),
-            ("ais", &self.ais, Mode::Ais),
-            ("aero", &self.aero, Mode::AeroL),
-            ("iridium", &self.iridium, Mode::Iridium),
-            ("sonde", &self.sonde, Mode::Sonde),
-        ];
-        for (name, block, mode) in blocks {
+        for (name, block, mode) in self.blocks() {
             // The router skips a disabled block, so it need not be valid.
             let Some(b) = block.as_ref().filter(|b| b.enabled != Some(false)) else { continue };
             let Some(targets) = b.targets.as_ref() else { continue };
@@ -470,6 +502,12 @@ pub fn build(
     use crate::sdr_open::{open_sdr, open_sdr_for};
     use crate::tuning::{parse_receiver_pos, parse_tune, resolve_tune_auto};
     use xng_sdr::{FileIqSource, IqFormat};
+
+    // Paths are resolved by now (the CLI reads them from the working
+    // directory, an app from the file's folder).
+    if let Some(af) = &st.outputs.airframes {
+        af.check_files().map_err(anyhow::Error::msg)?;
+    }
 
     // Shared outputs (the first session's SessionConfig carries them).
     // Airframes feeding is routed per-mode/per-session by the router below,
@@ -1299,15 +1337,28 @@ mode = "sonde"
         toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
     }
 
+    /// A self-signed certificate written to `path`.
+    fn write_ca(path: &Path) {
+        let cert = rcgen::generate_simple_self_signed(vec!["gw.lab".to_string()]).unwrap();
+        std::fs::write(path, cert.cert.pem()).unwrap();
+    }
+
     /// A CA file with one certificate, as a path a TOML string can hold.
     fn ca_file() -> String {
         // One file per call: the tests run on parallel threads.
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("xng-station-ca-{}-{n}.pem", std::process::id()));
-        let cert = rcgen::generate_simple_self_signed(vec!["gw.lab".to_string()]).unwrap();
-        std::fs::write(&path, cert.cert.pem()).unwrap();
+        write_ca(&path);
         path.to_string_lossy().replace('\\', "/")
+    }
+
+    /// [`check_sonde`], then the checks of what is read from disk.
+    fn check_sonde_files(parent: &str, targets: &str) -> Result<(), String> {
+        let toml = format!("station-id = \"X\"\n[outputs.airframes]\n{parent}\n[outputs.airframes.sonde]\ntargets = [\"{targets}\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+        let af = toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap();
+        af.check()?;
+        af.check_files()
     }
 
     #[test]
@@ -1363,16 +1414,42 @@ mode = "sonde"
     #[test]
     fn a_gateway_target_needs_an_uplink_that_can_start() {
         let gateway = "gateway://feed.airframes.io:5573";
-        for bad in ["https://feed.airframes.io:5573", "feed.airframes.io", "feed.airframes.io:port"] {
+        for bad in ["https://feed.airframes.io:5573", "feed.airframes.io", "feed.airframes.io:port", "bad/host:5580"] {
             let err = check_sonde(&format!("quic-endpoint = \"{bad}\""), gateway).unwrap_err();
             assert!(err.contains("host:port"), "{bad}: {err}");
         }
-        let err = check_sonde("quic-ca = \"/nonexistent/xng-ca.pem\"", gateway).unwrap_err();
+        // Loading checks the shape only: a relative CA is read from the
+        // station file's folder, which loading does not know yet.
+        let missing = "quic-ca = \"/nonexistent/xng-ca.pem\"";
+        check_sonde(missing, gateway).unwrap();
+        let err = check_sonde_files(missing, gateway).unwrap_err();
         assert!(err.contains("cannot read CA file"), "{err}");
         // The insecure mode reads no file, and a CA file that reads is fine.
-        check_sonde("quic-insecure = true", gateway).unwrap();
-        check_sonde(&format!("quic-ca = \"{}\"", ca_file()), gateway).unwrap();
-        check_sonde("quic-endpoint = \"[::1]:5580\"", "gateway://[::1]:5580").unwrap();
+        check_sonde_files("quic-insecure = true", gateway).unwrap();
+        check_sonde_files(&format!("quic-ca = \"{}\"", ca_file()), gateway).unwrap();
+        check_sonde_files("quic-endpoint = \"[::1]:5580\"", "gateway://[::1]:5580").unwrap();
+    }
+
+    // A desktop opens the file from another working directory and resolves
+    // its relative paths against the file's folder after loading.
+    #[test]
+    fn a_relative_ca_is_read_from_the_station_files_folder() {
+        let dir = std::env::temp_dir().join(format!("xng-station-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("station.toml");
+        std::fs::write(
+            &path,
+            "station-id = \"X\"\n[outputs.airframes]\nquic-ca = \"rel-ca.pem\"\n[outputs.airframes.sonde]\ntargets = [\"gateway://feed.airframes.io:5573\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n",
+        )
+        .unwrap();
+        let mut f = load(&path).unwrap();
+        f.resolve_paths(&dir);
+        let af = f.outputs.airframes.as_ref().unwrap();
+        let err = af.check_files().unwrap_err();
+        assert!(err.contains("cannot read CA file") && err.contains("rel-ca.pem"), "{err}");
+        write_ca(&dir.join("rel-ca.pem"));
+        af.check_files().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
