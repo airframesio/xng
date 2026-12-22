@@ -546,14 +546,7 @@ impl Blocker {
         let mut next = Vec::with_capacity(self.n);
         next.extend_from_slice(&self.cur[self.n - self.v..]);
         let samples = std::mem::replace(&mut self.cur, next);
-        each(Arc::new(SharedBlock {
-            index: self.index,
-            samples,
-            overlap: self.v,
-            real,
-            spectrum: std::sync::OnceLock::new(),
-            transform_queued: Default::default(),
-        }));
+        each(Arc::new(SharedBlock::new(self.index, samples, self.v, real)));
         self.index += 1;
     }
 
@@ -1344,6 +1337,21 @@ mod tests {
         assert!(waits.recv_timeout(std::time::Duration::from_millis(100)).is_err());
         job.run(|x| x.to_vec());
         assert!(waits.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+    }
+
+    /// Dropping one of two jobs for a block doesn't release those waiting for
+    /// the other.
+    #[test]
+    fn a_block_waits_for_every_job_it_has() {
+        let block = Arc::new(SharedBlock::new(0, vec![Complex::new(1.0, 0.5); 8], 2, 6));
+        let (dropped, runs) = (TransformJob::new(block.clone()), TransformJob::new(block.clone()));
+        let (done, got) = sync_channel(1);
+        let waiter = block.clone();
+        std::thread::spawn(move || done.send(waiter.spectrum_or(|_| panic!("a job has it")).to_vec()));
+        drop(dropped);
+        assert!(got.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        runs.run(|x| x.to_vec());
+        assert_eq!(got.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), block.samples);
     }
 
     /// A block every full queue turned away isn't transformed, though its

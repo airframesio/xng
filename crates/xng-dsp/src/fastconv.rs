@@ -288,8 +288,8 @@ impl FastConvDdc {
         }
         let h = bh_lowpass(passband_hz / fs, taps);
         let mut planner64 = FftPlanner::new();
-        let mut response = |shift| response(&h, planner64.plan_fft_forward(n).as_ref(), l, shift);
-        let resp = response(0.0);
+        let mut resp_at = |shift| response(&h, planner64.plan_fft_forward(n).as_ref(), l, shift);
+        let resp = resp_at(0.0);
 
         let bin_hz = plan.bin_hz();
         // Channels on one raster have only a few different residuals.
@@ -306,7 +306,7 @@ impl FastConvDdc {
                     resp: off_bin.then(|| match shifted.iter().find(|(r, _)| (r - resid).abs() < 1e-6) {
                         Some((_, resp)) => resp.clone(),
                         None => {
-                            let resp = Arc::new(response(resid / bin_hz));
+                            let resp = Arc::new(resp_at(resid / bin_hz));
                             shifted.push((resid, resp.clone()));
                             resp
                         }

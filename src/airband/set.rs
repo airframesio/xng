@@ -109,7 +109,9 @@ impl AirbandSet {
         }
         let dec = match plan.filter(|_| freqs.len() > 1) {
             Some(p) => AirbandMultiChannelDecoder::new_on_plan(p, &offsets, cfgs.clone()).or_else(|e| {
-                tracing::warn!("airband: the radio's shared transform is unavailable ({e})");
+                // Planned for: `fastconv_blocks` leaves airband out when no
+                // block size serves it together with the other sessions.
+                tracing::info!("airband: using its own front end, not the radio's shared transform ({e})");
                 AirbandMultiChannelDecoder::new(sample_rate, &offsets, cfgs)
             })?,
             None => AirbandMultiChannelDecoder::new(sample_rate, &offsets, cfgs)?,

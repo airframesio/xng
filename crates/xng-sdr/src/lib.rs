@@ -127,12 +127,17 @@ pub struct SharedBlock {
     /// The block's forward transform. Read it through [`Self::spectrum_or`],
     /// which waits for a thread that has it in hand.
     pub spectrum: std::sync::OnceLock<Vec<Complex<f32>>>,
-    /// Set while a [`TransformJob`] for this block is outstanding: wait for
-    /// its `spectrum` rather than compute it here.
-    pub transform_queued: (std::sync::Mutex<bool>, std::sync::Condvar),
+    /// How many [`TransformJob`]s for this block are outstanding: while any
+    /// is, wait for its `spectrum` rather than compute it here.
+    jobs: (std::sync::Mutex<usize>, std::sync::Condvar),
 }
 
 impl SharedBlock {
+    /// A block whose transform nobody has computed yet. See the fields.
+    pub fn new(index: u64, samples: Vec<Complex<f32>>, overlap: usize, real: usize) -> Self {
+        Self { index, samples, overlap, real, spectrum: Default::default(), jobs: Default::default() }
+    }
+
     /// The radio samples this block adds to the stream.
     pub fn new_samples(&self) -> &[Complex<f32>] {
         &self.samples[self.overlap..self.overlap + self.real]
@@ -147,9 +152,9 @@ impl SharedBlock {
 
     /// Wait while a [`TransformJob`] for this block is outstanding.
     pub fn wait_transform(&self) {
-        let (queued, done) = &self.transform_queued;
-        let guard = queued.lock().unwrap_or_else(|e| e.into_inner());
-        drop(done.wait_while(guard, |q| *q).unwrap_or_else(|e| e.into_inner()));
+        let (jobs, done) = &self.jobs;
+        let guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        drop(done.wait_while(guard, |n| *n > 0).unwrap_or_else(|e| e.into_inner()));
     }
 }
 
@@ -161,7 +166,7 @@ pub struct TransformJob(std::sync::Arc<SharedBlock>);
 
 impl TransformJob {
     pub fn new(block: std::sync::Arc<SharedBlock>) -> Self {
-        *block.transform_queued.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *block.jobs.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Self(block)
     }
 
@@ -177,8 +182,8 @@ impl TransformJob {
 
 impl Drop for TransformJob {
     fn drop(&mut self) {
-        let (queued, done) = &self.0.transform_queued;
-        *queued.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        let (jobs, done) = &self.0.jobs;
+        *jobs.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
         done.notify_all();
     }
 }
