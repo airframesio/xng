@@ -120,7 +120,7 @@ second-class path — they get every xng output and the application layer.
 | Device | `--sdr` | Backend | Notes |
 |---|---|---|---|
 | RTL-SDR | `driver=rtlsdr` | SoapySDR | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B |
-| Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
+| Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA, `ppm=` corrects the tuning for the radio's clock error. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
@@ -888,6 +888,9 @@ such as a device that will not open exits with 1.
 
 The `--sdr` keys `antenna`, `ppm`, `gain.NAME` and `set.KEY` are for
 SoapySDR devices and work in `listen`, `tui` and station configs alike.
+`ppm` also works on the native Airspy R2 / Mini and HackRF backends. There it
+is the radio's clock error: carriers that read N ppm high need `ppm=-N`.
+The Airspy HF+ has no `ppm` support on either backend.
 
 `offset` works on every radio, native Airspy and Airspy HF+ included: it is a
 frequency converter in front of the radio, and xng tunes the radio to the

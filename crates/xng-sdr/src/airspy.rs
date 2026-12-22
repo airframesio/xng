@@ -7,10 +7,13 @@
 //! [`crate::IqSource::read`] through [`crate::pump::SamplePump`].
 //!
 //! Rates: the device advertises a discrete list (R2: 2.5/10 Msps, Mini:
-//! 3/6 Msps), but firmware >= 1.0.7 accepts arbitrary rates, which libairspy
-//! forwards in kHz when the request is not in the list. We therefore attempt
-//! whatever was asked and only report the advertised list if the device
-//! refuses.
+//! 3/6 Msps). libairspy forwards a rate that is not in the list to the
+//! firmware in kHz, but devices have been seen to refuse those. We attempt
+//! whatever was asked and report the advertised list if the device refuses.
+//!
+//! `ppm` corrects the tuning for the radio's clock error, but not the sample
+//! rate, which in practice has to be one the device advertises: a channel
+//! 5 MHz from the centre still reads 5 Hz off per ppm.
 
 pub(crate) mod conv;
 
@@ -270,6 +273,7 @@ pub struct AirspyIqSource {
     pump: SamplePump,
     sample_rate: f64,
     center_freq_hz: u64,
+    ppm: f64,
     stats: Arc<StreamStats>,
     reads: u64,
     /// Loss counters (usb, chan, near-zero) at the last check.
@@ -283,15 +287,27 @@ fn check(what: &str, ret: c_int) -> Result<(), SdrError> {
     if ret == ffi::AIRSPY_SUCCESS { Ok(()) } else { Err(SdrError::Device(format!("{what}: error {ret}"))) }
 }
 
+/// What to tune a radio with this clock error to, to receive `center_hz`.
+///
+/// The tuning limits apply to `center_hz`. At their very edge the corrected
+/// value can lie up to 200 ppm outside, still within the tuner's oscillator range.
+fn tune_word(center_hz: u64, ppm: f64) -> u32 {
+    crate::clock_corrected(center_hz as f64, ppm).round() as u32
+}
+
 impl AirspyIqSource {
     /// Open (optionally by serial), tune, and start streaming.
     ///
     /// See [`AirspyGain`] for the gain settings; [`AirspyGain::from_db`]
     /// turns a gain in dB into the linearity step it has always meant.
+    /// `ppm` is the radio's clock error: positive when its clock runs fast,
+    /// so that carriers read low. A carrier that reads N ppm high needs
+    /// `ppm = -N`.
     pub fn open(
         serial: Option<u64>,
         sample_rate: f64,
         center_freq_hz: u64,
+        ppm: f64,
         gain: AirspyGain,
         bias_t: bool,
     ) -> Result<Self, SdrError> {
@@ -300,6 +316,7 @@ impl AirspyIqSource {
                 "airspy tunes 24 MHz .. 1.75 GHz; {center_freq_hz} Hz is outside"
             )));
         }
+        crate::check_ppm("airspy", ppm)?;
         let mut dev: *mut ffi::Device = std::ptr::null_mut();
         let ret = match serial {
             Some(sn) => unsafe { ffi::airspy_open_sn(&mut dev, sn) },
@@ -338,7 +355,7 @@ impl AirspyIqSource {
         if bias_t {
             check("set_rf_bias", unsafe { ffi::airspy_set_rf_bias(dev, 1) })?;
         }
-        check("set_freq", unsafe { ffi::airspy_set_freq(dev, center_freq_hz as u32) })?;
+        check("set_freq", unsafe { ffi::airspy_set_freq(dev, tune_word(center_freq_hz, ppm)) })?;
 
         // The raw samples at twice the IQ rate, unpacked by libairspy when
         // packing is on; `conv` turns them into IQ at the rate set above.
@@ -358,7 +375,7 @@ impl AirspyIqSource {
         })?;
 
         std::mem::forget(guard);
-        Ok(Self { dev, _ctx: ctx, pump, sample_rate, center_freq_hz, stats, reads: 0, warned: [0; 3] })
+        Ok(Self { dev, _ctx: ctx, pump, sample_rate, center_freq_hz, ppm, stats, reads: 0, warned: [0; 3] })
     }
 }
 
@@ -441,7 +458,7 @@ impl IqSource for AirspyIqSource {
         if !(FREQ_MIN_HZ..=FREQ_MAX_HZ).contains(&center_hz) {
             return Err(SdrError::Config(format!("airspy tunes 24 MHz .. 1.75 GHz; {center_hz} Hz is outside")));
         }
-        check("set_freq", unsafe { ffi::airspy_set_freq(self.dev, center_hz as u32) })?;
+        check("set_freq", unsafe { ffi::airspy_set_freq(self.dev, tune_word(center_hz, self.ppm)) })?;
         self.center_freq_hz = center_hz;
         Ok(())
     }
@@ -481,6 +498,16 @@ mod tests {
         // Any counter growing warns again, with only the new part as new.
         let w = new_losses([1_048_576, 0, 0], [1_048_576, 2, 0], 2000).expect("chan loss warns");
         assert!(w.contains("(new: +0, +2, +0)"), "{w}");
+    }
+
+    #[test]
+    fn ppm_changes_what_the_radio_is_asked_for() {
+        // Carriers read 0.344 ppm high at 1622 MHz: tune 558 Hz up.
+        assert_eq!(tune_word(1_622_000_000, -0.344), 1_622_000_558);
+        assert_eq!(tune_word(1_622_000_000, 0.344), 1_621_999_442);
+        // No correction, or a hertz more than an f32 could hold: exact.
+        assert_eq!(tune_word(1_622_000_001, 0.0), 1_622_000_001);
+        assert_eq!(tune_word(FREQ_MAX_HZ, -200.0), 1_750_350_070);
     }
 
     #[test]

@@ -301,11 +301,6 @@ fn convert(raw: &[i8], out: &mut Vec<Complex<f32>>) {
     out.extend(raw.as_chunks::<2>().0.iter().map(|&[i, q]| Complex::new(i as f32 * SCALE, q as f32 * SCALE)));
 }
 
-/// The frequency to ask a radio with this clock error for, to receive `hz`.
-fn corrected(hz: f64, ppm: f64) -> f64 {
-    hz / (1.0 + ppm * 1e-6)
-}
-
 /// A single-channel RX capture from a HackRF One or Pro.
 pub struct HackrfIqSource {
     dev: *mut ffi::Device,
@@ -368,9 +363,7 @@ impl HackrfIqSource {
         if !cfg.sample_rate.is_finite() || cfg.sample_rate <= 0.0 {
             return Err(SdrError::Config(format!("hackrf sample rate {} is not a rate", cfg.sample_rate)));
         }
-        if !cfg.ppm.is_finite() || cfg.ppm.abs() > 200.0 {
-            return Err(SdrError::Config(format!("hackrf ppm {} is out of range (+/-200)", cfg.ppm)));
-        }
+        crate::check_ppm("hackrf", cfg.ppm)?;
         init()?;
         let mut dev: *mut ffi::Device = std::ptr::null_mut();
         let ret = match &cfg.serial {
@@ -389,7 +382,7 @@ impl HackrfIqSource {
         }
         let guard = scopeguard(dev);
 
-        let rate = corrected(cfg.sample_rate, cfg.ppm);
+        let rate = crate::clock_corrected(cfg.sample_rate, cfg.ppm);
         check("set_sample_rate", unsafe { ffi::hackrf_set_sample_rate(dev, rate) })?;
         let filter = cfg.baseband_filter_hz.unwrap_or(cfg.sample_rate * 0.75).max(0.0) as u32;
         let filter = unsafe { ffi::hackrf_compute_baseband_filter_bw(filter) };
@@ -398,7 +391,7 @@ impl HackrfIqSource {
         check("set_lna_gain", unsafe { ffi::hackrf_set_lna_gain(dev, cfg.gain.lna_db) })?;
         check("set_vga_gain", unsafe { ffi::hackrf_set_vga_gain(dev, cfg.gain.vga_db) })?;
         check("set_antenna_enable", unsafe { ffi::hackrf_set_antenna_enable(dev, cfg.bias as u8) })?;
-        let tuned = corrected(cfg.center_freq_hz as f64, cfg.ppm).round() as u64;
+        let tuned = crate::clock_corrected(cfg.center_freq_hz as f64, cfg.ppm).round() as u64;
         check("set_freq", unsafe { ffi::hackrf_set_freq(dev, tuned) })?;
 
         let (tx, pump) = sample_channel();
@@ -490,7 +483,7 @@ impl IqSource for HackrfIqSource {
         if !(FREQ_MIN_HZ..=FREQ_MAX_HZ).contains(&center_hz) {
             return Err(SdrError::Config(format!("hackrf tunes 1 MHz .. 7.25 GHz; {center_hz} Hz is outside")));
         }
-        let tuned = corrected(center_hz as f64, self.ppm).round() as u64;
+        let tuned = crate::clock_corrected(center_hz as f64, self.ppm).round() as u64;
         // Samples from before the retune must not pass as the new
         // frequency's: skip every transfer that completes while the control
         // request runs (as many as it takes), then the ones still on the bus
@@ -612,15 +605,6 @@ mod tests {
         assert_eq!(HackrfGain::from_total(10.0), HackrfGain { amp: false, lna_db: 8, vga_db: 2 });
         assert_eq!(HackrfGain::from_total(86.0), HackrfGain { amp: true, lna_db: 40, vga_db: 32 });
         assert_eq!(HackrfGain::from_total(200.0), HackrfGain { amp: true, lna_db: 40, vga_db: 62 });
-    }
-
-    #[test]
-    fn ppm_moves_the_tuning_against_the_clock_error() {
-        // A clock 0.51 ppm slow (carriers read high): ask for a little more.
-        let want = 1_545_550_000.0;
-        let ask = corrected(want, -0.51);
-        assert!((ask - want - 788.2).abs() < 1.0, "{}", ask - want);
-        assert_eq!(corrected(want, 0.0), want);
     }
 
     #[test]

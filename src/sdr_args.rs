@@ -23,8 +23,9 @@ pub struct SdrArgs {
     pub force_soapy: bool,
     /// `antenna=NAME`: RX antenna port (SoapySDR).
     pub antenna: Option<String>,
-    /// `ppm=N`: frequency correction in ppm (SoapySDR, and the native HackRF
-    /// backend, which corrects the tuning and the sample rate).
+    /// `ppm=N`: frequency correction in ppm (SoapySDR, the native HackRF
+    /// backend, which corrects the tuning and the sample rate, and the native
+    /// Airspy R2/Mini backend, which corrects the tuning).
     pub ppm: Option<f64>,
     /// `offset=FREQ`: added to every tuned frequency, for an upconverter
     /// (e.g. `offset=120M` for a SpyVerter, `offset=125M` for a Ham It Up;
@@ -192,7 +193,6 @@ impl SdrArgs {
     pub fn has_soapy_setup(&self) -> bool {
         self.antenna.is_some()
             || self.bandwidth_hz.is_some()
-            || self.ppm.is_some()
             || !self.gain_elements.is_empty()
             || !self.settings.is_empty()
     }
@@ -286,6 +286,7 @@ mod tests {
         assert!(a.errors.is_empty());
         assert!(a.has_soapy_setup());
         assert_eq!(a.soapy, "driver=sdrplay,serial=12");
+        assert!(!SdrArgs::parse("driver=airspy,ppm=-0.34").has_soapy_setup(), "the native Airspy R2/Mini and HackRF backends read ppm");
         assert_eq!(SdrArgs::parse("offset=-125000k").offset_hz, -125_000_000);
         assert!(!SdrArgs::parse("driver=rtlsdr").has_soapy_setup());
     }
