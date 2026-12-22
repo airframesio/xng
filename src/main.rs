@@ -1332,6 +1332,10 @@ mod tests {
     #[test]
     fn packet_capture_commands_feed_drones_to_airframes_on_opt_in() {
         use xng_types::Mode;
+        // An explicit station UUID is used as it is; the router saves none in
+        // the developer's own config (this test binary links the library
+        // built without cfg(test), so its temp-file guard does not apply).
+        std::env::set_var(outputs::station_uuid::ENV, "0f8fad5b-d9cb-469f-a165-70867728950e");
         let fed = |extra: &[&str], mode: Mode| {
             let args = ["xng", "wifi", "--pcap", "-", "--feed-airframes", "--station-id", "XX-TEST"];
             let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();

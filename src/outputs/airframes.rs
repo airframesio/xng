@@ -687,14 +687,19 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                         // what waits (to keep the order), before the gateway
                         // is connected, or while its feed has no room, it
                         // waits too.
-                        if target.proto == Proto::Gateway
-                            && (!waiting.is_empty()
-                                || !up.connected()
-                                || !up.has_room(&message_feed_key(&msg, sdr_id, target)))
-                            && waiting.len() < WAITING_MAX
-                        {
-                            waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
-                            continue;
+                        if target.proto == Proto::Gateway {
+                            let room = || up.has_room(&message_feed_key(&msg, sdr_id, target));
+                            match gate(waiting.len(), up.connected(), room) {
+                                Gate::Queue => {
+                                    waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
+                                    continue;
+                                }
+                                Gate::Drop => {
+                                    gateway_dropped += 1;
+                                    continue;
+                                }
+                                Gate::Send => {}
+                            }
                         }
                         if quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
                             via_quic += 1;
@@ -869,6 +874,25 @@ const WAITING_MAX: usize = 16384;
 /// network is held up by that much and no more. Longer than the path from a
 /// UDP-blocked network to TLS over TCP (about 10 s), and bounded.
 const GATEWAY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+
+/// What a message for a gateway-only mode does on arrival.
+#[derive(Debug, PartialEq)]
+enum Gate {
+    Send,
+    Queue,
+    Drop,
+}
+
+/// Behind what waits (to keep the order), before the gateway is connected, or
+/// while its feed has no room, a message waits. With the queue full it is
+/// dropped: sent now, it would pass those that wait for the same feed.
+fn gate(waiting: usize, connected: bool, room: impl FnOnce() -> bool) -> Gate {
+    if waiting > 0 || !connected || !room() {
+        if waiting < WAITING_MAX { Gate::Queue } else { Gate::Drop }
+    } else {
+        Gate::Send
+    }
+}
 
 /// Send what waited, once the gateway is connected.
 fn send_waiting(
@@ -1056,6 +1080,18 @@ mod tests {
         // Any other body of the same mode keeps the plain key.
         telemetry.body = xng_types::MessageBody::Hfdl { kind: "test".into(), details: serde_json::json!({}) };
         assert_eq!(message_feed_key(&telemetry, Some("sdr0"), &target), "sdr0:iridium:XX-TEST");
+    }
+
+    #[test]
+    fn a_message_waits_behind_the_queue_and_is_dropped_when_it_is_full() {
+        assert_eq!(gate(0, true, || true), Gate::Send);
+        assert_eq!(gate(0, false, || true), Gate::Queue);
+        assert_eq!(gate(0, true, || false), Gate::Queue);
+        assert_eq!(gate(5, true, || true), Gate::Queue);
+        assert_eq!(gate(WAITING_MAX - 1, true, || true), Gate::Queue);
+        // Full: not sent past what waits, whether or not its feed has room.
+        assert_eq!(gate(WAITING_MAX, true, || true), Gate::Drop);
+        assert_eq!(gate(WAITING_MAX, false, || false), Gate::Drop);
     }
 
     #[test]
