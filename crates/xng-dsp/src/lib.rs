@@ -21,7 +21,7 @@ pub mod window;
 pub use channelized_ddc::ChannelizedDdc;
 pub use channelizer::{Oversample, PfbChannelizer};
 pub use ddc::Ddc;
-pub use fastconv::{FastConvDdc, FastConvPlan};
+pub use fastconv::{BlockTransform, FastConvDdc, FastConvPlan};
 pub use fir::{lowpass_taps, rrc_taps, Fir};
 pub use nco::Nco;
 pub use resample::Resampler;

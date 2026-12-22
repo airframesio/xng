@@ -1396,7 +1396,7 @@ impl ModeChannel {
         }
         // On a capture cut into shared overlap-save blocks, a fast-convolution
         // front end on the blocks' geometry reads the block's transform,
-        // computed once by whichever session needs it first.
+        // computed once for every session (`SharedBlock::spectrum_or`).
         if let Self::AcarsShared(dec) = self {
             let decoded = match shared_spectrum(block, dec.fastconv()) {
                 Some((b, bins)) => dec.process_spectrum(b.index, bins).expect("fast-convolution front end"),
@@ -1449,7 +1449,7 @@ fn shared_spectrum<'b>(
     if p.n != b.samples.len() || p.v != b.overlap {
         return None;
     }
-    Some((b, b.spectrum.get_or_init(|| f.transform(&b.samples))))
+    Some((b, b.spectrum_or(|x| f.transform(x))))
 }
 
 /// One `ChannelOut` per channel of a multi-channel ACARS decoder from what

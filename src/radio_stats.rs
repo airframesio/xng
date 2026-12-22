@@ -375,6 +375,9 @@ impl ModeLoad {
     }
 }
 
+/// Counts a session's time between reads as busy. Waiting for a shared block's
+/// transform happens inside the read, so it isn't counted, and neither is the
+/// transform threads' own time.
 struct Meter {
     source: Box<dyn IqSource>,
     load: Arc<ModeLoad>,
