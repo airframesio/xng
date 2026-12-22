@@ -592,13 +592,22 @@ impl Transforms {
         Self { txs, next: 0 }
     }
 
-    /// Hand `block` to a thread; one whose queue is full leaves it to the
-    /// sessions.
-    fn queue(&mut self, block: &Arc<SharedBlock>) {
-        let Some(tx) = self.txs.get(self.next) else { return };
+    /// Give `block` to the sessions with `send`, which says whether any took
+    /// it, and then its transform to a thread. The job exists from before the
+    /// block is sent, so that a session waits for it, and is dropped (which
+    /// lets them go on) if no session took the block or the thread's queue is
+    /// full.
+    fn hand_out(&mut self, block: Arc<SharedBlock>, send: impl FnOnce(Arc<SharedBlock>) -> bool) {
+        let Some(tx) = self.txs.get(self.next) else {
+            send(block);
+            return;
+        };
+        let job = TransformJob::new(block.clone());
+        if !send(block) {
+            return;
+        }
         self.next = (self.next + 1) % self.txs.len();
-        // A job that isn't taken is dropped here, which releases the block.
-        let _ = tx.try_send(TransformJob::new(block.clone()));
+        let _ = tx.try_send(job);
     }
 }
 
@@ -644,7 +653,7 @@ pub fn split(
             let mut blocker = blocks.map(|(n, v)| Blocker::new(n, v));
             let mut transforms = Transforms::start(
                 blocks.map_or(0, |(n, _)| n),
-                (rayon::current_num_threads() / 2).min(TRANSFORM_THREADS),
+                (xng_dsp::decode_threads() / 2).min(TRANSFORM_THREADS),
             );
             // Plain chunks handed out, oldest first. Every reader takes
             // chunks in order, so the oldest is the first to come free; once
@@ -655,16 +664,23 @@ pub fn split(
             let mut sent: VecDeque<Arc<Vec<Complex<f32>>>> = VecDeque::with_capacity(keep + 1);
             let mut spare: Option<Vec<Complex<f32>>> = None;
             let stopping = || stop.get().is_some_and(|flag| flag.load(Ordering::Relaxed));
-            let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| {
+            // Whether any reader took the chunk.
+            let mut send = |chunk: Chunk, txs: &mut Vec<Option<SyncSender<Chunk>>>| -> bool {
+                let mut taken = false;
                 for (k, slot) in txs.iter_mut().enumerate() {
                     let Some(tx) = slot else { continue };
                     // Once stopping, readers drain to EOF. Wait for queue space
                     // so a full live queue cannot discard the final blocks.
                     let gone = if lossless || stopping() {
-                        tx.send(chunk.clone()).is_err()
+                        let sent = tx.send(chunk.clone()).is_ok();
+                        taken |= sent;
+                        !sent
                     } else {
                         match tx.try_send(chunk.clone()) {
-                            Ok(()) => false,
+                            Ok(()) => {
+                                taken = true;
+                                false
+                            }
                             Err(TrySendError::Full(_)) => {
                                 dropped[k] += 1;
                                 if dropped[k].is_power_of_two() {
@@ -683,6 +699,7 @@ pub fn split(
                         *slot = None;
                     }
                 }
+                taken
             };
             let mut ended = false;
             loop {
@@ -730,8 +747,7 @@ pub fn split(
                     // Blocks hold their own copy (each repeats the overlap).
                     Some(b) => {
                         b.push(&buf[..got], &mut |blk| {
-                            transforms.queue(&blk);
-                            send(Chunk::Block(blk), &mut txs)
+                            transforms.hand_out(blk, |blk| send(Chunk::Block(blk), &mut txs))
                         });
                         spare = Some(buf);
                     }
@@ -751,7 +767,9 @@ pub fn split(
             }
             // Flush on EOF, sustained read failure or graceful stop.
             if let (true, Some(b)) = (ended, &mut blocker) {
-                b.finish(&mut |blk| send(Chunk::Block(blk), &mut txs));
+                b.finish(&mut |blk| {
+                    send(Chunk::Block(blk), &mut txs);
+                });
             }
         })
         .expect("spawn shared SDR reader");
@@ -1235,8 +1253,10 @@ mod tests {
             let mut b = Blocker::new(n, v);
             let x: Vec<Complex<f32>> = (0..total).map(|i| Complex::new((i % 97) as f32, (i % 13) as f32)).collect();
             b.push(&x, &mut |blk| {
-                t.queue(&blk);
-                blocks.push(blk);
+                t.hand_out(blk, |blk| {
+                    blocks.push(blk);
+                    true
+                })
             });
             assert_eq!(blocks.len(), 40);
             let mut own = xng_dsp::BlockTransform::new(n);
@@ -1282,9 +1302,27 @@ mod tests {
         }
     }
 
-    /// A block no session took isn't transformed; one a session holds is.
+    /// A block every full queue turned away isn't transformed, though its
+    /// producer still holds it while handing it out; the next one is.
     #[test]
-    fn a_block_every_session_turned_away_is_not_transformed() {
+    fn a_rejected_block_is_not_handed_to_a_transform_thread() {
+        let mut blocks = Vec::new();
+        Blocker::new(1_000, 250).push(&[Complex::new(1.0, 0.5); 1_500], &mut |b| blocks.push(b));
+        let (taken, rejected) = (blocks.pop().unwrap(), blocks.pop().unwrap());
+        let mut t = Transforms::start(1_000, 1);
+        t.hand_out(rejected.clone(), |_| false);
+        t.hand_out(taken.clone(), |_| true);
+        // One thread takes jobs in order: the first would be done by now.
+        taken.wait_transform();
+        assert!(taken.spectrum.get().is_some());
+        rejected.wait_transform();
+        assert!(rejected.spectrum.get().is_none());
+    }
+
+    /// A block only its job still holds (the sessions that took it have gone)
+    /// isn't transformed; one a session holds is.
+    #[test]
+    fn a_block_nobody_holds_any_more_is_not_transformed() {
         let mut blocks = Vec::new();
         Blocker::new(1_000, 250).push(&[Complex::new(1.0, 0.5); 1_500], &mut |b| blocks.push(b));
         let (held, lost) = (blocks.pop().unwrap(), blocks.pop().unwrap());

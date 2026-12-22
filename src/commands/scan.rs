@@ -817,7 +817,7 @@ pub(crate) fn scan_group(
             airband: Default::default(),
         },
     };
-    let decoders = runtime::build_decoders(rate, center, &cfg)?;
+    let decoders = runtime::build_decoders(rate, center, &cfg, None)?;
     let bus = MessageBus::new();
     let mut rx = bus.subscribe(); // counted via stats; drained for systables after the dwell
     let live = runtime::LiveState::new();

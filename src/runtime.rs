@@ -2723,6 +2723,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
 /// demod) to `threads` (min 1). The pool can only be sized before its first
 /// use, so this returns false when it is already running.
 pub fn set_decode_threads(threads: usize) -> bool {
+    xng_dsp::set_decode_threads(threads.max(1));
     rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global().is_ok()
 }
 
@@ -2886,11 +2887,14 @@ fn own_ship_message(mmsi: u32, lat: f64, lon: f64, station: &StationIdentity) ->
 }
 
 /// Build the per-channel decoders for a session config (shared between
-/// the console runtime and the TUI).
+/// the console runtime, the TUI and the [engine](crate::engine)). `blocks` is
+/// the source's [`IqSource::block_plan`]: decoders that can read a shared
+/// capture's transform.
 pub(crate) fn build_decoders(
     sample_rate: f64,
     capture_center: u64,
     cfg: &SessionConfig,
+    blocks: Option<(usize, usize)>,
 ) -> anyhow::Result<Vec<ChannelGroup>> {
     let channels = fitting_channels(cfg, sample_rate, capture_center, "")?;
     let mut decoders = Vec::new();
@@ -2901,8 +2905,8 @@ pub(crate) fn build_decoders(
         dec.set_receiver_position(cfg.receiver_pos);
         decoders.push(ChannelGroup { freqs: vec![freq], base_index: decoders.len(), dec });
     }
-    let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, None);
-    let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg, None)?;
+    let decoders = collapse_shared_front_ends(decoders, sample_rate, capture_center, cfg.mode, cfg.max_ppm, blocks);
+    let decoders = collapse_airband(decoders, sample_rate, capture_center, cfg, blocks)?;
     add_sonde_scanner(decoders, sample_rate, capture_center, cfg)
 }
 

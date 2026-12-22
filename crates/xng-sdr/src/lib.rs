@@ -160,8 +160,8 @@ impl TransformJob {
         Self(block)
     }
 
-    /// Compute the transform, unless every session has turned the block away
-    /// (their queues were full) and only the job still holds it.
+    /// Compute the transform, unless the sessions have all let go of the block
+    /// and only the job still holds it.
     pub fn run(self, transform: impl FnOnce(&[Complex<f32>]) -> Vec<Complex<f32>>) {
         if std::sync::Arc::strong_count(&self.0) == 1 {
             return;

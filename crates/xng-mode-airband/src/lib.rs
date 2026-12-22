@@ -886,7 +886,7 @@ impl AirbandMultiChannelDecoder {
             .map(|c| AirbandChannelDecoder::at_channel_rate(c, FRONT_PASSBAND_HZ))
             .collect::<Result<Vec<_>, _>>()?;
         let bufs = vec![Vec::new(); chans.len()];
-        let threads = (chans.len() / MIN_CHANNELS_PER_JOB).min(MAX_JOBS).min(rayon::current_num_threads());
+        let threads = (chans.len() / MIN_CHANNELS_PER_JOB).min(MAX_JOBS).min(xng_dsp::decode_threads());
         // Without its threads (none to spare, or the OS refused) the session's
         // own does the work.
         let pool = (threads > 1)

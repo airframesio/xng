@@ -36,7 +36,7 @@ pub fn run(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> anyhow::Res
     let sample_rate = source.sample_rate();
     let capture_center = if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
     runtime::drop_out_of_capture(&mut cfg, sample_rate, capture_center, "")?;
-    let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg)?;
+    let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg, None)?;
 
     let bus = MessageBus::new();
     let mut rx = bus.subscribe();
