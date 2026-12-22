@@ -60,6 +60,12 @@ jobs:
       with:
         shared-key: linux-release
         save-if: ${{ github.ref == 'refs/heads/master' }}
+    # sherpa-onnx-sys downloads its library to target/sherpa-onnx-prebuilt.
+    # rust-cache empties those folders but keeps them, and the build script
+    # takes a folder that exists for a finished download.
+    - name: Remove the emptied sherpa-onnx folders
+      shell: bash
+      run: rm -rf target/sherpa-onnx-prebuilt
     # Same features as the release build (sherpa: local transcription).
     - name: Build
       run: cargo build --release --features airspy,airspyhf,sherpa
@@ -134,6 +140,10 @@ jobs:
       with:
         shared-key: linux-transcribe
         save-if: ${{ github.ref == 'refs/heads/master' }}
+    # As in `build`: the cache leaves these folders empty.
+    - name: Remove the emptied sherpa-onnx folders
+      shell: bash
+      run: rm -rf target/sherpa-onnx-prebuilt
     - name: Run tests (local Whisper transcription)
       run: cargo test --features whisper --lib transcribe
     - name: Run tests (sherpa-onnx transcription)
@@ -150,6 +160,10 @@ jobs:
       with:
         shared-key: windows-release
         save-if: ${{ github.ref == 'refs/heads/master' }}
+    # As in `build`: the cache leaves these folders empty.
+    - name: Remove the emptied sherpa-onnx folders
+      shell: bash
+      run: rm -rf target/sherpa-onnx-prebuilt
     - name: Build
       run: cargo build --release --features sherpa
     - name: Self-test
