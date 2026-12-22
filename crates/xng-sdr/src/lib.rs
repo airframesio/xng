@@ -80,6 +80,11 @@ pub trait IqSource: Send {
     fn drain_on_stop(&mut self, _stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
         false
     }
+    /// The reader takes its channels from the blocks' transforms: from now on
+    /// [`Self::read_block`] returns a block once its transform is no longer
+    /// being computed elsewhere. Readers of plain samples don't ask, and don't
+    /// wait.
+    fn use_spectrum(&mut self) {}
     /// The next block, for sources with a [`Self::block_plan`]. A reader
     /// uses either this or [`Self::read`], not both.
     fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {

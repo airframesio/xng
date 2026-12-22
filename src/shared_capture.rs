@@ -425,6 +425,8 @@ struct Handle {
     rate: f64,
     center: u64,
     blocks: Option<(usize, usize)>,
+    /// The reader wants the blocks' transforms ([`IqSource::use_spectrum`]).
+    spectrum: bool,
     // The station creates its stop flag after opening the shared capture.
     stop: Arc<OnceLock<Arc<AtomicBool>>>,
     /// Set when the reader stopped on an error (otherwise end of stream).
@@ -489,6 +491,9 @@ impl IqSource for Handle {
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.blocks
     }
+    fn use_spectrum(&mut self) {
+        self.spectrum = true;
+    }
     fn drain_on_stop(&mut self, stop: Arc<AtomicBool>) -> bool {
         self.blocks.is_some() && Arc::ptr_eq(self.stop.get_or_init(|| stop.clone()), &stop)
     }
@@ -497,7 +502,9 @@ impl IqSource for Handle {
             Ok(Chunk::Block(b)) => {
                 // Here rather than in the session, whose time between reads
                 // is what the load meter takes for work.
-                b.wait_transform();
+                if self.spectrum {
+                    b.wait_transform();
+                }
                 Ok(b)
             }
             Ok(Chunk::Iq(_)) => Err(SdrError::Config("this shared capture hands out plain chunks".into())),
@@ -641,6 +648,7 @@ pub fn split(
             rate,
             center,
             blocks,
+            spectrum: false,
             stop: stop.clone(),
             failure: failure.clone(),
         }));
@@ -1300,6 +1308,42 @@ mod tests {
         for (r, b) in readers.into_iter().zip(&blocks) {
             assert_eq!(r.join().unwrap(), xng_dsp::BlockTransform::new(n).transform(&b.samples));
         }
+    }
+
+    /// A reader of plain samples gets a block while its transform is still
+    /// outstanding; one that reads the transform gets it when it is there.
+    #[test]
+    fn only_spectrum_readers_wait_for_the_transform() {
+        let mut block = None;
+        Blocker::new(1_000, 250).push(&[Complex::new(1.0, 0.5); 750], &mut |b| block = Some(b));
+        let block = block.unwrap();
+        let reader = |spectrum: bool| {
+            let (tx, rx) = sync_channel(1);
+            tx.send(Chunk::Block(block.clone())).unwrap();
+            let mut h = Handle {
+                rx,
+                pending: None,
+                rate: 1.0,
+                center: 0,
+                blocks: Some((1_000, 250)),
+                spectrum: false,
+                stop: Arc::new(OnceLock::new()),
+                failure: Arc::new(Mutex::new(None)),
+            };
+            if spectrum {
+                h.use_spectrum();
+            }
+            let (done, got) = sync_channel(1);
+            std::thread::spawn(move || done.send(h.read_block().unwrap().spectrum.get().is_some()));
+            got
+        };
+        let job = TransformJob::new(block.clone());
+        // Would hang if it waited: the job is held right here.
+        assert!(!reader(false).recv_timeout(std::time::Duration::from_secs(10)).unwrap());
+        let waits = reader(true);
+        assert!(waits.recv_timeout(std::time::Duration::from_millis(100)).is_err());
+        job.run(|x| x.to_vec());
+        assert!(waits.recv_timeout(std::time::Duration::from_secs(10)).unwrap());
     }
 
     /// A block every full queue turned away isn't transformed, though its

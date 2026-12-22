@@ -1438,6 +1438,22 @@ impl ModeChannel {
     }
 }
 
+impl ModeChannel {
+    /// Whether the decoder reads the transforms of shared blocks of this
+    /// geometry `(N, overlap)`, rather than their samples.
+    fn reads_spectrum(&self, blocks: (usize, usize)) -> bool {
+        let front = match self {
+            Self::AcarsShared(d) => d.fastconv(),
+            Self::Vdl2Shared(d) => d.fastconv(),
+            Self::AeroShared(d) => d.fastconv(),
+            Self::StdCShared(d) => d.fastconv(),
+            Self::AirbandSet(s) => s.decoder().fastconv(),
+            _ => None,
+        };
+        front.is_some_and(|f| (f.plan().n, f.plan().v) == blocks)
+    }
+}
+
 /// A shared block and its transform, when `front` reads blocks of that
 /// geometry (a fallback front end with its own plan reads the samples).
 fn shared_spectrum<'b>(
@@ -2324,6 +2340,9 @@ pub(crate) fn decode_loop(
     // chunks lends them; anything else is read into `buf`. No copy either way
     // on a shared radio.
     let block_mode = source.block_plan().is_some();
+    if source.block_plan().is_some_and(|b| groups.iter().any(|g| g.dec.reads_spectrum(b))) {
+        source.use_spectrum();
+    }
     let lends = !block_mode && source.lends();
     // The splitter owns both the queued blocks and the unfinished hop.
     // Let it stop reading and send the tail before flushing the decoders.
@@ -2723,8 +2742,13 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
 /// demod) to `threads` (min 1). The pool can only be sized before its first
 /// use, so this returns false when it is already running.
 pub fn set_decode_threads(threads: usize) -> bool {
-    xng_dsp::set_decode_threads(threads.max(1));
-    rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global().is_ok()
+    let sized = rayon::ThreadPoolBuilder::new().num_threads(threads.max(1)).build_global().is_ok();
+    // Refused, the running pool keeps its size, and so does everything sized
+    // from it.
+    if sized {
+        xng_dsp::set_decode_threads(threads.max(1));
+    }
+    sized
 }
 
 /// Own-ship AIVDO beacon (AIS-5c): inject a position report for `mmsi` at
