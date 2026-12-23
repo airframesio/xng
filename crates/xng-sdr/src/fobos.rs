@@ -542,8 +542,12 @@ impl FobosIqSource {
         let info = board_info(dev);
         // The index came from a list made before the open: if the units
         // were re-ordered in between (one unplugged), this is another radio.
+        // (The list names a unit it could not read XXXXXXXXXXXX; one picked
+        // by that name has no serial to compare.)
         if let Some(sn) = &cfg.serial {
-            if !info.serial.to_ascii_lowercase().ends_with(&sn.trim().to_ascii_lowercase()) {
+            let sn = sn.trim().to_ascii_lowercase();
+            let placeholder = !sn.is_empty() && sn.bytes().all(|b| b == b'x');
+            if !placeholder && !info.serial.to_ascii_lowercase().ends_with(&sn) {
                 return Err(SdrError::Device(format!(
                     "asked for the Fobos SDR with serial {sn}, opened {}: the devices changed, try again",
                     info.serial
