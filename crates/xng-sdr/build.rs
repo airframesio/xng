@@ -1,4 +1,4 @@
-//! Link the native Airspy libraries when the corresponding features are on.
+//! Link the native radio libraries (Airspy, HackRF, LimeSuite) when the corresponding features are on.
 //! pkg-config emits the search paths and link directives; the fallback covers
 //! installs without .pc files (plain `make install` to a standard prefix).
 
@@ -31,4 +31,5 @@ fn main() {
     link("CARGO_FEATURE_AIRSPY", "libairspy", "airspy");
     link("CARGO_FEATURE_AIRSPYHF", "libairspyhf", "airspyhf");
     link("CARGO_FEATURE_HACKRF", "libhackrf", "hackrf");
+    link("CARGO_FEATURE_LIMESDR", "LimeSuite", "LimeSuite");
 }

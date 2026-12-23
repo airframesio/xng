@@ -128,6 +128,8 @@ airspy = ["xng-sdr/airspy"]
 airspyhf = ["xng-sdr/airspyhf"]
 # Native HackRF One / Pro support (libhackrf).
 hackrf = ["xng-sdr/hackrf"]
+# Native LimeSDR-USB / LimeSDR Mini support (LimeSuite).
+limesdr = ["xng-sdr/limesdr"]
 
 [dependencies]
 anyhow.workspace = true
