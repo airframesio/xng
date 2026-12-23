@@ -261,9 +261,9 @@ PothosSDR, `xng.exe` still runs and decodes IQ recordings.
 
 On Windows on ARM, the `aarch64-pc-windows-msvc` zip runs natively and
 decodes IQ recordings with nothing else installed. PothosSDR is x64 only, so
-for radios (RTL-SDR, Airspy, HackRF, SDRplay) use the x86_64 zip with
-PothosSDR, which Windows 11 runs under its x64 emulation, or install an
-ARM64 build of SoapySDR and its modules.
+for radios (RTL-SDR, Airspy, HackRF, SDRplay) install an ARM64 build of
+SoapySDR and its modules, or try the x86_64 zip with PothosSDR, which
+Windows 11 runs under its x64 emulation.
 
 Docker builds include native Airspy HF+ support on amd64, arm64 and armv7.
 Use `driver=airspyhf,serial=0123456789ABCDEF` with your own hexadecimal
