@@ -304,7 +304,7 @@ fn rtlsdr_config(
         (Some(b), Some(s)) if b != s => {
             anyhow::bail!("--sdr bias={} and set.biastee={s} disagree: give one", u8::from(b))
         }
-        (b, s) => b.or(s).unwrap_or(false),
+        (b, s) => b.or(s),
     };
     if args.antenna.is_some() {
         ignored.push("antenna".into());
@@ -676,12 +676,12 @@ mod rtlsdr_tests {
         let (c, ignored) = cfg("driver=rtlsdr,serial=978uat,ppm=-0.4,bias=1,bandwidth=1.5M", Some(40.2)).unwrap();
         assert!(ignored.is_empty());
         assert_eq!(c.serial.as_deref(), Some("978uat"));
-        assert_eq!((c.ppm, c.bias, c.bandwidth_hz, c.gain_db), (-0.4, true, Some(1.5e6), Some(40.2)));
+        assert_eq!((c.ppm, c.bias, c.bandwidth_hz, c.gain_db), (-0.4, Some(true), Some(1.5e6), Some(40.2)));
         assert_eq!((c.sample_rate, c.center_freq_hz, c.index), (2_400_000.0, 131_550_000, None));
         // As `xng devices` and SoapySDR write it, label and all.
         let (c, _) = cfg("driver=rtlsdr,label=Generic RTL2832U OEM :: 00000002,rtl=1,serial=00000002", None).unwrap();
         assert_eq!((c.index, c.serial.as_deref(), c.gain_db), (Some(1), Some("00000002"), None));
-        assert!(!c.bias && c.direct_sampling == DirectSampling::Off);
+        assert!(c.bias.is_none() && c.direct_sampling == DirectSampling::Off);
     }
 
     #[test]
@@ -692,9 +692,12 @@ mod rtlsdr_tests {
         )
         .unwrap();
         assert_eq!(c.direct_sampling, DirectSampling::Q);
-        assert!(c.digital_agc && c.iq_swap && c.bias && !c.offset_tuning);
+        assert!(c.digital_agc && c.iq_swap && c.bias == Some(true) && !c.offset_tuning);
         assert_eq!(ignored, ["set.testmode", "antenna"]);
         assert!(cfg("driver=rtlsdr,set.offset_tune=true", None).unwrap().0.offset_tuning);
+        // An explicit off is passed on: the dongle keeps its last setting.
+        assert_eq!(cfg("driver=rtlsdr,bias=0", None).unwrap().0.bias, Some(false));
+        assert_eq!(cfg("driver=rtlsdr,set.biastee=false", None).unwrap().0.bias, Some(false));
         assert!(cfg("driver=rtlsdr,set.direct_samp=3", None).is_err());
         assert!(cfg("driver=rtlsdr,set.digital_agc=maybe", None).is_err());
         assert!(cfg("driver=rtlsdr,bias=0,set.biastee=true", None).is_err());

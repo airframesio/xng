@@ -199,8 +199,11 @@ pub struct RtlsdrConfig {
     pub gain_db: Option<f64>,
     /// Tuner IF filter width; `None` lets the tuner pick for the rate.
     pub bandwidth_hz: Option<f64>,
-    /// Bias tee (GPIO 0, as on the RTL-SDR Blog V3/V4).
-    pub bias: bool,
+    /// Bias tee (GPIO 0, as on the RTL-SDR Blog V3/V4): `Some(false)`
+    /// switches it off (the dongle keeps the last setting across opens);
+    /// `None` leaves the GPIO alone, which on dongles without a bias tee is
+    /// wired to something else.
+    pub bias: Option<bool>,
     /// The radio's clock error in ppm: positive when its clock runs fast,
     /// so that carriers read low. A carrier that reads N ppm high needs
     /// `ppm = -N`. Fractions are honoured.
@@ -430,10 +433,10 @@ impl RtlsdrIqSource {
         if let Some(bw) = cfg.bandwidth_hz {
             check("set_tuner_bandwidth", unsafe { ffi::rtlsdr_set_tuner_bandwidth(dev, bw.max(0.0) as u32) })?;
         }
-        // Only touch the GPIO when asked: on dongles without a bias tee it
-        // is wired to something else.
-        if cfg.bias {
-            check("set_bias_tee", unsafe { ffi::rtlsdr_set_bias_tee(dev, 1) })?;
+        // Only touch the GPIO when asked, on or off: librtlsdr does not
+        // reset it, so a bias tee left on by an earlier session stays on.
+        if let Some(on) = cfg.bias {
+            check("set_bias_tee", unsafe { ffi::rtlsdr_set_bias_tee(dev, on as c_int) })?;
         }
         check("set_center_freq", unsafe { ffi::rtlsdr_set_center_freq(dev, tuned) })?;
         check("reset_buffer", unsafe { ffi::rtlsdr_reset_buffer(dev) })?;
@@ -471,8 +474,10 @@ impl RtlsdrIqSource {
         if cfg.ppm != 0.0 {
             summary.push_str(&format!(", clock corrected {:+.3} ppm", cfg.ppm));
         }
-        if cfg.bias {
-            summary.push_str(", bias tee on");
+        match cfg.bias {
+            Some(true) => summary.push_str(", bias tee on"),
+            Some(false) => summary.push_str(", bias tee off"),
+            None => {}
         }
         Ok(Self {
             dev,
