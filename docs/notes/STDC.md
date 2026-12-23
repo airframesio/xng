@@ -158,7 +158,7 @@ Each descriptor surfaces only the fields actually present in the packet
   stream and **re-parsed recursively** through the packet walker.
 - **0x6C signalling-channel**: 8-bit `services` byte, uplink
   channel-number word → **uplink MHz** = (word − 6000)·0.0025 + 1626.5
-  (downlink helper: (word − 8000)·0.0025 + 1530.5), and the 28-entry
+  (downlink helper: (word − 8000)·0.0025 + 1530.0), and the 28-entry
   `tdm_slots` array (4 two-bit codes per byte).
 - **0x92 login-ack**: login-ack length, LES id, downlink MHz, station
   start, and (when the list is present) station count + a `stations`
