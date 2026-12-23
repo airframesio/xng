@@ -30,9 +30,9 @@ pub(crate) struct SamplePump {
 impl SamplePump {
     /// Throw away every sample already queued or half-read (after a retune,
     /// say), without waiting for more.
-    // The retunes of the HackRF backend and of the reader-thread backends.
+    // The retunes of the HackRF, RX-888 and reader-thread backends.
     #[cfg_attr(
-        not(any(feature = "hackrf", feature = "bladerf", feature = "pluto", feature = "usrp")),
+        not(any(feature = "hackrf", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp")),
         allow(dead_code)
     )]
     pub(crate) fn discard_queued(&mut self) {
