@@ -179,3 +179,80 @@ fn extern_delivers_what_came_before_an_input_error_from_a_decoder() {
     );
     extern_delivers_what_came_before_an_input_error(Some(&["sh", "-c", &script]));
 }
+
+// A capture cut off mid-packet (a killed tcpdump) is not an error: what came
+// before the cut is delivered and the run succeeds.
+#[test]
+fn a_capture_cut_mid_packet_still_delivers_what_came_before() {
+    let dir = std::env::temp_dir().join(format!("xng-wifi-cut-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut capture = include_bytes!("../crates/xng-wifi/tests/data/odid_wifi_sample.pcap").to_vec();
+    capture.truncate(capture.len() - 10);
+    let (pcap, jsonl) = (dir.join("cut.pcap"), dir.join("out.jsonl"));
+    std::fs::write(&pcap, capture).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_xng"))
+        .args(["wifi", "--pcap"])
+        .arg(&pcap)
+        .arg("--jsonl")
+        .arg(&jsonl)
+        .env("RUST_LOG", "info")
+        .stdout(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{}: {stderr}", out.status);
+    assert!(stderr.contains("capture ends mid-packet"), "no warning about the cut: {stderr}");
+    assert!(!std::fs::read(&jsonl).unwrap().is_empty(), "nothing before the cut was delivered");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A signal that arrives while the outputs drain must not hide an error the
+// capture already hit. The broker takes the CONNECT and never answers, so the
+// MQTT flush holds the drain for its whole 10 s.
+#[test]
+fn a_signal_during_the_drain_does_not_hide_a_capture_error_in_ble_sniff() {
+    use std::io::Read;
+    let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = broker.local_addr().unwrap();
+    let (tx, connected) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let (mut sock, _) = broker.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = sock.read(&mut buf); // CONNECT
+        let _ = tx.send(());
+        // Never answer; hold the socket until the test ends.
+        while sock.read(&mut buf).is_ok_and(|n| n > 0) {}
+    });
+    // Valid records, then a record header (big endian) claiming 2 GiB: the
+    // reader fails once it has published them.
+    let mut capture = include_bytes!("../crates/xng-mode-rid-bt/tests/data/bt4_legacy_ll.pcap").to_vec();
+    capture.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0x7f, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff]);
+    let path = std::env::temp_dir().join(format!("xng-ble-error-{}.pcap", std::process::id()));
+    std::fs::write(&path, capture).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_xng"))
+        .args(["ble-sniff", "--pcap"])
+        .arg(&path)
+        .args(["--mqtt", &format!("mqtt://{addr}")])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    connected.recv_timeout(Duration::from_secs(10)).expect("the broker got no connection");
+    // The capture ends at once; this leaves the drain well under way.
+    std::thread::sleep(Duration::from_millis(1500));
+    let kill = Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap();
+    assert!(kill.success());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("still running 30 s after SIGTERM");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(status.code(), Some(1), "the capture error was hidden: {status}");
+}

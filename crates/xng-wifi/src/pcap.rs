@@ -491,6 +491,8 @@ mod tests {
         assert_eq!(kind(b""), io::ErrorKind::UnexpectedEof);
         // A valid magic number, then nothing.
         assert_eq!(kind(&[0xd4, 0xc3, 0xb2, 0xa1]), io::ErrorKind::UnexpectedEof);
+        // The same for a pcapng section header: the magic, then nothing.
+        assert_eq!(kind(&[0x0a, 0x0d, 0x0d, 0x0a]), io::ErrorKind::UnexpectedEof);
         assert_eq!(kind(b"nope nope nope"), io::ErrorKind::InvalidData);
     }
 
