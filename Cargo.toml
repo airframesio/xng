@@ -128,6 +128,9 @@ airspy = ["xng-sdr/airspy"]
 airspyhf = ["xng-sdr/airspyhf"]
 # Native HackRF One / Pro support (libhackrf).
 hackrf = ["xng-sdr/hackrf"]
+# Native RigExpert Fobos SDR support (libfobos, built from source: no
+# distribution packages it yet).
+fobos = ["xng-sdr/fobos"]
 
 [dependencies]
 anyhow.workspace = true

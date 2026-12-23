@@ -124,6 +124,7 @@ second-class path — they get every xng output and the application layer.
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
+| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, `--features fobos`) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. The HF inputs (direct sampling) are not supported by the native backend yet; an upconverter with `offset=` is. Written against libfobos 2.4.1 and its sources, **not yet run on a radio** |
 | Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
@@ -293,6 +294,24 @@ One / Pro (libhackrf) are built in with feature flags:
 sudo apt install libairspy-dev libairspyhf-dev libhackrf-dev   # or: brew install airspy airspyhf hackrf
 cargo build --release --features airspy,airspyhf,hackrf
 ```
+
+The RigExpert Fobos SDR has a native backend too (`--features fobos`). No
+distribution packages its library yet, so build
+[libfobos](https://github.com/rigexpert/libfobos) first (it needs cmake and
+libusb-1.0, and installs the udev rule that lets you open the radio without
+root; on macOS follow its README):
+
+```bash
+git clone https://github.com/rigexpert/libfobos && cd libfobos
+cmake -B build && cmake --build build && sudo cmake --install build
+sudo ldconfig && sudo udevadm control --reload-rules && sudo udevadm trigger   # Linux
+cargo build --release --features fobos    # back in the xng checkout
+xng devices                               # driver=fobos,serial=... (native libfobos)
+```
+
+`cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
+is a first-light check: it prints the unit's hardware and firmware versions,
+the sample rate it measures, the signal level and the strongest carrier.
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR
@@ -893,7 +912,7 @@ such as a device that will not open exits with 1.
 
 The `--sdr` keys `antenna`, `ppm`, `gain.NAME` and `set.KEY` are for
 SoapySDR devices and work in `listen`, `tui` and station configs alike.
-`ppm` also works on the native Airspy R2 / Mini and HackRF backends. There it
+`ppm` also works on the native Airspy R2 / Mini, HackRF and Fobos SDR backends. There it
 is the radio's clock error: carriers that read N ppm high need `ppm=-N`.
 The Airspy HF+ has no `ppm` support on either backend.
 
@@ -970,7 +989,7 @@ ACARS from any carrier flows through one application layer
 |---|---|
 | `xng-types` | Normalized message model shared by everything |
 | `xng-dsp` | Channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon, CRCs, scramblers |
-| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf) and HackRF (libhackrf), and IQ-file sample sources |
+| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf), HackRF (libhackrf) and Fobos SDR (libfobos), and IQ-file sample sources |
 | `xng-acars` | ACARS application layer (ARINC 622, ADS-C, CPDLC, media advisory) |
 | `xng-mode-*` | One decode core per mode, each with a spec-faithful modulator for loopback tests, vendored validation fixtures, and a `PROVENANCE.md` |
 

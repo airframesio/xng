@@ -1,6 +1,6 @@
 //! Bounded channel between a vendor USB callback thread and [`crate::IqSource::read`].
 //!
-//! Both Airspy libraries deliver samples on their own thread via a C callback.
+//! The vendor libraries deliver samples on their own thread via a C callback.
 //! The callback converts each transfer into an owned `Vec` and `try_send`s it;
 //! a full channel drops the transfer (slow consumer) rather than stalling the
 //! USB thread, which would overflow the device's own buffers anyway.
@@ -28,7 +28,7 @@ pub(crate) struct SamplePump {
 impl SamplePump {
     /// Throw away every sample already queued or half-read (after a retune,
     /// say), without waiting for more.
-    #[cfg_attr(not(feature = "hackrf"), allow(dead_code))] // the HackRF backend's retune
+    #[cfg_attr(not(any(feature = "hackrf", feature = "fobos")), allow(dead_code))] // the HackRF and Fobos backends' retune
     pub(crate) fn discard_queued(&mut self) {
         self.pending.clear();
         self.pos = 0;

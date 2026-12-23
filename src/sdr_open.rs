@@ -3,7 +3,8 @@
 //! embedding the decode engine (e.g. the desktop app).
 
 /// Open an SDR from `--sdr` args, returning the source and the backend that
-/// served it. `driver=airspy` / `driver=airspyhf` use the native backends
+/// served it. `driver=airspy` / `driver=airspyhf` / `driver=hackrf` /
+/// `driver=fobos` use the native backends
 /// when compiled in (falling through to SoapySDR otherwise, where a
 /// SoapyAirspy module may exist); `backend=soapy` forces the fallthrough.
 pub fn open_sdr(
@@ -76,6 +77,12 @@ pub fn open_sdr_for(
             #[cfg(feature = "hackrf")]
             {
                 return open_hackrf(&args, sample_rate, center_hz, gain, mode);
+            }
+        }
+        Some("fobos") if !args.force_soapy => {
+            #[cfg(feature = "fobos")]
+            {
+                return open_fobos(&args, sample_rate, center_hz, gain);
             }
         }
         Some("airspyhf") if !args.force_soapy => {
@@ -177,6 +184,99 @@ fn open_hackrf(
         return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "hackrf"));
     }
     Ok((Box::new(src), "hackrf"))
+}
+
+/// The native Fobos SDR backend: `gain.LNA` / `gain.VGA` (or an overall
+/// gain, split LNA first), `ppm=`, `serial=`, `offset=` and
+/// `set.clock=external` for the 10 MHz reference input. The radio has no
+/// AGC and no bias tee; its filters follow the sample rate.
+#[cfg(feature = "fobos")]
+fn open_fobos(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    use xng_sdr::fobos::{FobosConfig, FobosIqSource};
+    if args.bias == Some(true) {
+        anyhow::bail!("--sdr bias=1: the Fobos SDR has no bias tee");
+    }
+    if args.antenna.is_some() || args.bandwidth_hz.is_some() {
+        tracing::warn!(
+            "--sdr antenna/bandwidth keys are ignored by the native fobos backend (its filter follows the sample rate)"
+        );
+    }
+    let external_clock = fobos_clock(args)?;
+    let hw_gain = fobos_gain(args, gain)?;
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let cfg = FobosConfig {
+        serial: args.serial.clone(),
+        sample_rate,
+        center_freq_hz: tuned,
+        gain: hw_gain,
+        external_clock,
+        ppm: args.ppm.unwrap_or(0.0),
+    };
+    let src = FobosIqSource::open(&cfg)?;
+    let info = src.board_info();
+    tracing::info!(
+        "fobos (native, libfobos {}): serial {}, hw {}, fw {}; {hw_gain}{}{}",
+        xng_sdr::fobos::lib_version(),
+        info.serial,
+        info.hw_revision,
+        info.fw_version,
+        if external_clock { ", external clock" } else { "" },
+        if cfg.ppm != 0.0 { format!(", tuning corrected {:+.3} ppm", cfg.ppm) } else { String::new() },
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "fobos"));
+    }
+    Ok((Box::new(src), "fobos"))
+}
+
+/// `set.clock=external` / `set.clock=internal` for the native Fobos backend
+/// (the only `set.*` key it has); anything else is refused so a typo, or a
+/// SoapyFobosSDR setting it cannot do, is not silently dropped.
+#[cfg_attr(not(feature = "fobos"), allow(dead_code))]
+fn fobos_clock(args: &crate::sdr_args::SdrArgs) -> anyhow::Result<bool> {
+    let mut external = false;
+    for (k, v) in &args.settings {
+        match (k.to_ascii_lowercase().as_str(), v.to_ascii_lowercase().as_str()) {
+            ("clock", "external" | "ext") => external = true,
+            ("clock", "internal" | "int") => external = false,
+            ("clock", _) => anyhow::bail!("--sdr set.clock={v}: expected internal or external"),
+            ("direct_samp", _) => anyhow::bail!(
+                "--sdr set.direct_samp: the native fobos backend does not do direct sampling (HF inputs) yet; \
+                 add backend=soapy to use SoapyFobosSDR"
+            ),
+            _ => anyhow::bail!("--sdr set.{k}: the native fobos backend has set.clock=internal|external only"),
+        }
+    }
+    Ok(external)
+}
+
+/// The native Fobos SDR's stage gains for `--sdr` and `--gain`: named
+/// stages win, a missing one comes from the overall gain, and with neither
+/// the default is the LNA at its highest step and 20 dB in the VGA.
+#[cfg(feature = "fobos")]
+fn fobos_gain(args: &crate::sdr_args::SdrArgs, gain: Option<f64>) -> anyhow::Result<xng_sdr::fobos::FobosGain> {
+    use xng_sdr::fobos::FobosGain;
+    let stage = |name: &str| args.gain_elements.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, db)| *db);
+    let unknown: Vec<&str> = args
+        .gain_elements
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !["lna", "vga"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+        .collect();
+    if !unknown.is_empty() {
+        anyhow::bail!("--sdr gain.{}: the Fobos SDR has gain.LNA and gain.VGA", unknown.join(", gain."));
+    }
+    let base = gain.map(FobosGain::from_total).unwrap_or(FobosGain::from_stages(33.0, 20.0));
+    Ok(FobosGain::from_stages(
+        stage("LNA").unwrap_or(base.lna_db() as f64),
+        stage("VGA").unwrap_or(base.vga_db() as f64),
+    ))
 }
 
 /// The native HackRF's stage gains for `--sdr` and `--gain`: named
@@ -404,6 +504,10 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
                     return RateCaps::Discrete(r);
                 }
             }
+            // The Fobos SDR's rates are a fixed table in libfobos: no need
+            // to open the radio for them.
+            #[cfg(feature = "fobos")]
+            Some("fobos") => return RateCaps::Discrete(xng_sdr::fobos::SAMPLE_RATES.to_vec()),
             _ => {}
         }
     }
@@ -517,6 +621,58 @@ mod airspy_tests {
             g("driver=airspy,lna=14,mixer=12,vga=10", None),
             AirspyGain::Manual { lna: 14, mixer: 12, vga: 10 }
         );
+    }
+}
+
+#[cfg(all(test, feature = "fobos"))]
+mod fobos_tests {
+    use super::{fobos_clock, fobos_gain, open_sdr, probe_rate_caps};
+    use crate::sdr_args::SdrArgs;
+
+    fn g(sdr: &str, gain: Option<f64>) -> String {
+        fobos_gain(&SdrArgs::parse(sdr), gain).unwrap().to_string()
+    }
+
+    #[test]
+    fn named_stages_win_and_the_overall_gain_fills_in_the_rest() {
+        assert_eq!(g("driver=fobos", None), "LNA 33 dB, VGA 20 dB");
+        assert_eq!(g("driver=fobos", Some(40.0)), "LNA 33 dB, VGA 6 dB");
+        assert_eq!(g("driver=fobos", Some(10.0)), "LNA 0 dB, VGA 10 dB");
+        assert_eq!(g("driver=fobos,gain.VGA=30", Some(40.0)), "LNA 33 dB, VGA 30 dB");
+        assert_eq!(g("driver=fobos,gain.lna=17", None), "LNA 17 dB, VGA 20 dB");
+        assert_eq!(g("driver=fobos,gain.LNA=0,gain.VGA=62", Some(5.0)), "LNA 0 dB, VGA 62 dB");
+        assert!(fobos_gain(&SdrArgs::parse("driver=fobos,gain.AMP=14"), None).is_err());
+    }
+
+    #[test]
+    fn the_clock_setting_is_the_only_one_and_typos_are_refused() {
+        let clock = |sdr: &str| fobos_clock(&SdrArgs::parse(sdr)).ok();
+        assert_eq!(clock("driver=fobos"), Some(false));
+        assert_eq!(clock("driver=fobos,set.clock=external"), Some(true));
+        assert_eq!(clock("driver=fobos,set.clock=internal"), Some(false));
+        assert_eq!(clock("driver=fobos,set.clock=gps"), None);
+        assert_eq!(clock("driver=fobos,set.direct_samp=1"), None);
+        assert_eq!(clock("driver=fobos,set.rfnotch_ctrl=true"), None);
+    }
+
+    #[test]
+    fn rates_come_from_the_table_and_bad_requests_fail_before_the_radio_opens() {
+        match probe_rate_caps("driver=fobos") {
+            crate::commands::scan::RateCaps::Discrete(r) => {
+                assert_eq!((r.iter().min(), r.iter().max()), (Some(&8_000_000), Some(&80_000_000)))
+            }
+            _ => panic!("the native backend lists its rates"),
+        }
+        let err = |sdr: &str, rate: f64, hz: u64| open_sdr(sdr, rate, hz, None).err().unwrap().to_string();
+        assert!(err("driver=fobos,bias=1", 8e6, 131_550_000).contains("no bias tee"));
+        assert!(err("driver=fobos", 2.4e6, 131_550_000).contains("its rates are 8, 10"));
+        assert!(err("driver=fobos", 8e6, 8_927_000).contains("HF inputs are not supported"));
+        // An upconverter brings HF inside the tuner's range: the open gets
+        // as far as looking for the radio (skipped when one is attached).
+        if xng_sdr::fobos::enumerate().unwrap().is_empty() {
+            let e = err("driver=fobos,offset=120M", 8e6, 8_927_000);
+            assert!(e.contains("no Fobos SDR could be opened"), "{e}");
+        }
     }
 }
 

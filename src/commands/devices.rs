@@ -1,6 +1,6 @@
 //! `xng devices` — enumerate SDR hardware.
 //!
-//! Native backends (libairspy/libairspyhf) are listed first when compiled in;
+//! Native backends (libairspy/libairspyhf/libfobos) are listed first when compiled in;
 //! SoapySDR enumeration follows and honors the filter string. A device with
 //! both a native backend and a Soapy module installed appears in both lists —
 //! the native line shows the exact `--sdr` args that select the native path.
@@ -12,7 +12,7 @@ pub struct DeviceEntry {
     pub selector: String,
     /// Human-readable name (the device's label, or its driver).
     pub label: String,
-    /// Backend that serves it: "airspy", "airspyhf" or "soapysdr".
+    /// Backend that serves it: "airspy", "airspyhf", "fobos" or "soapysdr".
     pub backend: &'static str,
 }
 
@@ -39,7 +39,7 @@ fn soapy_or_native<T>(found: anyhow::Result<Vec<T>>, have_native: bool) -> anyho
 /// Enumerate every device the compiled-in backends can see. Native
 /// backends come first; SoapySDR results honour `filter` (e.g.
 /// "driver=rtlsdr").
-#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf"))]
+#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "fobos"))]
 pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     let mut out = Vec::new();
     #[cfg(feature = "airspy")]
@@ -58,6 +58,14 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             backend: "airspyhf",
         });
     }
+    #[cfg(feature = "fobos")]
+    for sn in xng_sdr::fobos::enumerate()? {
+        out.push(DeviceEntry {
+            selector: format!("driver=fobos,serial={sn}"),
+            label: format!("Fobos SDR {sn}"),
+            backend: "fobos",
+        });
+    }
     #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !out.is_empty())? {
         let label = if d.label.is_empty() { d.driver.clone() } else { d.label.clone() };
@@ -74,17 +82,17 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
 }
 
 /// Built without any SDR backend: nothing to list.
-#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf")))]
+#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "fobos")))]
 pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     Ok(Vec::new())
 }
 
-#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf")))]
+#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "fobos")))]
 pub fn run(_filter: &str) -> anyhow::Result<()> {
     anyhow::bail!("xng was built without SDR device support; rebuild with --features soapy")
 }
 
-#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf"))]
+#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "fobos"))]
 pub fn run(filter: &str) -> anyhow::Result<()> {
     let mut lines: Vec<String> = Vec::new();
 
@@ -95,6 +103,10 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     #[cfg(feature = "airspyhf")]
     for sn in xng_sdr::airspyhf::enumerate()? {
         lines.push(format!("driver=airspyhf,serial={sn:016X} (native libairspyhf)"));
+    }
+    #[cfg(feature = "fobos")]
+    for sn in xng_sdr::fobos::enumerate()? {
+        lines.push(format!("driver=fobos,serial={sn} (native libfobos)"));
     }
     #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !lines.is_empty())? {

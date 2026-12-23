@@ -85,7 +85,7 @@ xng/
 │   ├── xng-types          # normalized message model, ids, time, units
 │   ├── xng-dsp            # channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon,
 │   │                      #   interleavers, scramblers, CRCs, sync/AGC
-│   ├── xng-sdr            # SoapySDR + native Airspy (libairspy/libairspyhf)
+│   ├── xng-sdr            # SoapySDR + native Airspy, HackRF, Fobos SDR
 │   │                      #   capture, device enumeration, IQ replay, rate negotiation
 │   ├── xng-acars          # application layer: ARINC 618/620/622, ADS-C, CPDLC, MIAM
 │   └── xng-mode-*         # one decode core per mode (18: acars, vdl2, hfdl,
