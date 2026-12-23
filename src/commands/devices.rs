@@ -38,6 +38,21 @@ fn soapy_or_native<T>(found: anyhow::Result<Vec<T>>, have_native: bool) -> anyho
     }
 }
 
+/// What tells one radio from another in a selector: its driver and its
+/// serial number (or, for a Pluto, its libiio URI), lower-cased. `None`
+/// when the selector has neither.
+#[cfg_attr(not(feature = "soapy"), allow(dead_code))]
+fn radio_key(selector: &str) -> Option<(String, String)> {
+    let get = |key: &str| {
+        selector
+            .split(',')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, v)| k.trim() == key && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+    Some((get("driver")?, get("serial").or_else(|| get("uri"))?))
+}
+
 /// Enumerate every device the compiled-in backends can see. Native
 /// backends come first; SoapySDR results honour `filter` (e.g.
 /// "driver=rtlsdr").
@@ -80,7 +95,15 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
         out.push(DeviceEntry { selector, label, backend });
     }
     #[cfg(feature = "soapy")]
+    let native: Vec<(String, String)> = out.iter().filter_map(|d| radio_key(&d.selector)).collect();
+    #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !out.is_empty())? {
+        // A radio a native backend already listed is one radio, not two:
+        // callers that plan work per entry (`xng atc setup`) would
+        // otherwise give it two jobs.
+        if radio_key(&d.args).is_some_and(|k| native.contains(&k)) {
+            continue;
+        }
         let label = if d.label.is_empty() { d.driver.clone() } else { d.label.clone() };
         // `backend=soapy` pins the SoapySDR path, so an Airspy that Soapy
         // enumerates is opened by the backend this entry names rather than
@@ -173,6 +196,18 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
 #[cfg(all(test, feature = "soapy"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_radio_is_known_by_driver_and_serial_or_uri() {
+        let key = |d: &str, s: &str| Some((d.to_owned(), s.to_owned()));
+        assert_eq!(radio_key("driver=bladerf,serial=ABC123"), key("bladerf", "abc123"));
+        assert_eq!(radio_key("driver=bladerf,label=x,serial=abc123,backend=soapy"), key("bladerf", "abc123"));
+        assert_eq!(radio_key("driver=uhd,type=b200,serial=31A6F9B"), key("uhd", "31a6f9b"));
+        assert_eq!(radio_key("driver=plutosdr,uri=usb:1.2.5"), key("plutosdr", "usb:1.2.5"));
+        assert_ne!(radio_key("driver=rtlsdr,serial=abc123"), radio_key("driver=bladerf,serial=abc123"));
+        assert_eq!(radio_key("driver=rtlsdr"), None);
+        assert_eq!(radio_key("driver=rtlsdr,serial="), None);
+    }
 
     #[test]
     fn a_soapy_failure_keeps_native_devices_but_is_the_answer_without_them() {
