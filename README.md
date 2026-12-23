@@ -824,7 +824,8 @@ A **position trail** is drawn for the selected entity; a **"Show All
 Trails"** toggle reveals every entity's trail. The map's **layer control
 is mode-aware** — it lists only overlays relevant to the running modes
 (Flights, Ships, Beacons, and the Iridium satellite/spot-beam/
-beam-pattern/terminal layers only when Iridium is decoding). **Pause**
+beam-pattern/terminal layers only when Iridium is decoding, and one
+overlay per spot-beam map the Aero P channels broadcast). **Pause**
 freezes only the message list (the map, entity table and the open message
 details keep updating, and resuming catches the log up). The header shows
 the station id, the running **xng version**, and uptime, with a
