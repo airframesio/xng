@@ -3,7 +3,8 @@
 //! Everything downstream of this crate consumes the [`IqSource`] trait, so
 //! decode cores are agnostic to whether samples come from hardware — SoapySDR
 //! behind the `soapy` feature, or native Airspy backends behind `airspy`
-//! (R2/Mini, libairspy) and `airspyhf` (HF+/Discovery, libairspyhf) — or from
+//! (R2/Mini, libairspy), `airspyhf` (HF+/Discovery, libairspyhf), `hackrf`
+//! (libhackrf) and `sdrplay` (SDRplay's API, loaded at run time) — or from
 //! recorded IQ files (always available — the basis for regression testing
 //! decode cores against golden captures).
 
@@ -15,8 +16,10 @@ pub mod airspyhf;
 pub mod hackrf;
 pub mod audio;
 pub mod file;
-#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf"))]
+#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf", feature = "sdrplay"))]
 mod pump;
+#[cfg(feature = "sdrplay")]
+pub mod sdrplay;
 #[cfg(feature = "soapy")]
 pub mod soapy;
 pub mod soapy_runtime;

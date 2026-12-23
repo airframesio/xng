@@ -575,7 +575,7 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf; add backend=soapy to override).
+        /// --features airspy/airspyhf/hackrf/sdrplay; add backend=soapy to override).
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
         /// correction; native Airspy R2/Mini and HackRF too), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham

@@ -128,6 +128,9 @@ airspy = ["xng-sdr/airspy"]
 airspyhf = ["xng-sdr/airspyhf"]
 # Native HackRF One / Pro support (libhackrf).
 hackrf = ["xng-sdr/hackrf"]
+# Native SDRplay RSP support through SDRplay's API, loaded at run time (the
+# API is proprietary: none of it is needed to build, and none ships).
+sdrplay = ["xng-sdr/sdrplay"]
 
 [dependencies]
 anyhow.workspace = true

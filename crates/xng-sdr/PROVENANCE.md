@@ -31,6 +31,41 @@ dropping transfers when the consumer lags) is original; the drop-don't-block
 choice follows from USB callback semantics, not from any reference
 implementation.
 
+## Native SDRplay backend (`sdrplay` feature)
+
+Calls **SDRplay's API** (version 3.x, proprietary, SDRplay Limited) through
+a library loaded at run time. Nothing of SDRplay's is in this repository or
+in any xng build: no header, no library, no service. The declarations in
+`src/sdrplay.rs` (`mod ffi`: constants, structure layouts, function
+signatures) are written in Rust from the interface SDRplay publishes with
+its API (`sdrplay_api*.h`, API 3.15) so that xng can interoperate with it;
+the layout test pins their sizes and offsets to what a C compiler produces
+from those headers.
+
+How the API is driven follows **SoapySDRPlay3** (MIT, pothosware; Charles
+J. Cliffe, Franco Venturi), read as a reference, no code copied:
+
+- the call order (Open, LockDeviceApi, GetDevices, SelectDevice,
+  GetDeviceParams, Init; Uninit, ReleaseDevice), and one tuner of an RSPduo
+  chosen by antenna in Single Tuner mode;
+- low-IF (1620 kHz, ADC at 6 MS/s) for 2 MS/s and its halves, zero-IF with
+  power-of-two decimation and `wideBandSignal` otherwise; the IF filter as
+  the widest no wider than the rate;
+- AGC set point -30 dBFS, DC offset tracking `dcCal=4, trackTime=63`;
+- the gain names (`IFGR`, `RFGR`), the antenna names, the setting names
+  (`rfnotch_ctrl`, `dabnotch_ctrl`, `biasT_ctrl`, `hdr_ctrl`, `iqcorr_ctrl`,
+  `agc_setpoint`, `rfgain_sel`), the LNA state counts per model, and which
+  structure holds each model's bias tee, notch and antenna settings;
+- acknowledging every power-overload event.
+
+Original here: any output rate the ADC and decimation reach (not a fixed
+list), loss counting from the API's sample numbering, overload counting,
+and retunes that drop everything up to the packet the API flags.
+
+`tests/sdrplay_stub/sdrplay_stub.c` is an original stand-in for the API
+library for tests; it includes SDRplay's headers when built and so is not
+built by cargo or CI.
+
 ## IQ file sources
 
 Original code.

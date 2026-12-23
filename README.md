@@ -122,12 +122,12 @@ second-class path — they get every xng output and the application layer.
 | RTL-SDR | `driver=rtlsdr` | SoapySDR | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B |
 | Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA, `ppm=` corrects the tuning for the radio's clock error. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
-| SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
+| SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | **native** (SDRplay's API, `--features sdrplay`) or SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true`. The native backend needs no SoapySDRPlay3 module, takes the same device strings, samples at any rate from 62.5 kS/s to 10.66 MS/s, and warns when samples are lost or the ADC overloads; it opens one tuner of an RSPduo (`antenna=Tuner 2 50 ohm` for the second), and `mode=DT`/`MA`/`SL` or `backend=soapy` keep SoapySDR. Not yet tried on a radio (see below) |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
 | Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
-Mini backend (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
+Mini, HackRF and SDRplay backends (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
 `bandwidth=8M` sets a SoapySDR radio's analog filter.
 
 `--gain` is in dB everywhere, and omitting it selects hardware AGC. The
@@ -293,6 +293,17 @@ One / Pro (libhackrf) are built in with feature flags:
 sudo apt install libairspy-dev libairspyhf-dev libhackrf-dev   # or: brew install airspy airspyhf hackrf
 cargo build --release --features airspy,airspyhf,hackrf
 ```
+
+SDRplay RSPs have a native backend too, behind `--features sdrplay`. It
+needs nothing extra to build: SDRplay's API is proprietary, so xng loads it
+when an RSP is opened and ships none of it. Install the API from
+[sdrplay.com/api](https://www.sdrplay.com/api/) (its service must be
+running), then `driver=sdrplay` opens the radio without SoapySDR or the
+SoapySDRPlay3 module. `XNG_SDRPLAY_API=/path/to/libsdrplay_api.so.3` names
+the library when it is not in a standard place. This backend has been
+tested against SDRplay's API library and service and against a simulated
+radio, but not yet on an RSP: the release binaries and the Docker image
+still open RSPs through SoapySDR.
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR
@@ -970,7 +981,7 @@ ACARS from any carrier flows through one application layer
 |---|---|
 | `xng-types` | Normalized message model shared by everything |
 | `xng-dsp` | Channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon, CRCs, scramblers |
-| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf) and HackRF (libhackrf), and IQ-file sample sources |
+| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf), HackRF (libhackrf) and SDRplay (SDRplay's API), and IQ-file sample sources |
 | `xng-acars` | ACARS application layer (ARINC 622, ADS-C, CPDLC, media advisory) |
 | `xng-mode-*` | One decode core per mode, each with a spec-faithful modulator for loopback tests, vendored validation fixtures, and a `PROVENANCE.md` |
 
