@@ -80,6 +80,11 @@ pub trait IqSource: Send {
     fn drain_on_stop(&mut self, _stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
         false
     }
+    /// The reader takes its channels from the blocks' transforms: from now on
+    /// [`Self::read_block`] returns a block once its transform is no longer
+    /// being computed elsewhere. Readers of plain samples don't ask, and don't
+    /// wait.
+    fn use_spectrum(&mut self) {}
     /// The next block, for sources with a [`Self::block_plan`]. A reader
     /// uses either this or [`Self::read`], not both.
     fn read_block(&mut self) -> Result<std::sync::Arc<SharedBlock>, SdrError> {
@@ -106,8 +111,9 @@ pub trait IqSource: Send {
 /// One block of a shared capture cut for overlap-save fast convolution: the
 /// last `overlap` samples of the previous block, then `N − overlap` new
 /// ones. Every session on the radio gets the same block, so its forward
-/// transform is computed once, by whichever session needs it first, and
-/// sessions reading plain IQ take the new samples without a copy of their
+/// transform is computed once, ahead of the sessions by a transform thread or
+/// else by the first that needs it ([`Self::spectrum_or`]), and sessions
+/// reading plain IQ take the new samples without a copy of their
 /// own.
 pub struct SharedBlock {
     /// Block number from the start of the stream (hop `N − overlap`); the
@@ -118,14 +124,67 @@ pub struct SharedBlock {
     /// How many of the new samples came from the radio: fewer than
     /// `N − overlap` only in the zero-padded blocks that end a stream.
     pub real: usize,
-    /// The block's forward transform, filled on first use.
+    /// The block's forward transform. Read it through [`Self::spectrum_or`],
+    /// which waits for a thread that has it in hand.
     pub spectrum: std::sync::OnceLock<Vec<Complex<f32>>>,
+    /// How many [`TransformJob`]s for this block are outstanding: while any
+    /// is, wait for its `spectrum` rather than compute it here.
+    jobs: (std::sync::Mutex<usize>, std::sync::Condvar),
 }
 
 impl SharedBlock {
+    /// A block whose transform nobody has computed yet. See the fields.
+    pub fn new(index: u64, samples: Vec<Complex<f32>>, overlap: usize, real: usize) -> Self {
+        Self { index, samples, overlap, real, spectrum: Default::default(), jobs: Default::default() }
+    }
+
     /// The radio samples this block adds to the stream.
     pub fn new_samples(&self) -> &[Complex<f32>] {
         &self.samples[self.overlap..self.overlap + self.real]
+    }
+
+    /// The block's transform: from the thread that has it, else computed
+    /// here by `transform`, once for every session.
+    pub fn spectrum_or(&self, transform: impl FnOnce(&[Complex<f32>]) -> Vec<Complex<f32>>) -> &[Complex<f32>] {
+        self.wait_transform();
+        self.spectrum.get_or_init(|| transform(&self.samples))
+    }
+
+    /// Wait while a [`TransformJob`] for this block is outstanding.
+    pub fn wait_transform(&self) {
+        let (jobs, done) = &self.jobs;
+        let guard = jobs.lock().unwrap_or_else(|e| e.into_inner());
+        drop(done.wait_while(guard, |n| *n > 0).unwrap_or_else(|e| e.into_inner()));
+    }
+}
+
+/// A block handed to a transform thread. Sessions wait for the block's
+/// spectrum while the job exists; dropping it, done or not (the thread's
+/// queue was full, or the thread died), lets them go on, and compute the
+/// transform themselves if it is still missing.
+pub struct TransformJob(std::sync::Arc<SharedBlock>);
+
+impl TransformJob {
+    pub fn new(block: std::sync::Arc<SharedBlock>) -> Self {
+        *block.jobs.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+        Self(block)
+    }
+
+    /// Compute the transform, unless the sessions have all let go of the block
+    /// and only the job still holds it.
+    pub fn run(self, transform: impl FnOnce(&[Complex<f32>]) -> Vec<Complex<f32>>) {
+        if std::sync::Arc::strong_count(&self.0) == 1 {
+            return;
+        }
+        self.0.spectrum.get_or_init(|| transform(&self.0.samples));
+    }
+}
+
+impl Drop for TransformJob {
+    fn drop(&mut self) {
+        let (jobs, done) = &self.0.jobs;
+        *jobs.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        done.notify_all();
     }
 }
 

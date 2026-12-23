@@ -375,6 +375,9 @@ impl ModeLoad {
     }
 }
 
+/// Counts a session's time between reads as busy. Waiting for a shared block's
+/// transform happens inside the read, so it isn't counted, and neither is the
+/// transform threads' own time.
 struct Meter {
     source: Box<dyn IqSource>,
     load: Arc<ModeLoad>,
@@ -406,6 +409,9 @@ impl IqSource for Meter {
     }
     fn block_plan(&self) -> Option<(usize, usize)> {
         self.source.block_plan()
+    }
+    fn use_spectrum(&mut self) {
+        self.source.use_spectrum();
     }
     fn drain_on_stop(&mut self, stop: Arc<std::sync::atomic::AtomicBool>) -> bool {
         self.source.drain_on_stop(stop)

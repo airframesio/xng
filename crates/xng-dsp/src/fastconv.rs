@@ -38,9 +38,13 @@ const MAX_TRANSITION_HZ: f64 = 8_000.0;
 /// Overlap as a fraction of the block: `V = N/4` costs a third more forward
 /// transform per input sample than a vanishing overlap would.
 const OVERLAP_DIV: usize = 4;
-/// Smallest and largest block transform considered.
+/// Smallest and largest block transform considered. Filters lengthen with the
+/// capture rate, so blocks do too: ACARS, VDL2 and airband together need
+/// 448,000 at 64 MS/s. A block that size no longer fits a desktop CPU's cache,
+/// but one transform still costs less than a channelizer bank per session
+/// (and, for a session on its own, no more than its bank).
 const MIN_N: usize = 1 << 10;
-const MAX_N: usize = 1 << 18;
+const MAX_N: usize = 1 << 20;
 
 /// Whether the fast-convolution front end may be used: it is unless
 /// `XNG_FASTCONV=0`, which keeps the channelizer banks (for A/B runs).
@@ -149,6 +153,29 @@ fn smooth(mut n: usize) -> bool {
     n == 1
 }
 
+/// The forward transform of a shared block on its own, for a thread that
+/// computes it ahead of the sessions ([`FastConvDdc::transform`]).
+pub struct BlockTransform {
+    n: usize,
+    fft: Arc<dyn Fft<f32>>,
+    scratch: Vec<Complex<f32>>,
+}
+
+impl BlockTransform {
+    pub fn new(n: usize) -> Self {
+        let fft = FftPlanner::new().plan_fft_forward(n);
+        let scratch = vec![Complex::new(0.0, 0.0); fft.get_inplace_scratch_len()];
+        Self { n, fft, scratch }
+    }
+
+    pub fn transform(&mut self, block: &[IqSample]) -> Vec<Complex<f32>> {
+        assert_eq!(block.len(), self.n, "a block is N samples");
+        let mut bins = block.to_vec();
+        self.fft.process_with_scratch(&mut bins, &mut self.scratch);
+        bins
+    }
+}
+
 struct Channel {
     /// Center bin (negative below the capture center).
     bin: i64,
@@ -158,7 +185,7 @@ struct Channel {
     /// The filter response re-centred on the residual offset, so the
     /// passband is ±passband about the requested frequency rather than
     /// about the bin (None on a bin: the shared response).
-    resp: Option<Vec<Complex<f32>>>,
+    resp: Option<Arc<Vec<Complex<f32>>>>,
 }
 
 /// Fast-convolution multi-channel downconverter with the same contract as
@@ -260,9 +287,13 @@ impl FastConvDdc {
             ));
         }
         let h = bh_lowpass(passband_hz / fs, taps);
-        let resp = response(&h, n, l, 0.0);
+        let mut planner64 = FftPlanner::new();
+        let mut resp_at = |shift| response(&h, planner64.plan_fft_forward(n).as_ref(), l, shift);
+        let resp = resp_at(0.0);
 
         let bin_hz = plan.bin_hz();
+        // Channels on one raster have only a few different residuals.
+        let mut shifted: Vec<(f64, Arc<Vec<Complex<f32>>>)> = Vec::new();
         let channels = offsets
             .iter()
             .map(|&f| {
@@ -272,7 +303,14 @@ impl FastConvDdc {
                 Channel {
                     bin,
                     nco: off_bin.then(|| Nco::new(resid, output_rate)),
-                    resp: off_bin.then(|| response(&h, n, l, resid / bin_hz)),
+                    resp: off_bin.then(|| match shifted.iter().find(|(r, _)| (r - resid).abs() < 1e-6) {
+                        Some((_, resp)) => resp.clone(),
+                        None => {
+                            let resp = Arc::new(resp_at(resid / bin_hz));
+                            shifted.push((resid, resp.clone()));
+                            resp
+                        }
+                    }),
                 }
             })
             .collect();
@@ -330,6 +368,11 @@ impl FastConvDdc {
         self.blocks = index;
         self.emit_block(bins, out);
         self.blocks = index + 1;
+    }
+
+    /// The channel filter's delay, in input samples.
+    pub fn delay(&self) -> usize {
+        (self.taps - 1) / 2
     }
 
     /// Geometry for logs: block size, overlap, bins per channel, filter
@@ -433,7 +476,7 @@ impl FastConvDdc {
                 } else {
                     kk as i64 - l as i64
                 };
-                let resp = ch.resp.as_ref().unwrap_or(&self.resp);
+                let resp = ch.resp.as_deref().unwrap_or(&self.resp);
                 *zk = bins[(ch.bin + k).rem_euclid(n) as usize] * resp[kk];
             }
             self.ifft
@@ -471,30 +514,21 @@ fn bh_lowpass(cutoff: f64, n: usize) -> Vec<f64> {
     h
 }
 
-/// `taps`' response at the `l` bins about DC of an `n`-point transform, FFT
+/// `taps`' response at the `l` bins about DC of the `n`-point transform `fft`, FFT
 /// order, centred `shift` bins off DC (the taps modulated up by `shift`
 /// bins, still `taps.len()` long). Causal (the filter's centring delay stays
 /// in): overlap-save's valid outputs are those whose whole filter span lies
 /// inside the block.
-fn response(taps: &[f64], n: usize, l: usize, shift: f64) -> Vec<Complex<f32>> {
-    let c = (taps.len() as f64 - 1.0) / 2.0;
+fn response(taps: &[f64], fft: &dyn Fft<f64>, l: usize, shift: f64) -> Vec<Complex<f32>> {
+    let n = fft.len();
+    let w = std::f64::consts::TAU * shift / n as f64;
+    let mut x: Vec<Complex<f64>> =
+        taps.iter().enumerate().map(|(t, &h)| Complex::from_polar(h, w * t as f64)).collect();
+    x.resize(n, Complex::new(0.0, 0.0));
+    fft.process(&mut x);
     (0..l)
-        .map(|kk| {
-            let k = if kk < l / 2 {
-                kk as f64
-            } else {
-                kk as f64 - l as f64
-            };
-            let w = std::f64::consts::TAU * (k - shift) / n as f64;
-            // Symmetric taps: Σ h[t]·e^{−jwt} = e^{−jwc} · Σ h[t]·cos(w(t − c)).
-            let a: f64 = taps
-                .iter()
-                .enumerate()
-                .map(|(t, &h)| h * (w * (t as f64 - c)).cos())
-                .sum();
-            let (s, co) = (-w * c).sin_cos();
-            Complex::new((a * co) as f32, (a * s) as f32)
-        })
+        .map(|kk| x[if kk < l / 2 { kk } else { n - l + kk }])
+        .map(|v| Complex::new(v.re as f32, v.im as f32))
         .collect()
 }
 

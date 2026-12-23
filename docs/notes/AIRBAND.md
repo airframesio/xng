@@ -23,7 +23,10 @@ capture IQ ─► front end ─► 16 kHz channel ─► AFC ─► AM envelope 
                                                └─► 10 ms block power ─► squelch (+ CTCSS gate) ─► events
 ```
 
-- **Front end.** One channel: a plain DDC. Several channels: xng-dsp's
+- **Front end.** One channel: a plain DDC. Several channels on a radio shared
+  with another multi-channel session (ACARS, VDL2, ...): the radio's shared
+  fast-convolution transform (`FastConvDdc`), cut at 32 kHz per channel and
+  halved to 16 kHz. Several channels otherwise: xng-dsp's
   polyphase FFT channelizer (`ChannelizedDdc`), critically sampled when it
   fits (at most 256 bins of up to 4x the 16 kHz channel rate, so 16.4 MS/s,
   with every channel near a bin center), else the 2x oversampled bank, which
@@ -34,6 +37,7 @@ capture IQ ─► front end ─► 16 kHz channel ─► AFC ─► AM envelope 
   front keeps ±7 kHz around each channel; a 95-tap FIR per channel then sets
   the selectivity (default 8 kHz wide for AM, 12.5 kHz for NFM). A narrower
   front let a strong channel 8.33 kHz away fold into its neighbour.
+  Lists of 16 channels or more spread their demods over up to four threads.
 - **AM.** Envelope minus a carrier estimate, divided by the carrier (AGC), so
   weak and strong stations play at the same loudness. The carrier follower
   has a 50 ms time constant plus a fast attack, so a key-up is followed within

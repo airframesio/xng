@@ -111,7 +111,7 @@ impl Engine {
                 if cfg.center_hz > 0 { cfg.center_hz } else { source.center_freq_hz() };
             let label = if multi { format!("[{}] ", cfg.mode) } else { String::new() };
             runtime::drop_out_of_capture(&mut cfg, sample_rate, capture_center, &label)?;
-            let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg).map_err(|e| {
+            let decoders = runtime::build_decoders(sample_rate, capture_center, &cfg, source.block_plan()).map_err(|e| {
                 if multi { anyhow::anyhow!("[{}] {e}", cfg.mode) } else { e }
             })?;
             tracing::info!(
