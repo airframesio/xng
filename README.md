@@ -24,7 +24,8 @@ its CPU** — see the
 by a [CI regression gate](bench/) on each pull request.
 
 Releases ship binaries for Linux (x86_64/arm64/armhf, tarball + .deb), macOS
-Apple Silicon, and multi-arch Docker images.
+(Apple Silicon and Intel), Windows (x86_64 and ARM64), and multi-arch Docker
+images.
 
 ```bash
 # Two ACARS channels from one RTL-SDR, fed to Airframes:
@@ -237,7 +238,8 @@ every mode runs real-time on Pi-class hardware via `--demod-effort`.
 ## Installing
 
 Grab a [release](https://github.com/airframesio/xng/releases/latest) —
-tarballs for Linux x86_64/arm64/armhf and macOS Apple Silicon, `.deb`
+tarballs for Linux x86_64/arm64/armhf and macOS Apple Silicon and Intel,
+zips for Windows x86_64 and ARM64, `.deb`
 packages for Debian/Ubuntu/Raspberry Pi OS (which declare the runtime
 libraries), and `SHA256SUMS`. The Linux builds run on Ubuntu 22.04+, Debian
 12+ and Pi OS Bookworm; armhf is for 32-bit Pi OS on a Pi 2 or newer (no
@@ -256,6 +258,12 @@ provides SoapySDR and its RTL-SDR, Airspy, HackRF and SDRplay modules; xng
 finds it on `PATH`, in its default install folder, or under
 `SOAPY_SDR_ROOT`. An RTL-SDR also needs the WinUSB driver (Zadig). Without
 PothosSDR, `xng.exe` still runs and decodes IQ recordings.
+
+On Windows on ARM, the `aarch64-pc-windows-msvc` zip runs natively and
+decodes IQ recordings with nothing else installed. PothosSDR is x64 only, so
+for radios (RTL-SDR, Airspy, HackRF, SDRplay) install an ARM64 build of
+SoapySDR and its modules, or try the x86_64 zip with PothosSDR, which
+Windows 11 runs under its x64 emulation.
 
 Docker builds include native Airspy HF+ support on amd64, arm64 and armv7.
 Use `driver=airspyhf,serial=0123456789ABCDEF` with your own hexadecimal

@@ -9,9 +9,18 @@
 //! the working directory.
 
 /// Where to get SoapySDR for Windows.
+#[cfg(not(all(windows, target_arch = "aarch64")))]
 pub const INSTALL_HINT: &str = "SoapySDR is not installed. Install PothosSDR \
 (https://downloads.myriadrf.org/builds/PothosSDR/), then start xng again. \
 Recordings work without it.";
+
+/// Where to get SoapySDR for Windows on ARM. PothosSDR is x64 only, so it
+/// cannot supply the ARM64 library this build loads.
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const INSTALL_HINT: &str = "SoapySDR is not installed. This is the native \
+Windows on ARM build: it needs an ARM64 SoapySDR (SoapySDR.dll and its radio \
+modules on PATH). PothosSDR is x64 only; to use it, run the x86_64 build of \
+xng instead. Recordings work without it.";
 
 /// Make sure SoapySDR can be called. Always `Ok` off Windows.
 pub fn ensure() -> Result<(), String> {
