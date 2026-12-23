@@ -103,7 +103,7 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["soapy", "opus"]
+default = ["soapy", "opus", "rx888"]
 # Opus encoding (libopus, built from source when no system library is found)
 # for the Airframes ATC feeder, Icecast and Ogg/Opus airband recordings.
 opus = ["dep:opus"]
@@ -131,6 +131,9 @@ hackrf = ["xng-sdr/hackrf"]
 # Native SDRplay RSP support through SDRplay's API, loaded at run time (the
 # API is proprietary: none of it is needed to build, and none ships).
 sdrplay = ["xng-sdr/sdrplay"]
+# Native RX-888 mkII support (HF input). Pure Rust USB: nothing to install,
+# so it is on by default.
+rx888 = ["xng-sdr/rx888"]
 # Native LimeSDR-USB / LimeSDR Mini support (LimeSuite).
 limesdr = ["xng-sdr/limesdr"]
 # The native LimeSDR backend on LimeSuiteNG instead of LimeSuite: every

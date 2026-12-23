@@ -28,7 +28,7 @@ pub(crate) struct SamplePump {
 impl SamplePump {
     /// Throw away every sample already queued or half-read (after a retune,
     /// say), without waiting for more.
-    #[cfg_attr(not(any(feature = "hackrf", feature = "sdrplay")), allow(dead_code))] // the HackRF and SDRplay retunes
+    #[cfg_attr(not(any(feature = "hackrf", feature = "rx888", feature = "sdrplay")), allow(dead_code))] // the HackRF, RX-888 and SDRplay retunes
     pub(crate) fn discard_queued(&mut self) {
         self.pending.clear();
         self.pos = 0;
