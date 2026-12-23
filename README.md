@@ -362,7 +362,7 @@ xng devices                               # driver=fobos,serial=... (native libf
 
 `cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
 is a first-light check: it prints the unit's hardware and firmware versions,
-the sample rate it measures, the signal level and where a dominant carrier sits
+the sample rate it measures, the signal level and the mean frequency offset of what it hears
 (`--input hf1 --freq 10M --rate 1M` for an HF input).
 
 No hardware? Everything works from IQ recordings (`xng decode`,
