@@ -29,6 +29,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc};
 use xng_types::{Message, Mode};
+use crate::outputs::airframes_quic::Sent;
 
 /// Public Airframes ingest host.
 pub const AIRFRAMES_HOST: &str = "feed.airframes.io";
@@ -634,6 +635,12 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
     let mut declare = tokio::time::interval_at(tokio::time::Instant::now() + DECLARE_AFTER, DECLARE_EVERY);
     let mut via_quic: u64 = 0;
     let mut gateway_dropped: u64 = 0;
+    // Messages for a mode only the gateway takes that came before it was
+    // connected: nothing else can carry them, and a short capture replay is
+    // over before the handshake is, so they wait for it.
+    let mut waiting: std::collections::VecDeque<Waiting> = Default::default();
+    let mut recheck = tokio::time::interval(Duration::from_millis(100));
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Register the stations with the signed-in account; renames on the
     // website (and the station UUID Airframes answers) apply at once.
     let (renames_tx, mut renames) = tokio::sync::mpsc::unbounded_channel();
@@ -658,6 +665,12 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                 }
                 continue;
             }
+            _ = recheck.tick(), if !waiting.is_empty() => {
+                if let Some(up) = &uplink {
+                    send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
+                }
+                continue;
+            }
         };
         match next {
             // Whole MPDUs and failed PDUs (asked for with --hfdl-mpdus and
@@ -671,9 +684,35 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                     router.resolve_all(msg.mode, sdr_id).into_iter().cloned().collect();
                 for target in &targets {
                     if let (Some(up), true) = (&uplink, via_gateway(target)) {
-                        if quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
-                            via_quic += 1;
-                            continue;
+                        // A gateway-only mode has no other way to go: behind
+                        // what waits (to keep the order), before the gateway
+                        // is connected, or while its feed has no room, it
+                        // waits too.
+                        if target.proto == Proto::Gateway {
+                            let room = || up.has_room(&message_feed_key(&msg, sdr_id, target));
+                            match gate(waiting.len(), up.connected(), room) {
+                                Gate::Queue => {
+                                    waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
+                                    continue;
+                                }
+                                Gate::Drop => {
+                                    gateway_dropped += 1;
+                                    continue;
+                                }
+                                Gate::Send => {}
+                            }
+                        }
+                        match quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
+                            Sent::Taken => {
+                                via_quic += 1;
+                                continue;
+                            }
+                            // Nothing waited (the gate said send): it waits now.
+                            Sent::Retry if target.proto == Proto::Gateway => {
+                                waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
                     let endpoint = target.endpoint();
@@ -730,6 +769,27 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                 tracing::warn!("airframes output lagged, dropped {n} messages")
             }
             Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    // The input ended: give a gateway that is still connecting a moment, for
+    // what waits on it.
+    if let Some(up) = uplink.as_ref().filter(|_| !waiting.is_empty()) {
+        up.input_ended();
+        let until = tokio::time::Instant::now() + GATEWAY_WAIT;
+        loop {
+            send_waiting(up, &mut waiting, &mut via_quic, &mut gateway_dropped);
+            if waiting.is_empty() || tokio::time::Instant::now() >= until {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !waiting.is_empty() {
+            tracing::warn!(
+                "airframes output: {} message(s) for the feed gateway not sent: it did not connect within {}s",
+                waiting.len(),
+                GATEWAY_WAIT.as_secs()
+            );
+            gateway_dropped += waiting.len() as u64;
         }
     }
     // Let each UDP target send what it still has queued; bounded so a stuck
@@ -806,6 +866,96 @@ fn via_gateway(target: &AirframesTarget) -> bool {
     target.proto == Proto::Gateway || target.host == AIRFRAMES_HOST
 }
 
+/// A message that waits for the gateway: with its session's SDR id and the
+/// target it is for.
+pub(crate) type Waiting = (Arc<Message>, Option<String>, AirframesTarget, std::time::Instant);
+
+/// A message that has waited longer than this is stale (a live session whose
+/// gateway was down for a long while): it is dropped, not sent late.
+const WAITING_STALE: Duration = Duration::from_secs(60);
+
+/// How many messages may wait for the gateway to connect: a replay of a
+/// capture file has its whole length waiting while the gateway dials.
+const WAITING_MAX: usize = 16384;
+
+/// How long the end of the input waits for a gateway that is still
+/// connecting, and for the feed to take what waits, so that an exit with no
+/// network is held up by that much and no more. Longer than the path from a
+/// UDP-blocked network to TLS over TCP (about 10 s), and bounded.
+const GATEWAY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 15 });
+
+/// What a message for a gateway-only mode does on arrival.
+#[derive(Debug, PartialEq)]
+enum Gate {
+    Send,
+    Queue,
+    Drop,
+}
+
+/// Behind what waits (to keep the order), before the gateway is connected, or
+/// while its feed has no room, a message waits. With the queue full it is
+/// dropped: sent now, it would pass those that wait for the same feed.
+fn gate(waiting: usize, connected: bool, room: impl FnOnce() -> bool) -> Gate {
+    if waiting > 0 || !connected || !room() {
+        if waiting < WAITING_MAX { Gate::Queue } else { Gate::Drop }
+    } else {
+        Gate::Send
+    }
+}
+
+/// Send what waited, once the gateway is connected.
+pub(crate) fn send_waiting(
+    up: &crate::outputs::airframes_quic::Uplink,
+    waiting: &mut std::collections::VecDeque<Waiting>,
+    via_quic: &mut u64,
+    dropped: &mut u64,
+) {
+    // Stale ones go whether or not the gateway is up, so a gateway that does
+    // not come back does not keep them.
+    let before = waiting.len();
+    waiting.retain(|(.., queued)| queued.elapsed() <= WAITING_STALE);
+    *dropped += (before - waiting.len()) as u64;
+    if waiting.is_empty() || !up.connected() {
+        return;
+    }
+    // The feed holds only so many before the gateway opens it. A message for a
+    // feed with no room stays, in order, for the next call, and does not hold
+    // back those for other feeds.
+    let mut full = std::collections::HashSet::new();
+    let mut kept = std::collections::VecDeque::with_capacity(waiting.len());
+    for (msg, sdr_id, target, queued) in waiting.drain(..) {
+        let key = message_feed_key(&msg, sdr_id.as_deref(), &target);
+        if full.contains(&key) || !up.has_room(&key) {
+            full.insert(key);
+            kept.push_back((msg, sdr_id, target, queued));
+        } else {
+            match quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
+                Sent::Taken => *via_quic += 1,
+                // The feed took no more after all (its writer's queue filled,
+                // or its stream ended): it stays, in order, for the next call.
+                Sent::Retry => {
+                    full.insert(key);
+                    kept.push_back((msg, sdr_id, target, queued));
+                }
+                Sent::Refused => *dropped += 1,
+            }
+        }
+    }
+    *waiting = kept;
+}
+
+/// The key of the feed a message goes to (see [`quic_send`]).
+pub(crate) fn message_feed_key(msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget) -> String {
+    // xng extern feeds are named for the decoder they wrap, so one instance
+    // running xng and acarsdec on the same mode keeps two feeds.
+    let mut decoder_tag = if msg.source.app.name == "xng" { String::new() } else { format!(":{}", msg.source.app.name) };
+    // Iridium telemetry is a separate xng stream next to the ACARS one.
+    if matches!(&msg.body, xng_types::MessageBody::Iridium { .. }) {
+        decoder_tag.push_str(":telemetry");
+    }
+    feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag)
+}
+
 /// How long after start the feeds are first named to the uplink, and how
 /// often after that.
 const DECLARE_AFTER: Duration = Duration::from_secs(3);
@@ -857,42 +1007,38 @@ fn declared_feeds(router: &AirframesRouter) -> Vec<crate::outputs::airframes_qui
     out
 }
 
-/// Offer a message to the feed gateway uplink. False: send it per port.
+/// Offer a message to the feed gateway uplink. [`Sent::Refused`]: send it per port.
 /// `hold`: a gateway-only mode, kept until the gateway decides on its feed.
-fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> bool {
+fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> Sent {
     use crate::outputs::airframes_quic::{xng_payload, FeedSpec, XNG_FORMAT};
     // A receiver may have simultaneous ACARS and telemetry streams. Never
     // pass a full Iridium body to the unrestricted xng serializer.
     let telemetry = matches!(&msg.body, xng_types::MessageBody::Iridium { .. });
     let format = if telemetry {
-        if !up.takes_iridium_telemetry() { return false; }
+        if !up.takes_iridium_telemetry() { return Sent::Refused; }
         XNG_FORMAT
     } else {
-        let Some(format) = up.wire_format(msg.mode) else { return false };
-        if msg.mode == Mode::Iridium && format == XNG_FORMAT { return false; }
+        let Some(format) = up.wire_format(msg.mode) else { return Sent::Refused };
+        if msg.mode == Mode::Iridium && format == XNG_FORMAT { return Sent::Refused; }
         format
     };
     let bytes = if telemetry {
-        let Some(b) = super::iridium_telemetry::payload(msg, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        let Some(b) = super::iridium_telemetry::payload(msg, &target.station_id, target.station_uuid.as_deref()) else { return Sent::Refused };
         b
     } else if format == XNG_FORMAT {
-        let Some(b) = xng_payload(msg, &target.station_id) else { return false };
+        let Some(b) = xng_payload(msg, &target.station_id) else { return Sent::Refused };
         b
     } else if msg.mode == Mode::Ais {
         // One single-message batch body per DATA frame (the AIS intake's shape).
-        let Some(v) = crate::outputs::aiscatcher_json::format_aiscatcher(msg) else { return false };
+        let Some(v) = crate::outputs::aiscatcher_json::format_aiscatcher(msg) else { return Sent::Refused };
         crate::outputs::aiscatcher_json::envelope(&target.station_id, target.station_uuid.as_deref(), vec![v]).to_string().into_bytes()
     } else {
-        let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return Sent::Refused };
         b
     };
-    // xng extern feeds are named for the decoder they wrap, so one instance
-    // running xng and acarsdec on the same mode keeps two feeds.
     let app = &msg.source.app;
-    let mut decoder_tag = if app.name == "xng" { String::new() } else { format!(":{}", app.name) };
-    if telemetry { decoder_tag.push_str(":telemetry"); }
     let spec = FeedSpec {
-        key: feed_key(sdr_id, msg.mode, &target.station_id, &decoder_tag),
+        key: message_feed_key(msg, sdr_id, target),
         mode: msg.mode,
         format,
         station_ident: target.station_id.clone(),
@@ -932,6 +1078,36 @@ mod tests {
         assert!(via_gateway(&t("", Proto::Gateway)));
         assert!(!via_gateway(&t("acars.example.net", Proto::Udp)));
         assert!(!via_gateway(&t("10.0.0.5", Proto::Tcp)));
+    }
+
+    // An Iridium message goes to the telemetry stream, a feed of its own next
+    // to the receiver's ACARS one; the queue and the room check name it so.
+    #[test]
+    fn an_iridium_message_has_the_telemetry_feed_key() {
+        let mut telemetry: Message = serde_json::from_value(serde_json::json!({
+            "mode": "iridium", "timestamp": "2026-12-02T07:50:00Z", "frequency_hz": 1626270000,
+            "signal": {"rssi_db": -41.0}, "decode": {"crc_ok": true},
+            "body": {"type": "iridium", "kind": "ring-alert", "details": {}},
+            "source": {"app": {"name": "xng", "version": "test"}, "station": {"ident": "LOCAL", "id": "00000000-0000-0000-0000-000000000000"}}
+        }))
+        .unwrap();
+        let target = AirframesTarget { host: String::new(), port: 0, proto: Proto::Gateway, station_id: "XX-TEST".into(), station_uuid: None };
+        assert_eq!(message_feed_key(&telemetry, Some("sdr0"), &target), "sdr0:iridium:XX-TEST:telemetry");
+        // Any other body of the same mode keeps the plain key.
+        telemetry.body = xng_types::MessageBody::Hfdl { kind: "test".into(), details: serde_json::json!({}) };
+        assert_eq!(message_feed_key(&telemetry, Some("sdr0"), &target), "sdr0:iridium:XX-TEST");
+    }
+
+    #[test]
+    fn a_message_waits_behind_the_queue_and_is_dropped_when_it_is_full() {
+        assert_eq!(gate(0, true, || true), Gate::Send);
+        assert_eq!(gate(0, false, || true), Gate::Queue);
+        assert_eq!(gate(0, true, || false), Gate::Queue);
+        assert_eq!(gate(5, true, || true), Gate::Queue);
+        assert_eq!(gate(WAITING_MAX - 1, true, || true), Gate::Queue);
+        // Full: not sent past what waits, whether or not its feed has room.
+        assert_eq!(gate(WAITING_MAX, true, || true), Gate::Drop);
+        assert_eq!(gate(WAITING_MAX, false, || false), Gate::Drop);
     }
 
     #[test]
