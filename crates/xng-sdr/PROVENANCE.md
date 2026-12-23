@@ -53,6 +53,19 @@ ported. Facts taken from reading LimeSuite 23.11.0:
 - The default log handler prints every message to stderr (Logger.cpp), so a
   handler is registered that keeps warnings and errors only.
 
+The `limesdr-ng` feature links **LimeSuiteNG**'s `limesuiteng-legacyapi`
+(Apache-2.0) in place of LimeSuite: the same C API over the newer library,
+which also opens the LimeSDR XTRX. Differences taken from reading its source
+(`src/legacyapi`, `src/boards`, `develop` of December 2026):
+
+- `lms_name_t` is 64 characters, not 16 (the one layout difference).
+- A LimeSDR Mini lists `NONE, LNAH, LNAL_NC, LNAW` with no `Auto`, so the
+  backend applies LimeSuite's Mini rule itself (LNAW below 1.7 GHz, LNAH
+  above) and again on a retune. An XTRX lists `None, LNAH, LNAL, LNAW, LB1,
+  LB2`.
+- `LMS_RecvStream` ignores its timeout, so a retune does not try to drain
+  the FIFO: it drops blocks by sample counter instead (on both libraries).
+
 The loss accounting from the sample counter and the retune handling are
 original. **Not yet run against hardware**: everything above is from the
 header, the library source and tests without a radio attached.

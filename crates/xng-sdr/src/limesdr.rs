@@ -2,6 +2,10 @@
 //! dynamically; the FFI declarations below are transcribed from
 //! `lime/LimeSuite.h`).
 //!
+//! The `limesdr-ng` feature links LimeSuiteNG's `limesuiteng-legacyapi`
+//! instead, which offers the same C API over the newer library and so adds
+//! the boards only LimeSuiteNG opens (the LimeSDR XTRX among them).
+//!
 //! Direct FFI against LimeSuite's C API, so a LimeSDR-USB or LimeSDR Mini
 //! works without SoapySDR and its SoapyLMS7 module. What this gives over the
 //! SoapySDR route:
@@ -36,8 +40,13 @@ mod ffi {
     pub type Device = c_void;
     /// `lms_info_str_t`.
     pub type InfoStr = [c_char; 256];
-    /// `lms_name_t`.
-    pub type Name = [c_char; 16];
+    /// `lms_name_t`: 16 characters in LimeSuite, 64 in LimeSuiteNG's copy
+    /// of the header.
+    #[cfg(not(feature = "limesdr-ng"))]
+    pub const NAME_LEN: usize = 16;
+    #[cfg(feature = "limesdr-ng")]
+    pub const NAME_LEN: usize = 64;
+    pub type Name = [c_char; NAME_LEN];
 
     /// `lms_range_t`.
     #[repr(C)]
@@ -270,13 +279,28 @@ struct Port {
     name: String,
 }
 
-/// The port when none was named: the board's own "Auto" when it has one
-/// (a LimeSDR Mini, which then follows the frequency by itself), else
-/// `LNAL`, which LimeSuite's own setup selects. A LimeSDR-USB has one
-/// antenna connector per port, so the frequency can't choose for it.
-fn default_port(ports: &[Port]) -> Option<&Port> {
+/// Where a board with one antenna connector switches from its wideband
+/// port to its high-band one (LimeSuite's own rule for the LimeSDR Mini).
+const HIGH_BAND_HZ: f64 = 1.7e9;
+
+/// The port when none was named, and whether it has to be chosen again on
+/// a retune:
+/// - the board's own "Auto" when it has one (a LimeSDR Mini under
+///   LimeSuite, which then follows the frequency by itself);
+/// - else `LNAL`, which the library's own setup selects. A LimeSDR-USB has
+///   one antenna connector per port, so the frequency can't choose for it;
+/// - else, on a board whose `LNAL` is not connected (a LimeSDR Mini under
+///   LimeSuiteNG, which has no "Auto"), `LNAW` below [`HIGH_BAND_HZ`] and
+///   `LNAH` from there up, chosen again on every retune.
+fn default_port(ports: &[Port], freq_hz: f64) -> Option<(&Port, bool)> {
     let named = |want: &str| ports.iter().find(|p| p.name.eq_ignore_ascii_case(want));
-    named("auto").or_else(|| named("LNAL"))
+    if let Some(p) = named("auto").or_else(|| named("LNAL")) {
+        return Some((p, false));
+    }
+    match (named("LNAW"), named("LNAH")) {
+        (Some(wide), Some(high)) => Some((if freq_hz >= HIGH_BAND_HZ { high } else { wide }, true)),
+        (wide, high) => wide.or(high).map(|p| (p, false)),
+    }
 }
 
 /// What was set on the radio, for the log.
@@ -332,10 +356,14 @@ impl Timeline {
         (if discard { 0 } else { lost }, discard)
     }
 
-    /// A retune happened: drop what follows for `in_flight` samples past the
-    /// last one seen.
-    fn retuned(&mut self, in_flight: u64) {
-        self.discard_before = self.next.map(|n| n + in_flight);
+    /// A retune happened: drop what follows up to `in_flight` samples past
+    /// the newest the library holds. That is the counter value it reports
+    /// as newest (`newest`, 0 when it reports none), or the last sample
+    /// read plus the `queued` ones in its FIFO, whichever is later.
+    fn retuned(&mut self, newest: u64, queued: u64, in_flight: u64) {
+        let read = self.next.map(|n| n + queued);
+        let held = read.unwrap_or(0).max(newest);
+        self.discard_before = (held > 0).then_some(held + in_flight);
     }
 }
 
@@ -347,6 +375,10 @@ pub struct LimeIqSource {
     sample_rate: f64,
     center_freq_hz: u64,
     ppm: f64,
+    /// The ports to choose from on a retune, for a board whose port follows
+    /// the frequency and that does not switch by itself; empty otherwise.
+    follow_ports: Vec<Port>,
+    port: Option<usize>,
     setup: LimeSetup,
     timeline: Timeline,
     losses: Losses,
@@ -422,7 +454,7 @@ pub fn device_rate_range(serial: Option<&str>) -> Result<(f64, f64), SdrError> {
 fn ports(dev: *mut ffi::Device, channel: usize) -> Result<Vec<Port>, SdrError> {
     let n = unsafe { ffi::LMS_GetAntennaList(dev, ffi::LMS_CH_RX, channel, std::ptr::null_mut()) };
     check("LMS_GetAntennaList", n)?;
-    let mut names: Vec<ffi::Name> = vec![[0; 16]; n as usize];
+    let mut names: Vec<ffi::Name> = vec![[0; ffi::NAME_LEN]; n as usize];
     let n = unsafe { ffi::LMS_GetAntennaList(dev, ffi::LMS_CH_RX, channel, names.as_mut_ptr()) };
     check("LMS_GetAntennaList", n)?;
     Ok(names
@@ -498,6 +530,7 @@ impl LimeIqSource {
 
         // The receive port: the one named, else the board's default.
         let all_ports = ports(dev, ch)?;
+        let mut follow_ports = Vec::new();
         let port = match &cfg.antenna {
             Some(name) => Some(all_ports.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned().ok_or_else(
                 || {
@@ -508,7 +541,11 @@ impl LimeIqSource {
                     ))
                 },
             )?),
-            None => default_port(&all_ports).cloned(),
+            None => {
+                let pick = default_port(&all_ports, tuned).map(|(p, follows)| (p.clone(), follows));
+                follow_ports = if pick.as_ref().is_some_and(|(_, follows)| *follows) { all_ports } else { Vec::new() };
+                pick.map(|(p, _)| p)
+            }
         };
         if let Some(p) = &port {
             check("LMS_SetAntenna", unsafe { ffi::LMS_SetAntenna(dev, rx, ch, p.index) })?;
@@ -551,6 +588,8 @@ impl LimeIqSource {
             sample_rate: cfg.sample_rate,
             center_freq_hz: cfg.center_freq_hz,
             ppm: cfg.ppm,
+            follow_ports,
+            port: port.as_ref().map(|p| p.index),
             setup: LimeSetup {
                 device: format!("{} {}", which.name, which.serial).trim().to_owned(),
                 antenna: port.map(|p| p.name),
@@ -659,22 +698,23 @@ impl IqSource for LimeIqSource {
         check("LMS_SetLOFrequency", unsafe {
             ffi::LMS_SetLOFrequency(self.dev, ffi::LMS_CH_RX, self.channel, tuned)
         })?;
-        // Samples from before the retune must not pass as the new
-        // frequency's: empty the library's FIFO, then drop what the sample
-        // counter says was still on its way. (The PLL's settling is the
-        // caller's to allow.) The FIFO may have overflowed while the retune
-        // ran; that is not a loss, so its counts are read and dropped.
-        let mut scratch = vec![Complex::new(0.0f32, 0.0); read_chunk(self.sample_rate)];
-        loop {
-            let (n, ts) = self.recv(&mut scratch, 0)?;
-            if n == 0 {
-                break;
+        if let Some((p, _)) = default_port(&self.follow_ports, tuned) {
+            if self.port != Some(p.index) {
+                let (index, name) = (p.index, p.name.clone());
+                check("LMS_SetAntenna", unsafe { ffi::LMS_SetAntenna(self.dev, ffi::LMS_CH_RX, self.channel, index) })?;
+                self.port = Some(index);
+                self.setup.antenna = Some(name);
             }
-            self.timeline.next = Some(ts + n as u64);
         }
+        // Samples from before the retune must not pass as the new
+        // frequency's: `read` drops every block that starts before the
+        // newest sample the library holds now, plus what may still be on its
+        // way. (The PLL's settling is the caller's to allow.) The FIFO may
+        // have overflowed while the retune ran; that is not a loss, so the
+        // counters this status call returns are dropped with it.
         let mut st = ffi::StreamStatus::default();
         unsafe { ffi::LMS_GetStreamStatus(&mut *self.stream, &mut st) };
-        self.timeline.retuned((self.sample_rate * RETUNE_IN_FLIGHT_S) as u64);
+        self.timeline.retuned(st.timestamp, st.fifo_filled_count as u64, (self.sample_rate * RETUNE_IN_FLIGHT_S) as u64);
         self.center_freq_hz = center_hz;
         Ok(())
     }
@@ -755,12 +795,21 @@ mod tests {
         let ports = |names: &[&str]| -> Vec<Port> {
             names.iter().enumerate().map(|(index, n)| Port { index, name: n.to_string() }).collect()
         };
+        let pick = |p: &[Port], f: f64| default_port(p, f).map(|(p, follows)| (p.index, follows));
         // LimeSuite's lists for a LimeSDR-USB and a LimeSDR Mini.
         let usb = ports(&["NONE", "LNAH", "LNAL", "LNAW", "LB1", "LB2"]);
-        assert_eq!(default_port(&usb).map(|p| p.index), Some(2));
+        assert_eq!(pick(&usb, 131e6), Some((2, false)));
+        assert_eq!(pick(&usb, 2.4e9), Some((2, false)), "its antenna is on one connector");
         let mini = ports(&["NONE", "LNAH", "LNAL_NC", "LNAW", "Auto"]);
-        assert_eq!(default_port(&mini).map(|p| p.index), Some(4));
-        assert_eq!(default_port(&ports(&["NONE"])), None);
+        assert_eq!(pick(&mini, 1e9), Some((4, false)));
+        // LimeSuiteNG's lists: a Mini has no "Auto", so the port follows
+        // the frequency here; a LimeNET-Micro and an XTRX have LNAL.
+        let mini_ng = ports(&["NONE", "LNAH", "LNAL_NC", "LNAW"]);
+        assert_eq!(pick(&mini_ng, 131e6), Some((3, true)));
+        assert_eq!(pick(&mini_ng, 2.4e9), Some((1, true)));
+        assert_eq!(pick(&ports(&["NONE", "LNAH", "LNAL", "LNAW_NC"]), 2.4e9), Some((2, false)));
+        assert_eq!(pick(&ports(&["None", "LNAH", "LNAL", "LNAW", "LB1", "LB2"]), 1e9), Some((2, false)));
+        assert_eq!(pick(&ports(&["NONE"]), 1e9), None);
     }
 
     #[test]
@@ -779,15 +828,27 @@ mod tests {
     fn a_retune_drops_what_was_in_flight_and_counts_no_loss() {
         let mut t = Timeline { max_gap: 1_000_000, ..Timeline::default() };
         t.block(0, 1_000);
-        t.retuned(2_500);
+        t.retuned(0, 0, 2_500);
         // The FIFO overflowed during the retune: a gap, then old samples.
         assert_eq!(t.block(1_500, 1_000), (0, true));
         assert_eq!(t.block(2_500, 1_000), (0, true));
         assert_eq!(t.block(3_500, 1_000), (0, false), "past the in-flight window");
         assert_eq!(t.block(5_500, 1_000), (1_000, false), "losses count again");
+        // What the library still holds is dropped too: by its own count of
+        // the newest sample, or by the size of its queue.
+        let mut t = Timeline { max_gap: 1_000_000, ..Timeline::default() };
+        t.block(0, 1_000);
+        t.retuned(9_000, 0, 500);
+        assert_eq!(t.block(8_600, 1_000), (0, true));
+        assert_eq!(t.block(9_600, 1_000), (0, false));
+        let mut t = Timeline { max_gap: 1_000_000, ..Timeline::default() };
+        t.block(0, 1_000);
+        t.retuned(0, 4_000, 500);
+        assert_eq!(t.block(5_000, 1_000), (0, true));
+        assert_eq!(t.block(6_000, 1_000), (0, false));
         // Before any block was seen there is nothing to measure from.
         let mut t = Timeline::default();
-        t.retuned(2_500);
+        t.retuned(0, 0, 2_500);
         assert_eq!(t.block(0, 1_000), (0, false));
     }
 

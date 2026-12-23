@@ -124,7 +124,7 @@ second-class path — they get every xng output and the application layer.
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
-| LimeSDR-USB, LimeSDR Mini (v1 and 2.0), LimeNET-Micro, LimeSDR-PCIe / QPCIe (every board LimeSuite opens; the LimeSDR XTRX needs LimeSuiteNG and stays on SoapySDR) | `driver=lime` | **native** (LimeSuite, `--features limesdr`) or SoapySDR (SoapyLMS7) | No AGC: `--gain` is one overall gain, 0–73 dB (50 when none is given), which LimeSuite spreads over the LNA, TIA and PGA. `antenna=LNAH\|LNAL\|LNAW` names the receive port: a LimeSDR-USB has one connector per port and starts on `LNAL`; a Mini switches by frequency by itself. `bandwidth=` sets the analog filter (the sample rate when not given), `ppm=` corrects the clock, `channel=1` takes the second receiver of a LimeSDR-USB, `calibrate=0` skips the calibration at start. Lost samples are counted exactly from the hardware sample counter. **Not yet run on a radio** |
+| LimeSDR-USB, LimeSDR Mini (v1 and 2.0), LimeNET-Micro, LimeSDR-PCIe / QPCIe, and with LimeSuiteNG the LimeSDR XTRX | `driver=lime` | **native** (LimeSuite, `--features limesdr`; or LimeSuiteNG, `--features limesdr-ng`, which adds the XTRX) or SoapySDR (SoapyLMS7) | No AGC: `--gain` is one overall gain, 0–73 dB (50 when none is given), which LimeSuite spreads over the LNA, TIA and PGA. `antenna=LNAH\|LNAL\|LNAW` names the receive port: a LimeSDR-USB has one connector per port and starts on `LNAL`; a Mini switches by frequency by itself. `bandwidth=` sets the analog filter (the sample rate when not given), `ppm=` corrects the clock, `channel=1` takes the second receiver of a LimeSDR-USB, `calibrate=0` skips the calibration at start. Lost samples are counted exactly from the hardware sample counter. **Not yet run on a radio** |
 | Anything else | per its Soapy module | SoapySDR | USRP, BladeRF, … |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
@@ -295,6 +295,12 @@ in with feature flags:
 sudo apt install libairspy-dev libairspyhf-dev libhackrf-dev liblimesuite-dev   # or: brew install airspy airspyhf hackrf limesuite
 cargo build --release --features airspy,airspyhf,hackrf,limesdr
 ```
+
+A LimeSDR XTRX needs the newer LimeSuiteNG, which no distribution packages
+yet: build and install it from https://github.com/myriadrf/LimeSuiteNG, then
+build xng with `--features limesdr-ng` in place of `limesdr`. That links
+LimeSuiteNG's `limesuiteng-legacyapi` library and opens every LimeSDR it
+knows, the older boards included.
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR
