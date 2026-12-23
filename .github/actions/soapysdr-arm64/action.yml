@@ -13,11 +13,13 @@ runs:
     - name: Build SoapySDR
       shell: pwsh
       run: |
+        # SoapySDR 0.8.1 asks for CMake 2.8.7; CMake 4 needs the policy floor.
         git clone --depth 1 --branch soapy-sdr-0.8.1 https://github.com/pothosware/SoapySDR.git "$env:RUNNER_TEMP\SoapySDR"
         if ($LASTEXITCODE -ne 0) { throw "SoapySDR clone failed" }
         cmake -S "$env:RUNNER_TEMP\SoapySDR" -B "$env:RUNNER_TEMP\SoapySDR\build" -A ARM64 `
           -DCMAKE_INSTALL_PREFIX=C:\SoapySDR -DENABLE_PYTHON=OFF -DENABLE_PYTHON3=OFF `
-          -DENABLE_APPS=OFF -DENABLE_TESTS=OFF -DENABLE_DOCS=OFF
+          -DENABLE_APPS=OFF -DENABLE_TESTS=OFF -DENABLE_DOCS=OFF `
+          -DCMAKE_POLICY_VERSION_MINIMUM=3.5
         if ($LASTEXITCODE -ne 0) { throw "SoapySDR configure failed" }
         cmake --build "$env:RUNNER_TEMP\SoapySDR\build" --config Release --target install
         if ($LASTEXITCODE -ne 0) { throw "SoapySDR build failed" }
