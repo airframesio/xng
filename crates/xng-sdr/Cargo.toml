@@ -18,6 +18,12 @@ airspy = []
 airspyhf = []
 # Native HackRF One / Pro capture via libhackrf (no SoapyHackRF needed).
 hackrf = []
+# Native bladeRF capture via libbladeRF (no SoapyBladeRF needed).
+bladerf = []
+# Native ADALM-Pluto capture via libiio (no SoapyPlutoSDR needed).
+pluto = []
+# Native USRP capture via UHD's C interface (no SoapyUHD needed).
+usrp = []
 
 [dependencies]
 num-complex.workspace = true

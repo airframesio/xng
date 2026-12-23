@@ -22,6 +22,7 @@ pub mod sonde_scan;
 pub mod sdr_args;
 pub mod sdr_defaults;
 pub mod sdr_open;
+pub mod sdr_open_native;
 pub mod tui;
 pub mod tuning;
 pub mod video;

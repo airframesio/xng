@@ -97,10 +97,11 @@ jobs:
     - name: Run doctests
       run: cargo test --workspace --doc
 
-  # The native radio features (airspy, airspyhf, hackrf) only reach xng-sdr
-  # and the crates that depend on it; every other crate builds exactly as in
-  # the `test` job, so only those are tested again here. The release builds
-  # leave hackrf out, so the packages need no libhackrf.
+  # The native radio features (airspy, airspyhf, hackrf, bladerf, pluto, usrp)
+  # only reach xng-sdr and the crates that depend on it; every other crate
+  # builds exactly as in the `test` job, so only those are tested again here.
+  # The release builds leave hackrf, bladerf, pluto and usrp out, so the
+  # packages need no libhackrf, libbladeRF, libiio or UHD.
   test-airspy:
     runs-on: ubuntu-latest
     steps:
@@ -108,7 +109,8 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
-        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev libhackrf-dev
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev libhackrf-dev \
+          libbladerf-dev libiio-dev libuhd-dev
     # Same dependencies as `test`: reuse its cache.
     - uses: Swatinem/rust-cache@v2
       with:
@@ -123,10 +125,10 @@ jobs:
         echo "$pkgs"
         case "$pkgs" in *"-p xng "*) ;; *) echo "xng is not in the list" >&2; exit 1 ;; esac
         echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
-    - name: Run tests (native Airspy and HackRF backends)
-      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf
-    - name: Run doctests (native Airspy and HackRF backends)
-      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf --doc
+    - name: Run tests (native radio backends)
+      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/bladerf,xng/pluto,xng/usrp
+    - name: Run doctests (native radio backends)
+      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/bladerf,xng/pluto,xng/usrp --doc
 
   test-transcribe:
     runs-on: ubuntu-latest

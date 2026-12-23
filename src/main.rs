@@ -548,7 +548,7 @@ impl OutputOpts {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List available SDR devices (native Airspy backends + SoapySDR)
+    /// List available SDR devices (native backends + SoapySDR)
     Devices {
         /// SoapySDR filter args, e.g. "driver=rtlsdr" (native devices
         /// are always listed)
@@ -576,6 +576,8 @@ enum Command {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
         /// --features airspy/airspyhf; add backend=soapy to override).
+        /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
+        /// are native too when built with --features bladerf/pluto/usrp.
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
         /// correction; native Airspy R2/Mini and HackRF too), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham
