@@ -51,10 +51,28 @@ fn driver_key<'a>(args: &'a SdrArgs, key: &str) -> Option<&'a str> {
     args.soapy.split(',').find_map(|part| part.split_once('=').filter(|(k, _)| *k == key).map(|(_, v)| v))
 }
 
-/// The device string without `driver=`: what UHD takes as device arguments.
+/// The device string without `driver=` and without the keys SoapyUHD
+/// reads itself (`rx_subdev=`, `tx_subdev=`): what UHD takes as device
+/// arguments.
 #[cfg_attr(not(feature = "usrp"), allow(dead_code))]
 fn uhd_device_args(args: &SdrArgs) -> String {
-    args.soapy.split(',').filter(|part| !part.starts_with("driver=")).collect::<Vec<_>>().join(",")
+    args.soapy
+        .split(',')
+        .filter(|part| !["driver=", "rx_subdev=", "tx_subdev="].iter().any(|k| part.starts_with(k)))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The receive front end a USRP string selects: `set.subdev=`, or the
+/// `rx_subdev=` key SoapyUHD takes for the same thing.
+#[cfg_attr(not(feature = "usrp"), allow(dead_code))]
+fn uhd_subdev(args: &SdrArgs) -> Option<String> {
+    args.settings
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "subdev")
+        .map(|(_, v)| v.clone())
+        .or_else(|| driver_key(args, "rx_subdev").map(str::to_owned))
 }
 
 /// A Pluto's libiio URI from `uri=` or SoapyPlutoSDR's `hostname=`.
@@ -187,7 +205,7 @@ fn open_usrp(args: &SdrArgs, sample_rate: f64, center_hz: u64, gain: Option<f64>
         antenna: args.antenna.clone(),
         bandwidth_hz: args.bandwidth_hz,
         clock_source: setting("clock_source"),
-        subdev: setting("subdev"),
+        subdev: uhd_subdev(args),
         ppm: args.ppm.unwrap_or(0.0),
     })?;
     tracing::info!("usrp (native): {}", src.summary);
@@ -285,6 +303,10 @@ mod tests {
         let a = SdrArgs::parse("driver=uhd,type=b200,serial=31A6F9B,ppm=0.5,bias=0,antenna=RX2,offset=120M");
         assert_eq!(uhd_device_args(&a), "type=b200,serial=31A6F9B");
         assert_eq!(uhd_device_args(&SdrArgs::parse("driver=uhd")), "");
+        let a = SdrArgs::parse("driver=uhd,type=x300,rx_subdev=B:0,tx_subdev=A:0");
+        assert_eq!(uhd_device_args(&a), "type=x300");
+        assert_eq!(uhd_subdev(&a).as_deref(), Some("B:0"));
+        assert_eq!(uhd_subdev(&SdrArgs::parse("driver=uhd")), None);
     }
 
     #[test]

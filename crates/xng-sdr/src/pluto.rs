@@ -230,7 +230,7 @@ pub struct PlutoIqSource {
     in_flight: u64,
     /// Whether the receive core's overflow flag could be read: without it
     /// the device's own losses are unknown.
-    overflow_seen: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    overflow_seen: bool,
     /// What was opened and how it was set up, for the log.
     pub summary: String,
 }
@@ -375,11 +375,16 @@ impl PlutoIqSource {
         }
         let step = step as usize;
 
-        let overflow_seen = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let seen = overflow_seen.clone();
         let p = RxPtrs { rx, buf };
-        // Clear what an earlier stream left latched.
-        let mut readable = unsafe { ffi::iio_device_reg_write(p.rx, STATUS_REG, 0x6) } == 0;
+        // Clear what an earlier stream left latched, and find out now
+        // whether the flag can be read: the radio stats must know from the
+        // first block whether this source counts its own losses.
+        let mut probe = 0u32;
+        let mut readable = unsafe {
+            ffi::iio_device_reg_write(p.rx, STATUS_REG, 0x6) == 0
+                && ffi::iio_device_reg_read(p.rx, STATUS_REG, &mut probe) == 0
+        };
+        let overflow_seen = readable;
         let mut last_poll = Instant::now();
         let spawned = Reader::spawn("pluto-rx", samples, move |out, stats: &ReaderStats| {
             let p = &p;
@@ -398,7 +403,6 @@ impl PlutoIqSource {
                 if unsafe { ffi::iio_device_reg_read(p.rx, STATUS_REG, &mut status) } != 0 {
                     readable = false;
                 } else {
-                    seen.store(true, Ordering::Relaxed);
                     if status & STATUS_OVERFLOW != 0 {
                         stats.overruns.fetch_add(1, Ordering::Relaxed);
                     }
@@ -486,7 +490,7 @@ impl IqSource for PlutoIqSource {
     /// `None` when the overflow flag can't be read (the radio stats then
     /// estimate loss from the delivered rate).
     fn stream_health(&self) -> Option<StreamHealth> {
-        self.overflow_seen.load(Ordering::Relaxed).then(|| self.reader.health("pluto"))
+        self.overflow_seen.then(|| self.reader.health("pluto"))
     }
 }
 
