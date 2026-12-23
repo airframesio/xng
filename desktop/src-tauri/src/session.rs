@@ -361,7 +361,7 @@ pub fn station_preview(path: &std::path::Path) -> anyhow::Result<StationPreview>
         ("sbs", o.sbs.is_some()),
         ("beast", o.beast.is_some()),
         ("nmea-tcp", o.nmea_tcp.is_some()),
-        ("nmea-udp", o.nmea_udp.is_some()),
+        ("nmea-udp", !o.nmea_udp.is_empty()),
         ("gsmtap", o.gsmtap.is_some()),
         ("mqtt", o.mqtt.is_some()),
         ("zmq", !o.zmq.is_empty()),
