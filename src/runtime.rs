@@ -126,6 +126,18 @@ pub struct SessionConfig {
     pub fpv: crate::fpv_scan::FpvSettings,
 }
 
+impl SessionConfig {
+    /// The channels that are really decoded one by one: none for a sonde
+    /// session that only scans, whose list is the plan it picks its band from.
+    pub(crate) fn fixed_channels(&self) -> &[u64] {
+        if self.mode == Mode::Sonde && self.sonde.scan && !self.sonde.channels_listed {
+            &[]
+        } else {
+            &self.channels_hz
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum DemodEffort {
     Live,
@@ -1852,6 +1864,8 @@ pub(crate) fn session_descriptor(
         "center_mhz": center_hz as f64 / 1e6,
         "channels": channels_hz.iter().map(|c| *c as f64 / 1e6).collect::<Vec<_>>(),
         "sample_rate": sample_rate,
+        // The part of the band the radio passes cleanly.
+        "usable_hz": crate::sdr_defaults::usable_width(&selector, sample_rate),
     });
     // Receiver position (from `receiver-pos`) so the dashboard can pin the station.
     if let Some((lat, lon)) = receiver_pos {
@@ -2224,7 +2238,7 @@ pub fn run_session(mut source: Box<dyn IqSource>, mut cfg: SessionConfig) -> any
             &cfg.sdr,
             cfg.mode,
             capture_center,
-            &cfg.channels_hz,
+            cfg.fixed_channels(),
             sample_rate,
             cfg.receiver_pos,
         )];
@@ -2653,7 +2667,7 @@ pub fn run_station(sessions: Vec<(Box<dyn IqSource>, SessionConfig)>) -> anyhow:
             &cfg.sdr,
             cfg.mode,
             capture_center,
-            &cfg.channels_hz,
+            cfg.fixed_channels(),
             sample_rate,
             cfg.receiver_pos,
         ));

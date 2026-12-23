@@ -125,7 +125,7 @@ impl Engine {
                 &cfg.sdr,
                 cfg.mode,
                 capture_center,
-                &cfg.channels_hz,
+                cfg.fixed_channels(),
                 sample_rate,
                 cfg.receiver_pos,
             );
