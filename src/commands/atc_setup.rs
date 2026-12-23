@@ -105,7 +105,7 @@ pub fn run(a: SetupArgs) -> anyhow::Result<()> {
     );
 
     let mut sdrs = if a.sdrs.is_empty() {
-        find_sdrs()?
+        find_sdrs(a.sample_rate)?
     } else {
         a.sdrs.clone()
     };
@@ -201,9 +201,34 @@ pub fn run(a: SetupArgs) -> anyhow::Result<()> {
 }
 
 /// The SDRs `xng devices` lists, as short selectors (driver and serial).
-fn find_sdrs() -> anyhow::Result<Vec<String>> {
+///
+/// A Fobos SDR is left out unless `sample_rate` is one of its rates: it
+/// samples at 8 MS/s and up only, so the station file this writes at the
+/// usual 2.4 MS/s would not start on it.
+fn find_sdrs(sample_rate: f64) -> anyhow::Result<Vec<String>> {
     let found = crate::commands::devices::list("")?;
-    Ok(found.iter().map(|d| short_selector(&d.selector)).collect())
+    let mut sdrs = Vec::new();
+    for d in &found {
+        if d.backend == "fobos" && !fixed_rates_include(&crate::sdr_open::probe_rate_caps(&d.selector), sample_rate) {
+            println!(
+                "skipping:  {} (a Fobos SDR cannot sample at {} MS/s; name it with --sdr and a rate it has, e.g. -r 8000000, to use it)",
+                d.label,
+                sample_rate / 1e6
+            );
+            continue;
+        }
+        sdrs.push(short_selector(&d.selector));
+    }
+    Ok(sdrs)
+}
+
+/// Whether a radio with a fixed table of rates has `rate`. A radio whose
+/// rates are a range, or unknown, is taken to.
+fn fixed_rates_include(caps: &crate::commands::scan::RateCaps, rate: f64) -> bool {
+    match caps {
+        crate::commands::scan::RateCaps::Discrete(rates) => rates.iter().any(|&r| (r as f64 - rate).abs() < 0.5),
+        _ => true,
+    }
 }
 
 /// `driver=rtlsdr,label=...,serial=00000001,backend=soapy` ->
@@ -383,6 +408,16 @@ fn shell_path(p: &Path) -> String {
 mod tests {
     use super::*;
     use crate::airband::atc_nearby::Pick;
+
+    #[test]
+    fn a_radio_with_fixed_rates_is_used_only_at_one_of_them() {
+        use crate::commands::scan::RateCaps;
+        let fobos = RateCaps::Discrete(vec![8_000_000, 10_000_000]);
+        assert!(!fixed_rates_include(&fobos, 2_400_000.0));
+        assert!(fixed_rates_include(&fobos, 8_000_000.0));
+        assert!(fixed_rates_include(&RateCaps::Ranges(vec![(250_000.0, 3_200_000.0, 0.0)]), 2_400_000.0));
+        assert!(fixed_rates_include(&RateCaps::Unknown, 2_400_000.0));
+    }
 
     #[test]
     fn selectors_keep_driver_and_serial() {
