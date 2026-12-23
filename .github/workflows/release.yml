@@ -266,14 +266,22 @@ jobs:
               --feed-airframes --station-id XX-YOUR-STATION
           ```
           EOF
+      # docs/releases/<tag>.md, written in the release PR, is the
+      # "What's changed" section when it exists; otherwise the squash-merged
+      # PR titles since the previous tag are listed.
       - name: Changelog since previous tag
         run: |
           PREV=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          CHANGES="docs/releases/$GITHUB_REF_NAME.md"
           {
-            echo "## What's changed"
-            echo
-            git log --pretty='- %s' ${PREV:+$PREV..}"$GITHUB_REF_NAME" \
-              | grep -E '\(#[0-9]+\)$' || echo "- (no merged PRs found)"
+            if [ -f "$CHANGES" ]; then
+              cat "$CHANGES"
+            else
+              echo "## What's changed"
+              echo
+              git log --pretty='- %s' ${PREV:+$PREV..}"$GITHUB_REF_NAME" \
+                | grep -E '\(#[0-9]+\)$' || echo "- (no merged PRs found)"
+            fi
             echo
             if [ -n "$PREV" ]; then
               echo "Full diff: [\`$PREV...$GITHUB_REF_NAME\`](https://github.com/airframesio/xng/compare/$PREV...$GITHUB_REF_NAME)"

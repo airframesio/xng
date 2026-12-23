@@ -18,9 +18,10 @@ Recordings work without it.";
 /// cannot supply the ARM64 library this build loads.
 #[cfg(all(windows, target_arch = "aarch64"))]
 pub const INSTALL_HINT: &str = "SoapySDR is not installed. This is the native \
-Windows on ARM build: it needs an ARM64 SoapySDR (SoapySDR.dll and its radio \
-modules on PATH). PothosSDR is x64 only; to use it, run the x86_64 build of \
-xng instead. Recordings work without it.";
+Windows on ARM build: it needs an ARM64 SoapySDR, with SoapySDR.dll on PATH and \
+its radio modules in its modules0.8 folder or a folder named by \
+SOAPY_SDR_PLUGIN_PATH. Install it, then start xng again. PothosSDR is x64 only; \
+to use it, run the x86_64 build of xng instead. Recordings work without it.";
 
 /// Make sure SoapySDR can be called. Always `Ok` off Windows.
 pub fn ensure() -> Result<(), String> {
