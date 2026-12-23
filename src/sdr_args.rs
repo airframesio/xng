@@ -1,7 +1,7 @@
 //! `--sdr` argument parsing: SoapySDR-style comma-separated `key=value` pairs.
 //!
-//! The same string serves both backends. `driver=airspy` / `driver=airspyhf`
-//! route to the native libairspy/libairspyhf backends when compiled in (and
+//! The same string serves both backends. `driver=airspy` / `airspyhf` /
+//! `hackrf` / `rtlsdr` route to the native backends when compiled in (and
 //! fall through to SoapySDR otherwise); `backend=soapy` forces SoapySDR even
 //! when a native backend exists.
 
@@ -24,8 +24,8 @@ pub struct SdrArgs {
     /// `antenna=NAME`: RX antenna port (SoapySDR).
     pub antenna: Option<String>,
     /// `ppm=N`: frequency correction in ppm (SoapySDR, the native HackRF
-    /// backend, which corrects the tuning and the sample rate, and the native
-    /// Airspy R2/Mini backend, which corrects the tuning).
+    /// and RTL-SDR backends, which correct the tuning and the sample rate,
+    /// and the native Airspy R2/Mini backend, which corrects the tuning).
     pub ppm: Option<f64>,
     /// `offset=FREQ`: added to every tuned frequency, for an upconverter
     /// (e.g. `offset=120M` for a SpyVerter, `offset=125M` for a Ham It Up;

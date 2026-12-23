@@ -86,6 +86,9 @@ fn app_info() -> AppInfo {
     if cfg!(feature = "airspyhf") {
         backends.push("airspyhf");
     }
+    if cfg!(feature = "rtlsdr") {
+        backends.push("rtlsdr");
+    }
     let modes = xng_types::Mode::native_modes()
         .iter()
         .map(|&m| {

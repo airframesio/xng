@@ -3,9 +3,9 @@
 //! embedding the decode engine (e.g. the desktop app).
 
 /// Open an SDR from `--sdr` args, returning the source and the backend that
-/// served it. `driver=airspy` / `driver=airspyhf` use the native backends
-/// when compiled in (falling through to SoapySDR otherwise, where a
-/// SoapyAirspy module may exist); `backend=soapy` forces the fallthrough.
+/// served it. `driver=airspy` / `airspyhf` / `hackrf` / `rtlsdr` use the
+/// native backends when compiled in (falling through to SoapySDR otherwise,
+/// where a Soapy module may exist); `backend=soapy` forces the fallthrough.
 pub fn open_sdr(
     sdr: &str,
     sample_rate: f64,
@@ -76,6 +76,12 @@ pub fn open_sdr_for(
             #[cfg(feature = "hackrf")]
             {
                 return open_hackrf(&args, sample_rate, center_hz, gain, mode);
+            }
+        }
+        Some("rtlsdr") if !args.force_soapy => {
+            #[cfg(feature = "rtlsdr")]
+            {
+                return open_rtlsdr(&args, sample_rate, center_hz, gain);
             }
         }
         Some("airspyhf") if !args.force_soapy => {
@@ -227,6 +233,108 @@ fn hackrf_gain(
     } else {
         HackrfGain::from_stages(0.0, 32.0, 20.0)
     })
+}
+
+/// A SoapySDR-style boolean setting value.
+#[cfg_attr(not(feature = "rtlsdr"), allow(dead_code))]
+fn setting_bool(key: &str, v: &str) -> anyhow::Result<bool> {
+    match v.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => anyhow::bail!("--sdr set.{key}={v}: use true or false"),
+    }
+}
+
+/// The native RTL-SDR backend's setup from a device string, so one written
+/// for SoapyRTLSDR opens the same radio the same way: `serial=` and `rtl=N`
+/// pick the dongle, `gain.TUNER` (or the overall gain) sets the tuner gain,
+/// `ppm`, `bandwidth` and `bias` as elsewhere, and SoapyRTLSDR's settings
+/// `set.direct_samp=0|1|2`, `set.offset_tune`, `set.digital_agc`,
+/// `set.iq_swap` and `set.biastee` keep their meaning. Returns the config
+/// and the keys it had to ignore.
+#[cfg(feature = "rtlsdr")]
+fn rtlsdr_config(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    tuned_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<(xng_sdr::rtlsdr::RtlsdrConfig, Vec<String>)> {
+    use xng_sdr::rtlsdr::{DirectSampling, RtlsdrConfig};
+    let mut ignored = Vec::new();
+    let mut cfg = RtlsdrConfig {
+        serial: args.serial.clone().filter(|s| !s.is_empty()),
+        sample_rate,
+        center_freq_hz: tuned_hz,
+        gain_db: gain,
+        bandwidth_hz: args.bandwidth_hz,
+        ppm: args.ppm.unwrap_or(0.0),
+        ..Default::default()
+    };
+    // SoapyRTLSDR's device index key.
+    for part in args.soapy.split(',') {
+        if let Some(v) = part.trim().strip_prefix("rtl=") {
+            cfg.index = Some(v.parse().map_err(|_| anyhow::anyhow!("--sdr rtl={v}: not a device index"))?);
+        }
+    }
+    for (name, db) in &args.gain_elements {
+        if !name.eq_ignore_ascii_case("tuner") {
+            anyhow::bail!("--sdr gain.{name}: the native RTL-SDR backend has gain.TUNER (add backend=soapy for a tuner's IF stages)");
+        }
+        cfg.gain_db = Some(*db);
+    }
+    let mut biastee = None;
+    for (k, v) in &args.settings {
+        match k.as_str() {
+            "direct_samp" => {
+                cfg.direct_sampling = match v.to_ascii_lowercase().as_str() {
+                    "0" | "off" | "false" => DirectSampling::Off,
+                    "1" | "i" => DirectSampling::I,
+                    "2" | "q" => DirectSampling::Q,
+                    _ => anyhow::bail!("--sdr set.direct_samp={v}: use 0 (off), 1 (I branch) or 2 (Q branch)"),
+                }
+            }
+            "offset_tune" => cfg.offset_tuning = setting_bool(k, v)?,
+            "digital_agc" => cfg.digital_agc = setting_bool(k, v)?,
+            "iq_swap" => cfg.iq_swap = setting_bool(k, v)?,
+            "biastee" => biastee = Some(setting_bool(k, v)?),
+            _ => ignored.push(format!("set.{k}")),
+        }
+    }
+    cfg.bias = match (args.bias, biastee) {
+        (Some(b), Some(s)) if b != s => {
+            anyhow::bail!("--sdr bias={} and set.biastee={s} disagree: give one", u8::from(b))
+        }
+        (b, s) => b.or(s).unwrap_or(false),
+    };
+    if args.antenna.is_some() {
+        ignored.push("antenna".into());
+    }
+    Ok((cfg, ignored))
+}
+
+/// The native RTL-SDR backend (see [`rtlsdr_config`] for the keys).
+#[cfg(feature = "rtlsdr")]
+fn open_rtlsdr(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let (cfg, ignored) = rtlsdr_config(args, sample_rate, tuned, gain)?;
+    if !ignored.is_empty() {
+        tracing::warn!(
+            "--sdr {} not used by the native rtlsdr backend (add backend=soapy to use SoapyRTLSDR)",
+            ignored.join(", ")
+        );
+    }
+    let src = xng_sdr::rtlsdr::RtlsdrIqSource::open(&cfg)?;
+    tracing::info!("rtlsdr (native, librtlsdr): {}", src.summary());
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "rtlsdr"));
+    }
+    Ok((Box::new(src), "rtlsdr"))
 }
 
 /// Say where a frequency converter puts the radio, once at open.
@@ -404,6 +512,9 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
                     return RateCaps::Discrete(r);
                 }
             }
+            // The RTL2832U's ranges are the chip's: no need to open it.
+            #[cfg(feature = "rtlsdr")]
+            Some("rtlsdr") => return RateCaps::Ranges(xng_sdr::rtlsdr::RATE_RANGES.to_vec()),
             _ => {}
         }
     }
@@ -547,6 +658,63 @@ mod hackrf_tests {
         assert!(device_gain("driver=hackrf,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_some());
         assert!(device_gain("driver=hackrf,gain.LNA=24,gain.VGA=20").is_none());
         assert!(device_gain("driver=hackrf,backend=soapy,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "rtlsdr"))]
+mod rtlsdr_tests {
+    use super::rtlsdr_config;
+    use crate::sdr_args::SdrArgs;
+    use xng_sdr::rtlsdr::DirectSampling;
+
+    fn cfg(sdr: &str, gain: Option<f64>) -> anyhow::Result<(xng_sdr::rtlsdr::RtlsdrConfig, Vec<String>)> {
+        rtlsdr_config(&SdrArgs::parse(sdr), 2_400_000.0, 131_550_000, gain)
+    }
+
+    #[test]
+    fn a_soapyrtlsdr_device_string_means_the_same_natively() {
+        let (c, ignored) = cfg("driver=rtlsdr,serial=978uat,ppm=-0.4,bias=1,bandwidth=1.5M", Some(40.2)).unwrap();
+        assert!(ignored.is_empty());
+        assert_eq!(c.serial.as_deref(), Some("978uat"));
+        assert_eq!((c.ppm, c.bias, c.bandwidth_hz, c.gain_db), (-0.4, true, Some(1.5e6), Some(40.2)));
+        assert_eq!((c.sample_rate, c.center_freq_hz, c.index), (2_400_000.0, 131_550_000, None));
+        // As `xng devices` and SoapySDR write it, label and all.
+        let (c, _) = cfg("driver=rtlsdr,label=Generic RTL2832U OEM :: 00000002,rtl=1,serial=00000002", None).unwrap();
+        assert_eq!((c.index, c.serial.as_deref(), c.gain_db), (Some(1), Some("00000002"), None));
+        assert!(!c.bias && c.direct_sampling == DirectSampling::Off);
+    }
+
+    #[test]
+    fn soapyrtlsdr_settings_keep_their_meaning() {
+        let (c, ignored) = cfg(
+            "driver=rtlsdr,set.direct_samp=2,set.digital_agc=true,set.iq_swap=1,set.biastee=true,set.testmode=false,antenna=RX",
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.direct_sampling, DirectSampling::Q);
+        assert!(c.digital_agc && c.iq_swap && c.bias && !c.offset_tuning);
+        assert_eq!(ignored, ["set.testmode", "antenna"]);
+        assert!(cfg("driver=rtlsdr,set.offset_tune=true", None).unwrap().0.offset_tuning);
+        assert!(cfg("driver=rtlsdr,set.direct_samp=3", None).is_err());
+        assert!(cfg("driver=rtlsdr,set.digital_agc=maybe", None).is_err());
+        assert!(cfg("driver=rtlsdr,bias=0,set.biastee=true", None).is_err());
+        assert!(cfg("driver=rtlsdr,rtl=first", None).is_err());
+    }
+
+    #[test]
+    fn the_named_tuner_gain_wins_over_the_overall_gain() {
+        assert_eq!(cfg("driver=rtlsdr,gain.TUNER=28", Some(40.0)).unwrap().0.gain_db, Some(28.0));
+        assert_eq!(cfg("driver=rtlsdr,gain.tuner=28", None).unwrap().0.gain_db, Some(28.0));
+        assert!(cfg("driver=rtlsdr,gain.IF1=6", None).is_err());
+    }
+
+    #[test]
+    fn rates_are_known_without_opening_the_dongle() {
+        use crate::commands::scan::RateCaps;
+        match super::probe_rate_caps("driver=rtlsdr,serial=none") {
+            RateCaps::Ranges(r) => assert_eq!(r, xng_sdr::rtlsdr::RATE_RANGES),
+            other => panic!("{other:?}"),
+        }
     }
 }
 

@@ -18,6 +18,8 @@ airspy = []
 airspyhf = []
 # Native HackRF One / Pro capture via libhackrf (no SoapyHackRF needed).
 hackrf = []
+# Native RTL-SDR capture via librtlsdr (no SoapyRTLSDR needed).
+rtlsdr = []
 
 [dependencies]
 num-complex.workspace = true
