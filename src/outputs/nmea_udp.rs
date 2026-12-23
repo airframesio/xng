@@ -29,7 +29,7 @@ pub async fn run(
 ) -> std::io::Result<()> {
     tracing::info!("NMEA UDP output to {target}");
     let mut dest = Target::new(target);
-    dest.refresh(Instant::now()).await;
+    dest.refresh().await;
     let mut sent: u64 = 0;
     loop {
         match rx.recv().await {
@@ -69,12 +69,22 @@ struct Target {
     socket: Option<(UdpSocket, SocketAddr)>,
     resolved_at: Option<Instant>,
     retry_at: Option<Instant>,
-    warn: Quiet,
+    /// Lookups and sends warn separately: a send that works on the address
+    /// already known doesn't mean the lookup works again.
+    lookup_warn: Quiet,
+    send_warn: Quiet,
 }
 
 impl Target {
     fn new(name: String) -> Self {
-        Self { name, socket: None, resolved_at: None, retry_at: None, warn: Quiet::default() }
+        Self {
+            name,
+            socket: None,
+            resolved_at: None,
+            retry_at: None,
+            lookup_warn: Quiet::default(),
+            send_warn: Quiet::default(),
+        }
     }
 
     /// Whether to look the name up again at `now`.
@@ -87,57 +97,75 @@ impl Target {
             || self.resolved_at.is_none_or(|t| now.duration_since(t) >= RESOLVE_EVERY)
     }
 
-    async fn refresh(&mut self, now: Instant) {
-        match resolve(&self.name).await {
-            Ok(addr) => {
-                let same_family = self.socket.as_ref().is_some_and(|(_, a)| a.is_ipv6() == addr.is_ipv6());
-                if same_family {
-                    if let Some((_, a)) = self.socket.as_mut() {
-                        *a = addr;
-                    }
-                } else {
-                    match UdpSocket::bind(bind_addr(&addr)).await {
-                        Ok(sock) => self.socket = Some((sock, addr)),
-                        Err(e) => {
-                            self.fail(now, format!("nmea udp to {}: no socket for {addr}: {e}", self.name));
-                            return;
-                        }
-                    }
-                }
-                self.resolved_at = Some(now);
-                self.retry_at = None;
-            }
+    /// Look the name up. Times are taken after the lookup, so a slow lookup
+    /// still waits [`RETRY_AFTER`] before the next one.
+    async fn refresh(&mut self) {
+        let found = resolve(&self.name).await;
+        let addr = match found {
+            Ok(addr) => addr,
             // A failed lookup keeps the address it had, if any.
-            Err(e) => self.fail(now, format!("nmea udp to {}: lookup failed: {e}", self.name)),
+            Err(e) => {
+                let msg = format!("nmea udp to {}: lookup failed: {e}", self.name);
+                self.backoff(Instant::now());
+                if let Some(line) = self.lookup_warn.note(Instant::now(), msg) {
+                    tracing::warn!("{line}");
+                }
+                return;
+            }
+        };
+        let same_family = self.socket.as_ref().is_some_and(|(_, a)| a.is_ipv6() == addr.is_ipv6());
+        if same_family {
+            if let Some((_, a)) = self.socket.as_mut() {
+                *a = addr;
+            }
+        } else {
+            match UdpSocket::bind(bind_addr(&addr)).await {
+                Ok(sock) => self.socket = Some((sock, addr)),
+                Err(e) => {
+                    let msg = format!("nmea udp to {}: no socket for {addr}: {e}", self.name);
+                    self.backoff(Instant::now());
+                    if let Some(line) = self.lookup_warn.note(Instant::now(), msg) {
+                        tracing::warn!("{line}");
+                    }
+                    return;
+                }
+            }
         }
+        if self.lookup_warn.recover() {
+            tracing::info!("nmea udp to {}: found {addr} again", self.name);
+        }
+        self.resolved_at = Some(Instant::now());
+        self.retry_at = None;
     }
 
-    fn fail(&mut self, now: Instant, msg: String) {
-        // Failures while waiting don't push the next lookup further out.
+    /// Wait [`RETRY_AFTER`] from `now` before the next lookup. Failures
+    /// while waiting don't push it further out.
+    fn backoff(&mut self, now: Instant) {
         if self.retry_at.is_none_or(|t| now >= t) {
             self.retry_at = Some(now + RETRY_AFTER);
-        }
-        if let Some(line) = self.warn.note(now, msg) {
-            tracing::warn!("{line}");
         }
     }
 
     async fn send(&mut self, line: &[u8]) -> bool {
-        let now = Instant::now();
-        if self.due(now) {
-            self.refresh(now).await;
+        if self.due(Instant::now()) {
+            self.refresh().await;
         }
         let Some((sock, addr)) = &self.socket else { return false };
         let addr = *addr;
         match sock.send_to(line, addr).await {
             Ok(_) => {
-                if self.warn.recover() {
+                if self.send_warn.recover() {
                     tracing::info!("nmea udp to {} ({addr}) is sending again", self.name);
                 }
                 true
             }
             Err(e) => {
-                self.fail(now, format!("nmea udp send to {} ({addr}) failed: {e}", self.name));
+                let now = Instant::now();
+                self.backoff(now);
+                let msg = format!("nmea udp send to {} ({addr}) failed: {e}", self.name);
+                if let Some(line) = self.send_warn.note(now, msg) {
+                    tracing::warn!("{line}");
+                }
                 false
             }
         }
@@ -285,7 +313,7 @@ mod tests {
         t.resolved_at = Some(t0);
         t.retry_at = Some(t0 + RETRY_AFTER);
         assert!(!t.due(t0 + Duration::from_secs(1)), "waits after a failure");
-        t.fail(t0 + Duration::from_secs(5), "x".into());
+        t.backoff(t0 + Duration::from_secs(5));
         assert!(t.due(t0 + RETRY_AFTER), "then tries again, however many sends failed meanwhile");
     }
 
@@ -293,12 +321,27 @@ mod tests {
     async fn a_good_target_is_looked_up_once_and_kept() {
         let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mut t = Target::new(listener.local_addr().unwrap().to_string());
-        let t0 = Instant::now();
-        t.refresh(t0).await;
+        t.refresh().await;
+        let t0 = t.resolved_at.expect("looked up");
         assert_eq!(t.socket.as_ref().map(|(_, a)| *a), Some(listener.local_addr().unwrap()));
         assert!(!t.due(t0 + Duration::from_secs(1)), "no lookup per sentence");
         assert!(t.due(t0 + RESOLVE_EVERY), "looked up again later");
         assert!(t.send(b"!AIVDM\r\n").await);
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_waits_from_when_it_ended_and_keeps_the_address() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut t = Target::new("no-such-host.invalid:10110".into());
+        let known = listener.local_addr().unwrap();
+        t.socket = Some((UdpSocket::bind("0.0.0.0:0").await.unwrap(), known));
+        let before = Instant::now();
+        t.refresh().await;
+        let retry = t.retry_at.expect("waits before the next lookup");
+        assert!(retry >= before + RETRY_AFTER, "measured from the end of the lookup");
+        assert_eq!(t.socket.as_ref().map(|(_, a)| *a), Some(known), "old address kept");
+        assert!(t.send(b"!AIVDM\r\n").await, "still sends to it");
+        assert!(t.lookup_warn.failing, "a working send doesn't clear the lookup warning");
     }
 
     #[test]
