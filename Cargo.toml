@@ -131,6 +131,11 @@ hackrf = ["xng-sdr/hackrf"]
 # Native RX-888 mkII support (HF input). Pure Rust USB: nothing to install,
 # so it is on by default.
 rx888 = ["xng-sdr/rx888"]
+# Native LimeSDR-USB / LimeSDR Mini support (LimeSuite).
+limesdr = ["xng-sdr/limesdr"]
+# The native LimeSDR backend on LimeSuiteNG instead of LimeSuite: every
+# board above plus the LimeSDR XTRX. Use one or the other.
+limesdr-ng = ["limesdr", "xng-sdr/limesdr-ng"]
 
 [dependencies]
 anyhow.workspace = true
