@@ -147,6 +147,9 @@ pluto = ["xng-sdr/pluto"]
 usrp = ["xng-sdr/usrp"]
 # Native RTL-SDR support (librtlsdr) — no SoapyRTLSDR module needed.
 rtlsdr = ["xng-sdr/rtlsdr"]
+# Native RigExpert Fobos SDR support (libfobos, built from source: no
+# distribution packages it yet).
+fobos = ["xng-sdr/fobos"]
 
 [dependencies]
 anyhow.workspace = true

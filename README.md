@@ -129,6 +129,7 @@ second-class path — they get every xng output and the application layer.
 | bladeRF x40 / x115, bladeRF 2.0 micro | `driver=bladerf` | **native** (libbladeRF, `--features bladerf`) or SoapySDR | `serial=…` selects a unit. Automatic gain without `--gain`; a gain in dB is clamped to the board's range. The analog filter follows the rate unless `bandwidth=` is given; `bias=1` powers an LNA on the 2.0 micro; `ppm=` corrects the tuning. Counts lost samples exactly, from the FPGA's sample counter. Not yet run on a real board |
 | ADALM-Pluto (PlutoSDR) | `driver=plutosdr` | **native** (libiio, `--features pluto`) or SoapySDR | Finds a Pluto on USB by itself; `uri=usb:1.2.5`, `uri=ip:192.168.2.1` or `hostname=…` chooses one (a networked Pluto needs its address). 260.417 kS/s to 61.44 MS/s (USB 2 limits what arrives without loss to a few MS/s); rates below 2.083 MS/s use the FPGA's divide-by-8. Slow-attack AGC without `--gain`; `ppm=` corrects the tuning. Counts the FPGA's overflows. Checked against Analog Devices' emulator, not yet on a real Pluto |
 | USRP (B200/B210 and minis, N2xx, X3xx, E3xx, …) | `driver=uhd` | **native** (UHD, `--features usrp`) or SoapySDR | The rest of the string goes to UHD as device arguments (`type=b200`, `serial=…`, `addr=…`, `master_clock_rate=…`). `antenna=RX2`, `gain.PGA=…`, `bandwidth=`, `set.clock_source=external\|gpsdo`, `set.subdev=A:0`, `ppm=`. AGC without `--gain` on the AD936x radios (B2xx, E3xx), else 60 % of the gain range. A rate the radio cannot do exactly is refused with the nearest one it offers. Counts UHD's overflows. Not yet run on a real USRP |
+| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, `--features fobos`) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. **HF:** `antenna=HF1` or `antenna=HF2` takes an HF input (0.1–25 MHz, fixed gain): the ADC samples it directly at 50 MS/s and xng converts it down to a 0.25, 0.4, 0.5, 1, 1.25, 2 or 2.5 MS/s capture anywhere in that range (about half of one desktop core), e.g. `--sdr driver=fobos,antenna=HF1 --mode hfdl`. Written against libfobos 2.4.1 and its sources, **not yet run on a radio**; which connector is HF1 and which HF2 follows the library's I/Q order and is the first thing to check |
 | Anything else | per its Soapy module | SoapySDR | Any other radio with a SoapySDR module |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
@@ -354,6 +355,26 @@ cargo build --release --features bladerf,pluto,usrp
 A USRP also needs UHD's FPGA images (`uhd_images_downloader`). The release
 packages are built without these three, so there the radios keep using
 SoapySDR; `backend=soapy` forces that in any build.
+
+The RigExpert Fobos SDR has a native backend too (`--features fobos`). No
+distribution packages its library yet, so build
+[libfobos](https://github.com/rigexpert/libfobos) first (it needs cmake and
+libusb-1.0, and installs the udev rule that lets you open the radio without
+root; on macOS follow its README):
+
+```bash
+git clone https://github.com/rigexpert/libfobos && cd libfobos
+git checkout 1e0fab3d   # v2.4.1, the revision xng's CI builds and tests against
+cmake -B build && cmake --build build && sudo cmake --install build
+sudo ldconfig && sudo udevadm control --reload-rules && sudo udevadm trigger   # Linux
+cargo build --release --features fobos    # back in the xng checkout
+xng devices                               # driver=fobos,serial=... (native libfobos)
+```
+
+`cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
+is a first-light check: it prints the unit's hardware and firmware versions,
+the sample rate it measures, the signal level and the mean frequency offset of what it hears
+(`--input hf1 --freq 10M --rate 1M` for an HF input).
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR
@@ -955,7 +976,7 @@ such as a device that will not open exits with 1.
 The `--sdr` keys `antenna`, `ppm`, `gain.NAME` and `set.KEY` are for
 SoapySDR devices and work in `listen`, `tui` and station configs alike.
 `ppm` also works on the native Airspy R2 / Mini, HackRF, LimeSDR, bladeRF,
-Pluto and USRP backends (and `antenna` on the LimeSDR and USRP ones). There it
+Pluto, USRP and Fobos SDR backends (and `antenna` on the LimeSDR and USRP ones). There it
 is the radio's clock error: carriers that read N ppm high need `ppm=-N`.
 The Airspy HF+ has no `ppm` support on either backend.
 
@@ -1032,7 +1053,7 @@ ACARS from any carrier flows through one application layer
 |---|---|
 | `xng-types` | Normalized message model shared by everything |
 | `xng-dsp` | Channelizer, DDC, FIR/NCO, Viterbi, Reed-Solomon, CRCs, scramblers |
-| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf), HackRF (libhackrf), LimeSDR (LimeSuite), RX-888 (USB), SDRplay (SDRplay's API), bladeRF (libbladeRF), Pluto (libiio) and USRP (UHD), and IQ-file sample sources |
+| `xng-sdr` | SoapySDR, native Airspy (libairspy/libairspyhf), HackRF (libhackrf), LimeSDR (LimeSuite), RX-888 (USB), SDRplay (SDRplay's API), bladeRF (libbladeRF), Pluto (libiio), USRP (UHD) and Fobos SDR (libfobos), and IQ-file sample sources |
 | `xng-acars` | ACARS application layer (ARINC 622, ADS-C, CPDLC, media advisory) |
 | `xng-mode-*` | One decode core per mode, each with a spec-faithful modulator for loopback tests, vendored validation fixtures, and a `PROVENANCE.md` |
 

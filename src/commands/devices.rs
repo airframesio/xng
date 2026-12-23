@@ -1,6 +1,6 @@
 //! `xng devices` — enumerate SDR hardware.
 //!
-//! Native backends (libairspy/libairspyhf, LimeSuite, SDRplay's API, librtlsdr,
+//! Native backends (libairspy/libairspyhf, LimeSuite, SDRplay's API, librtlsdr, libfobos,
 //! and the bladeRF, Pluto and USRP ones of `sdr_open_native`) are listed first when compiled in;
 //! SoapySDR enumeration follows and honors the filter string. A device with
 //! both a native backend and a Soapy module installed appears in both lists —
@@ -14,7 +14,7 @@ pub struct DeviceEntry {
     /// Human-readable name (the device's label, or its driver).
     pub label: String,
     /// Backend that serves it: "airspy", "airspyhf", "limesdr", "sdrplay",
-    /// "bladerf", "pluto", "usrp", "rtlsdr" or "soapysdr".
+    /// "bladerf", "pluto", "usrp", "rtlsdr", "fobos" or "soapysdr".
     pub backend: &'static str,
 }
 
@@ -97,7 +97,8 @@ fn rtlsdr_label(d: &xng_sdr::rtlsdr::RtlDevice) -> String {
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp",
-    feature = "rtlsdr"
+    feature = "rtlsdr",
+    feature = "fobos"
 ))]
 pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     let mut out = Vec::new();
@@ -115,6 +116,14 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             selector: format!("driver=airspyhf,serial={sn:016X}"),
             label: format!("Airspy HF+ {sn:016X}"),
             backend: "airspyhf",
+        });
+    }
+    #[cfg(feature = "fobos")]
+    for sn in xng_sdr::fobos::enumerate()? {
+        out.push(DeviceEntry {
+            selector: format!("driver=fobos,serial={sn}"),
+            label: format!("Fobos SDR {sn}"),
+            backend: "fobos",
         });
     }
     #[cfg(feature = "sdrplay")]
@@ -173,7 +182,8 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp",
-    feature = "rtlsdr"
+    feature = "rtlsdr",
+    feature = "fobos"
 )))]
 pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     Ok(Vec::new())
@@ -188,7 +198,8 @@ pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp",
-    feature = "rtlsdr"
+    feature = "rtlsdr",
+    feature = "fobos"
 )))]
 pub fn run(_filter: &str) -> anyhow::Result<()> {
     anyhow::bail!("xng was built without SDR device support; rebuild with --features soapy")
@@ -203,7 +214,8 @@ pub fn run(_filter: &str) -> anyhow::Result<()> {
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp",
-    feature = "rtlsdr"
+    feature = "rtlsdr",
+    feature = "fobos"
 ))]
 pub fn run(filter: &str) -> anyhow::Result<()> {
     let mut lines: Vec<String> = Vec::new();
@@ -215,6 +227,10 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     #[cfg(feature = "airspyhf")]
     for sn in xng_sdr::airspyhf::enumerate()? {
         lines.push(format!("driver=airspyhf,serial={sn:016X} (native libairspyhf)"));
+    }
+    #[cfg(feature = "fobos")]
+    for sn in xng_sdr::fobos::enumerate()? {
+        lines.push(format!("driver=fobos,serial={sn} (native libfobos)"));
     }
     #[cfg(feature = "sdrplay")]
     for d in sdrplay_devices() {

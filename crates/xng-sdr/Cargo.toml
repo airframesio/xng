@@ -38,6 +38,8 @@ pluto = []
 usrp = []
 # Native RTL-SDR capture via librtlsdr (no SoapyRTLSDR needed).
 rtlsdr = []
+# Native RigExpert Fobos SDR capture via libfobos (no SoapyFobosSDR needed).
+fobos = []
 
 [dependencies]
 num-complex.workspace = true
@@ -56,3 +58,7 @@ tempfile = "3"
 [[example]]
 name = "rx888_ddc_bench"
 required-features = ["rx888"]
+
+[[example]]
+name = "fobos_probe"
+required-features = ["fobos"]

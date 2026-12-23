@@ -6,7 +6,8 @@
 //! libairspy), `airspyhf` (HF+/Discovery, libairspyhf), `hackrf` (libhackrf),
 //! `limesdr` (LimeSuite), `rx888` (RX-888 mkII, pure Rust USB), `sdrplay`
 //! (SDRplay's API, loaded at run time), `bladerf` (libbladeRF), `pluto`
-//! (libiio), `usrp` (UHD) and `rtlsdr` (librtlsdr) — or from
+//! (libiio), `usrp` (UHD), `rtlsdr` (librtlsdr) and `fobos` (RigExpert Fobos
+//! SDR, libfobos) — or from
 //! recorded IQ files (always available — the basis for regression testing
 //! decode cores against golden captures).
 
@@ -14,6 +15,8 @@
 pub mod airspy;
 #[cfg(feature = "airspyhf")]
 pub mod airspyhf;
+#[cfg(feature = "fobos")]
+pub mod fobos;
 #[cfg(feature = "hackrf")]
 pub mod hackrf;
 #[cfg(feature = "rx888")]
@@ -39,9 +42,12 @@ pub mod file;
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp",
-    feature = "rtlsdr"
+    feature = "rtlsdr",
+    feature = "fobos"
 ))]
 mod pump;
+#[cfg(feature = "fobos")]
+pub mod realddc;
 #[cfg(any(feature = "bladerf", feature = "pluto", feature = "usrp"))]
 mod reader;
 #[cfg(feature = "sdrplay")]
@@ -275,13 +281,13 @@ impl<S: IqSource> IqSource for OffsetSource<S> {
 /// The frequency (or rate) to ask a radio with this clock error for, to get
 /// `hz`. `ppm` is positive when the radio's clock runs fast, so that carriers
 /// read low; a carrier that reads N ppm high needs `ppm = -N`.
-#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp", feature = "rtlsdr", test))]
+#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp", feature = "rtlsdr", feature = "fobos", test))]
 pub(crate) fn clock_corrected(hz: f64, ppm: f64) -> f64 {
     hz / (1.0 + ppm * 1e-6)
 }
 
 /// Refuse a clock correction no radio needs (a typo, or Hz given as ppm).
-#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp", feature = "rtlsdr", test))]
+#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp", feature = "rtlsdr", feature = "fobos", test))]
 pub(crate) fn check_ppm(radio: &str, ppm: f64) -> Result<(), SdrError> {
     if ppm.is_finite() && ppm.abs() <= 200.0 {
         Ok(())
