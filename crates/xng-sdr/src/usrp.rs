@@ -106,6 +106,7 @@ mod ffi {
             chan: usize,
             tune_result: *mut TuneResult,
         ) -> c_int;
+        pub fn uhd_usrp_get_rx_freq(h: *mut Usrp, chan: usize, freq_out: *mut f64) -> c_int;
         pub fn uhd_usrp_set_rx_gain(h: *mut Usrp, gain: f64, chan: usize, gain_name: *const c_char) -> c_int;
         pub fn uhd_usrp_set_normalized_rx_gain(h: *mut Usrp, gain: f64, chan: usize) -> c_int;
         pub fn uhd_usrp_get_rx_gain(h: *mut Usrp, chan: usize, gain_name: *const c_char, gain_out: *mut f64) -> c_int;
@@ -295,8 +296,10 @@ fn tune(usrp: *mut ffi::Usrp, center_hz: u64, ppm: f64) -> Result<f64, SdrError>
     };
     let mut res = ffi::TuneResult::default();
     check("set_rx_freq", unsafe { ffi::uhd_usrp_set_rx_freq(usrp, &mut req, 0, &mut res) })?;
-    // UHD clips a frequency the front end can't reach rather than refuse it.
-    let got = res.actual_rf_freq + res.actual_dsp_freq;
+    // UHD clips a frequency the front end can't reach rather than refuse it:
+    // ask where the radio ended up (the LO less the DSP shift, by UHD's sign).
+    let mut got = res.actual_rf_freq - res.actual_dsp_freq;
+    check("get_rx_freq", unsafe { ffi::uhd_usrp_get_rx_freq(usrp, 0, &mut got) })?;
     if (got - target).abs() > 1_000.0 {
         return Err(SdrError::Config(format!(
             "usrp can't tune {center_hz} Hz: this front end got {:.6} MHz",
@@ -430,6 +433,13 @@ impl UsrpIqSource {
     }
 }
 
+/// Whether a motherboard has automatic gain control: the AD936x radios
+/// (B200/B210 and minis, E31x, E320).
+fn has_agc(board: &str) -> bool {
+    let b = board.to_ascii_uppercase();
+    b.starts_with("B2") || b.starts_with("E3")
+}
+
 /// The overall gain (or automatic gain control), then any named stages.
 /// Returns what was set, for the log.
 fn set_gain(usrp: *mut ffi::Usrp, cfg: &UsrpConfig) -> Result<String, SdrError> {
@@ -441,7 +451,10 @@ fn set_gain(usrp: *mut ffi::Usrp, cfg: &UsrpConfig) -> Result<String, SdrError> 
         }
         None if !cfg.gain_elements.is_empty() => String::new(),
         None => {
-            if unsafe { ffi::uhd_usrp_set_rx_agc(usrp, true, 0) } == 0 {
+            // UHD's set_rx_agc only logs a warning on a radio without AGC
+            // and reports success, so go by the board.
+            let board = string_from(|b, n| unsafe { ffi::uhd_usrp_get_mboard_name(usrp, 0, b, n) }).unwrap_or_default();
+            if has_agc(&board) && unsafe { ffi::uhd_usrp_set_rx_agc(usrp, true, 0) } == 0 {
                 "automatic gain".to_owned()
             } else {
                 check("set_normalized_rx_gain", unsafe { ffi::uhd_usrp_set_normalized_rx_gain(usrp, 0.6, 0) })?;
@@ -577,6 +590,15 @@ mod tests {
         assert_eq!(classify(ffi::RX_ERROR_OVERFLOW), RxEvent::Overrun);
         assert_eq!(classify(0x2), RxEvent::Fatal, "late command");
         assert_eq!(classify(0x4), RxEvent::Fatal, "broken chain");
+    }
+
+    #[test]
+    fn only_the_ad936x_boards_get_automatic_gain() {
+        for (board, want) in [("B200", true), ("B210", true), ("B200mini", true), ("B205mini", true), ("E320", true),
+            ("N210", false), ("X310", false), ("N320", false), ("", false)]
+        {
+            assert_eq!(has_agc(board), want, "{board}");
+        }
     }
 
     #[test]
