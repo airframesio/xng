@@ -185,7 +185,7 @@ pub struct PpmDemod {
     strip: Vec<f32>,
     cands: Vec<(usize, f32, u8)>,
     peaks: Vec<(usize, f32, u8)>,
-    validator: FrameValidator,
+    pub(crate) validator: FrameValidator,
     noise: f32,
     noise_init: bool,
     chunk_means: Vec<f32>,

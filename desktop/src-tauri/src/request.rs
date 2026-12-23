@@ -230,6 +230,7 @@ impl SessionRequest {
             gsmtap: nonempty(&o.gsmtap),
             iridium_satmap: satmap,
             http: nonempty(&o.http),
+            beast_in: None,
             map: Default::default(),
             mqtt: nonempty(&o.mqtt),
             mqtt_topic: nonempty(&o.mqtt_topic).unwrap_or_else(|| "xng".into()),

@@ -15,6 +15,7 @@ http = "0.0.0.0:8080"          # live web dashboard (map + messages)
                                # e.g. ["tcp://0.0.0.0:5555", "connect:tcp://collector:5555"]
 # sbs = "0.0.0.0:30003"        # Mode S BaseStation TCP
 # beast = "0.0.0.0:30005"      # Mode S Beast TCP (mlat-client compatible)
+# beast-in = "pi.local:30005"  # remote Beast feed, dashboard display only (needs http)
 # nmea-tcp = "0.0.0.0:10110"   # AIS NMEA TCP
 
 # Dashboard basemap (optional). Default: OpenFreeMap "dark" — OpenStreetMap

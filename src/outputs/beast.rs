@@ -32,7 +32,7 @@ fn sig_byte(msg: &Message) -> u8 {
 /// Wrap a raw 7- or 14-byte Mode S frame in Beast framing: `0x1a`, type byte,
 /// 6-byte MLAT counter, signal byte, payload — every `0x1a` doubled. `None` for
 /// a non-7/14-byte payload.
-fn wrap_beast(raw: &[u8], ticks: u64, sig: u8) -> Option<Vec<u8>> {
+pub(crate) fn wrap_beast(raw: &[u8], ticks: u64, sig: u8) -> Option<Vec<u8>> {
     let kind = match raw.len() {
         7 => b'2',
         14 => b'3',

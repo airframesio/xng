@@ -601,6 +601,7 @@ mod tests {
             gsmtap: None,
             iridium_satmap: None,
             http: None,
+            beast_in: None,
             map: Default::default(),
             mqtt: None,
             mqtt_topic: "xng".into(),

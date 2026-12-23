@@ -98,6 +98,8 @@ pub struct OutputsToml {
     pub statsd_prefix: Option<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
+    /// As `--beast-in`.
+    pub beast_in: Option<String>,
     pub nmea_tcp: Option<String>,
     pub nmea_udp: Option<String>,
     pub nmea_tag_blocks: Option<bool>,
@@ -434,6 +436,10 @@ pub fn load(path: &Path) -> anyhow::Result<StationFile> {
     if let Some(af) = &f.outputs.airframes {
         af.check().map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))?;
     }
+    if let Some(addr) = &f.outputs.beast_in {
+        crate::outputs::beast_in::check_addr(addr)
+            .map_err(|e| anyhow::anyhow!("{}: beast-in: {e}", path.display()))?;
+    }
     for (i, sess) in f.sessions.iter().enumerate() {
         anyhow::ensure!(
             sess.sdr.is_some() ^ sess.file.is_some(),
@@ -555,6 +561,7 @@ pub fn build(
         gsmtap: st.outputs.gsmtap.clone(),
         iridium_satmap: st.outputs.iridium_satmap.clone(),
         http: st.outputs.http.clone(),
+        beast_in: st.outputs.beast_in.clone(),
         map: match &st.outputs.map {
             Some(m) => crate::outputs::map::MapConfig::new(m.style.as_deref(), m.style_url.as_deref(), m.format.as_deref())?,
             None => Default::default(),
@@ -1016,6 +1023,28 @@ fn shared_gain(label: &str, sdr: &str, gains: &[Option<f64>]) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_beast_in() {
+        let t: OutputsToml = toml::from_str(r#"beast-in = "pi.local:30005""#).unwrap();
+        assert_eq!(t.beast_in.as_deref(), Some("pi.local:30005"));
+    }
+
+    #[test]
+    fn load_rejects_a_beast_in_without_a_port() {
+        let path = std::env::temp_dir().join(format!("xng-beast-in-{}.toml", std::process::id()));
+        let load_with = |addr: &str| {
+            let text = format!(
+                "station-id = \"T\"\n[outputs]\nbeast-in = \"{addr}\"\n[[session]]\nmode = \"acars\"\nfile = \"x.cu8\"\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            load(&path)
+        };
+        load_with("pi.local:30005").unwrap();
+        let err = load_with("pi.local").err().expect("no port").to_string();
+        assert!(err.contains("beast-in") && err.contains("HOST:PORT"), "{err}");
+        std::fs::remove_file(&path).unwrap();
+    }
 
     /// A device-string Airspy gain is the shared radio's whatever the
     /// sessions' `gain` says; without one the `gain`s must agree.

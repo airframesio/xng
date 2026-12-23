@@ -814,6 +814,7 @@ Every mode and every command shares the same output options:
 --metrics 0.0.0.0:9090                         # Prometheus (frames, CRC, levels, per-label ACARS, FEC-corrected)
 --sbs 0.0.0.0:30003                            # SBS/BaseStation TCP (Mode S + UAT/HFDL positions)
 --beast 0.0.0.0:30005                          # Beast binary TCP (Mode S + synthesized UAT/HFDL)
+--beast-in pi.local:30005                      # remote Beast feed, dashboard display only (needs --http)
 --nmea-tcp 0.0.0.0:10110                       # NMEA AIVDM TCP server (AIS)
 --nmea-udp host:10110                          # NMEA AIVDM UDP push (AIS)
 --nmea-tag-blocks                              # prefix NMEA with \s:<station>,c:<ts>*HH\
@@ -821,6 +822,10 @@ Every mode and every command shares the same output options:
 --mqtt-topic xng                               # MQTT topic prefix
 --zmq tcp://0.0.0.0:5555                        # ZMQ PUB ([mode, json]; repeatable; connect: to connect)
 ```
+
+`--beast-in` is taken by `decode`, `listen`, `extern`, `wifi` and `ble-sniff`,
+and by station files as `beast-in` under `[outputs]`; `tui`, `scan` and `survey`
+do not accept it.
 
 **In place of dumphfdl.** `--hfdl-output` sends every HFDL message as dumphfdl's
 `decoded:json` object, one per datagram or line, so software built around
