@@ -55,8 +55,9 @@ installers to each tagged release:
 | Platform | Installer | SDR support |
 |---|---|---|
 | Debian/Ubuntu x86_64 and arm64 | `.deb` | SoapySDR, native Airspy and Airspy HF+ |
-| macOS Apple Silicon | `.dmg` | SoapySDR, native Airspy and Airspy HF+ (`brew install soapysdr airspy airspyhf`) |
+| macOS Apple Silicon and Intel | `.dmg` | SoapySDR, native Airspy and Airspy HF+ (`brew install soapysdr airspy airspyhf`) |
 | Windows x86_64 | `.exe` setup | SoapySDR, once [PothosSDR](https://downloads.myriadrf.org/builds/PothosSDR/) is installed |
+| Windows on ARM | `.exe` setup | Recordings; radios need an ARM64 SoapySDR (PothosSDR is x64 only; the x86_64 setup with PothosSDR under Windows' x64 emulation is untested) |
 
 On Windows the app does not bundle SoapySDR. It starts without it and
 decodes recordings; install PothosSDR to use a radio (an RTL-SDR also needs

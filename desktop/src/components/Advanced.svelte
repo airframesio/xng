@@ -112,7 +112,7 @@
       {@render field("sbs", "SBS-1 / BaseStation server", "0.0.0.0:30003", "Mode S and ADS-B only.")}
       {@render field("beast", "Beast binary server", "0.0.0.0:30005", "Mode S frames, dump1090 style.")}
       {@render field("nmeaTcp", "NMEA AIVDM over TCP", "0.0.0.0:10110", "")}
-      {@render field("nmeaUdp", "NMEA AIVDM over UDP", "host:10110", "")}
+      {@render field("nmeaUdp", "NMEA AIVDM over UDP", "host:10110, host2:4001", "")}
       <div class="checks">
         {@render check("nmeaTagBlocks", "Add NMEA tag blocks", "Prefixes each sentence with station and time.")}
       </div>

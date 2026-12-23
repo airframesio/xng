@@ -1,0 +1,53 @@
+name: Radio libraries (macOS Intel)
+description: >
+  Homebrew stopped building Intel macOS bottles in September 2026 (Tier 3).
+  There, `brew install soapysdr` builds CMake, OpenSSL and Python from
+  source for most of an hour and then fails to link its Python over the
+  image's own. airspy and airspyhf still have bottles. SoapySDR alone is
+  built here, from the source URL and checksum of Homebrew's own formula,
+  with the image's CMake and without the Python bindings, into
+  /usr/local/opt/soapysdr. xng then records the same library path a
+  user's `brew install soapysdr` provides, as it does on Apple silicon
+  (/opt/homebrew/opt/soapysdr/lib).
+runs:
+  using: composite
+  steps:
+    - name: airspy and airspyhf
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: '1'
+        HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+      run: brew install airspy airspyhf
+    - name: Build SoapySDR
+      shell: bash
+      run: |
+        set -euo pipefail
+        prefix=/usr/local/opt/soapysdr
+        if [ -e "$prefix" ]; then
+          echo "::error::$prefix already exists"; exit 1
+        fi
+        formula=$(brew info --json=v2 soapysdr | jq -c '.formulae[0]')
+        version=$(jq -r '.versions.stable' <<<"$formula")
+        url=$(jq -r '.urls.stable.url' <<<"$formula")
+        sum=$(jq -r '.urls.stable.checksum' <<<"$formula")
+        case "$url" in https://*) ;; *) echo "::error::SoapySDR source is $url"; exit 1 ;; esac
+        if [ "${#sum}" != 64 ]; then
+          echo "::error::no sha256 for $url"; exit 1
+        fi
+        src="$RUNNER_TEMP/soapysdr"
+        mkdir -p "$src"
+        curl -fsSL --retry 3 -o "$src.tar.gz" "$url"
+        echo "$sum  $src.tar.gz" | shasum -a 256 -c -
+        tar -xzf "$src.tar.gz" -C "$src" --strip-components 1
+        cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release \
+          -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_NAME_DIR="$prefix/lib" \
+          -DENABLE_PYTHON=OFF -DENABLE_PYTHON3=OFF -DENABLE_APPS=OFF \
+          -DENABLE_TESTS=OFF -DENABLE_DOCS=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+        cmake --build "$src/build" --parallel
+        cmake --install "$src/build"
+        id=$(otool -D "$prefix/lib/libSoapySDR.dylib" | tail -n 1)
+        case "$id" in
+          "$prefix/lib/"*) echo "SoapySDR $version: $id" ;;
+          *) echo "::error::SoapySDR install name is $id"; exit 1 ;;
+        esac
+        echo "PKG_CONFIG_PATH=$prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"

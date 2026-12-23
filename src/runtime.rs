@@ -62,8 +62,9 @@ pub struct OutputConfig {
     pub beast: Option<String>,
     /// NMEA (AIVDM) TCP server address.
     pub nmea_tcp: Option<String>,
-    /// NMEA (AIVDM) UDP push target (host:port).
-    pub nmea_udp: Option<String>,
+    /// NMEA (AIVDM) UDP push targets (host:port). Each gets every sentence,
+    /// so one station can feed several AIS networks.
+    pub nmea_udp: Vec<String>,
     /// Prefix NMEA output with a tag-block (`\s:<station>,c:<ts>*HH\`).
     pub nmea_tag_blocks: bool,
     /// GSMTAP/UDP target for Iridium GSM frames (Wireshark).
@@ -1915,7 +1916,9 @@ pub(crate) fn spawn_named_outputs(
         }
     }
     output_tasks.extend(spawn_servers(bus, outputs).into_iter().map(|t| ("server", t)));
-    if let Some(target) = outputs.nmea_udp.clone() {
+    // One task per target: a target whose name doesn't resolve can't hold
+    // up the others.
+    for target in crate::outputs::nmea_udp::targets(&outputs.nmea_udp) {
         let rx = bus.subscribe();
         let tags = outputs.nmea_tag_blocks;
         output_tasks.push(("nmea-udp", tokio::spawn(crate::outputs::nmea_udp::run(rx, target, tags))));
@@ -3539,7 +3542,7 @@ mod tests {
                 beast: None,
                 beast_in: None,
                 nmea_tcp: None,
-                nmea_udp: None,
+                nmea_udp: Vec::new(),
                 nmea_tag_blocks: false,
                 gsmtap: None,
                 iridium_satmap: None,
