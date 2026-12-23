@@ -184,6 +184,49 @@ impl<S: IqSource> IqSource for OffsetSource<S> {
     }
 }
 
+/// The frequency (or rate) to ask a radio with this clock error for, to get
+/// `hz`. `ppm` is positive when the radio's clock runs fast, so that carriers
+/// read low; a carrier that reads N ppm high needs `ppm = -N`.
+#[cfg(any(feature = "airspy", feature = "hackrf", test))]
+pub(crate) fn clock_corrected(hz: f64, ppm: f64) -> f64 {
+    hz / (1.0 + ppm * 1e-6)
+}
+
+/// Refuse a clock correction no radio needs (a typo, or Hz given as ppm).
+#[cfg(any(feature = "airspy", feature = "hackrf", test))]
+pub(crate) fn check_ppm(radio: &str, ppm: f64) -> Result<(), SdrError> {
+    if ppm.is_finite() && ppm.abs() <= 200.0 {
+        Ok(())
+    } else {
+        Err(SdrError::Config(format!("{radio} ppm {ppm} is out of range (+/-200)")))
+    }
+}
+
+#[cfg(test)]
+mod ppm_tests {
+    use super::*;
+
+    #[test]
+    fn ppm_moves_the_tuning_against_the_clock_error() {
+        // A clock 0.51 ppm slow (carriers read high): ask for a little more.
+        let want = 1_545_550_000.0;
+        let ask = clock_corrected(want, -0.51);
+        assert!((ask - want - 788.2).abs() < 1.0, "{}", ask - want);
+        assert!(clock_corrected(want, 0.51) < want);
+        assert_eq!(clock_corrected(want, 0.0), want);
+    }
+
+    #[test]
+    fn absurd_corrections_are_refused() {
+        for ok in [0.0, -0.34, 200.0, -200.0] {
+            assert!(check_ppm("x", ok).is_ok(), "{ok}");
+        }
+        for bad in [200.1, -558.0, f64::NAN, f64::INFINITY] {
+            assert!(check_ppm("x", bad).is_err(), "{bad}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod offset_tests {
     use super::*;

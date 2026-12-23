@@ -31,9 +31,12 @@ pub fn open_sdr_for(
     #[cfg(any(feature = "airspy", feature = "airspyhf"))]
     if !args.force_soapy && matches!(args.driver.as_deref(), Some("airspy" | "airspyhf")) && args.has_soapy_setup() {
         tracing::warn!(
-            "--sdr antenna/ppm/gain.*/set.* keys apply to SoapySDR devices only and are ignored by the native {} backend (add backend=soapy to use them)",
+            "--sdr antenna/bandwidth/gain.*/set.* keys apply to SoapySDR devices only and are ignored by the native {} backend (add backend=soapy to use them)",
             args.driver.as_deref().unwrap_or("")
         );
+    }
+    if ppm_ignored(&args) {
+        tracing::warn!("--sdr ppm is not supported on the Airspy HF+ and is ignored");
     }
     let native_airspy = cfg!(feature = "airspy") && !args.force_soapy && args.driver.as_deref() == Some("airspy");
     if args.airspy_gain.is_set() && !native_airspy {
@@ -49,14 +52,19 @@ pub fn open_sdr_for(
                     args.serial.as_deref().map(crate::sdr_args::parse_airspy_serial).transpose()?;
                 let g = airspy_gain(&args.airspy_gain, gain);
                 tracing::info!("airspy gain: {g}");
+                let ppm = args.ppm.unwrap_or(0.0);
                 let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
                 let src = xng_sdr::airspy::AirspyIqSource::open(
                     serial,
                     sample_rate,
                     tuned,
+                    ppm,
                     g,
                     args.bias.unwrap_or(false),
                 )?;
+                if ppm != 0.0 {
+                    tracing::info!("airspy tuning corrected {ppm:+.3} ppm");
+                }
                 if args.offset_hz != 0 {
                     log_offset(args.offset_hz, center_hz, tuned);
                     return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "airspy"));
@@ -96,6 +104,13 @@ pub fn open_sdr_for(
         _ => {}
     }
     open_soapy(&args, sample_rate, center_hz, gain, mode)
+}
+
+/// Whether `ppm=` is set for a radio that can't apply it: the Airspy HF+. The
+/// native backend has no such setting, and SoapyAirspyHF accepts the
+/// correction without using it.
+fn ppm_ignored(args: &crate::sdr_args::SdrArgs) -> bool {
+    args.driver.as_deref() == Some("airspyhf") && args.ppm.is_some_and(|p| p != 0.0)
 }
 
 /// Antenna port power for the native HackRF backend: `bias=`, or
@@ -532,5 +547,25 @@ mod hackrf_tests {
         assert!(device_gain("driver=hackrf,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_some());
         assert!(device_gain("driver=hackrf,gain.LNA=24,gain.VGA=20").is_none());
         assert!(device_gain("driver=hackrf,backend=soapy,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_none());
+    }
+}
+
+#[cfg(test)]
+mod ppm_tests {
+    use super::ppm_ignored;
+    use crate::sdr_args::SdrArgs;
+
+    #[test]
+    fn only_the_airspy_hf_plus_ignores_ppm() {
+        for (sdr, want) in [
+            ("driver=airspyhf,ppm=-0.5", true),
+            ("driver=airspyhf,ppm=-0.5,backend=soapy", true),
+            ("driver=airspyhf", false),
+            ("driver=airspy,ppm=-0.34", false),
+            ("driver=hackrf,ppm=-0.51", false),
+            ("driver=rtlsdr,ppm=1", false),
+        ] {
+            assert_eq!(ppm_ignored(&SdrArgs::parse(sdr)), want, "{sdr}");
+        }
     }
 }
