@@ -1,0 +1,45 @@
+name: Build SoapySDR (Windows ARM64)
+description: >
+  SoapySDR for native Windows on ARM builds. PothosSDR only ships x64, so
+  the SoapySDR library (Boost licence) is built from source into
+  C:\SoapySDR and its bin folder added to PATH, where soapysdr-sys finds
+  the headers and import library. xng links it delay-loaded and does not
+  bundle it: recordings need nothing else, and radios need an ARM64
+  SoapySDR with its modules installed.
+  Also points bindgen at an ARM64 libclang.
+runs:
+  using: composite
+  steps:
+    - name: Build SoapySDR
+      shell: pwsh
+      run: |
+        git clone --depth 1 --branch soapy-sdr-0.8.1 https://github.com/pothosware/SoapySDR.git "$env:RUNNER_TEMP\SoapySDR"
+        if ($LASTEXITCODE -ne 0) { throw "SoapySDR clone failed" }
+        cmake -S "$env:RUNNER_TEMP\SoapySDR" -B "$env:RUNNER_TEMP\SoapySDR\build" -A ARM64 `
+          -DCMAKE_INSTALL_PREFIX=C:\SoapySDR -DENABLE_PYTHON=OFF -DENABLE_PYTHON3=OFF `
+          -DENABLE_APPS=OFF -DENABLE_TESTS=OFF -DENABLE_DOCS=OFF
+        if ($LASTEXITCODE -ne 0) { throw "SoapySDR configure failed" }
+        cmake --build "$env:RUNNER_TEMP\SoapySDR\build" --config Release --target install
+        if ($LASTEXITCODE -ne 0) { throw "SoapySDR build failed" }
+        foreach ($f in "bin\SoapySDR.dll", "lib\SoapySDR.lib", "include\SoapySDR\Device.h") {
+          if (!(Test-Path "C:\SoapySDR\$f")) { throw "SoapySDR install is missing $f" }
+        }
+        "C:\SoapySDR\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+    # bindgen (soapysdr-sys) loads libclang in a native ARM64 build script,
+    # so it needs an ARM64 libclang: the image's LLVM when it has one, else
+    # the official Windows on ARM LLVM release.
+    - name: ARM64 libclang
+      shell: pwsh
+      run: |
+        $llvm = "C:\Program Files\LLVM\bin"
+        if (!(Test-Path "$llvm\libclang.dll")) {
+          $ver = "19.1.7"
+          $exe = Join-Path $env:RUNNER_TEMP "llvm-woa64.exe"
+          curl.exe -fsSL --retry 4 --retry-delay 5 -o $exe "https://github.com/llvm/llvm-project/releases/download/llvmorg-$ver/LLVM-$ver-woa64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "LLVM download failed" }
+          7z x $exe -oC:\LLVM -y | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "LLVM unpack failed" }
+          $llvm = "C:\LLVM\bin"
+          if (!(Test-Path "$llvm\libclang.dll")) { throw "LLVM is missing libclang.dll" }
+        }
+        "LIBCLANG_PATH=$llvm" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append

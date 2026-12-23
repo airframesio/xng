@@ -78,6 +78,11 @@ jobs:
             target: aarch64-apple-darwin
             bundles: app,dmg
             cargo_args: --features airspy,airspyhf
+          # Intel Macs: GitHub's last Intel macOS image.
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+            cargo_args: --features airspy,airspyhf
           # SoapySDR on Windows comes from PothosSDR. It is linked
           # delay-loaded and not bundled: the app starts without it and
           # finds radios once PothosSDR is installed.
@@ -85,11 +90,22 @@ jobs:
             target: x86_64-pc-windows-msvc
             bundles: nsis
             cargo_args: ""
+          # Windows on ARM, native. PothosSDR is x64 only: SoapySDR is built
+          # from source for the link (delay-loaded, not bundled): the app
+          # decodes recordings, and radios need an ARM64 SoapySDR.
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            bundles: nsis
+            cargo_args: ""
+            arm64: true
     defaults:
       run:
         working-directory: desktop
     steps:
       - uses: actions/checkout@v4
+      - name: Rust toolchain (Windows on ARM)
+        if: matrix.arm64
+        uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -109,8 +125,11 @@ jobs:
         if: runner.os == 'macOS'
         run: brew install soapysdr airspy airspyhf
       - name: Install PothosSDR (Windows)
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && !matrix.arm64
         uses: ./.github/actions/pothossdr
+      - name: Build SoapySDR (Windows on ARM)
+        if: matrix.arm64
+        uses: ./.github/actions/soapysdr-arm64
       - name: Install UI dependencies
         run: npm ci
       - name: Type-check UI
