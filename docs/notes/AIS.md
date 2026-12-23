@@ -135,7 +135,7 @@ sinks drop frames that failed FCS (`decode.crc_ok`).
 | Sink | Flag / TOML | Notes |
 |---|---|---|
 | TCP server | `--nmea-tcp` (port 10110) `[outputs] nmea-tcp` | Pull-style; pushes to every connected client (`src/outputs/nmea_tcp.rs`). |
-| UDP push | `--nmea-udp <host:port>` `[outputs] nmea-udp` | Fire-and-forget datagrams to one target (`src/outputs/nmea_udp.rs`). |
+| UDP push | `--nmea-udp <host:port>` (repeat or comma separate) `[outputs] nmea-udp = "h:p"` or `["h:p", ...]` | Fire-and-forget datagrams; every target gets every sentence, one task each, so several AIS networks (MarineTraffic, VesselFinder, AISHub, ...) can be fed at once (`src/outputs/nmea_udp.rs`). |
 | Tag-blocks | `--nmea-tag-blocks` `[outputs] nmea-tag-blocks` | Prefixes every sentence on **both** sinks with `\s:<station-ident>,c:<unix_ts>*HH\` (`nmea::tag_block`; XOR checksum over the inner bytes, the form OpenCPN / aggregator pollers parse). |
 
 ### Output shaping (`runtime.rs::AisFilter` / `AisGate`, AIS-5h)

@@ -1,7 +1,9 @@
-//! NMEA-over-UDP output: AIVDM sentences pushed as datagrams to a single
-//! target — the fire-and-forget transport AIS aggregators/plotters expect
-//! alongside the pull-style TCP server. Optionally prefixes each sentence
-//! with an NMEA tag-block (`\s:<station>,c:<unix_ts>*HH\`).
+//! NMEA-over-UDP output: AIVDM sentences pushed as datagrams to one target
+//! per task — the fire-and-forget transport AIS aggregators/plotters expect
+//! alongside the pull-style TCP server. Several targets (`--nmea-udp a,b`,
+//! `nmea-udp = [..]`) each get their own task and every sentence.
+//! Optionally prefixes each sentence with an NMEA tag-block
+//! (`\s:<station>,c:<unix_ts>*HH\`).
 
 use std::sync::Arc;
 use tokio::net::UdpSocket;
@@ -100,5 +102,27 @@ mod tests {
         assert!(got.starts_with("\\s:XX-TEST,c:1577836800*"), "{got:?}");
         assert!(got.contains("!AIVDM,1,1,,A,15M,0*7B"), "{got:?}");
         assert!(got.ends_with("\r\n"), "{got:?}");
+    }
+
+    // Several networks: the runtime starts one sink per target, each on its
+    // own bus subscription, so every target gets every sentence.
+    #[tokio::test]
+    async fn every_target_gets_every_sentence() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (tx, _keep) = broadcast::channel(8);
+        for target in [a.local_addr().unwrap().to_string(), b.local_addr().unwrap().to_string()] {
+            tokio::spawn(super::run(tx.subscribe(), target, false));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        tx.send(Arc::new(ais_msg("!AIVDM,1,1,,A,15M,0*7B"))).unwrap();
+        for sock in [&a, &b] {
+            let mut buf = [0u8; 256];
+            let n = tokio::time::timeout(std::time::Duration::from_secs(2), sock.recv(&mut buf))
+                .await
+                .expect("datagram within 2s")
+                .unwrap();
+            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), "!AIVDM,1,1,,A,15M,0*7B\r\n");
+        }
     }
 }

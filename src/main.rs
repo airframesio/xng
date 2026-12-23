@@ -336,9 +336,11 @@ struct OutputOpts {
     /// Serve raw NMEA AIVDM over TCP (e.g. 0.0.0.0:10110)
     #[arg(long)]
     nmea_tcp: Option<String>,
-    /// Push raw NMEA AIVDM as UDP datagrams to this target (e.g. host:10110)
-    #[arg(long)]
-    nmea_udp: Option<String>,
+    /// Push raw NMEA AIVDM as UDP datagrams to this target (e.g. host:10110).
+    /// Repeat it, or separate targets with commas, to feed several AIS
+    /// networks at once; each gets every sentence.
+    #[arg(long, value_delimiter = ',')]
+    nmea_udp: Vec<String>,
     /// Prefix NMEA output with a tag-block (\s:<station>,c:<unix_ts>*HH\)
     #[arg(long)]
     nmea_tag_blocks: bool,
@@ -1088,7 +1090,7 @@ fn main() -> anyhow::Result<()> {
                         sbs: None,
                         beast: None,
                         nmea_tcp: None,
-                        nmea_udp: None,
+                        nmea_udp: Vec::new(),
                         nmea_tag_blocks: false,
                         gsmtap: None,
                         iridium_satmap: None,

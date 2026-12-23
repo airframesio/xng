@@ -46,6 +46,21 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use xng_types::Mode;
 
+/// A setting that takes one string or a list of them
+/// (`nmea-udp = "h:1"` or `nmea-udp = ["h:1", "h:2"]`).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StationFile {
@@ -101,7 +116,9 @@ pub struct OutputsToml {
     /// As `--beast-in`.
     pub beast_in: Option<String>,
     pub nmea_tcp: Option<String>,
-    pub nmea_udp: Option<String>,
+    /// One `host:port` or a list of them (one copy of every sentence each).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub nmea_udp: Vec<String>,
     pub nmea_tag_blocks: Option<bool>,
     pub gsmtap: Option<String>,
     pub iridium_satmap: Option<String>,
@@ -556,7 +573,7 @@ pub fn build(
         sbs: st.outputs.sbs.clone(),
         beast: st.outputs.beast.clone(),
         nmea_tcp: st.outputs.nmea_tcp.clone(),
-        nmea_udp: st.outputs.nmea_udp.clone(),
+        nmea_udp: st.outputs.nmea_udp.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).map(str::to_owned).collect(),
         nmea_tag_blocks: st.outputs.nmea_tag_blocks.unwrap_or(false),
         gsmtap: st.outputs.gsmtap.clone(),
         iridium_satmap: st.outputs.iridium_satmap.clone(),
@@ -1564,6 +1581,20 @@ mode = "acars"
         for bad in ["feed.airframes.io", "zmq://h:1", "h:0", "h:port", ":5550", "tcp://h:5553/x"] {
             assert!(parse(bad).is_err(), "{bad} should be refused");
         }
+    }
+
+    #[test]
+    fn nmea_udp_takes_one_target_or_a_list() {
+        let parse = |line: &str| {
+            let toml = format!("station-id = \"X\"\n[outputs]\n{line}\n[[session]]\nsdr = \"r\"\nmode = \"ais\"\n");
+            toml::from_str::<StationFile>(&toml).unwrap().outputs.nmea_udp
+        };
+        assert_eq!(parse("nmea-udp = \"data.aishub.net:2345\""), vec!["data.aishub.net:2345"]);
+        assert_eq!(
+            parse("nmea-udp = [\"5.9.207.224:10412\", \"ais.vesselfinder.com:5733\"]"),
+            vec!["5.9.207.224:10412", "ais.vesselfinder.com:5733"]
+        );
+        assert!(parse("nmea-tcp = \"0.0.0.0:10110\"").is_empty(), "no target, no output");
     }
 
     #[test]

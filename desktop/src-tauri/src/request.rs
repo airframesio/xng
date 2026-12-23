@@ -225,7 +225,10 @@ impl SessionRequest {
             sbs: nonempty(&o.sbs),
             beast: nonempty(&o.beast),
             nmea_tcp: nonempty(&o.nmea_tcp),
-            nmea_udp: nonempty(&o.nmea_udp),
+            // Several AIS networks: targets separated by commas.
+            nmea_udp: nonempty(&o.nmea_udp)
+                .map(|v| nonempty_list(&v.split(',').map(str::to_owned).collect::<Vec<_>>()))
+                .unwrap_or_default(),
             nmea_tag_blocks: o.nmea_tag_blocks,
             gsmtap: nonempty(&o.gsmtap),
             iridium_satmap: satmap,

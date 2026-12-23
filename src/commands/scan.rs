@@ -802,7 +802,7 @@ pub(crate) fn scan_group(
             sbs: None,
             beast: None,
             nmea_tcp: None,
-            nmea_udp: None,
+            nmea_udp: Vec::new(),
             nmea_tag_blocks: false,
             gsmtap: None,
             iridium_satmap: None,
