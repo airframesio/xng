@@ -4950,6 +4950,7 @@ dependencies = [
 name = "xng-sdr"
 version = "0.44.0"
 dependencies = [
+ "libloading",
  "num-complex",
  "nusb",
  "pkg-config",

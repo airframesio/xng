@@ -4,9 +4,9 @@
 
 /// Open an SDR from `--sdr` args, returning the source and the backend that
 /// served it. `driver=airspy` / `driver=airspyhf` / `driver=hackrf` /
-/// `driver=lime` use the native backends
+/// `driver=lime` / `driver=rx888` / `driver=sdrplay` use the native backends
 /// when compiled in (falling through to SoapySDR otherwise, where a
-/// SoapyAirspy module may exist); `backend=soapy` forces the fallthrough.
+/// module for the radio may exist); `backend=soapy` forces the fallthrough.
 /// `driver=bladerf`, `driver=plutosdr` and `driver=uhd` do the same through
 /// [`crate::sdr_open_native`].
 pub fn open_sdr(
@@ -85,6 +85,12 @@ pub fn open_sdr_for(
             #[cfg(feature = "rx888")]
             {
                 return open_rx888(&args, sample_rate, center_hz, gain);
+            }
+        }
+        Some("sdrplay") if !args.force_soapy => {
+            #[cfg(feature = "sdrplay")]
+            if let Some(opened) = open_sdrplay(&args, sample_rate, center_hz, gain)? {
+                return Ok(opened);
             }
         }
         Some("lime" | "limesdr") if !args.force_soapy => {
@@ -420,6 +426,133 @@ fn open_rx888(
     Ok((Box::new(src), "rx888"))
 }
 
+/// What a SoapySDRPlay3 on/off setting means: anything but `false` is on.
+#[cfg(feature = "sdrplay")]
+fn soapy_flag(v: &str) -> bool {
+    !v.eq_ignore_ascii_case("false")
+}
+
+/// Whether the device string asks for an RSPduo mode only SoapySDRPlay3
+/// has (`mode=DT`, `MA`, `MA8`, `SL`); the native backend is single tuner.
+#[cfg(feature = "sdrplay")]
+fn sdrplay_needs_soapy(args: &crate::sdr_args::SdrArgs) -> Option<&str> {
+    args.soapy
+        .split(',')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, v)| *k == "mode" && !v.is_empty() && !v.eq_ignore_ascii_case("ST"))
+        .map(|(_, v)| v)
+}
+
+/// The native SDRplay setup for a device string written for SoapySDRPlay3:
+/// `gain.IFGR` / `gain.RFGR`, `antenna`, `bandwidth`, `bias`, `ppm`, and
+/// the module's `set.rfnotch_ctrl`, `set.dabnotch_ctrl`, `set.biasT_ctrl`,
+/// `set.hdr_ctrl`, `set.iqcorr_ctrl`, `set.agc_setpoint` and
+/// `set.rfgain_sel` mean what they mean there.
+#[cfg(feature = "sdrplay")]
+fn sdrplay_config(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    tuned_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<xng_sdr::sdrplay::SdrplayConfig> {
+    let mut cfg = xng_sdr::sdrplay::SdrplayConfig::new(sample_rate, tuned_hz);
+    cfg.serial = args.serial.clone();
+    cfg.antenna = args.antenna.clone();
+    cfg.bandwidth_hz = args.bandwidth_hz;
+    cfg.ppm = args.ppm.unwrap_or(0.0);
+    let mut bias = args.bias;
+    for (name, db) in &args.gain_elements {
+        if db.fract() != 0.0 || *db < 0.0 {
+            anyhow::bail!("--sdr gain.{name}={db}: a whole number, 0 or more");
+        }
+        match name.to_ascii_uppercase().as_str() {
+            "IFGR" => cfg.if_gr_db = Some(*db as i32),
+            "RFGR" => cfg.lna_state = Some(u8::try_from(*db as i64).map_err(|_| anyhow::anyhow!("--sdr gain.RFGR={db}: not an LNA state"))?),
+            _ => anyhow::bail!(
+                "--sdr gain.{name}: an RSP has gain.IFGR (IF gain reduction, 20-59 dB) and gain.RFGR (LNA state, 0 is the most gain)"
+            ),
+        }
+    }
+    for (key, value) in &args.settings {
+        match key.as_str() {
+            "rfnotch_ctrl" => cfg.rf_notch = soapy_flag(value),
+            "dabnotch_ctrl" => cfg.dab_notch = soapy_flag(value),
+            "hdr_ctrl" => cfg.hdr = soapy_flag(value),
+            "iqcorr_ctrl" => cfg.iq_correction = soapy_flag(value),
+            "biasT_ctrl" => {
+                let b = soapy_flag(value);
+                if bias.is_some_and(|x| x != b) {
+                    anyhow::bail!("--sdr bias={} and set.biasT_ctrl={value} disagree: give one", u8::from(!b));
+                }
+                bias = Some(b);
+            }
+            "agc_setpoint" => {
+                cfg.agc_setpoint_dbfs = Some(value.parse().map_err(|_| anyhow::anyhow!("--sdr set.agc_setpoint={value}: a whole number of dBFS (e.g. -30)"))?)
+            }
+            "rfgain_sel" => {
+                cfg.lna_state = Some(value.parse().map_err(|_| anyhow::anyhow!("--sdr set.rfgain_sel={value}: an LNA state (0 is the most gain)"))?)
+            }
+            _ => tracing::warn!(
+                "--sdr set.{key} is not a setting of the native sdrplay backend and is ignored (add backend=soapy to use SoapySDRPlay3)"
+            ),
+        }
+    }
+    cfg.bias = bias.unwrap_or(false);
+    // An RSP has no overall gain: the IF AGC runs unless gain.IFGR is set.
+    if let Some(g) = gain {
+        if cfg.if_gr_db.is_none() {
+            tracing::warn!(
+                "SDRplay: an overall gain ({g} dB) does not map onto an RSP; using AGC. \
+                 Set gain.IFGR (20-59 dB of IF gain reduction) and gain.RFGR (LNA state) instead"
+            );
+        }
+    }
+    Ok(cfg)
+}
+
+/// The native SDRplay backend. `None` when the device string asks for
+/// something only SoapySDRPlay3 does (an RSPduo dual-tuner or master/slave
+/// mode), which then opens through SoapySDR.
+#[cfg(feature = "sdrplay")]
+fn open_sdrplay(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<Option<(Box<dyn xng_sdr::IqSource>, &'static str)>> {
+    use xng_sdr::sdrplay::{adc_bits, SdrplayIqSource};
+    if let Some(mode) = sdrplay_needs_soapy(args) {
+        tracing::info!("sdrplay mode={mode} is an RSPduo mode of SoapySDRPlay3: opening through SoapySDR");
+        return Ok(None);
+    }
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let cfg = sdrplay_config(args, sample_rate, tuned, gain)?;
+    let src = SdrplayIqSource::open(&cfg)?;
+    let plan = src.rate_plan();
+    tracing::info!(
+        "sdrplay (native, API {:.2}): {} serial {}, ADC {:.3} MS/s ({} bit{}{}), {:.0} kHz IF filter, {}{}{}",
+        src.api_version(),
+        src.model().name(),
+        src.serial(),
+        plan.fs_hz / 1e6,
+        adc_bits(plan.fs_hz),
+        if plan.low_if { ", low IF" } else { "" },
+        if plan.decimation > 1 { format!(", decimated by {}", plan.decimation) } else { String::new() },
+        src.bandwidth_hz() / 1e3,
+        match cfg.if_gr_db {
+            Some(gr) => format!("IF gain reduction {gr} dB"),
+            None => format!("IF AGC at {} dBFS", cfg.agc_setpoint_dbfs.unwrap_or(-30)),
+        },
+        cfg.lna_state.map(|s| format!(", LNA state {s}")).unwrap_or_default(),
+        if cfg.bias { ", bias tee on" } else { "" }
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok(Some((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "sdrplay")));
+    }
+    Ok(Some((Box::new(src), "sdrplay")))
+}
+
 /// Say where a frequency converter puts the radio, once at open.
 fn log_offset(offset_hz: i64, wanted_hz: u64, tuned_hz: u64) {
     tracing::info!(
@@ -601,6 +734,13 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
             #[cfg(feature = "rx888")]
             Some("rx888") => {
                 return RateCaps::Ranges(vec![(8_000.0, xng_sdr::rx888::ADC_DEFAULT_MIN_HZ / 2.0, 0.0)]);
+            }
+            // Every rate the ADC and the API's decimation reach, with no
+            // need to ask the radio. (An RSPduo mode of SoapySDRPlay3 is
+            // asked through SoapySDR below.)
+            #[cfg(feature = "sdrplay")]
+            Some("sdrplay") if sdrplay_needs_soapy(&args).is_none() && xng_sdr::sdrplay::available() => {
+                return RateCaps::Ranges(vec![(xng_sdr::sdrplay::RATE_MIN_HZ, xng_sdr::sdrplay::FS_MAX_HZ, 0.0)]);
             }
             #[cfg(feature = "limesdr")]
             Some("lime" | "limesdr") => {
@@ -827,6 +967,77 @@ mod limesdr_tests {
         assert_eq!(limesdr_gain(Some(-3.0), 73), 0);
         assert_eq!(limesdr_gain(None, 73), LIMESDR_DEFAULT_GAIN_DB);
         assert_eq!(limesdr_gain(Some(f64::NAN), 73), LIMESDR_DEFAULT_GAIN_DB);
+    }
+}
+
+#[cfg(all(test, feature = "sdrplay"))]
+mod sdrplay_tests {
+    use super::{sdrplay_config, sdrplay_needs_soapy};
+    use crate::sdr_args::SdrArgs;
+
+    fn cfg(sdr: &str, gain: Option<f64>) -> anyhow::Result<xng_sdr::sdrplay::SdrplayConfig> {
+        sdrplay_config(&SdrArgs::parse(sdr), 6e6, 136_000_000, gain)
+    }
+
+    #[test]
+    fn a_soapysdrplay3_device_string_means_the_same_natively() {
+        let c = cfg(
+            "driver=sdrplay,serial=2305039634,antenna=Antenna B,ppm=0.5,bandwidth=5M,gain.IFGR=40,gain.RFGR=2,\
+             set.rfnotch_ctrl=true,set.dabnotch_ctrl=false,set.biasT_ctrl=true,set.agc_setpoint=-25,set.iqcorr_ctrl=false",
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.serial.as_deref(), Some("2305039634"));
+        assert_eq!(c.antenna.as_deref(), Some("Antenna B"));
+        assert_eq!((c.ppm, c.bandwidth_hz), (0.5, Some(5e6)));
+        assert_eq!((c.if_gr_db, c.lna_state), (Some(40), Some(2)));
+        assert_eq!((c.rf_notch, c.dab_notch, c.bias, c.iq_correction), (true, false, true, false));
+        assert_eq!(c.agc_setpoint_dbfs, Some(-25));
+        assert_eq!((c.sample_rate, c.center_freq_hz), (6e6, 136_000_000));
+    }
+
+    #[test]
+    fn with_nothing_set_the_agc_runs() {
+        let c = cfg("driver=sdrplay", None).unwrap();
+        assert_eq!((c.if_gr_db, c.lna_state, c.bias, c.iq_correction), (None, None, false, true));
+        // An overall gain has no meaning on an RSP: AGC, as on SoapySDR.
+        assert_eq!(cfg("driver=sdrplay", Some(40.0)).unwrap().if_gr_db, None);
+        assert_eq!(cfg("driver=sdrplay,bias=1", None).unwrap().bias, true);
+        assert_eq!(cfg("driver=sdrplay,set.rfgain_sel=4", None).unwrap().lna_state, Some(4));
+    }
+
+    #[test]
+    fn mistakes_are_named() {
+        for bad in [
+            "driver=sdrplay,gain.LNA=3",
+            "driver=sdrplay,gain.IFGR=40.5",
+            "driver=sdrplay,gain.RFGR=-1",
+            "driver=sdrplay,gain.RFGR=300",
+            "driver=sdrplay,set.agc_setpoint=loud",
+            "driver=sdrplay,bias=0,set.biasT_ctrl=true",
+        ] {
+            assert!(cfg(bad, None).is_err(), "{bad}");
+        }
+        // A setting the native backend doesn't have is ignored with a warning.
+        assert!(cfg("driver=sdrplay,set.extref_ctrl=true", None).is_ok());
+    }
+
+    #[test]
+    fn rspduo_modes_of_soapysdrplay3_stay_on_soapysdr() {
+        let needs = |sdr: &str| sdrplay_needs_soapy(&SdrArgs::parse(sdr)).map(str::to_owned);
+        assert_eq!(needs("driver=sdrplay"), None);
+        assert_eq!(needs("driver=sdrplay,mode=ST"), None);
+        assert_eq!(needs("driver=sdrplay,mode=DT").as_deref(), Some("DT"));
+        assert_eq!(needs("driver=sdrplay,serial=1,mode=MA8").as_deref(), Some("MA8"));
+    }
+
+    #[test]
+    fn rates_need_no_radio_to_be_known() {
+        // Without the API installed the probe leaves it to the open to say so.
+        let caps = super::probe_rate_caps("driver=sdrplay");
+        if xng_sdr::sdrplay::available() {
+            assert!(matches!(caps, crate::commands::scan::RateCaps::Ranges(r) if r == [(62_500.0, 10_660_000.0, 0.0)]));
+        }
     }
 }
 

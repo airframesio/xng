@@ -1,7 +1,7 @@
 //! `xng devices` — enumerate SDR hardware.
 //!
-//! Native backends (libairspy/libairspyhf, LimeSuite, and the bladeRF, Pluto
-//! and USRP ones of `sdr_open_native`) are listed first when compiled in;
+//! Native backends (libairspy/libairspyhf, LimeSuite, SDRplay's API, and the
+//! bladeRF, Pluto and USRP ones of `sdr_open_native`) are listed first when compiled in;
 //! SoapySDR enumeration follows and honors the filter string. A device with
 //! both a native backend and a Soapy module installed appears in both lists —
 //! the native line shows the exact `--sdr` args that select the native path.
@@ -13,8 +13,8 @@ pub struct DeviceEntry {
     pub selector: String,
     /// Human-readable name (the device's label, or its driver).
     pub label: String,
-    /// Backend that serves it: "airspy", "airspyhf", "limesdr", "bladerf",
-    /// "pluto", "usrp" or "soapysdr".
+    /// Backend that serves it: "airspy", "airspyhf", "limesdr", "sdrplay",
+    /// "bladerf", "pluto", "usrp" or "soapysdr".
     pub backend: &'static str,
 }
 
@@ -53,6 +53,20 @@ fn radio_key(selector: &str) -> Option<(String, String)> {
     Some((get("driver")?, get("serial").or_else(|| get("uri"))?))
 }
 
+/// RSPs the native SDRplay backend can open. Most machines have no SDRplay
+/// API installed, or no service running: that is not an error here, just no
+/// RSPs.
+#[cfg(feature = "sdrplay")]
+fn sdrplay_devices() -> Vec<xng_sdr::sdrplay::DeviceInfo> {
+    if !xng_sdr::sdrplay::available() {
+        return Vec::new();
+    }
+    xng_sdr::sdrplay::enumerate().unwrap_or_else(|e| {
+        tracing::debug!("SDRplay RSPs not listed: {e}");
+        Vec::new()
+    })
+}
+
 /// Enumerate every device the compiled-in backends can see. Native
 /// backends come first; SoapySDR results honour `filter` (e.g.
 /// "driver=rtlsdr").
@@ -61,6 +75,7 @@ fn radio_key(selector: &str) -> Option<(String, String)> {
     feature = "airspy",
     feature = "airspyhf",
     feature = "limesdr",
+    feature = "sdrplay",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -81,6 +96,14 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             selector: format!("driver=airspyhf,serial={sn:016X}"),
             label: format!("Airspy HF+ {sn:016X}"),
             backend: "airspyhf",
+        });
+    }
+    #[cfg(feature = "sdrplay")]
+    for d in sdrplay_devices() {
+        out.push(DeviceEntry {
+            selector: format!("driver=sdrplay,serial={}", d.serial),
+            label: format!("SDRplay {} {}", d.model.name(), d.serial),
+            backend: "sdrplay",
         });
     }
     #[cfg(feature = "limesdr")]
@@ -123,6 +146,7 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     feature = "airspy",
     feature = "airspyhf",
     feature = "limesdr",
+    feature = "sdrplay",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -136,6 +160,7 @@ pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     feature = "airspy",
     feature = "airspyhf",
     feature = "limesdr",
+    feature = "sdrplay",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -149,6 +174,7 @@ pub fn run(_filter: &str) -> anyhow::Result<()> {
     feature = "airspy",
     feature = "airspyhf",
     feature = "limesdr",
+    feature = "sdrplay",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -163,6 +189,10 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     #[cfg(feature = "airspyhf")]
     for sn in xng_sdr::airspyhf::enumerate()? {
         lines.push(format!("driver=airspyhf,serial={sn:016X} (native libairspyhf)"));
+    }
+    #[cfg(feature = "sdrplay")]
+    for d in sdrplay_devices() {
+        lines.push(format!("driver=sdrplay,serial={} ({}, native SDRplay API)", d.serial, d.model.name()));
     }
     #[cfg(feature = "limesdr")]
     for d in xng_sdr::limesdr::enumerate()? {

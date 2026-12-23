@@ -4,8 +4,9 @@
 //! decode cores are agnostic to whether samples come from hardware — SoapySDR
 //! behind the `soapy` feature, or native backends behind `airspy` (R2/Mini,
 //! libairspy), `airspyhf` (HF+/Discovery, libairspyhf), `hackrf` (libhackrf),
-//! `limesdr` (LimeSuite), `rx888` (RX-888 mkII, pure Rust USB), `bladerf`
-//! (libbladeRF), `pluto` (libiio) and `usrp` (UHD) — or from
+//! `limesdr` (LimeSuite), `rx888` (RX-888 mkII, pure Rust USB), `sdrplay`
+//! (SDRplay's API, loaded at run time), `bladerf` (libbladeRF), `pluto`
+//! (libiio) and `usrp` (UHD) — or from
 //! recorded IQ files (always available — the basis for regression testing
 //! decode cores against golden captures).
 
@@ -32,6 +33,7 @@ pub mod file;
     feature = "airspyhf",
     feature = "hackrf",
     feature = "rx888",
+    feature = "sdrplay",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -39,6 +41,8 @@ pub mod file;
 mod pump;
 #[cfg(any(feature = "bladerf", feature = "pluto", feature = "usrp"))]
 mod reader;
+#[cfg(feature = "sdrplay")]
+pub mod sdrplay;
 #[cfg(feature = "soapy")]
 pub mod soapy;
 pub mod soapy_runtime;

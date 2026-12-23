@@ -10,7 +10,7 @@ authors.workspace = true
 [features]
 default = []
 # SoapySDR-backed device capture. Requires libSoapySDR development files.
-# SoapySDR is the multi-vendor path (and the only path for SDRplay).
+# SoapySDR is the multi-vendor path.
 soapy = ["dep:soapysdr", "dep:tracing"]
 # Native Airspy R2/Mini capture via libairspy (no SoapyAirspy module needed).
 airspy = []
@@ -18,6 +18,10 @@ airspy = []
 airspyhf = []
 # Native HackRF One / Pro capture via libhackrf (no SoapyHackRF needed).
 hackrf = []
+# Native SDRplay RSP capture through SDRplay's API. The API library is
+# proprietary and is loaded at run time: nothing of SDRplay's is needed to
+# build, and none of it ships with xng.
+sdrplay = ["dep:libloading", "dep:tracing"]
 # Native RX-888 mkII capture (HF direct sampling) over USB with the pure-Rust
 # nusb crate: no vendor library and no libusb to install.
 rx888 = ["dep:nusb"]
@@ -38,6 +42,7 @@ num-complex.workspace = true
 thiserror.workspace = true
 soapysdr = { version = "0.4", optional = true }
 tracing = { workspace = true, optional = true }
+libloading = { version = "0.8", optional = true }
 nusb = { version = "0.2", optional = true }
 
 [build-dependencies]

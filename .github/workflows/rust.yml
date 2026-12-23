@@ -97,12 +97,13 @@ jobs:
     - name: Run doctests
       run: cargo test --workspace --doc
 
-  # The native radio features (airspy, airspyhf, hackrf, limesdr, bladerf,
-  # pluto, usrp) only reach xng-sdr and the crates that depend on it; every
-  # other crate builds exactly as in the `test` job, so only those are tested
-  # again here. The release builds leave hackrf, limesdr, bladerf, pluto and
-  # usrp out, so the packages need no libhackrf, LimeSuite, libbladeRF, libiio
-  # or UHD.
+  # The native radio features (airspy, airspyhf, hackrf, limesdr, sdrplay,
+  # bladerf, pluto, usrp) only reach xng-sdr and the crates that depend on it;
+  # every other crate builds exactly as in the `test` job, so only those are
+  # tested again here. The release builds leave hackrf, limesdr, bladerf, pluto
+  # and usrp out, so the packages need no libhackrf, LimeSuite, libbladeRF,
+  # libiio or UHD. sdrplay links nothing (SDRplay's API is loaded at run time),
+  # so it needs no package.
   test-airspy:
     runs-on: ubuntu-latest
     steps:
@@ -127,9 +128,9 @@ jobs:
         case "$pkgs" in *"-p xng "*) ;; *) echo "xng is not in the list" >&2; exit 1 ;; esac
         echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
     - name: Run tests (native radio backends)
-      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/limesdr,xng/bladerf,xng/pluto,xng/usrp
+      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/limesdr,xng/sdrplay,xng/bladerf,xng/pluto,xng/usrp
     - name: Run doctests (native radio backends)
-      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/limesdr,xng/bladerf,xng/pluto,xng/usrp --doc
+      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/limesdr,xng/sdrplay,xng/bladerf,xng/pluto,xng/usrp --doc
 
   test-transcribe:
     runs-on: ubuntu-latest
