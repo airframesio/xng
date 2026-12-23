@@ -4,7 +4,7 @@
 //! decode cores are agnostic to whether samples come from hardware — SoapySDR
 //! behind the `soapy` feature, or native Airspy backends behind `airspy`
 //! (R2/Mini, libairspy), `airspyhf` (HF+/Discovery, libairspyhf), `hackrf`
-//! (libhackrf), `limesdr` (LimeSuite) and `rx888` (RX-888 mkII, pure Rust USB) — or from
+//! (libhackrf), `limesdr` (LimeSuite), `rx888` (RX-888 mkII, pure Rust USB) and `sdrplay` (SDRplay's API, loaded at run time) — or from
 //! recorded IQ files (always available — the basis for regression testing
 //! decode cores against golden captures).
 
@@ -20,8 +20,10 @@ pub mod rx888;
 pub mod limesdr;
 pub mod audio;
 pub mod file;
-#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf", feature = "rx888"))]
+#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf", feature = "rx888", feature = "sdrplay"))]
 mod pump;
+#[cfg(feature = "sdrplay")]
+pub mod sdrplay;
 #[cfg(feature = "soapy")]
 pub mod soapy;
 pub mod soapy_runtime;
