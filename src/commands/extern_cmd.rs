@@ -232,13 +232,15 @@ pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
         Err(e) => tracing::warn!("output task failed: {e}"),
     };
     let deadline = tokio::time::Instant::now() + DRAIN;
+    // One moment for all the abandoned outputs together, not one each.
+    let grace = deadline + std::time::Duration::from_secs(1);
     for (name, mut t) in outputs.tasks {
         match tokio::time::timeout_at(deadline, &mut t).await {
             Ok(done) => report(done),
             Err(_) => {
                 t.abort();
                 // A blocked write can't be aborted, so wait only a moment.
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), t).await;
+                let _ = tokio::time::timeout_at(grace, t).await;
                 tracing::warn!("{name} output did not finish within {}s; abandoned", DRAIN.as_secs());
             }
         }
@@ -738,6 +740,34 @@ mod tests {
         let done = tokio::time::timeout(limit, finish_outputs(MessageBus::new(), outputs)).await;
         drop(release);
         done.expect("the drain did not end");
+    }
+
+    // Each stuck output is abandoned at the same deadline: the moment they get
+    // to stop is shared, not one each.
+    // A stuck write holds its worker thread, so there are more than there are stuck outputs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn outputs_stuck_in_a_write_share_one_grace_period() {
+        let mut held = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let stuck: OutputTask = tokio::spawn(async move {
+                let _ = started_tx.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+                Ok(())
+            });
+            started.await.unwrap();
+            held.push(release);
+            tasks.push(("stuck", stuck));
+        }
+        let outputs = Outputs { tasks, servers: vec![] };
+        // One second of grace, however many are stuck; four of their own
+        // would end after DRAIN + 4 s.
+        let limit = DRAIN + std::time::Duration::from_secs(2);
+        let done = tokio::time::timeout(limit, finish_outputs(MessageBus::new(), outputs)).await;
+        drop(held);
+        done.expect("the abandoned outputs each took their own moment");
     }
 
     // A listener left behind would fail the next session's bind.
