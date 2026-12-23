@@ -40,6 +40,7 @@
 
 use crate::outputs::airframes::{
     auto_suffix, default_endpoint, has_serializer, AirframesRouter, AirframesTarget, Proto, Route,
+    AIRFRAMES_HOST,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -246,23 +247,61 @@ fn default_true() -> bool {
 }
 
 impl AirframesToml {
-    /// Catch the `targets` mistakes the schema can't: giving it together with
-    /// `host`/`port`, an empty list, or a transport the mode's format can't
-    /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP).
-    pub fn check(&self) -> Result<(), String> {
-        let blocks = [
+    /// The checks that read from disk, to run once relative paths are
+    /// resolved (against the station file's folder, for an app that opens it
+    /// from elsewhere): a CA file the gateway uplink could not read.
+    pub fn check_files(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for (name, block, _) in self.blocks() {
+            let Some(b) = block.as_ref().filter(|b| b.enabled != Some(false)) else { continue };
+            let gateway = b.targets.iter().flatten().any(|t| t.proto == Some(Proto::Gateway));
+            if !gateway {
+                continue;
+            }
+            let uplink = crate::outputs::airframes_quic::QuicSettings::for_transport(
+                self.transport.as_deref(),
+                self.quic_endpoint.clone(),
+                self.quic_ca.clone(),
+                self.quic_insecure,
+            );
+            if let Ok(Some(q)) = uplink {
+                q.validate_trust()
+                    .map_err(|e| format!("[outputs.airframes.{name}]: `gateway://` needs the feed gateway: {e:#}"))?;
+            }
+            // One uplink serves every block.
+            break;
+        }
+        Ok(())
+    }
+
+    fn blocks(&self) -> [(&'static str, &Option<AirframesModeToml>, Mode); 7] {
+        [
             ("acars", &self.acars, Mode::AcarsPoa),
             ("vdl2", &self.vdl2, Mode::Vdl2),
             ("hfdl", &self.hfdl, Mode::Hfdl),
             ("ais", &self.ais, Mode::Ais),
             ("aero", &self.aero, Mode::AeroL),
             ("iridium", &self.iridium, Mode::Iridium),
-        ];
-        for (name, block, mode) in blocks {
-            let Some(targets) = block.as_ref().and_then(|b| b.targets.as_ref()) else {
-                continue;
-            };
-            let b = block.as_ref().expect("targets come from a block");
+            ("sonde", &self.sonde, Mode::Sonde),
+        ]
+    }
+
+    /// Catch the `targets` mistakes the schema can't: giving it together with
+    /// `host`/`port`, an empty list, or a transport the mode's format can't
+    /// use (AIS posts batches over HTTP; the others send lines over UDP or TCP),
+    /// and a `gateway://` entry naming some other host, which would not get it.
+    pub fn check(&self) -> Result<(), String> {
+        // Nothing under a disabled block is fed.
+        if !self.enabled {
+            return Ok(());
+        }
+        let gateway = self.quic_endpoint.as_deref().and_then(|e| e.rsplit_once(':')).map(|(host, _)| host);
+        for (name, block, mode) in self.blocks() {
+            // The router skips a disabled block, so it need not be valid.
+            let Some(b) = block.as_ref().filter(|b| b.enabled != Some(false)) else { continue };
+            let Some(targets) = b.targets.as_ref() else { continue };
             let at = format!("[outputs.airframes.{name}]");
             if b.host.is_some() || b.port.is_some() {
                 return Err(format!("{at}: give either `targets` or `host`/`port`, not both"));
@@ -274,6 +313,41 @@ impl AirframesToml {
             }
             for t in targets {
                 let Some(p) = t.proto else { continue };
+                if p == Proto::Gateway {
+                    // The router builds its uplink from these; if they are
+                    // refused it feeds per port, and this target gets nothing.
+                    let uplink = crate::outputs::airframes_quic::QuicSettings::for_transport(
+                        self.transport.as_deref(),
+                        self.quic_endpoint.clone(),
+                        self.quic_ca.clone(),
+                        self.quic_insecure,
+                    );
+                    match uplink {
+                        Ok(Some(q)) => {
+                            if let Err(e) = q.validate() {
+                                return Err(format!("{at}: `gateway://` needs the feed gateway: {e:#}"));
+                            }
+                        }
+                        Ok(None) => {
+                            let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
+                            return Err(format!(
+                                "{at}: `gateway://` needs the feed gateway, which `transport = \"ports\"` turns off; use {usable}"
+                            ));
+                        }
+                        Err(e) => return Err(format!("{at}: `gateway://` needs the feed gateway: {e:#}")),
+                    }
+                }
+                // `gateway://` sends to the feed gateway whatever host it names.
+                if p == Proto::Gateway
+                    && !t.host.eq_ignore_ascii_case(AIRFRAMES_HOST)
+                    && !gateway.is_some_and(|g| t.host.eq_ignore_ascii_case(g))
+                {
+                    let usable = if mode == Mode::Ais { "http" } else { "udp or tcp" };
+                    return Err(format!(
+                        "{at}: `gateway://` sends to the feed gateway, not to {}; use {usable}",
+                        t.host
+                    ));
+                }
                 if mode == Mode::Ais && p != Proto::Http {
                     return Err(format!("{at}: AIS is posted over http, not {}", p.as_str()));
                 }
@@ -428,6 +502,12 @@ pub fn build(
     use crate::sdr_open::{open_sdr, open_sdr_for};
     use crate::tuning::{parse_receiver_pos, parse_tune, resolve_tune_auto};
     use xng_sdr::{FileIqSource, IqFormat};
+
+    // Paths are resolved by now (the CLI reads them from the working
+    // directory, an app from the file's folder).
+    if let Some(af) = &st.outputs.airframes {
+        af.check_files().map_err(anyhow::Error::msg)?;
+    }
 
     // Shared outputs (the first session's SessionConfig carries them).
     // Airframes feeding is routed per-mode/per-session by the router below,
@@ -1241,6 +1321,164 @@ mode = "vdl2"
         let r = airframes_router(&f);
         let target = r.resolve(xng_types::Mode::Vdl2, Some("rtl-vdl2")).expect("VDL2 routed");
         assert_eq!(target.port, 5552);
+    }
+
+    #[test]
+    fn sonde_targets_are_checked_like_the_other_modes() {
+        let toml = r#"
+station-id = "XX-KHVN"
+[outputs.airframes]
+[outputs.airframes.sonde]
+targets = ["http://192.168.1.20:5573"]
+[[session]]
+sdr = "rtl-sonde"
+mode = "sonde"
+"#;
+        let f: StationFile = toml::from_str(toml).unwrap();
+        let e = f.outputs.airframes.as_ref().unwrap().check().unwrap_err();
+        assert!(e.contains("[outputs.airframes.sonde]") && e.contains("not http"), "{e}");
+    }
+
+    #[test]
+    fn disabled_blocks_are_not_checked() {
+        let check = |block: &str| {
+            let toml = format!("station-id = \"X\"\n[outputs.airframes]\n[outputs.airframes.sonde]\n{block}\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+            toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
+        };
+        let bad = "targets = [\"http://h:1\"]";
+        check(&format!("enabled = false\n{bad}")).unwrap();
+        assert!(check(bad).is_err());
+        assert!(check(&format!("enabled = true\n{bad}")).is_err());
+    }
+
+    fn check_sonde(parent: &str, targets: &str) -> Result<(), String> {
+        let toml = format!("station-id = \"X\"\n[outputs.airframes]\n{parent}\n[outputs.airframes.sonde]\ntargets = [\"{targets}\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+        toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap().check()
+    }
+
+    /// A self-signed certificate written to `path`.
+    fn write_ca(path: &Path) {
+        let cert = rcgen::generate_simple_self_signed(vec!["gw.lab".to_string()]).unwrap();
+        std::fs::write(path, cert.cert.pem()).unwrap();
+    }
+
+    /// A CA file with one certificate, as a path a TOML string can hold.
+    fn ca_file() -> String {
+        // One file per call: the tests run on parallel threads.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("xng-station-ca-{}-{n}.pem", std::process::id()));
+        write_ca(&path);
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    /// [`check_sonde`], then the checks of what is read from disk.
+    fn check_sonde_files(parent: &str, targets: &str) -> Result<(), String> {
+        let toml = format!("station-id = \"X\"\n[outputs.airframes]\n{parent}\n[outputs.airframes.sonde]\ntargets = [\"{targets}\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n");
+        let af = toml::from_str::<StationFile>(&toml).unwrap().outputs.airframes.unwrap();
+        af.check()?;
+        af.check_files()
+    }
+
+    #[test]
+    fn a_disabled_airframes_block_is_not_checked() {
+        check_sonde("enabled = false", "http://h:1").unwrap();
+        assert!(check_sonde("enabled = true", "http://h:1").is_err());
+    }
+
+    #[test]
+    fn a_gateway_target_needs_the_gateway() {
+        // `transport = "ports"` has no gateway, so nothing would be sent.
+        let ports = "transport = \"ports\"";
+        assert!(check_sonde(ports, "gateway://feed.airframes.io:5573").is_err());
+        check_sonde(ports, "udp://192.168.1.20:5573").unwrap();
+        check_sonde("transport = \"quic-only\"", "gateway://feed.airframes.io:5573").unwrap();
+    }
+
+    // The router builds its uplink from these settings; when they are refused
+    // it logs that and feeds per port, so a gateway target would get nothing.
+    #[test]
+    fn a_gateway_target_needs_settings_that_make_an_uplink() {
+        let gateway = "gateway://feed.airframes.io:5573";
+        let err = check_sonde("transport = \"tcp\"", gateway).unwrap_err();
+        assert!(err.contains("[outputs.airframes.sonde]") && err.contains("got \"tcp\""), "{err}");
+        let err = check_sonde("quic-ca = \"ca.pem\"\nquic-insecure = true", gateway).unwrap_err();
+        assert!(err.contains("[outputs.airframes.sonde]") && err.contains("mutually exclusive"), "{err}");
+        // Each of the two alone makes one, as does every named transport.
+        check_sonde(&format!("quic-ca = \"{}\"", ca_file()), gateway).unwrap();
+        check_sonde("quic-insecure = true", gateway).unwrap();
+        for ok in ["quic", "quic-only", "tls"] {
+            check_sonde(&format!("transport = \"{ok}\""), gateway).unwrap();
+        }
+        // A target that is not the gateway does not use them, nor does a
+        // disabled block.
+        check_sonde("transport = \"tcp\"", "udp://192.168.1.20:5573").unwrap();
+        check_sonde("enabled = false\ntransport = \"tcp\"", gateway).unwrap();
+    }
+
+    #[test]
+    fn a_gateway_target_must_name_airframes() {
+        // Only the feed gateway carries these, so no other host is reached.
+        assert!(check_sonde("", "gateway://192.168.1.20:5573").is_err());
+        check_sonde("", "gateway://feed.airframes.io:5573").unwrap();
+        // A self-hosted gateway may be named too.
+        let lab = "quic-endpoint = \"gw.lab:5580\"";
+        check_sonde(lab, "gateway://gw.lab:5580").unwrap();
+        assert!(check_sonde(lab, "gateway://192.168.1.20:5573").is_err());
+    }
+
+    // The router builds the uplink from these. A CA file it cannot read stops
+    // the uplink at start, and an endpoint that is not host:port fails every
+    // connect: every gateway message is then dropped, with only a log line.
+    #[test]
+    fn a_gateway_target_needs_an_uplink_that_can_start() {
+        let gateway = "gateway://feed.airframes.io:5573";
+        for bad in ["https://feed.airframes.io:5573", "feed.airframes.io", "feed.airframes.io:port", "bad/host:5580"] {
+            let err = check_sonde(&format!("quic-endpoint = \"{bad}\""), gateway).unwrap_err();
+            assert!(err.contains("host:port"), "{bad}: {err}");
+        }
+        // Loading checks the shape only: a relative CA is read from the
+        // station file's folder, which loading does not know yet.
+        let missing = "quic-ca = \"/nonexistent/xng-ca.pem\"";
+        check_sonde(missing, gateway).unwrap();
+        let err = check_sonde_files(missing, gateway).unwrap_err();
+        assert!(err.contains("cannot read CA file"), "{err}");
+        // The insecure mode reads no file, and a CA file that reads is fine.
+        check_sonde_files("quic-insecure = true", gateway).unwrap();
+        check_sonde_files(&format!("quic-ca = \"{}\"", ca_file()), gateway).unwrap();
+        check_sonde_files("quic-endpoint = \"[::1]:5580\"", "gateway://[::1]:5580").unwrap();
+    }
+
+    // A desktop opens the file from another working directory and resolves
+    // its relative paths against the file's folder after loading.
+    #[test]
+    fn a_relative_ca_is_read_from_the_station_files_folder() {
+        let dir = std::env::temp_dir().join(format!("xng-station-rel-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("station.toml");
+        std::fs::write(
+            &path,
+            "station-id = \"X\"\n[outputs.airframes]\nquic-ca = \"rel-ca.pem\"\n[outputs.airframes.sonde]\ntargets = [\"gateway://feed.airframes.io:5573\"]\n[[session]]\nsdr = \"r\"\nmode = \"sonde\"\n",
+        )
+        .unwrap();
+        let mut f = load(&path).unwrap();
+        f.resolve_paths(&dir);
+        let af = f.outputs.airframes.as_ref().unwrap();
+        let err = af.check_files().unwrap_err();
+        assert!(err.contains("cannot read CA file") && err.contains("rel-ca.pem"), "{err}");
+        write_ca(&dir.join("rel-ca.pem"));
+        af.check_files().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_gateway_host_is_matched_without_regard_to_case() {
+        // Host names are case-insensitive, and the target keeps the case it was written in.
+        check_sonde("", "gateway://FEED.AIRFRAMES.IO:5573").unwrap();
+        check_sonde("quic-endpoint = \"GW.LAB:5580\"", "gateway://gw.lab:5580").unwrap();
+        check_sonde("quic-endpoint = \"gw.lab:5580\"", "gateway://GW.LAB:5580").unwrap();
+        assert!(check_sonde("", "gateway://OTHER.EXAMPLE:5573").is_err());
+        assert!(check_sonde("quic-endpoint = \"GW.LAB:5580\"", "gateway://other.lab:5580").is_err());
     }
 
     #[test]

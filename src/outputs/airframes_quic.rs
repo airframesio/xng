@@ -124,6 +124,31 @@ impl QuicSettings {
             instance_tag: String::new(),
         }))
     }
+
+    /// What would fail every connect, found now instead: an endpoint that
+    /// is not `host:port` (a host name or a bracketed IPv6 address).
+    pub fn validate(&self) -> anyhow::Result<()> {
+        let shaped = self
+            .endpoint
+            .rsplit_once(':')
+            .is_some_and(|(host, port)| {
+                !host.is_empty()
+                    && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '[' | ']' | ':'))
+                    && port.parse::<u16>().is_ok_and(|p| p != 0)
+            });
+        anyhow::ensure!(shaped, "quic-endpoint must be host:port, got {:?}", self.endpoint);
+        Ok(())
+    }
+
+    /// What would stop the uplink at start: a CA file it cannot read. The
+    /// path is read as it stands, so relative paths must be resolved first.
+    /// The insecure mode reads no file.
+    pub fn validate_trust(&self) -> anyhow::Result<()> {
+        if !self.insecure {
+            Dialer::new(self)?;
+        }
+        Ok(())
+    }
 }
 
 /// xng's own normalized message JSON, for modes without a native Airframes
