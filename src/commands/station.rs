@@ -46,6 +46,21 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use xng_types::Mode;
 
+/// A setting that takes one string or a list of them
+/// (`nmea-udp = "h:1"` or `nmea-udp = ["h:1", "h:2"]`).
+fn one_or_many<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+    }
+    Ok(match OneOrMany::deserialize(d)? {
+        OneOrMany::One(s) => vec![s],
+        OneOrMany::Many(v) => v,
+    })
+}
+
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct StationFile {
@@ -101,7 +116,9 @@ pub struct OutputsToml {
     /// As `--beast-in`.
     pub beast_in: Option<String>,
     pub nmea_tcp: Option<String>,
-    pub nmea_udp: Option<String>,
+    /// One `host:port` or a list of them (one copy of every sentence each).
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub nmea_udp: Vec<String>,
     pub nmea_tag_blocks: Option<bool>,
     pub gsmtap: Option<String>,
     pub iridium_satmap: Option<String>,
@@ -440,6 +457,10 @@ pub fn load(path: &Path) -> anyhow::Result<StationFile> {
         crate::outputs::beast_in::check_addr(addr)
             .map_err(|e| anyhow::anyhow!("{}: beast-in: {e}", path.display()))?;
     }
+    for target in &f.outputs.nmea_udp {
+        crate::outputs::nmea_udp::check_target(target)
+            .map_err(|e| anyhow::anyhow!("{}: nmea-udp: {e}", path.display()))?;
+    }
     for (i, sess) in f.sessions.iter().enumerate() {
         anyhow::ensure!(
             sess.sdr.is_some() ^ sess.file.is_some(),
@@ -556,6 +577,7 @@ pub fn build(
         sbs: st.outputs.sbs.clone(),
         beast: st.outputs.beast.clone(),
         nmea_tcp: st.outputs.nmea_tcp.clone(),
+        // Trimmed and deduplicated by the output (`nmea_udp::targets`).
         nmea_udp: st.outputs.nmea_udp.clone(),
         nmea_tag_blocks: st.outputs.nmea_tag_blocks.unwrap_or(false),
         gsmtap: st.outputs.gsmtap.clone(),
@@ -1564,6 +1586,22 @@ mode = "acars"
         for bad in ["feed.airframes.io", "zmq://h:1", "h:0", "h:port", ":5550", "tcp://h:5553/x"] {
             assert!(parse(bad).is_err(), "{bad} should be refused");
         }
+    }
+
+    #[test]
+    fn nmea_udp_takes_one_target_or_a_list() {
+        let parse = |line: &str| {
+            let toml = format!("station-id = \"X\"\n[outputs]\n{line}\n[[session]]\nsdr = \"r\"\nmode = \"ais\"\n");
+            toml::from_str::<StationFile>(&toml).unwrap().outputs.nmea_udp
+        };
+        assert_eq!(parse("nmea-udp = \"data.aishub.net:2345\""), vec!["data.aishub.net:2345"]);
+        assert_eq!(
+            parse("nmea-udp = [\"5.9.207.224:10412\", \"ais.vesselfinder.com:5733\"]"),
+            vec!["5.9.207.224:10412", "ais.vesselfinder.com:5733"]
+        );
+        assert!(parse("nmea-tcp = \"0.0.0.0:10110\"").is_empty(), "no target, no output");
+        // Blanks parse as sent; the output drops them (`nmea_udp::targets`).
+        assert_eq!(parse("nmea-udp = [\"a:1\", \"\"]"), vec!["a:1", ""]);
     }
 
     #[test]
