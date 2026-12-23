@@ -436,6 +436,17 @@ pub fn device_gain(sdr: &str) -> Option<String> {
             return hackrf_gain(&args, None, None).ok().map(|g| g.to_string());
         }
     }
+    // The native RTL-SDR with its tuner gain named: an overall gain then
+    // sets nothing.
+    #[cfg(feature = "rtlsdr")]
+    {
+        let args = crate::sdr_args::SdrArgs::parse(sdr);
+        if args.errors.is_empty() && !args.force_soapy && args.driver.as_deref() == Some("rtlsdr") {
+            if let Some((_, db)) = args.gain_elements.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case("tuner")) {
+                return Some(format!("tuner {db} dB"));
+            }
+        }
+    }
     let _ = sdr;
     None
 }
@@ -709,6 +720,14 @@ mod rtlsdr_tests {
         assert_eq!(cfg("driver=rtlsdr,gain.TUNER=28", Some(40.0)).unwrap().0.gain_db, Some(28.0));
         assert_eq!(cfg("driver=rtlsdr,gain.tuner=28", None).unwrap().0.gain_db, Some(28.0));
         assert!(cfg("driver=rtlsdr,gain.IF1=6", None).is_err());
+    }
+
+    #[test]
+    fn a_named_tuner_gain_is_a_device_gain() {
+        use super::device_gain;
+        assert_eq!(device_gain("driver=rtlsdr,gain.TUNER=28").as_deref(), Some("tuner 28 dB"));
+        assert_eq!(device_gain("driver=rtlsdr"), None);
+        assert_eq!(device_gain("driver=rtlsdr,backend=soapy,gain.TUNER=28"), None);
     }
 
     #[test]
