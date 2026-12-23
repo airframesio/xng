@@ -30,7 +30,7 @@ pub(crate) struct SamplePump {
 impl SamplePump {
     /// Throw away every sample already queued or half-read (after a retune,
     /// say), without waiting for more.
-    // The retunes of the HackRF, RX-888, SDRplay, Fobos and reader-thread backends.
+    // The retunes of the HackRF, RX-888, SDRplay, RTL-SDR, Fobos and reader-thread backends.
     #[cfg_attr(
         not(any(
             feature = "hackrf",
@@ -39,6 +39,7 @@ impl SamplePump {
             feature = "bladerf",
             feature = "pluto",
             feature = "usrp",
+            feature = "rtlsdr",
             feature = "fobos"
         )),
         allow(dead_code)

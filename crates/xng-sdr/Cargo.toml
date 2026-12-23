@@ -36,6 +36,8 @@ bladerf = []
 pluto = []
 # Native USRP capture via UHD's C interface (no SoapyUHD needed).
 usrp = []
+# Native RTL-SDR capture via librtlsdr (no SoapyRTLSDR needed).
+rtlsdr = []
 # Native RigExpert Fobos SDR capture via libfobos (no SoapyFobosSDR needed).
 fobos = []
 

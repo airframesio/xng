@@ -575,11 +575,11 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf/hackrf/sdrplay/fobos; add backend=soapy to override).
+        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr/fobos; add backend=soapy to override).
         /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
         /// are native too when built with --features bladerf/pluto/usrp.
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
-        /// correction; native Airspy R2/Mini, HackRF and Fobos SDR too; on a Fobos SDR antenna=HF1 or HF2 takes an HF input), offset=FREQ (a frequency converter in front of the
+        /// correction; native Airspy R2/Mini, HackRF, RTL-SDR and Fobos SDR too; on a Fobos SDR antenna=HF1 or HF2 takes an HF input), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham
         /// It Up; negative, or downconverter=FREQ, for a downconverter),
         /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting).
