@@ -1,4 +1,5 @@
-//! Link the native radio libraries when the corresponding features are on.
+
+//! Link the native radio libraries (Airspy, HackRF, LimeSuite, libfobos) when the corresponding features are on.
 //! pkg-config emits the search paths and link directives; the fallback covers
 //! installs without .pc files (plain `make install` to a standard prefix).
 
@@ -31,5 +32,12 @@ fn main() {
     link("CARGO_FEATURE_AIRSPY", "libairspy", "airspy");
     link("CARGO_FEATURE_AIRSPYHF", "libairspyhf", "airspyhf");
     link("CARGO_FEATURE_HACKRF", "libhackrf", "hackrf");
+    // LimeSuiteNG ships the same C API in its own library; it has no .pc
+    // file for it, so the fallback paths (or RUSTFLAGS -L) find it.
+    if std::env::var_os("CARGO_FEATURE_LIMESDR_NG").is_some() {
+        link("CARGO_FEATURE_LIMESDR_NG", "limesuiteng-legacyapi", "limesuiteng-legacyapi");
+    } else {
+        link("CARGO_FEATURE_LIMESDR", "LimeSuite", "LimeSuite");
+    }
     link("CARGO_FEATURE_FOBOS", "libfobos", "fobos");
 }

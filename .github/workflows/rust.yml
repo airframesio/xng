@@ -97,10 +97,11 @@ jobs:
     - name: Run doctests
       run: cargo test --workspace --doc
 
-  # The native radio features (airspy, airspyhf, hackrf, fobos) only reach
-  # xng-sdr and the crates that depend on it; every other crate builds exactly
-  # as in the `test` job, so only those are tested again here. The release
-  # builds leave hackrf and fobos out, so the packages need neither library.
+  # The native radio features (airspy, airspyhf, hackrf, limesdr, fobos) only
+  # reach xng-sdr and the crates that depend on it; every other crate builds
+  # exactly as in the `test` job, so only those are tested again here. The
+  # release builds leave hackrf, limesdr and fobos out, so the packages need
+  # no libhackrf, LimeSuite or libfobos.
   test-airspy:
     runs-on: ubuntu-latest
     steps:
@@ -108,7 +109,7 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
-        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev libhackrf-dev libusb-1.0-0-dev cmake
+        sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev libhackrf-dev liblimesuite-dev libusb-1.0-0-dev cmake
     # No distribution packages libfobos: build the commit the backend was
     # written against (v2.4.1).
     - name: Build libfobos
@@ -131,10 +132,10 @@ jobs:
         echo "$pkgs"
         case "$pkgs" in *"-p xng "*) ;; *) echo "xng is not in the list" >&2; exit 1 ;; esac
         echo "pkgs=$pkgs" >> "$GITHUB_OUTPUT"
-    - name: Run tests (native Airspy, HackRF and Fobos backends)
-      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/fobos
-    - name: Run doctests (native Airspy, HackRF and Fobos backends)
-      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/fobos --doc
+    - name: Run tests (native Airspy, HackRF, LimeSDR and Fobos backends)
+      run: cargo nextest run ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/limesdr,xng/fobos
+    - name: Run doctests (native Airspy, HackRF, LimeSDR and Fobos backends)
+      run: cargo test ${{ steps.crates.outputs.pkgs }} --features xng/airspy,xng/airspyhf,xng/hackrf,xng/limesdr,xng/fobos --doc
 
   test-transcribe:
     runs-on: ubuntu-latest

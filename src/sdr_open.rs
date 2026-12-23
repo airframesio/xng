@@ -4,7 +4,7 @@
 
 /// Open an SDR from `--sdr` args, returning the source and the backend that
 /// served it. `driver=airspy` / `driver=airspyhf` / `driver=hackrf` /
-/// `driver=fobos` use the native backends
+/// `driver=lime` and `driver=fobos` use the native backends
 /// when compiled in (falling through to SoapySDR otherwise, where a
 /// SoapyAirspy module may exist); `backend=soapy` forces the fallthrough.
 pub fn open_sdr(
@@ -83,6 +83,18 @@ pub fn open_sdr_for(
             #[cfg(feature = "fobos")]
             {
                 return open_fobos(&args, sample_rate, center_hz, gain);
+            }
+        }
+        Some("rx888") if !args.force_soapy => {
+            #[cfg(feature = "rx888")]
+            {
+                return open_rx888(&args, sample_rate, center_hz, gain);
+            }
+        }
+        Some("lime" | "limesdr") if !args.force_soapy => {
+            #[cfg(feature = "limesdr")]
+            {
+                return open_limesdr(&args, sample_rate, center_hz, gain);
             }
         }
         Some("airspyhf") if !args.force_soapy => {
@@ -304,6 +316,85 @@ fn fobos_gain(args: &crate::sdr_args::SdrArgs, gain: Option<f64>) -> anyhow::Res
     ))
 }
 
+/// The gain a LimeSDR starts at when none is given (it has no AGC): a
+/// middling setting of its 0-73 dB, to be tuned per antenna with `--gain`.
+#[cfg_attr(not(feature = "limesdr"), allow(dead_code))]
+const LIMESDR_DEFAULT_GAIN_DB: u32 = 50;
+
+/// The native LimeSDR's combined gain for `--gain`: whole dB within the
+/// range LimeSuite takes, [`LIMESDR_DEFAULT_GAIN_DB`] when none is given.
+#[cfg_attr(not(feature = "limesdr"), allow(dead_code))]
+fn limesdr_gain(gain: Option<f64>, max_db: u32) -> u32 {
+    match gain {
+        Some(g) if g.is_finite() => (g.round().max(0.0) as u32).min(max_db),
+        _ => LIMESDR_DEFAULT_GAIN_DB.min(max_db),
+    }
+}
+
+/// The native LimeSDR backend (`driver=lime`, SoapyLMS7's name, or
+/// `driver=limesdr`): an overall `gain` is spread over the LNA, TIA and PGA
+/// by LimeSuite, `antenna` names the receive port, `bandwidth` the analog
+/// low-pass filter, `ppm` corrects the radio's clock at the source, and
+/// `offset` a frequency converter. `calibrate=0` skips the chip's
+/// calibration at start.
+#[cfg(feature = "limesdr")]
+fn open_limesdr(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    use xng_sdr::limesdr::{LimeConfig, LimeIqSource, GAIN_MAX_DB};
+    if !args.gain_elements.is_empty() {
+        anyhow::bail!(
+            "--sdr gain.{}: the native LimeSDR backend takes one overall gain (0-{GAIN_MAX_DB} dB); add backend=soapy to set the stages through SoapyLMS7",
+            args.gain_elements[0].0
+        );
+    }
+    if !args.settings.is_empty() {
+        tracing::warn!("--sdr set.* keys are SoapySDR keys and are ignored by the native limesdr backend");
+    }
+    if args.bias == Some(true) {
+        tracing::warn!("--sdr bias=1: a LimeSDR has no bias tee; ignored");
+    }
+    if gain.is_none() {
+        tracing::info!("LimeSDR: no gain set, using {LIMESDR_DEFAULT_GAIN_DB} dB (it has no AGC)");
+    }
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let cfg = LimeConfig {
+        serial: args.serial.clone(),
+        channel: args.channel.unwrap_or(0),
+        sample_rate,
+        center_freq_hz: tuned,
+        gain_db: limesdr_gain(gain, GAIN_MAX_DB),
+        lpf_hz: args.bandwidth_hz,
+        antenna: args.antenna.clone(),
+        ppm: args.ppm.unwrap_or(0.0),
+        calibrate: args.calibrate.unwrap_or(true),
+    };
+    let src = LimeIqSource::open(&cfg)?;
+    let set = src.setup();
+    tracing::info!(
+        "{} (native, LimeSuite {}): gain {} dB, port {}, filter {:.2} MHz{}{}",
+        set.device,
+        xng_sdr::limesdr::lib_version(),
+        set.gain_db,
+        set.antenna.as_deref().unwrap_or("unchanged"),
+        set.lpf_hz / 1e6,
+        if cfg.ppm != 0.0 { format!(", clock corrected {:+.3} ppm", cfg.ppm) } else { String::new() },
+        match (cfg.calibrate, set.calibrated) {
+            (true, false) => ", calibration FAILED (running uncalibrated)",
+            (false, _) => ", not calibrated",
+            _ => "",
+        }
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "limesdr"));
+    }
+    Ok((Box::new(src), "limesdr"))
+}
+
 /// The native HackRF's stage gains for `--sdr` and `--gain`: named
 /// `gain.AMP`/`gain.LNA`/`gain.VGA` stages win; stages not named come from
 /// the overall gain when there is one (as SoapySDR applies it, then the named
@@ -352,6 +443,98 @@ fn hackrf_gain(
     } else {
         HackrfGain::from_stages(0.0, 32.0, 20.0)
     })
+}
+
+/// The native RX-888 mkII backend (HF input). `gain.ATT` (dB of attenuation,
+/// 0-31.5) and `gain.VGA` (dB, about -25 to +34) set the front end, or an
+/// overall `gain`; `bias` powers the HF antenna port; `ppm` corrects the ADC
+/// clock; `set.adc_rate=` raises or lowers the ADC rate from its 64 MS/s
+/// floor; `set.dither=`, `set.randomize=` and `set.pga=` switch the ADC's
+/// options; `set.firmware=PATH` names the firmware image to upload.
+#[cfg(feature = "rx888")]
+fn rx888_config(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<xng_sdr::rx888::Rx888Config> {
+    use xng_sdr::rx888::{Rx888Config, Rx888Gain};
+    let stage = |name: &str| {
+        args.gain_elements.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, db)| *db)
+    };
+    if let Some((n, _)) =
+        args.gain_elements.iter().find(|(n, _)| !["att", "vga"].iter().any(|k| n.eq_ignore_ascii_case(k)))
+    {
+        anyhow::bail!("--sdr gain.{n}: the RX-888 has gain.ATT (attenuation, 0-31.5 dB) and gain.VGA (-25 to +34 dB)");
+    }
+    let base = gain.map(Rx888Gain::from_total).unwrap_or(Rx888Gain::DEFAULT);
+    let hw_gain = Rx888Gain::from_stages(
+        stage("att").unwrap_or_else(|| base.att_db()),
+        stage("vga").unwrap_or_else(|| base.vga_db()),
+    );
+    let mut cfg = Rx888Config {
+        serial: args.serial.clone(),
+        sample_rate,
+        center_freq_hz: xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?,
+        adc_rate_hz: None,
+        gain: hw_gain,
+        bias: args.bias.unwrap_or(false),
+        dither: false,
+        randomize: false,
+        pga: false,
+        ppm: args.ppm.unwrap_or(0.0),
+        firmware: None,
+    };
+    for (k, v) in &args.settings {
+        let flag = || match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" | "on" => Ok(true),
+            "false" | "0" | "no" | "off" => Ok(false),
+            _ => Err(anyhow::anyhow!("--sdr set.{k}={v}: use true or false")),
+        };
+        match k.as_str() {
+            "adc_rate" => match crate::freq::parse_hz(v) {
+                Ok(hz) if hz > 0 => cfg.adc_rate_hz = Some(hz as f64),
+                _ => anyhow::bail!("--sdr set.adc_rate={v}: not a rate (e.g. 128M)"),
+            },
+            "dither" => cfg.dither = flag()?,
+            "randomize" | "rand" => cfg.randomize = flag()?,
+            "pga" => cfg.pga = flag()?,
+            "firmware" => cfg.firmware = Some(v.into()),
+            _ => anyhow::bail!(
+                "--sdr set.{k}: the RX-888 has set.adc_rate, set.dither, set.randomize, set.pga and set.firmware"
+            ),
+        }
+    }
+    Ok(cfg)
+}
+
+#[cfg(feature = "rx888")]
+fn open_rx888(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    let cfg = rx888_config(args, sample_rate, center_hz, gain)?;
+    if args.antenna.is_some() || args.bandwidth_hz.is_some() {
+        tracing::warn!("--sdr antenna/bandwidth keys are ignored by the native rx888 backend");
+    }
+    let src = xng_sdr::rx888::Rx888IqSource::open(&cfg)?;
+    let plan = src.plan();
+    tracing::info!(
+        "rx888 (native): ADC at {:.3} MS/s, 1/{} of it kept around {:.3} MHz; {}{}{}",
+        plan.adc_rate / 1e6,
+        plan.decim,
+        cfg.center_freq_hz as f64 / 1e6,
+        cfg.gain,
+        if cfg.ppm != 0.0 { format!(", clock corrected {:+.3} ppm", cfg.ppm) } else { String::new() },
+        if cfg.bias { ", bias tee on" } else { "" }
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, cfg.center_freq_hz);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "rx888"));
+    }
+    Ok((Box::new(src), "rx888"))
 }
 
 /// Say where a frequency converter puts the radio, once at open.
@@ -549,6 +732,19 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
             Some("fobos") => {
                 let input = fobos_input(&args).unwrap_or_default();
                 return RateCaps::Discrete(xng_sdr::fobos::rates_for(input).to_vec());
+            }
+            // Any rate: the ADC runs at a power-of-two multiple of it. Up to
+            // 32 MS/s the ADC stays at its 64 MS/s floor; a wider capture is
+            // there for the asking (`-r`), not picked automatically.
+            #[cfg(feature = "rx888")]
+            Some("rx888") => {
+                return RateCaps::Ranges(vec![(8_000.0, xng_sdr::rx888::ADC_DEFAULT_MIN_HZ / 2.0, 0.0)]);
+            }
+            #[cfg(feature = "limesdr")]
+            Some("lime" | "limesdr") => {
+                if let Ok((min, max)) = xng_sdr::limesdr::device_rate_range(args.serial.as_deref()) {
+                    return RateCaps::Ranges(vec![(min, max, 0.0)]);
+                }
             }
             _ => {}
         }
@@ -780,6 +976,78 @@ mod hackrf_tests {
         assert!(device_gain("driver=hackrf,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_some());
         assert!(device_gain("driver=hackrf,gain.LNA=24,gain.VGA=20").is_none());
         assert!(device_gain("driver=hackrf,backend=soapy,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_none());
+    }
+}
+
+#[cfg(all(test, feature = "rx888"))]
+mod rx888_tests {
+    use super::rx888_config;
+    use crate::sdr_args::SdrArgs;
+
+    fn cfg(sdr: &str, gain: Option<f64>) -> anyhow::Result<xng_sdr::rx888::Rx888Config> {
+        rx888_config(&SdrArgs::parse(sdr), 768_000.0, 10_060_000, gain)
+    }
+
+    #[test]
+    fn the_device_string_sets_the_front_end_and_the_adc() {
+        let c = cfg("driver=rx888", None).unwrap();
+        assert_eq!(c.gain.to_string(), "ATT 0.0 dB, VGA +1.0 dB");
+        assert!(!c.bias && !c.dither && !c.randomize && c.adc_rate_hz.is_none() && c.firmware.is_none());
+        let c = cfg(
+            "driver=rx888,serial=0009,gain.ATT=10,gain.VGA=20,bias=1,ppm=-0.4,set.adc_rate=128M,set.dither=true,set.rand=1,set.firmware=/tmp/SDDC_FX3.img",
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.gain.att_steps, 20);
+        assert!((c.gain.vga_db() - 20.0).abs() < 0.4);
+        assert_eq!((c.serial.as_deref(), c.bias, c.ppm, c.adc_rate_hz), (Some("0009"), true, -0.4, Some(128e6)));
+        assert!(c.dither && c.randomize);
+        assert_eq!(c.firmware.as_deref(), Some(std::path::Path::new("/tmp/SDDC_FX3.img")));
+    }
+
+    #[test]
+    fn an_overall_gain_fills_the_stage_the_device_string_leaves_out() {
+        let c = cfg("driver=rx888", Some(-30.0)).unwrap();
+        assert!((c.gain.vga_db() - c.gain.att_db() + 30.0).abs() < 0.3, "{}", c.gain);
+        let c = cfg("driver=rx888,gain.ATT=6", Some(20.0)).unwrap();
+        assert_eq!(c.gain.att_steps, 12);
+        assert!((c.gain.vga_db() - 20.0).abs() < 0.4);
+    }
+
+    #[test]
+    fn keys_the_radio_does_not_have_are_refused() {
+        assert!(cfg("driver=rx888,gain.LNA=20", None).unwrap_err().to_string().contains("gain.ATT"));
+        assert!(cfg("driver=rx888,set.bias_tx=true", None).unwrap_err().to_string().contains("set.adc_rate"));
+        assert!(cfg("driver=rx888,set.dither=maybe", None).is_err());
+        assert!(cfg("driver=rx888,set.adc_rate=fast", None).is_err());
+    }
+
+    #[test]
+    fn an_upconverter_offset_moves_the_tuning() {
+        let c = cfg("driver=rx888,offset=1M", None).unwrap();
+        assert_eq!(c.center_freq_hz, 11_060_000);
+    }
+
+    #[test]
+    fn any_rate_up_to_half_the_adc_floor_is_offered_without_asking_the_radio() {
+        match super::probe_rate_caps("driver=rx888") {
+            crate::commands::scan::RateCaps::Ranges(r) => assert_eq!(r, [(8_000.0, 32e6, 0.0)]),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod limesdr_tests {
+    use super::{limesdr_gain, LIMESDR_DEFAULT_GAIN_DB};
+
+    #[test]
+    fn the_overall_gain_is_whole_db_within_the_range() {
+        assert_eq!(limesdr_gain(Some(38.6), 73), 39);
+        assert_eq!(limesdr_gain(Some(200.0), 73), 73);
+        assert_eq!(limesdr_gain(Some(-3.0), 73), 0);
+        assert_eq!(limesdr_gain(None, 73), LIMESDR_DEFAULT_GAIN_DB);
+        assert_eq!(limesdr_gain(Some(f64::NAN), 73), LIMESDR_DEFAULT_GAIN_DB);
     }
 }
 

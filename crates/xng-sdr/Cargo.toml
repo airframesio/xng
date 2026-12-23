@@ -18,6 +18,14 @@ airspy = []
 airspyhf = []
 # Native HackRF One / Pro capture via libhackrf (no SoapyHackRF needed).
 hackrf = []
+# Native RX-888 mkII capture (HF direct sampling) over USB with the pure-Rust
+# nusb crate: no vendor library and no libusb to install.
+rx888 = ["dep:nusb"]
+# Native LimeSDR-USB / LimeSDR Mini capture via LimeSuite (no SoapyLMS7 needed).
+limesdr = []
+# The same backend linked against LimeSuiteNG's legacy API library
+# (limesuiteng-legacyapi) instead of LimeSuite: adds the LimeSDR XTRX.
+limesdr-ng = ["limesdr"]
 # Native RigExpert Fobos SDR capture via libfobos (no SoapyFobosSDR needed).
 fobos = []
 
@@ -26,12 +34,17 @@ num-complex.workspace = true
 thiserror.workspace = true
 soapysdr = { version = "0.4", optional = true }
 tracing = { workspace = true, optional = true }
+nusb = { version = "0.2", optional = true }
 
 [build-dependencies]
 pkg-config = "0.3"
 
 [dev-dependencies]
 tempfile = "3"
+
+[[example]]
+name = "rx888_ddc_bench"
+required-features = ["rx888"]
 
 [[example]]
 name = "fobos_probe"

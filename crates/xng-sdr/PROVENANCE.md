@@ -31,6 +31,88 @@ dropping transfers when the consumer lags) is original; the drop-don't-block
 choice follows from USB callback semantics, not from any reference
 implementation.
 
+## Native RX-888 mkII backend (`rx888` feature)
+
+Original Rust code over the `nusb` crate (Apache-2.0/MIT, pure Rust USB). No
+vendor library is linked and no source code is ported. Facts taken from
+other projects and documents:
+
+- **ExtIO_sddc** (github.com/ik1xpv/ExtIO_sddc, MIT; the reference host
+  software and the firmware's source). `Interface.h`: the firmware's vendor
+  requests (`STARTFX3` 0xAA, `STOPFX3` 0xAB, `TESTFX3` 0xAC, `GPIOFX3` 0xAD,
+  `STARTADC` 0xB2, `SETARGFX3` 0xB6, `TUNERSTDBY` 0xB8), the GPIO bits, the
+  `SETARGFX3` argument numbers and the radio model numbers.
+  `Core/radio/RX888R2Radio.cpp`: the attenuator code (half-dB steps) and the
+  amplifier's two ranges (0.059 and 0.409 per code step, low range up to
+  code 19, high range from code 4). `Core/config.h`: 131072-byte transfers,
+  32 queued. `Core/arch/linux/FX3handler.cpp`: request payload sizes.
+  `SDDC_FX3/radio/rx888r2.c`: what each GPIO bit and argument does on the
+  mkII board.
+- **Cypress AN76405** ("EZ-USB FX3 Boot Options"): the firmware image format
+  and the boot loader's vendor request 0xA0 (`src/rx888/fx3.rs`).
+- **LTC2208 data sheet**: the output randomiser (every bit but the least
+  significant is XORed with it), 130 MS/s rating.
+- rx888_stream and ka9q-radio (both GPL-3.0) were read only to confirm the
+  order of the start-up requests against a second and third implementation;
+  no code or structure was taken from them.
+
+The firmware image (`firmware/SDDC_FX3.img`) is ExtIO_sddc's, unmodified,
+bundled at Kevin's decision (2026-12-23). It is built from that project's
+MIT-licensed `SDDC_FX3` source with Cypress's FX3 SDK and is under their
+licences, not xng's; `firmware/README.md` has the commit, checksum and
+licence texts.
+
+The real-to-complex converter (`src/rx888/ddc.rs`: oscillator folded into
+the first half-band's taps, Kaiser-windowed half-band chain, exact second
+oscillator) is original.
+
+**Not validated on hardware**: no RX-888 was available when this was
+written. Unit tests cover the converter (level, frequency, alias and image
+rejection against synthetic tones), the firmware image reader (synthetic
+images and the bundled one),
+gain codes, the ADC rate plan and the device-string keys.
+
+## Native LimeSDR backend (`limesdr` feature)
+
+Direct FFI against **LimeSuite** (Myriad-RF / Lime Microsystems, Apache-2.0).
+The `extern "C"` declarations and struct layouts in `src/limesdr.rs` are
+transcribed from the public header `lime/LimeSuite.h` (checked against
+23.11.0, the version Ubuntu 24.04 and Homebrew package); no C++ source is
+ported. Facts taken from reading LimeSuite 23.11.0:
+
+- `LMS_GetDeviceList(NULL)` returns the count without writing (lms7_api.cpp);
+  the list call has no length argument, so the count is asked for first.
+- Receive port names and defaults (lms7_device.cpp, LimeSDR_mini.cpp): a
+  LimeSDR-USB lists `NONE, LNAH, LNAL, LNAW, LB1, LB2` and `LMS_Init` leaves
+  it on LNAL; a LimeSDR Mini lists `NONE, LNAH, LNAL_NC, LNAW, Auto`, and
+  `Auto` makes the library switch LNAW/LNAH at 1.7 GHz on every tune.
+- The stream FIFO (protocols/fifo.h, Streamer.cpp): when it is full the
+  oldest packet is dropped, so a loss shows as a jump in the sample counter
+  `LMS_RecvStream` returns in its metadata; `LMS_GetStreamStatus` counters
+  are cleared by each call; a zero timeout returns what is queued.
+- The combined RX gain range 0..73 dB (`LMS_SetGaindB`, header).
+- The default log handler prints every message to stderr (Logger.cpp), so a
+  handler is registered that keeps warnings and errors only.
+
+The `limesdr-ng` feature links **LimeSuiteNG**'s `limesuiteng-legacyapi`
+(Apache-2.0) in place of LimeSuite: the same C API over the newer library,
+which also opens the LimeSDR XTRX. Differences taken from reading its source
+(`src/legacyapi`, `src/boards`, `develop` of December 2026):
+
+- `lms_name_t` is 64 characters, not 16 (the one layout difference).
+- A LimeSDR Mini lists `NONE, LNAH, LNAL_NC, LNAW` with no `Auto`, so the
+  backend applies LimeSuite's Mini rule itself (LNAW below 1.7 GHz, LNAH
+  above) and again on a retune. An XTRX lists `None, LNAH, LNAL, LNAW, LB1,
+  LB2`.
+- `LMS_RecvStream` ignores the caller's timeout and waits up to 1 s of its
+  own (`TRXLooper::Receive`), returning 0 samples on a stall. So a stalled
+  stream still ends a read, and a retune does not try to drain the FIFO: it
+  drops blocks by sample counter instead (on both libraries).
+
+The loss accounting from the sample counter and the retune handling are
+original. **Not yet run against hardware**: everything above is from the
+header, the library source and tests without a radio attached.
+
 ## IQ file sources
 
 Original code.
