@@ -1918,7 +1918,7 @@ pub(crate) fn spawn_named_outputs(
     output_tasks.extend(spawn_servers(bus, outputs).into_iter().map(|t| ("server", t)));
     // One task per target: a target whose name doesn't resolve can't hold
     // up the others.
-    for target in outputs.nmea_udp.clone() {
+    for target in crate::outputs::nmea_udp::targets(&outputs.nmea_udp) {
         let rx = bus.subscribe();
         let tags = outputs.nmea_tag_blocks;
         output_tasks.push(("nmea-udp", tokio::spawn(crate::outputs::nmea_udp::run(rx, target, tags))));

@@ -50,6 +50,19 @@ pub async fn run(
     Ok(())
 }
 
+/// The targets to send to: trimmed (`--nmea-udp "a, b"` leaves a space
+/// before `b`), blanks dropped, and each target once, so no network gets
+/// every sentence twice.
+pub fn targets(list: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in list.iter().map(|t| t.trim()).filter(|t| !t.is_empty()) {
+        if !out.iter().any(|o| o == t) {
+            out.push(t.to_owned());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +115,12 @@ mod tests {
         assert!(got.starts_with("\\s:XX-TEST,c:1577836800*"), "{got:?}");
         assert!(got.contains("!AIVDM,1,1,,A,15M,0*7B"), "{got:?}");
         assert!(got.ends_with("\r\n"), "{got:?}");
+    }
+
+    #[test]
+    fn targets_are_trimmed_and_listed_once() {
+        let list = ["a:1".to_string(), " b:2".into(), "".into(), "  ".into(), "a:1".into()];
+        assert_eq!(super::targets(&list), vec!["a:1".to_string(), "b:2".into()]);
     }
 
     // Several networks: the runtime starts one sink per target, each on its
