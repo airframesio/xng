@@ -22,6 +22,11 @@ hackrf = []
 # proprietary and is loaded at run time: nothing of SDRplay's is needed to
 # build, and none of it ships with xng.
 sdrplay = ["dep:libloading", "dep:tracing"]
+# Native LimeSDR-USB / LimeSDR Mini capture via LimeSuite (no SoapyLMS7 needed).
+limesdr = []
+# The same backend linked against LimeSuiteNG's legacy API library
+# (limesuiteng-legacyapi) instead of LimeSuite: adds the LimeSDR XTRX.
+limesdr-ng = ["limesdr"]
 
 [dependencies]
 num-complex.workspace = true

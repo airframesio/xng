@@ -1,6 +1,6 @@
 //! `xng devices` — enumerate SDR hardware.
 //!
-//! Native backends (libairspy/libairspyhf, SDRplay's API) are listed first when compiled in;
+//! Native backends (libairspy/libairspyhf, LimeSuite, SDRplay's API) are listed first when compiled in;
 //! SoapySDR enumeration follows and honors the filter string. A device with
 //! both a native backend and a Soapy module installed appears in both lists —
 //! the native line shows the exact `--sdr` args that select the native path.
@@ -12,7 +12,7 @@ pub struct DeviceEntry {
     pub selector: String,
     /// Human-readable name (the device's label, or its driver).
     pub label: String,
-    /// Backend that serves it: "airspy", "airspyhf", "sdrplay" or "soapysdr".
+    /// Backend that serves it: "airspy", "airspyhf", "limesdr", "sdrplay" or "soapysdr".
     pub backend: &'static str,
 }
 
@@ -53,7 +53,7 @@ fn sdrplay_devices() -> Vec<xng_sdr::sdrplay::DeviceInfo> {
 /// Enumerate every device the compiled-in backends can see. Native
 /// backends come first; SoapySDR results honour `filter` (e.g.
 /// "driver=rtlsdr").
-#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "sdrplay"))]
+#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "sdrplay"))]
 pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     let mut out = Vec::new();
     #[cfg(feature = "airspy")]
@@ -80,6 +80,14 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             backend: "sdrplay",
         });
     }
+    #[cfg(feature = "limesdr")]
+    for d in xng_sdr::limesdr::enumerate()? {
+        out.push(DeviceEntry {
+            selector: format!("driver=lime,serial={}", d.serial),
+            label: format!("{} {}", d.name, d.serial),
+            backend: "limesdr",
+        });
+    }
     #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !out.is_empty())? {
         let label = if d.label.is_empty() { d.driver.clone() } else { d.label.clone() };
@@ -96,17 +104,17 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
 }
 
 /// Built without any SDR backend: nothing to list.
-#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "sdrplay")))]
+#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "sdrplay")))]
 pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     Ok(Vec::new())
 }
 
-#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "sdrplay")))]
+#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "sdrplay")))]
 pub fn run(_filter: &str) -> anyhow::Result<()> {
     anyhow::bail!("xng was built without SDR device support; rebuild with --features soapy")
 }
 
-#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "sdrplay"))]
+#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "sdrplay"))]
 pub fn run(filter: &str) -> anyhow::Result<()> {
     let mut lines: Vec<String> = Vec::new();
 
@@ -121,6 +129,10 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     #[cfg(feature = "sdrplay")]
     for d in sdrplay_devices() {
         lines.push(format!("driver=sdrplay,serial={} ({}, native SDRplay API)", d.serial, d.model.name()));
+    }
+    #[cfg(feature = "limesdr")]
+    for d in xng_sdr::limesdr::enumerate()? {
+        lines.push(format!("driver=lime,serial={} {} (native LimeSuite)", d.serial, d.name));
     }
     #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !lines.is_empty())? {

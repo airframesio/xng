@@ -6,7 +6,7 @@ exclude = ["legacy", "desktop"]
 resolver = "2"
 
 [workspace.package]
-version = "0.43.2"
+version = "0.44.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/airframesio/xng"
@@ -131,6 +131,11 @@ hackrf = ["xng-sdr/hackrf"]
 # Native SDRplay RSP support through SDRplay's API, loaded at run time (the
 # API is proprietary: none of it is needed to build, and none ships).
 sdrplay = ["xng-sdr/sdrplay"]
+# Native LimeSDR-USB / LimeSDR Mini support (LimeSuite).
+limesdr = ["xng-sdr/limesdr"]
+# The native LimeSDR backend on LimeSuiteNG instead of LimeSuite: every
+# board above plus the LimeSDR XTRX. Use one or the other.
+limesdr-ng = ["limesdr", "xng-sdr/limesdr-ng"]
 
 [dependencies]
 anyhow.workspace = true
