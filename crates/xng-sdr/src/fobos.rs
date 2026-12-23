@@ -4,9 +4,16 @@
 //! Direct FFI, so a Fobos works without SoapySDR and SoapyFobosSDR. The
 //! radio is a 14-bit, two-ADC receiver on USB 3: a MAX2830 zero-IF tuner
 //! behind an RFFC507x mixer covers 50 MHz .. 6.9 GHz, at one of ten sample
-//! rates from 8 to 80 MS/s. This backend drives that tuner path. The two HF
-//! inputs (direct sampling of the ADCs) are not handled here: they deliver
-//! two real signals rather than IQ.
+//! rates from 8 to 80 MS/s.
+//!
+//! The two HF inputs (0.1 .. 25 MHz) bypass the tuner: each feeds one ADC
+//! directly, so the "IQ" the library hands over is two unrelated real
+//! signals. For those ([`FobosInput::Hf1`] / [`FobosInput::Hf2`]) the ADCs
+//! run at [`DIRECT_ADC_RATE`], the rate RigExpert recommends for them, and a
+//! [`crate::realddc::RealDdc`] on a thread of its own turns the chosen
+//! input into a complex capture at one of [`DIRECT_RATES`]. Tuning is then
+//! arithmetic: a retune touches no hardware. The HF inputs have a fixed
+//! gain, so the gain settings do not apply to them.
 //!
 //! What it adds over the SoapySDR route:
 //! - **Frequency correction.** SoapyFobosSDR has none; here `ppm` scales the
@@ -84,6 +91,15 @@ pub const SAMPLE_RATES: [u32; 10] = [
     80_000_000, 50_000_000, 40_000_000, 32_000_000, 25_000_000, 20_000_000, 16_000_000, 12_500_000, 10_000_000,
     8_000_000,
 ];
+/// ADC rate for the HF inputs: Nyquist at 25 MHz, the top of their range.
+pub const DIRECT_ADC_RATE: u32 = 50_000_000;
+/// The top of the HF inputs' range.
+pub const DIRECT_MAX_HZ: u64 = 25_000_000;
+/// Capture rates offered on the HF inputs: [`DIRECT_ADC_RATE`] divided by
+/// 20, 25, 40, 50, 100, 125 and 200.
+pub const DIRECT_RATES: [u32; 7] = [2_500_000, 2_000_000, 1_250_000, 1_000_000, 500_000, 400_000, 250_000];
+/// libfobos's error for a failed allocation.
+const ERR_NO_MEM: c_int = -3;
 /// MAX2830 LNA gain for libfobos's settings 0/1, 2 and 3, relative to the
 /// lowest: the datasheet's "low" (33 dB below maximum), "medium" (16 dB
 /// below) and "high".
@@ -169,22 +185,43 @@ fn check(what: &str, ret: c_int) -> Result<(), SdrError> {
 /// read its serial (permissions, or in use) is listed as `XXXXXXXXXXXX`,
 /// the library's placeholder.
 pub fn enumerate() -> Result<Vec<String>, SdrError> {
+    list_devices().map(|l| l.serials)
+}
+
+/// The library's device list: serials by index, and how many devices it
+/// counted while writing them.
+struct DeviceList {
+    serials: Vec<String>,
+    count: usize,
+}
+
+fn list_devices() -> Result<DeviceList, SdrError> {
     library_chatter_to_stderr();
     let count = unsafe { ffi::fobos_rx_get_device_count() };
     if count <= 0 {
-        return Ok(Vec::new());
+        return Ok(DeviceList { serials: Vec::new(), count: 0 });
     }
     // One USB string descriptor (at most 255 bytes) and a space per device;
     // sized for more devices than were counted, in case one was plugged in
     // between the two calls.
     let mut buf = vec![0 as c_char; (count as usize + 8) * 257 + 1];
-    unsafe { ffi::fobos_rx_list_devices(buf.as_mut_ptr()) };
-    Ok(cstr(&buf).split_whitespace().map(str::to_owned).collect())
+    let count = unsafe { ffi::fobos_rx_list_devices(buf.as_mut_ptr()) }.max(0) as usize;
+    Ok(DeviceList { serials: cstr(&buf).split_whitespace().map(str::to_owned).collect(), count })
 }
 
 /// The library's device index for a serial number (case-insensitive, and
 /// matching its tail, so the last digits are enough).
-fn index_of(serials: &[String], want: &str) -> Result<u32, SdrError> {
+fn index_of(list: &DeviceList, want: &str) -> Result<u32, SdrError> {
+    let serials = &list.serials;
+    // A unit whose serial read back empty leaves no word in the list, and
+    // every later position would then be one off.
+    if serials.len() != list.count {
+        return Err(SdrError::Device(format!(
+            "libfobos counted {} Fobos SDR(s) but named {}: cannot tell which is which, unplug the others or drop serial=",
+            list.count,
+            serials.len()
+        )));
+    }
     let want = want.trim().to_ascii_lowercase();
     let hits: Vec<usize> = serials
         .iter()
@@ -247,15 +284,36 @@ impl std::fmt::Display for FobosGain {
     }
 }
 
+/// Which connector to receive from.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FobosInput {
+    /// The RF input: the tuner, 50 MHz .. 6.9 GHz.
+    #[default]
+    Rf,
+    /// HF1, sampled directly: the library's I channel.
+    Hf1,
+    /// HF2, sampled directly: the library's Q channel.
+    Hf2,
+}
+
+impl FobosInput {
+    pub fn is_direct(self) -> bool {
+        self != Self::Rf
+    }
+}
+
 /// How to open a Fobos SDR.
 #[derive(Clone, Debug)]
 pub struct FobosConfig {
     /// Serial number, or its tail. `None` opens the first unit.
     pub serial: Option<String>,
-    /// One of [`SAMPLE_RATES`].
+    pub input: FobosInput,
+    /// One of [`SAMPLE_RATES`] on the RF input, of [`DIRECT_RATES`] on an
+    /// HF input.
     pub sample_rate: f64,
     /// The frequency to receive, before `ppm` correction.
     pub center_freq_hz: u64,
+    /// RF input only: the HF inputs have a fixed gain.
     pub gain: FobosGain,
     /// Take the sampling clock from the external 10 MHz reference input.
     pub external_clock: bool,
@@ -263,6 +321,11 @@ pub struct FobosConfig {
     /// so that carriers read low. A carrier that reads N ppm high needs
     /// `ppm = -N`. Corrects the tuning.
     pub ppm: f64,
+}
+
+/// The rates `input` offers.
+pub fn rates_for(input: FobosInput) -> &'static [u32] {
+    if input.is_direct() { &DIRECT_RATES } else { &SAMPLE_RATES }
 }
 
 /// What the unit says about itself.
@@ -288,9 +351,50 @@ struct StreamStats {
     gate: Mutex<()>,
 }
 
+/// Where the callback sends a transfer.
+enum Sink {
+    /// RF input: the transfer is the capture.
+    Iq(SyncSender<Vec<Complex<f32>>>),
+    /// HF input: one of the two channels (0 = I, 1 = Q), as real samples,
+    /// to the down-converter thread. `decim` turns a dropped transfer into
+    /// the capture samples it would have become.
+    Real { tx: SyncSender<Vec<f32>>, channel: usize, decim: u64 },
+}
+
 struct StreamCtx {
-    tx: SyncSender<Vec<Complex<f32>>>,
+    sink: Sink,
     stats: Arc<StreamStats>,
+}
+
+/// The down-converter's centre, shared with `retune`.
+struct DdcTune {
+    /// Hz, as `f64` bits, already corrected for the clock error.
+    center: AtomicU64,
+    /// Held by the down-converter thread while it converts and queues a
+    /// block, and by a retune while it moves the centre and empties the
+    /// queue: nothing converted at the old centre is queued afterwards.
+    gate: Mutex<()>,
+}
+
+/// The down-converter thread: real samples in, capture out, until the
+/// callback's end of the channel closes.
+fn ddc_thread(
+    rx: std::sync::mpsc::Receiver<Vec<f32>>,
+    tx: SyncSender<Vec<Complex<f32>>>,
+    mut ddc: crate::realddc::RealDdc,
+    tune: Arc<DdcTune>,
+    stats: Arc<StreamStats>,
+) {
+    while let Ok(block) = rx.recv() {
+        let _gate = tune.gate.lock().unwrap_or_else(|e| e.into_inner());
+        ddc.set_center(f64::from_bits(tune.center.load(Ordering::Relaxed)));
+        let mut out = Vec::with_capacity(block.len() / ddc.decim() + 1);
+        ddc.process(&block, &mut out);
+        let n = out.len() as u64;
+        if !out.is_empty() && tx.try_send(out).is_err() {
+            stats.chan_dropped.fetch_add(n, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Whether a finished transfer is one a retune left to drop, counting it
@@ -324,13 +428,22 @@ unsafe extern "C" fn rx_callback(buf: *mut f32, buf_length: u32, ctx: *mut c_voi
         return;
     }
     // `buf_length` counts complex samples: two floats each.
-    let out = convert(std::slice::from_raw_parts(buf, n * 2));
+    let raw = std::slice::from_raw_parts(buf, n * 2);
     ctx.stats.transfers.fetch_add(1, Ordering::Relaxed);
     // Never block the USB thread: a slow consumer would only move the
     // overflow into the device. Count what is dropped instead.
-    if ctx.tx.try_send(out).is_err() {
-        ctx.stats.chan_dropped.fetch_add(n as u64, Ordering::Relaxed);
-    }
+    let dropped = match &ctx.sink {
+        Sink::Iq(tx) => if tx.try_send(convert(raw)).is_err() { n as u64 } else { 0 },
+        Sink::Real { tx, channel, decim } => {
+            if tx.try_send(one_channel(raw, *channel)).is_err() { n as u64 / decim } else { 0 }
+        }
+    };
+    ctx.stats.chan_dropped.fetch_add(dropped, Ordering::Relaxed);
+}
+
+/// One of a transfer's two channels (0 = I, 1 = Q) as real samples.
+fn one_channel(raw: &[f32], channel: usize) -> Vec<f32> {
+    raw.as_chunks::<2>().0.iter().map(|pair| pair[channel]).collect()
 }
 
 /// Device handle for the stream thread.
@@ -344,6 +457,7 @@ pub struct FobosIqSource {
     sample_rate: f64,
     center_freq_hz: u64,
     ppm: f64,
+    input: FobosInput,
     info: BoardInfo,
     stats: Arc<StreamStats>,
     /// The thread inside `fobos_rx_read_async`. It owns the callback's
@@ -351,6 +465,8 @@ pub struct FobosIqSource {
     stream: Option<std::thread::JoinHandle<()>>,
     /// What `fobos_rx_read_async` returned, once it has.
     stream_result: Arc<AtomicI32>,
+    /// HF inputs: the down-converter thread and its tuning.
+    ddc: Option<(std::thread::JoinHandle<()>, Arc<DdcTune>)>,
     last_check: Instant,
     warned: u64,
 }
@@ -370,35 +486,47 @@ fn close_on_drop(dev: *mut ffi::Device) -> impl Drop {
     G(dev)
 }
 
-fn check_freq(hz: u64) -> Result<(), SdrError> {
+fn check_freq(input: FobosInput, hz: u64) -> Result<(), SdrError> {
+    if input.is_direct() {
+        if hz <= DIRECT_MAX_HZ {
+            return Ok(());
+        }
+        return Err(SdrError::Config(format!(
+            "the Fobos SDR's HF inputs cover up to 25 MHz; {hz} Hz is outside (drop antenna=HF1/HF2 for the RF input)"
+        )));
+    }
     if (FREQ_MIN_HZ..=FREQ_MAX_HZ).contains(&hz) {
         Ok(())
     } else {
         Err(SdrError::Config(format!(
-            "the Fobos SDR's tuner covers 50 MHz .. 6.9 GHz; {hz} Hz is outside (its HF inputs are not supported yet)"
+            "the Fobos SDR's RF input covers 50 MHz .. 6.9 GHz; {hz} Hz is outside (below 25 MHz, use an HF input: antenna=HF1)"
         )))
     }
 }
 
-/// The rate from [`SAMPLE_RATES`] that `rate` names, within 1 Hz.
-fn check_rate(rate: f64) -> Result<u32, SdrError> {
-    SAMPLE_RATES.iter().copied().find(|&r| (r as f64 - rate).abs() < 1.0).ok_or_else(|| {
-        let mut rates: Vec<String> = SAMPLE_RATES.iter().rev().map(|r| format!("{}", *r as f64 / 1e6)).collect();
-        rates.dedup();
-        SdrError::Config(format!("the Fobos SDR has no {rate} S/s; its rates are {} MS/s", rates.join(", ")))
+/// The rate `input` offers that `rate` names, within 1 Hz.
+fn check_rate(input: FobosInput, rate: f64) -> Result<u32, SdrError> {
+    let offered = rates_for(input);
+    offered.iter().copied().find(|&r| (r as f64 - rate).abs() < 1.0).ok_or_else(|| {
+        let rates: Vec<String> = offered.iter().rev().map(|r| format!("{}", *r as f64 / 1e6)).collect();
+        SdrError::Config(format!(
+            "the Fobos SDR has no {rate} S/s on {}; its rates there are {} MS/s",
+            if input.is_direct() { "an HF input" } else { "the RF input" },
+            rates.join(", ")
+        ))
     })
 }
 
 impl FobosIqSource {
     /// Open (optionally by serial), configure, tune and start streaming.
     pub fn open(cfg: &FobosConfig) -> Result<Self, SdrError> {
-        check_freq(cfg.center_freq_hz)?;
-        let rate = check_rate(cfg.sample_rate)?;
+        check_freq(cfg.input, cfg.center_freq_hz)?;
+        let rate = check_rate(cfg.input, cfg.sample_rate)?;
         crate::check_ppm("fobos", cfg.ppm)?;
         library_chatter_to_stderr();
 
         let index = match &cfg.serial {
-            Some(sn) => index_of(&enumerate()?, sn)?,
+            Some(sn) => index_of(&list_devices()?, sn)?,
             None => 0,
         };
         let mut dev: *mut ffi::Device = std::ptr::null_mut();
@@ -412,20 +540,51 @@ impl FobosIqSource {
         let guard = close_on_drop(dev);
 
         let info = board_info(dev);
-        check("set_clk_source", unsafe { ffi::fobos_rx_set_clk_source(dev, cfg.external_clock as c_int) })?;
-        check("set_direct_sampling", unsafe { ffi::fobos_rx_set_direct_sampling(dev, 0) })?;
-        let mut actual = 0.0f64;
-        check("set_samplerate", unsafe { ffi::fobos_rx_set_samplerate(dev, rate as f64, &mut actual) })?;
-        if (actual - rate as f64).abs() >= 1.0 {
-            return Err(SdrError::Device(format!("asked the Fobos SDR for {rate} S/s, it set {actual} S/s")));
+        // The index came from a list made before the open: if the units
+        // were re-ordered in between (one unplugged), this is another radio.
+        if let Some(sn) = &cfg.serial {
+            if !info.serial.to_ascii_lowercase().ends_with(&sn.trim().to_ascii_lowercase()) {
+                return Err(SdrError::Device(format!(
+                    "asked for the Fobos SDR with serial {sn}, opened {}: the devices changed, try again",
+                    info.serial
+                )));
+            }
         }
-        check("set_lna_gain", unsafe { ffi::fobos_rx_set_lna_gain(dev, cfg.gain.lna.clamp(1, 3) as u32) })?;
-        check("set_vga_gain", unsafe { ffi::fobos_rx_set_vga_gain(dev, cfg.gain.vga.min(31) as u32) })?;
-        tune(dev, cfg.center_freq_hz, cfg.ppm)?;
+        let direct = cfg.input.is_direct();
+        let adc_rate = if direct { DIRECT_ADC_RATE } else { rate };
+        check("set_clk_source", unsafe { ffi::fobos_rx_set_clk_source(dev, cfg.external_clock as c_int) })?;
+        check("set_direct_sampling", unsafe { ffi::fobos_rx_set_direct_sampling(dev, direct as u32) })?;
+        let mut actual = 0.0f64;
+        check("set_samplerate", unsafe { ffi::fobos_rx_set_samplerate(dev, adc_rate as f64, &mut actual) })?;
+        if (actual - adc_rate as f64).abs() >= 1.0 {
+            return Err(SdrError::Device(format!("asked the Fobos SDR for {adc_rate} S/s, it set {actual} S/s")));
+        }
+        if !direct {
+            check("set_lna_gain", unsafe { ffi::fobos_rx_set_lna_gain(dev, cfg.gain.lna.clamp(1, 3) as u32) })?;
+            check("set_vga_gain", unsafe { ffi::fobos_rx_set_vga_gain(dev, cfg.gain.vga.min(31) as u32) })?;
+            tune(dev, cfg.center_freq_hz, cfg.ppm)?;
+        }
 
         let (tx, pump) = sample_channel();
         let stats = Arc::new(StreamStats::default());
-        let ctx = Box::new(StreamCtx { tx, stats: stats.clone() });
+        let (sink, ddc) = if direct {
+            let decim = (DIRECT_ADC_RATE / rate) as usize;
+            let center = crate::clock_corrected(cfg.center_freq_hz as f64, cfg.ppm);
+            let tune = Arc::new(DdcTune { center: AtomicU64::new(center.to_bits()), gate: Mutex::new(()) });
+            let converter = crate::realddc::RealDdc::new(DIRECT_ADC_RATE as f64, decim, center);
+            // Same depth as the sample channel: about a third of a second.
+            let (real_tx, real_rx) = std::sync::mpsc::sync_channel(64);
+            let (t, st) = (tune.clone(), stats.clone());
+            let handle = std::thread::Builder::new()
+                .name("fobos-ddc".into())
+                .spawn(move || ddc_thread(real_rx, tx, converter, t, st))
+                .map_err(|e| SdrError::Device(format!("fobos down-converter thread: {e}")))?;
+            let channel = (cfg.input == FobosInput::Hf2) as usize;
+            (Sink::Real { tx: real_tx, channel, decim: decim as u64 }, Some((handle, tune)))
+        } else {
+            (Sink::Iq(tx), None)
+        };
+        let ctx = Box::new(StreamCtx { sink, stats: stats.clone() });
         let stream_result = Arc::new(AtomicI32::new(0));
         let stream = {
             let (d, result) = (DevPtr(dev), stream_result.clone());
@@ -460,6 +619,8 @@ impl FobosIqSource {
             stats,
             stream: Some(stream),
             stream_result,
+            ddc,
+            input: cfg.input,
             last_check: Instant::now(),
             warned: 0,
         })
@@ -490,18 +651,12 @@ fn board_info(dev: *mut ffi::Device) -> BoardInfo {
     BoardInfo { hw_revision: cstr(hw), fw_version: cstr(fw), product: cstr(product), serial: cstr(serial) }
 }
 
-/// Tune to `center_hz` corrected by `ppm`. The synthesizers land within a
-/// few hundred hertz of any request; the library reports where, and a
-/// result that is far off means the request was refused.
+/// Tune the RF input to `center_hz` corrected by `ppm`. The library
+/// refuses a frequency outside its band plan before it changes anything;
+/// otherwise the synthesizers land within a few hundred hertz.
 fn tune(dev: *mut ffi::Device, center_hz: u64, ppm: f64) -> Result<(), SdrError> {
     let want = crate::clock_corrected(center_hz as f64, ppm).round();
-    let mut actual = 0.0f64;
-    check("set_frequency", unsafe { ffi::fobos_rx_set_frequency(dev, want, &mut actual) })?;
-    // `actual` stays 0 when the library already sits on this frequency.
-    if actual != 0.0 && (actual - want).abs() > 1e6 {
-        return Err(SdrError::Device(format!("asked the Fobos SDR for {want} Hz, it tuned {actual} Hz")));
-    }
-    Ok(())
+    check("set_frequency", unsafe { ffi::fobos_rx_set_frequency(dev, want, std::ptr::null_mut()) })
 }
 
 impl Drop for FobosIqSource {
@@ -522,6 +677,17 @@ impl Drop for FobosIqSource {
             return;
         }
         let _ = stream.join();
+        // The stream thread's end closed the down-converter's input.
+        if let Some((handle, _)) = self.ddc.take() {
+            let _ = handle.join();
+        }
+        // libfobos 2.4.1 returns from a failed buffer allocation with the
+        // stream still marked as starting, and its close then waits for it
+        // forever. Leave the device open rather than hang on the way out.
+        if self.stream_result.load(Ordering::Relaxed) == ERR_NO_MEM {
+            eprintln!("fobos: the stream never started (out of memory); leaving the device open");
+            return;
+        }
         unsafe { ffi::fobos_rx_close(self.dev) };
     }
 }
@@ -536,7 +702,18 @@ impl IqSource for FobosIqSource {
     }
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
-        check_freq(center_hz)?;
+        check_freq(self.input, center_hz)?;
+        // An HF input: only the down-converter moves. Its thread holds the
+        // gate while it converts a block, so once the queue is emptied
+        // here nothing from the old centre can follow.
+        if let Some((_, tune)) = &self.ddc {
+            let _g = tune.gate.lock().unwrap_or_else(|e| e.into_inner());
+            let center = crate::clock_corrected(center_hz as f64, self.ppm);
+            tune.center.store(center.to_bits(), Ordering::Relaxed);
+            self.pump.discard_queued();
+            self.center_freq_hz = center_hz;
+            return Ok(());
+        }
         // Samples from before the retune must not pass as the new
         // frequency's: skip every transfer that completes while the control
         // requests run (as many as it takes), then the ones the radio had
@@ -641,6 +818,7 @@ mod tests {
         }
         let cfg = FobosConfig {
             serial: None,
+            input: FobosInput::Rf,
             sample_rate: 8e6,
             center_freq_hz: 131_550_000,
             gain: FobosGain::from_total(40.0),
@@ -655,26 +833,82 @@ mod tests {
 
     #[test]
     fn rates_and_frequencies_outside_the_hardware_are_refused_before_it_is_opened() {
+        use FobosInput::{Hf1, Hf2, Rf};
         for r in SAMPLE_RATES {
-            assert_eq!(check_rate(r as f64).unwrap(), r);
+            assert_eq!(check_rate(Rf, r as f64).unwrap(), r);
         }
-        let e = check_rate(2_400_000.0).unwrap_err().to_string();
-        assert!(e.contains("8, 10, 12.5, 16, 20, 25, 32, 40, 50, 80 MS/s"), "{e}");
-        assert!(check_freq(50_000_000).is_ok() && check_freq(6_900_000_000).is_ok());
-        let e = check_freq(13_270_000).unwrap_err().to_string();
-        assert!(e.contains("HF inputs are not supported"), "{e}");
-        assert!(check_freq(6_900_000_001).is_err());
+        let e = check_rate(Rf, 2_400_000.0).unwrap_err().to_string();
+        assert!(e.contains("on the RF input") && e.contains("8, 10, 12.5, 16, 20, 25, 32, 40, 50, 80 MS/s"), "{e}");
+        assert!(check_freq(Rf, 50_000_000).is_ok() && check_freq(Rf, 6_900_000_000).is_ok());
+        let e = check_freq(Rf, 13_270_000).unwrap_err().to_string();
+        assert!(e.contains("use an HF input: antenna=HF1"), "{e}");
+        assert!(check_freq(Rf, 6_900_000_001).is_err());
+        // The HF inputs: their own rates, each a whole fraction of the ADC
+        // rate, and everything up to 25 MHz.
+        for r in DIRECT_RATES {
+            assert_eq!(check_rate(Hf1, r as f64).unwrap(), r);
+            assert_eq!(DIRECT_ADC_RATE % r, 0, "{r}");
+        }
+        let e = check_rate(Hf2, 8e6).unwrap_err().to_string();
+        assert!(e.contains("on an HF input") && e.contains("0.25, 0.4, 0.5, 1, 1.25, 2, 2.5 MS/s"), "{e}");
+        assert!(check_freq(Hf1, 60_000).is_ok() && check_freq(Hf2, 25_000_000).is_ok());
+        assert!(check_freq(Hf1, 131_550_000).unwrap_err().to_string().contains("up to 25 MHz"));
+    }
+
+    #[test]
+    fn an_hf_input_is_one_channel_of_the_transfer_down_converted() {
+        assert_eq!(one_channel(&[1.0, 2.0, 3.0, 4.0], 0), vec![1.0, 3.0]);
+        assert_eq!(one_channel(&[1.0, 2.0, 3.0, 4.0], 1), vec![2.0, 4.0]);
+
+        // HF2 carries 8927 kHz, HF1 something else; capture 1 MS/s wide.
+        let fs = DIRECT_ADC_RATE as f64;
+        let n = 100_000usize;
+        let mut raw: Vec<f32> = (0..n)
+            .flat_map(|i| {
+                let t = std::f64::consts::TAU * i as f64 / fs;
+                [0.2 * (t * 5e6).cos() as f32, 0.1 * (t * 8_927_000.0).cos() as f32]
+            })
+            .collect();
+        let (real_tx, real_rx) = std::sync::mpsc::sync_channel(64);
+        let (tx, mut pump) = sample_channel();
+        let stats = Arc::new(StreamStats::default());
+        let tune = Arc::new(DdcTune { center: AtomicU64::new(8.9e6f64.to_bits()), gate: Mutex::new(()) });
+        let ddc = crate::realddc::RealDdc::new(fs, 50, 8.9e6);
+        let worker = {
+            let (t, st) = (tune.clone(), stats.clone());
+            std::thread::spawn(move || ddc_thread(real_rx, tx, ddc, t, st))
+        };
+        let ctx = StreamCtx { sink: Sink::Real { tx: real_tx, channel: 1, decim: 50 }, stats: stats.clone() };
+        unsafe { rx_callback(raw.as_mut_ptr(), n as u32, &ctx as *const StreamCtx as *mut c_void) };
+        let mut out = vec![Complex::new(0.0f32, 0.0); n / 50];
+        let mut got = 0;
+        while got < out.len() {
+            got += pump.read(&mut out[got..]).unwrap();
+        }
+        let tail = &out[200..];
+        let level = (tail.iter().map(|x| x.norm_sqr()).sum::<f32>() / tail.len() as f32).sqrt();
+        assert!((level - 0.1).abs() < 0.002, "HF2's carrier at its own level, HF1's 5 MHz gone: {level}");
+        let rot: Complex<f32> = tail.windows(2).map(|w| w[1] * w[0].conj()).sum();
+        let offset = rot.arg() as f64 / std::f64::consts::TAU * 1e6;
+        assert!((offset - 27_000.0).abs() < 5.0, "{offset}");
+        // The stream ending ends the down-converter, which ends the capture.
+        drop(ctx);
+        worker.join().unwrap();
+        assert!(matches!(pump.read(&mut out), Err(SdrError::EndOfStream)));
     }
 
     #[test]
     fn a_serial_selects_its_index_by_its_tail() {
-        let found = vec!["0123ABCD".to_owned(), "0123EF01".to_owned()];
+        let list = |s: &[&str], count| DeviceList { serials: s.iter().map(|s| s.to_string()).collect(), count };
+        let found = list(&["0123ABCD", "0123EF01"], 2);
         assert_eq!(index_of(&found, "0123ef01").unwrap(), 1);
         assert_eq!(index_of(&found, "ABCD").unwrap(), 0);
         assert!(matches!(index_of(&found, "0123"), Err(SdrError::Device(_))), "not a tail");
-        let twins = vec!["A001".to_owned(), "B001".to_owned()];
-        assert!(matches!(index_of(&twins, "001"), Err(SdrError::Config(_))));
+        assert!(matches!(index_of(&list(&["A001", "B001"], 2), "001"), Err(SdrError::Config(_))));
         assert!(index_of(&found, "").is_err());
+        // A unit with no readable serial left a hole: positions can't be trusted.
+        let e = index_of(&list(&["0123EF01"], 2), "EF01").unwrap_err().to_string();
+        assert!(e.contains("counted 2") && e.contains("named 1"), "{e}");
     }
 
     #[test]
@@ -719,7 +953,7 @@ mod tests {
     fn the_callback_queues_transfers_counts_drops_and_honours_a_retune() {
         let (tx, mut pump) = sample_channel();
         let stats = Arc::new(StreamStats::default());
-        let ctx = StreamCtx { tx, stats: stats.clone() };
+        let ctx = StreamCtx { sink: Sink::Iq(tx), stats: stats.clone() };
         let p = &ctx as *const StreamCtx as *mut c_void;
         let mut raw = [0.25f32, -0.5, 0.75, 1.0];
         let mut call = || unsafe { rx_callback(raw.as_mut_ptr(), 2, p) };

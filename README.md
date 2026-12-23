@@ -124,7 +124,7 @@ second-class path — they get every xng output and the application layer.
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
-| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, `--features fobos`) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. The HF inputs (direct sampling) are not supported by the native backend yet; an upconverter with `offset=` is. Written against libfobos 2.4.1 and its sources, **not yet run on a radio** |
+| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, `--features fobos`) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. **HF:** `antenna=HF1` or `antenna=HF2` takes an HF input (0.1–25 MHz, fixed gain): the ADC samples it directly at 50 MS/s and xng converts it down to a 0.25, 0.4, 0.5, 1, 1.25, 2 or 2.5 MS/s capture anywhere in that range (about half of one desktop core), e.g. `--sdr driver=fobos,antenna=HF1 --mode hfdl`. Written against libfobos 2.4.1 and its sources, **not yet run on a radio**; which connector is HF1 and which HF2 follows the library's I/Q order and is the first thing to check |
 | Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
@@ -303,6 +303,7 @@ root; on macOS follow its README):
 
 ```bash
 git clone https://github.com/rigexpert/libfobos && cd libfobos
+git checkout 1e0fab3d   # v2.4.1, the revision xng's CI builds and tests against
 cmake -B build && cmake --build build && sudo cmake --install build
 sudo ldconfig && sudo udevadm control --reload-rules && sudo udevadm trigger   # Linux
 cargo build --release --features fobos    # back in the xng checkout
@@ -311,7 +312,8 @@ xng devices                               # driver=fobos,serial=... (native libf
 
 `cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
 is a first-light check: it prints the unit's hardware and firmware versions,
-the sample rate it measures, the signal level and where a dominant carrier sits.
+the sample rate it measures, the signal level and where a dominant carrier sits
+(`--input hf1 --freq 10M --rate 1M` for an HF input).
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR

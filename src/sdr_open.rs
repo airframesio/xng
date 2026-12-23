@@ -190,6 +190,8 @@ fn open_hackrf(
 /// gain, split LNA first), `ppm=`, `serial=`, `offset=` and
 /// `set.clock=external` for the 10 MHz reference input. The radio has no
 /// AGC and no bias tee; its filters follow the sample rate.
+/// `antenna=HF1` / `antenna=HF2` take an HF input (direct sampling, fixed
+/// gain) instead of the RF input.
 #[cfg(feature = "fobos")]
 fn open_fobos(
     args: &crate::sdr_args::SdrArgs,
@@ -201,16 +203,19 @@ fn open_fobos(
     if args.bias == Some(true) {
         anyhow::bail!("--sdr bias=1: the Fobos SDR has no bias tee");
     }
-    if args.antenna.is_some() || args.bandwidth_hz.is_some() {
-        tracing::warn!(
-            "--sdr antenna/bandwidth keys are ignored by the native fobos backend (its filter follows the sample rate)"
-        );
+    if args.bandwidth_hz.is_some() {
+        tracing::warn!("--sdr bandwidth is ignored by the native fobos backend (its filter follows the sample rate)");
     }
+    let input = fobos_input(args)?;
     let external_clock = fobos_clock(args)?;
     let hw_gain = fobos_gain(args, gain)?;
+    if input.is_direct() && (gain.is_some() || !args.gain_elements.is_empty()) {
+        tracing::warn!("the Fobos SDR's HF inputs have a fixed gain: the gain setting is ignored");
+    }
     let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
     let cfg = FobosConfig {
         serial: args.serial.clone(),
+        input,
         sample_rate,
         center_freq_hz: tuned,
         gain: hw_gain,
@@ -219,8 +224,16 @@ fn open_fobos(
     };
     let src = FobosIqSource::open(&cfg)?;
     let info = src.board_info();
+    let front = match input {
+        xng_sdr::fobos::FobosInput::Rf => hw_gain.to_string(),
+        hf => format!(
+            "{} input sampled directly at {} MS/s, fixed gain",
+            if hf == xng_sdr::fobos::FobosInput::Hf1 { "HF1" } else { "HF2" },
+            xng_sdr::fobos::DIRECT_ADC_RATE / 1_000_000
+        ),
+    };
     tracing::info!(
-        "fobos (native, libfobos {}): serial {}, hw {}, fw {}; {hw_gain}{}{}",
+        "fobos (native, libfobos {}): serial {}, hw {}, fw {}; {front}{}{}",
         xng_sdr::fobos::lib_version(),
         info.serial,
         info.hw_revision,
@@ -235,6 +248,19 @@ fn open_fobos(
     Ok((Box::new(src), "fobos"))
 }
 
+/// The Fobos SDR connector `antenna=` names: `RF` (the default), `HF1` or
+/// `HF2`.
+#[cfg(feature = "fobos")]
+fn fobos_input(args: &crate::sdr_args::SdrArgs) -> anyhow::Result<xng_sdr::fobos::FobosInput> {
+    use xng_sdr::fobos::FobosInput;
+    match args.antenna.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("rf" | "rx") => Ok(FobosInput::Rf),
+        Some("hf1") => Ok(FobosInput::Hf1),
+        Some("hf2") => Ok(FobosInput::Hf2),
+        Some(other) => anyhow::bail!("--sdr antenna={other}: the Fobos SDR has RF, HF1 and HF2"),
+    }
+}
+
 /// `set.clock=external` / `set.clock=internal` for the native Fobos backend
 /// (the only `set.*` key it has); anything else is refused so a typo, or a
 /// SoapyFobosSDR setting it cannot do, is not silently dropped.
@@ -247,8 +273,7 @@ fn fobos_clock(args: &crate::sdr_args::SdrArgs) -> anyhow::Result<bool> {
             ("clock", "internal" | "int") => external = false,
             ("clock", _) => anyhow::bail!("--sdr set.clock={v}: expected internal or external"),
             ("direct_samp", _) => anyhow::bail!(
-                "--sdr set.direct_samp: the native fobos backend does not do direct sampling (HF inputs) yet; \
-                 add backend=soapy to use SoapyFobosSDR"
+                "--sdr set.direct_samp: on the native fobos backend, choose an HF input with antenna=HF1 or antenna=HF2"
             ),
             _ => anyhow::bail!("--sdr set.{k}: the native fobos backend has set.clock=internal|external only"),
         }
@@ -436,6 +461,7 @@ pub fn device_gain(sdr: &str) -> Option<String> {
         if args.errors.is_empty()
             && !args.force_soapy
             && args.driver.as_deref() == Some("fobos")
+            && fobos_input(&args).is_ok_and(|i| !i.is_direct())
             && ["lna", "vga"].iter().all(|k| named(k))
         {
             return fobos_gain(&args, None).ok().map(|g| g.to_string());
@@ -517,10 +543,13 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
                     return RateCaps::Discrete(r);
                 }
             }
-            // The Fobos SDR's rates are a fixed table in libfobos: no need
-            // to open the radio for them.
+            // The Fobos SDR's rates are fixed tables, one for the RF input
+            // and one for the HF inputs: no need to open the radio for them.
             #[cfg(feature = "fobos")]
-            Some("fobos") => return RateCaps::Discrete(xng_sdr::fobos::SAMPLE_RATES.to_vec()),
+            Some("fobos") => {
+                let input = fobos_input(&args).unwrap_or_default();
+                return RateCaps::Discrete(xng_sdr::fobos::rates_for(input).to_vec());
+            }
             _ => {}
         }
     }
@@ -639,7 +668,7 @@ mod airspy_tests {
 
 #[cfg(all(test, feature = "fobos"))]
 mod fobos_tests {
-    use super::{fobos_clock, fobos_gain, open_sdr, probe_rate_caps};
+    use super::{fobos_clock, fobos_gain, fobos_input, open_sdr, probe_rate_caps};
     use crate::sdr_args::SdrArgs;
 
     fn g(sdr: &str, gain: Option<f64>) -> String {
@@ -666,6 +695,33 @@ mod fobos_tests {
     }
 
     #[test]
+    fn antenna_picks_the_input_and_the_input_picks_the_rates() {
+        use xng_sdr::fobos::FobosInput::{Hf1, Hf2, Rf};
+        let input = |sdr: &str| fobos_input(&SdrArgs::parse(sdr)).ok();
+        assert_eq!(input("driver=fobos"), Some(Rf));
+        assert_eq!(input("driver=fobos,antenna=RF"), Some(Rf));
+        assert_eq!(input("driver=fobos,antenna=HF1"), Some(Hf1));
+        assert_eq!(input("driver=fobos,antenna=hf2"), Some(Hf2));
+        assert_eq!(input("driver=fobos,antenna=HF3"), None);
+        match probe_rate_caps("driver=fobos,antenna=HF1") {
+            crate::commands::scan::RateCaps::Discrete(r) => {
+                assert_eq!((r.iter().min(), r.iter().max()), (Some(&250_000), Some(&2_500_000)))
+            }
+            _ => panic!("the HF inputs list their rates"),
+        }
+        // HFDL auto-tune on an HF input: the smallest rate that holds the
+        // plan's 768 kS/s.
+        let caps = probe_rate_caps("driver=fobos,antenna=HF1");
+        assert_eq!(crate::commands::scan::choose_rate(&caps, xng_types::Mode::Hfdl, 768_000.0), 1_000_000.0);
+        let err = |sdr: &str, rate: f64, hz: u64| open_sdr(sdr, rate, hz, None).err().unwrap().to_string();
+        assert!(err("driver=fobos,antenna=HF1", 8e6, 8_927_000).contains("on an HF input"));
+        assert!(err("driver=fobos,antenna=HF1", 1e6, 131_550_000).contains("up to 25 MHz"));
+        assert!(err("driver=fobos,antenna=HF9", 1e6, 8_927_000).contains("RF, HF1 and HF2"));
+        // Named gains are no device gain there: the HF inputs ignore them.
+        assert!(super::device_gain("driver=fobos,antenna=HF1,gain.LNA=33,gain.VGA=20").is_none());
+    }
+
+    #[test]
     fn the_clock_setting_is_the_only_one_and_typos_are_refused() {
         let clock = |sdr: &str| fobos_clock(&SdrArgs::parse(sdr)).ok();
         assert_eq!(clock("driver=fobos"), Some(false));
@@ -686,8 +742,8 @@ mod fobos_tests {
         }
         let err = |sdr: &str, rate: f64, hz: u64| open_sdr(sdr, rate, hz, None).err().unwrap().to_string();
         assert!(err("driver=fobos,bias=1", 8e6, 131_550_000).contains("no bias tee"));
-        assert!(err("driver=fobos", 2.4e6, 131_550_000).contains("its rates are 8, 10"));
-        assert!(err("driver=fobos", 8e6, 8_927_000).contains("HF inputs are not supported"));
+        assert!(err("driver=fobos", 2.4e6, 131_550_000).contains("its rates there are 8, 10"));
+        assert!(err("driver=fobos", 8e6, 8_927_000).contains("antenna=HF1"));
         // An upconverter brings HF inside the tuner's range: the open gets
         // as far as looking for the radio (skipped when one is attached).
         if xng_sdr::fobos::enumerate().unwrap().is_empty() {

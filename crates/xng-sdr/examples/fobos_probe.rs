@@ -5,6 +5,10 @@
 //! cargo run --release -p xng-sdr --features fobos --example fobos_probe -- \
 //!     [--freq 100.1M] [--rate 8M] [--seconds 3] [--lna 33] [--vga 20] \
 //!     [--serial TAIL] [--retune 131.55M] [--out capture.cf32]
+//!
+//! # An HF input (0.1 .. 25 MHz, direct sampling; rates 250k .. 2.5M):
+//! cargo run --release -p xng-sdr --features fobos --example fobos_probe -- \
+//!     --input hf1 --freq 10M --rate 1M
 //! ```
 //!
 //! It prints the unit's hardware and firmware versions, the sample rate
@@ -18,7 +22,7 @@
 use num_complex::Complex;
 use std::io::Write;
 use std::time::Instant;
-use xng_sdr::fobos::{self, FobosConfig, FobosGain, FobosIqSource};
+use xng_sdr::fobos::{self, FobosConfig, FobosGain, FobosInput, FobosIqSource};
 use xng_sdr::{IqSource, SdrError};
 
 fn hz(s: &str) -> Result<f64, String> {
@@ -75,6 +79,7 @@ impl Stats {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (mut freq, mut rate, mut seconds, mut lna, mut vga) = (100.1e6, 8e6, 3.0, 33.0, 20.0);
     let (mut serial, mut retune, mut out) = (None, None, None);
+    let mut input = FobosInput::Rf;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().ok_or(format!("{a} needs a value"));
@@ -85,6 +90,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--lna" => lna = val()?.parse()?,
             "--vga" => vga = val()?.parse()?,
             "--serial" => serial = Some(val()?),
+            "--input" => {
+                input = match val()?.to_ascii_lowercase().as_str() {
+                    "rf" => FobosInput::Rf,
+                    "hf1" => FobosInput::Hf1,
+                    "hf2" => FobosInput::Hf2,
+                    other => return Err(format!("--input {other}: rf, hf1 or hf2").into()),
+                }
+            }
             "--retune" => retune = Some(hz(&val()?)?),
             "--out" => out = Some(val()?),
             _ => return Err(format!("unknown argument {a} (see the top of examples/fobos_probe.rs)").into()),
@@ -97,6 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gain = FobosGain::from_stages(lna, vga);
     let mut src = FobosIqSource::open(&FobosConfig {
         serial,
+        input,
         sample_rate: rate,
         center_freq_hz: freq as u64,
         gain,
@@ -104,7 +118,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ppm: 0.0,
     })?;
     let info = src.board_info().clone();
-    println!("opened {} serial {}, hw {}, fw {}; {gain}", info.product, info.serial, info.hw_revision, info.fw_version);
+    let front = if input.is_direct() { format!("{input:?} (fixed gain)") } else { gain.to_string() };
+    println!("opened {} serial {}, hw {}, fw {}; {front}", info.product, info.serial, info.hw_revision, info.fw_version);
 
     let mut file = out.as_deref().map(std::fs::File::create).transpose()?.map(std::io::BufWriter::new);
     let mut buf = vec![Complex::new(0.0f32, 0.0); 1 << 16];

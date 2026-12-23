@@ -20,6 +20,8 @@ pub mod audio;
 pub mod file;
 #[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf", feature = "fobos"))]
 mod pump;
+#[cfg(feature = "fobos")]
+pub mod realddc;
 #[cfg(feature = "soapy")]
 pub mod soapy;
 pub mod soapy_runtime;

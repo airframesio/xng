@@ -577,7 +577,7 @@ enum Command {
         /// "driver=airspyhf,serial=..." (native backend when built with
         /// --features airspy/airspyhf/hackrf/fobos; add backend=soapy to
         /// override). SoapySDR devices also take antenna=NAME, ppm=N (frequency
-        /// correction; native Airspy R2/Mini, HackRF and Fobos SDR too), offset=FREQ (a frequency converter in front of the
+        /// correction; native Airspy R2/Mini, HackRF and Fobos SDR too; on a Fobos SDR antenna=HF1 or HF2 takes an HF input), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham
         /// It Up; negative, or downconverter=FREQ, for a downconverter),
         /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting).
