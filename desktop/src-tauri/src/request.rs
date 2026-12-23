@@ -216,6 +216,12 @@ impl SessionRequest {
                 Err(e) => tracing::warn!("iridium satmap disabled: {e}"),
             }
         }
+        // Several AIS networks: targets separated by commas, checked like
+        // `--nmea-udp` so a typo is reported before the session starts.
+        let nmea_udp = match nonempty(&o.nmea_udp) {
+            Some(v) => outputs::nmea_udp::parse_list(&v).map_err(|e| anyhow::anyhow!("NMEA UDP: {e}"))?,
+            None => Vec::new(),
+        };
         Ok(OutputConfig {
             console: ConsoleFormat::Off,
             jsonl: nonempty(&o.jsonl).map(PathBuf::from),
@@ -225,10 +231,7 @@ impl SessionRequest {
             sbs: nonempty(&o.sbs),
             beast: nonempty(&o.beast),
             nmea_tcp: nonempty(&o.nmea_tcp),
-            // Several AIS networks: targets separated by commas.
-            nmea_udp: nonempty(&o.nmea_udp)
-                .map(|v| nonempty_list(&v.split(',').map(str::to_owned).collect::<Vec<_>>()))
-                .unwrap_or_default(),
+            nmea_udp,
             nmea_tag_blocks: o.nmea_tag_blocks,
             gsmtap: nonempty(&o.gsmtap),
             iridium_satmap: satmap,

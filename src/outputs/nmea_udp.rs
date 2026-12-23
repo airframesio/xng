@@ -3,7 +3,9 @@
 //! alongside the pull-style TCP server. Several targets (`--nmea-udp a,b`,
 //! `nmea-udp = [..]`) each get their own task and every sentence. Names
 //! are looked up when the output starts and every few minutes, not per
-//! sentence, and a target that keeps failing warns once a minute.
+//! sentence (later lookups run in the background while sentences keep
+//! going to the known address), and a target that keeps failing warns once
+//! a minute.
 //! Optionally prefixes each sentence with an NMEA tag-block
 //! (`\s:<station>,c:<unix_ts>*HH\`).
 
@@ -69,6 +71,9 @@ struct Target {
     socket: Option<(UdpSocket, SocketAddr)>,
     resolved_at: Option<Instant>,
     retry_at: Option<Instant>,
+    /// A lookup running in the background; sentences keep going to the
+    /// address already known until it ends.
+    lookup: Option<tokio::task::JoinHandle<std::io::Result<SocketAddr>>>,
     /// Lookups and sends warn separately: a send that works on the address
     /// already known doesn't mean the lookup works again.
     lookup_warn: Quiet,
@@ -82,6 +87,7 @@ impl Target {
             socket: None,
             resolved_at: None,
             retry_at: None,
+            lookup: None,
             lookup_warn: Quiet::default(),
             send_warn: Quiet::default(),
         }
@@ -97,10 +103,15 @@ impl Target {
             || self.resolved_at.is_none_or(|t| now.duration_since(t) >= RESOLVE_EVERY)
     }
 
-    /// Look the name up. Times are taken after the lookup, so a slow lookup
-    /// still waits [`RETRY_AFTER`] before the next one.
+    /// Look the name up and wait for it (when the output starts).
     async fn refresh(&mut self) {
         let found = resolve(&self.name).await;
+        self.apply(found).await;
+    }
+
+    /// Use a lookup's answer. Times are taken after the lookup ended, so a
+    /// slow lookup still waits [`RETRY_AFTER`] before the next one.
+    async fn apply(&mut self, found: std::io::Result<SocketAddr>) {
         let addr = match found {
             Ok(addr) => addr,
             // A failed lookup keeps the address it had, if any.
@@ -138,6 +149,19 @@ impl Target {
         self.retry_at = None;
     }
 
+    /// Start a lookup in the background when one is due, and use the answer
+    /// of one that has ended. A system lookup can take many seconds to
+    /// fail, and waiting for it would leave this target's receiver behind.
+    async fn poll_lookup(&mut self) {
+        if let Some(task) = self.lookup.take_if(|t| t.is_finished()) {
+            let found = task.await.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+            self.apply(found).await;
+        } else if self.lookup.is_none() && self.due(Instant::now()) {
+            let name = self.name.clone();
+            self.lookup = Some(tokio::spawn(async move { resolve(&name).await }));
+        }
+    }
+
     /// Wait [`RETRY_AFTER`] from `now` before the next lookup. Failures
     /// while waiting don't push it further out.
     fn backoff(&mut self, now: Instant) {
@@ -147,9 +171,7 @@ impl Target {
     }
 
     async fn send(&mut self, line: &[u8]) -> bool {
-        if self.due(Instant::now()) {
-            self.refresh().await;
-        }
+        self.poll_lookup().await;
         let Some((sock, addr)) = &self.socket else { return false };
         let addr = *addr;
         match sock.send_to(line, addr).await {
@@ -221,6 +243,19 @@ pub fn check_target(t: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     crate::outputs::beast_in::check_addr(t)
+}
+
+/// A comma-separated target list as typed in the desktop app: each target
+/// checked like `--nmea-udp`, blanks dropped.
+pub fn parse_list(text: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for t in text.split(',') {
+        let t = check_target(t)?;
+        if !t.is_empty() {
+            out.push(t);
+        }
+    }
+    Ok(out)
 }
 
 /// The targets to send to: trimmed (`--nmea-udp "a, b"` leaves a space
@@ -342,6 +377,40 @@ mod tests {
         assert_eq!(t.socket.as_ref().map(|(_, a)| *a), Some(known), "old address kept");
         assert!(t.send(b"!AIVDM\r\n").await, "still sends to it");
         assert!(t.lookup_warn.failing, "a working send doesn't clear the lookup warning");
+    }
+
+    // A lookup that is due runs in the background: the sentence still goes
+    // to the address already known, without waiting for it.
+    #[tokio::test]
+    async fn a_due_lookup_does_not_hold_up_sending() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let known = listener.local_addr().unwrap();
+        let mut t = Target::new(known.to_string());
+        t.socket = Some((UdpSocket::bind("0.0.0.0:0").await.unwrap(), known));
+        t.resolved_at = Some(Instant::now() - RESOLVE_EVERY);
+        assert!(t.send(b"!AIVDM\r\n").await, "sent to the known address");
+        assert!(t.lookup.is_some(), "lookup started in the background");
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(2), listener.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[..n], b"!AIVDM\r\n");
+        // Once it ends, the next send uses its answer.
+        while !t.lookup.as_ref().unwrap().is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let before = t.resolved_at.unwrap();
+        assert!(t.send(b"!AIVDM\r\n").await);
+        assert!(t.lookup.is_none());
+        assert!(t.resolved_at.unwrap() > before, "answer used");
+    }
+
+    #[test]
+    fn the_desktop_list_is_checked_like_the_flag() {
+        assert_eq!(
+            parse_list("5.9.207.224:10412, data.aishub.net:2345,").unwrap(),
+            vec!["5.9.207.224:10412".to_string(), "data.aishub.net:2345".into()]
+        );
+        assert!(parse_list("data.aishub.net").is_err(), "no port");
+        assert!(parse_list("a:1,b:0").is_err(), "port 0");
     }
 
     #[test]
