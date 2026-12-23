@@ -330,6 +330,9 @@ struct OutputOpts {
     /// (e.g. 0.0.0.0:30005)
     #[arg(long)]
     beast: Option<String>,
+    /// Show a remote Beast feed (HOST:PORT) on the web dashboard only; needs --http. Never forwarded to any output
+    #[arg(long, value_parser = outputs::beast_in::check_addr)]
+    beast_in: Option<String>,
     /// Serve raw NMEA AIVDM over TCP (e.g. 0.0.0.0:10110)
     #[arg(long)]
     nmea_tcp: Option<String>,
@@ -527,6 +530,7 @@ impl OutputOpts {
                 gsmtap: self.gsmtap.clone(),
                 iridium_satmap: self.iridium_satmap.clone(),
                 http: self.http.clone(),
+                beast_in: self.beast_in.clone(),
                 map: Default::default(),
                 mqtt: self.mqtt.clone(),
                 mqtt_topic: self.mqtt_topic.clone(),
@@ -1087,6 +1091,7 @@ fn main() -> anyhow::Result<()> {
                         gsmtap: None,
                         iridium_satmap: None,
                         http: None,
+                        beast_in: None,
                         map: Default::default(),
                         mqtt: None,
                         mqtt_topic: "xng".into(),
@@ -1347,5 +1352,12 @@ mod tests {
             assert!(fed(&["--airframes-drones"], mode), "{mode:?} not fed");
             assert!(!fed(&[], mode), "{mode:?} fed without --airframes-drones");
         }
+    }
+
+    #[test]
+    fn beast_in_flag_needs_a_host_and_a_port() {
+        let parse = |a: &str| Cli::try_parse_from(["xng", "extern", "--format", "acarsdec", "--beast-in", a]);
+        assert!(parse("pi.local:30005").is_ok());
+        assert!(parse("pi.local").is_err());
     }
 }

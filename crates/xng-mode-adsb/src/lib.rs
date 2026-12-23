@@ -19,7 +19,7 @@ pub mod synth;
 use chrono::Utc;
 use decode::{Cpr, PosTrust};
 use num_complex::Complex;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
 
 /// CPR pairing window (Annex 10: even/odd frames within 10 s).
@@ -57,6 +57,11 @@ pub struct AdsbDecoder {
     /// Receiver location: reference for surface-position CPR (and a
     /// fallback reference for the first airborne fix of an aircraft).
     receiver: Option<(f64, f64)>,
+    /// Synthetic validator position for [`Self::process_frame`].
+    frame_pos: usize,
+    /// Validator position → arrival time of a [`Self::process_frame`] frame
+    /// that may still be held, to place it when it is released.
+    held_at: HashMap<usize, f64>,
 }
 
 impl AdsbDecoder {
@@ -69,6 +74,8 @@ impl AdsbDecoder {
             samples_seen: 0,
             track: HashMap::new(),
             receiver: None,
+            frame_pos: 0,
+            held_at: HashMap::new(),
         })
     }
 
@@ -82,6 +89,8 @@ impl AdsbDecoder {
             samples_seen: 0,
             track: HashMap::new(),
             receiver: None,
+            frame_pos: 0,
+            held_at: HashMap::new(),
         })
     }
 
@@ -95,24 +104,68 @@ impl AdsbDecoder {
         let now = self.samples_seen as f64 / self.input_rate;
         let mut frames = self.demod.process(input);
         for f in &mut frames {
-            if let Some(cpr) = f.cpr {
-                // Per-fix integrity containment radius (metres): the
-                // NUCp/NIC `nuc_p_radius_m` the position decoder folds into
-                // adsb_status for this very frame. Used to bound how far a
-                // locally-referenced decode may sit from the last good fix
-                // before it is downgraded / rejected (ADSB-7).
-                let rc_m = f
-                    .adsb_status
-                    .as_ref()
-                    .and_then(|s| s.get("nuc_p_radius_m"))
-                    .and_then(serde_json::Value::as_u64)
-                    .map(|v| v as u32);
-                let resolved = self.resolve_position(f.icao, cpr, now, rc_m);
-                f.position = resolved.map(|(lat, lon, _)| (lat, lon));
-                f.trust = resolved.map(|(_, _, t)| t);
-            }
+            self.locate(f, now);
         }
         frames
+    }
+
+    /// Decode one frame demodulated elsewhere (e.g. a Beast feed).
+    /// `now_secs` is any monotonic clock in seconds. Returns zero, one or
+    /// two frames: a first sighting is held until a second confirms it.
+    pub fn process_frame(
+        &mut self,
+        bytes: &[u8],
+        now_secs: f64,
+        level_dbfs: f32,
+    ) -> Vec<frame::AdsbFrame> {
+        // DF16 and up are 112 bits, the rest 56.
+        let len = if bytes.first().is_some_and(|b| b & 0x80 != 0) { 14 } else { 7 };
+        if bytes.len() != len {
+            return Vec::new();
+        }
+        // A step of 16 clears the validator's minimum sighting gap, so
+        // every frame counts as a separate transmission.
+        self.frame_pos = self.frame_pos.wrapping_add(16);
+        let got = self.demod.validator.validate(bytes, level_dbfs, self.frame_pos);
+        self.held_at.insert(self.frame_pos, now_secs);
+        let released: Vec<_> = self.demod.validator.released.drain(..).collect();
+        let mut frames = Vec::new();
+        for (pos, mut f) in released {
+            // Its own arrival time: a stale CPR half must not look fresh.
+            let at = self.held_at.remove(&pos).unwrap_or(now_secs);
+            self.locate(&mut f, at);
+            frames.push(f);
+        }
+        if let Some(mut f) = got {
+            self.locate(&mut f, now_secs);
+            frames.push(f);
+        }
+        // Forget frames the validator no longer holds (it holds at most 64).
+        if self.held_at.len() > 128 {
+            let held: HashSet<usize> = self.demod.validator.held_positions().collect();
+            self.held_at.retain(|pos, _| held.contains(pos));
+        }
+        frames
+    }
+
+    /// Fill in a frame's position from its CPR report, if it has one.
+    fn locate(&mut self, f: &mut frame::AdsbFrame, now: f64) {
+        if let Some(cpr) = f.cpr {
+            // Per-fix integrity containment radius (metres): the
+            // NUCp/NIC `nuc_p_radius_m` the position decoder folds into
+            // adsb_status for this very frame. Used to bound how far a
+            // locally-referenced decode may sit from the last good fix
+            // before it is downgraded / rejected (ADSB-7).
+            let rc_m = f
+                .adsb_status
+                .as_ref()
+                .and_then(|s| s.get("nuc_p_radius_m"))
+                .and_then(serde_json::Value::as_u64)
+                .map(|v| v as u32);
+            let resolved = self.resolve_position(f.icao, cpr, now, rc_m);
+            f.position = resolved.map(|(lat, lon, _)| (lat, lon));
+            f.trust = resolved.map(|(_, _, t)| t);
+        }
     }
 
     /// Resolve a CPR report into a *graded* position: locally against the
@@ -339,6 +392,60 @@ mod tracker_tests {
         assert_eq!(dec.resolve_position(0x40621D, EVEN, 0.0, None), None);
         // 60 s later: outside the 10 s pairing window, no reference.
         assert_eq!(dec.resolve_position(0x40621D, ODD, 60.0, None), None);
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+    const EVEN_HEX: &str = "8D40621D58C382D690C8AC2863A7";
+    const ODD_HEX: &str = "8D40621D58C386435CC412692AD6";
+
+    #[test]
+    fn process_frame_resolves_a_position_from_an_even_odd_pair() {
+        let mut dec = AdsbDecoder::new_live(2_000_000.0).unwrap();
+        assert!(dec.process_frame(&hex(EVEN_HEX), 0.0, -10.0).is_empty());
+        let got = dec.process_frame(&hex(ODD_HEX), 1.0, -10.0);
+        assert_eq!(got.len(), 2);
+        let (lat, lon) = got[1].position.expect("position");
+        assert!((lat - 52.266).abs() < 0.01 && (lon - 3.939).abs() < 0.01, "{lat} {lon}");
+    }
+
+    #[test]
+    fn process_frame_does_not_pair_a_held_frame_with_a_stale_one() {
+        let mut dec = AdsbDecoder::new_live(2_000_000.0).unwrap();
+        assert!(dec.process_frame(&hex(EVEN_HEX), 0.0, -10.0).is_empty());
+        // 60 s later: the held even half keeps its own arrival time.
+        let got = dec.process_frame(&hex(ODD_HEX), 60.0, -10.0);
+        assert_eq!(got.len(), 2);
+        assert!(got.iter().all(|f| f.position.is_none()), "{got:?}");
+    }
+
+    #[test]
+    fn process_frame_keeps_held_frame_times_bounded() {
+        let mut dec = AdsbDecoder::new_live(2_000_000.0).unwrap();
+        for icao in 1u32..=1000 {
+            let mut f = hex(EVEN_HEX);
+            f[1..4].copy_from_slice(&icao.to_be_bytes()[1..]);
+            let parity = xng_dsp::checksum::mode_s_crc(&f[..11]).to_be_bytes();
+            f[11..].copy_from_slice(&parity[1..]);
+            assert!(dec.process_frame(&f, f64::from(icao), -10.0).is_empty());
+        }
+        assert!(dec.held_at.len() <= 128, "{}", dec.held_at.len());
+    }
+
+    #[test]
+    fn process_frame_ignores_bad_parity_and_wrong_lengths() {
+        let mut dec = AdsbDecoder::new_live(2_000_000.0).unwrap();
+        let mut bad = hex(EVEN_HEX);
+        bad[5] ^= 0xFF;
+        // Seven bytes claiming DF17, with parity that checks out.
+        let mut short = hex("8D40621D000000");
+        let parity = xng_dsp::checksum::mode_s_crc(&short[..4]).to_be_bytes();
+        short[4..].copy_from_slice(&parity[1..]);
+        for f in [bad, short, vec![], vec![0x8D]] {
+            assert!(dec.process_frame(&f, 0.0, -10.0).is_empty());
+            assert!(dec.process_frame(&f, 0.1, -10.0).is_empty());
+        }
     }
 }
 

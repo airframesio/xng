@@ -10,7 +10,7 @@
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::broadcast;
 use xng_types::{Message, MessageBody};
@@ -118,6 +118,13 @@ struct Dash {
     started: u64,
     /// Static per-session descriptors (SDR, mode, tuning) for status.
     sessions: Vec<Value>,
+    /// Aircraft from the `--beast-in` feed, in a store of their own so they
+    /// stay out of the exports, message log, counts and alerts.
+    remote: Option<Box<Dash>>,
+    /// In the remote store: unix secs of the last expiry sweep from the feed.
+    swept: u64,
+    /// In the remote store: records are keyed by ICAO address alone.
+    by_address: bool,
 }
 
 impl Dash {
@@ -1095,10 +1102,12 @@ fn merge_aircraft(
     if let Some(i) = &ids.icao {
         tokens.push(format!("ic:{i}"));
     }
-    if let Some(r) = &ids.reg {
+    // In the remote store, two addresses sending one callsign or registration
+    // are two aircraft.
+    if let Some(r) = ids.reg.as_ref().filter(|_| !d.by_address) {
         tokens.push(format!("rg:{r}"));
     }
-    if let Some(f) = &ids.flight {
+    if let Some(f) = ids.flight.as_ref().filter(|_| !d.by_address) {
         tokens.push(format!("fl:{f}"));
     }
     if tokens.is_empty() {
@@ -1170,6 +1179,8 @@ fn merge_aircraft(
         o.insert(k.clone(), v.clone());
     }
     if let Some((la, lo)) = pos {
+        // `seen` is the last message; the page compares position times.
+        o.insert("pos_seen".into(), json!(now_s()));
         push_trail(o, la, lo);
     }
 
@@ -1242,6 +1253,22 @@ fn is_link_housekeeping(m: &Message) -> bool {
         &m.body,
         MessageBody::Iridium { kind, .. } if matches!(kind.as_str(), "sync" | "ida" | "itl")
     )
+}
+
+fn update_remote(d: &mut Dash, m: &Message) {
+    if let Some(remote) = &mut d.remote {
+        remote.by_address = true;
+        // `snapshot_value` expires too, but an unattended station is never
+        // polled. Sweep first: a report must not renew an expired row.
+        let now = now_s();
+        if now.saturating_sub(remote.swept) >= 60 {
+            expire_aircraft(remote, now.saturating_sub(EXPIRE_S));
+            remote.swept = now;
+        }
+        update(remote, m);
+        // Remote alerts are never shown, and nothing would expire them.
+        remote.alerts.clear();
+    }
 }
 
 fn update(d: &mut Dash, m: &Message) {
@@ -2002,15 +2029,23 @@ fn snapshot(d: &mut Dash) -> String {
     snapshot_value(d, true).to_string()
 }
 
+/// Drop aircraft not heard since `cutoff`.
+fn expire_aircraft(d: &mut Dash, cutoff: u64) {
+    d.aircraft.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
+    // Drop identifier-index entries whose master aircraft has expired.
+    let live: std::collections::HashSet<String> = d.aircraft.keys().cloned().collect();
+    d.ac_index.retain(|_, mid| live.contains(mid));
+}
+
 /// Expire stale entities and build the `/api/state` document. With
 /// `include_messages` false the (large) recent-message log is left out —
 /// embedders that stream messages separately poll only the entities.
 fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
     let cutoff = now_s().saturating_sub(EXPIRE_S);
-    d.aircraft.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
-    // Drop identifier-index entries whose master aircraft has expired.
-    let live: std::collections::HashSet<String> = d.aircraft.keys().cloned().collect();
-    d.ac_index.retain(|_, mid| live.contains(mid));
+    expire_aircraft(d, cutoff);
+    if let Some(remote) = &mut d.remote {
+        expire_aircraft(remote, cutoff);
+    }
     d.vessels.retain(|_, v| v["seen"].as_u64().unwrap_or(0) >= cutoff);
     let sat_cut = now_s().saturating_sub(SAT_EXPIRE_S);
     let ring_cut = now_s().saturating_sub(RING_EXPIRE_S);
@@ -2054,6 +2089,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
             .unwrap_or_else(|| json!([])),
         "receiver_estimate": d.receiver_estimate,
         "aircraft": d.aircraft.values().collect::<Vec<_>>(),
+        "remote_aircraft": d.remote.as_ref().map(|r| r.aircraft.values().collect::<Vec<_>>()),
         "vessels": d.vessels.values().collect::<Vec<_>>(),
         "beacons": d.beacons.values().collect::<Vec<_>>(),
         "trains": d.trains.values().collect::<Vec<_>>(),
@@ -2399,8 +2435,12 @@ pub async fn run(
     station: String,
     sessions: Vec<Value>,
     map: crate::outputs::map::MapConfig,
+    beast_in: Option<String>,
 ) -> std::io::Result<()> {
-    let state = Arc::new(Mutex::new(Dash::new(station, sessions)));
+    let mut dash = Dash::new(station.clone(), sessions);
+    // Set before the listener, so the first poll already offers the toggle.
+    dash.remote = beast_in.is_some().then(Box::default);
+    let state = Arc::new(Mutex::new(dash));
 
     // HTTP listener.
     let listener = tokio::net::TcpListener::bind(&addr).await?;
@@ -2520,6 +2560,14 @@ pub async fn run(
         }
     });
 
+    // The remote feed goes straight into the dashboard, never onto the bus.
+    let remote = beast_in.map(|addr| {
+        let state = state.clone();
+        let sink = move |m: Message| update_remote(&mut state.lock().unwrap(), &m);
+        let (idle, retry) = (Duration::from_secs(90), Duration::from_secs(5));
+        tokio::spawn(crate::outputs::beast_in::run(addr, station, idle, retry, sink))
+    });
+
     // Bus consumer.
     loop {
         match rx.recv().await {
@@ -2529,6 +2577,9 @@ pub async fn run(
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
+    }
+    if let Some(task) = remote {
+        task.abort();
     }
     Ok(())
 }
@@ -3040,6 +3091,180 @@ mod tests {
                 sdr: None,
                 channel: None,
             },
+        }
+    }
+
+    #[test]
+    fn pos_seen_is_the_time_of_the_last_position_not_the_last_message() {
+        let mut d = Dash::default();
+        update(&mut d, &mode_s("40621D", Some((52.26, 3.93))));
+        assert!(d.aircraft["40621D"]["pos_seen"].as_u64().is_some());
+        d.aircraft.get_mut("40621D").unwrap()["pos_seen"] = json!(1);
+        update(&mut d, &mode_s("40621D", None));
+        assert_eq!(d.aircraft["40621D"]["pos_seen"], 1);
+        update(&mut d, &mode_s("40621D", Some((52.26, 3.93))));
+        assert!(d.aircraft["40621D"]["pos_seen"].as_u64().unwrap() > 1);
+    }
+
+    fn mode_s(icao: &str, pos: Option<(f64, f64)>) -> Message {
+        msg(
+            Mode::Adsb,
+            MessageBody::ModeS {
+                df: 17,
+                icao: Some(icao.into()),
+                callsign: None,
+                altitude_ft: Some(38000),
+                squawk: None,
+                lat: pos.map(|p| p.0),
+                lon: pos.map(|p| p.1),
+                speed_kt: None,
+                speed_type: None,
+                track_deg: None,
+                vertical_rate_fpm: None,
+                comm_b: None,
+                adsb_status: None,
+            },
+        )
+    }
+
+    #[test]
+    fn an_unpolled_remote_store_still_expires() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        update(&mut d, &mode_s("AAAAAA", None));
+        d.aircraft.get_mut("AAAAAA").unwrap()["seen"] = json!(0);
+        update_remote(&mut d, &mode_s("111111", None));
+        d.remote.as_mut().unwrap().aircraft.get_mut("111111").unwrap()["seen"] = json!(0);
+        update_remote(&mut d, &mode_s("222222", None));
+        // Swept under a minute ago: not again yet.
+        assert_eq!(d.remote.as_ref().unwrap().aircraft.len(), 2);
+        d.remote.as_mut().unwrap().swept = now_s() - 60;
+        update_remote(&mut d, &mode_s("222222", None));
+        let left: Vec<&String> = d.remote.as_ref().unwrap().aircraft.keys().collect();
+        assert_eq!(left, ["222222"]);
+        assert!(d.aircraft.contains_key("AAAAAA"), "the local store is left to the poll");
+    }
+
+    // After a quiet spell, the first report of an expired aircraft must not
+    // renew its row (and the old position and trail) before the sweep looks.
+    #[test]
+    fn a_report_after_a_quiet_spell_does_not_renew_an_expired_track() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        update_remote(&mut d, &mode_s("111111", Some((10.0, 20.0))));
+        let remote = d.remote.as_mut().unwrap();
+        assert_eq!(remote.aircraft["111111"]["lat"], 10.0);
+        remote.aircraft.get_mut("111111").unwrap()["seen"] = json!(now_s() - EXPIRE_S - 1);
+        remote.swept = now_s() - 60;
+        update_remote(&mut d, &mode_s("111111", None));
+        let row = &d.remote.as_ref().unwrap().aircraft["111111"];
+        assert!(row.get("lat").is_none(), "the old position came back: {row}");
+    }
+
+    #[test]
+    fn remote_aircraft_sharing_a_callsign_stay_separate() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        for icao in ["111111", "222222"] {
+            let mut m = mode_s(icao, None);
+            if let MessageBody::ModeS { callsign, .. } = &mut m.body {
+                *callsign = Some("TEST123".into());
+            }
+            update_remote(&mut d, &m);
+        }
+        let remote = &d.remote.as_ref().unwrap().aircraft;
+        assert_eq!(remote.len(), 2, "{remote:?}");
+        for icao in ["111111", "222222"] {
+            assert_eq!(remote[icao]["flight"], "TEST123");
+        }
+    }
+
+    /// The dashboard's `withRemote`, run under node on three aircraft: the
+    /// remote message is newer and carries a newer position, newer without one,
+    /// and older than the local one. `None` only when node is not installed;
+    /// anything else that goes wrong fails the test.
+    fn merged_ages() -> Option<Vec<Value>> {
+        use std::io::Write;
+        let start = PAGE.find("function withRemote(").expect("the page defines withRemote");
+        let end = start + PAGE[start..].find("\n}").expect("withRemote ends at a closing brace in column 0") + 2;
+        let script = format!(
+            "{}\nconst row = (icao, seen, pos_seen, lat) => ({{ icao, seen, pos_seen, lat, lon: lat }});\n\
+             const local = [row('A', 100, 100, 1), row('B', 100, 100, 1), row('C', 300, 300, 1)];\n\
+             const remote = [row('A', 340, 340, 2), row('B', 340, 50, 2), row('C', 100, 100, 2)];\n\
+             console.log(JSON.stringify(withRemote(local, remote)));",
+            &PAGE[start..end]
+        );
+        let mut node = std::process::Command::new("node")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .ok()?;
+        node.stdin.take().expect("piped stdin").write_all(script.as_bytes()).expect("write the script to node");
+        let out = node.wait_with_output().expect("wait for node");
+        assert!(out.status.success(), "withRemote did not run");
+        Some(serde_json::from_slice(&out.stdout).expect("withRemote printed JSON"))
+    }
+
+    #[test]
+    fn a_merged_aircraft_is_as_new_as_its_newest_message() {
+        let Some(rows) = merged_ages() else {
+            eprintln!("skipped: node is not installed");
+            return;
+        };
+        let at = |i: usize| (rows[i]["seen"].as_u64(), rows[i]["pos_seen"].as_u64(), rows[i]["lat"].as_u64());
+        // A newer remote position: its age, position and time.
+        assert_eq!(at(0), (Some(340), Some(340), Some(2)));
+        // A newer remote message without a position: the age moves, the position does not.
+        assert_eq!(at(1), (Some(340), Some(100), Some(1)));
+        // An older remote message changes nothing.
+        assert_eq!(at(2), (Some(300), Some(300), Some(1)));
+    }
+
+    #[test]
+    fn remote_emergencies_are_not_kept() {
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        let mut m = mode_s("111111", None);
+        if let MessageBody::ModeS { squawk, .. } = &mut m.body {
+            *squawk = Some("7700".into());
+        }
+        update_remote(&mut d, &m);
+        let remote = d.remote.as_ref().unwrap();
+        assert!(remote.alerts.is_empty(), "{:?}", remote.alerts);
+        assert!(d.alerts.is_empty(), "{:?}", d.alerts);
+        // The same message from this station's own receiver does alert.
+        update(&mut d, &m);
+        assert_eq!(d.alerts.len(), 1);
+    }
+
+    #[test]
+    fn remote_aircraft_reach_only_the_remote_list() {
+        assert!(snapshot_value(&mut Dash::default(), true)["remote_aircraft"].is_null());
+        let mut d = Dash { remote: Some(Box::default()), ..Dash::default() };
+        let m = msg(
+            Mode::Adsb,
+            MessageBody::ModeS {
+                df: 17,
+                icao: Some("40621D".into()),
+                callsign: None,
+                altitude_ft: Some(38000),
+                squawk: Some("7700".into()),
+                lat: Some(52.26),
+                lon: Some(3.93),
+                speed_kt: None,
+                speed_type: None,
+                track_deg: None,
+                vertical_rate_fpm: None,
+                comm_b: None,
+                adsb_status: None,
+            },
+        );
+        update_remote(&mut d, &m);
+        let snap = snapshot_value(&mut d, true);
+        assert_eq!(snap["remote_aircraft"][0]["icao"], "40621D");
+        for k in ["aircraft", "messages", "alerts"] {
+            assert_eq!(snap[k], json!([]), "{k}");
+        }
+        assert_eq!(snap["totals"], json!({}));
+        for out in [aircraft_json(&d, None), export_geojson(&d), export_gpx(&d), export_kml(&d)] {
+            assert!(!out.to_uppercase().contains("40621D"), "{out}");
         }
     }
 

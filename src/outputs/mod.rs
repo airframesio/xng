@@ -12,6 +12,7 @@ pub mod airband_web;
 pub mod airframes;
 pub mod airframes_quic;
 pub mod beast;
+pub mod beast_in;
 #[cfg(feature = "opus")]
 pub mod atc_feed;
 pub mod console;

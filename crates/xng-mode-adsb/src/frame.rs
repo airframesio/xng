@@ -176,6 +176,11 @@ impl FrameValidator {
         }
     }
 
+    /// Positions of the first sightings still waiting for a second.
+    pub(crate) fn held_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.pending.values().map(|&(_, _, pos, _)| pos)
+    }
+
     /// Whether a candidate with downlink format `df` could validate at
     /// all: lets the demod skip decoding the rest of a frame the CRC
     /// layer would drop anyway.
