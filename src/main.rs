@@ -584,7 +584,9 @@ enum Command {
         /// It Up; negative, or downconverter=FREQ, for a downconverter),
         /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting).
         /// Airspy R2/Mini take linearity=N or sensitivity=N (0-21), or
-        /// lna=N,mixer=N,vga=N, which win over --gain
+        /// lna=N,mixer=N,vga=N, which win over --gain. A native LimeSDR
+        /// (driver=lime, --features limesdr) takes antenna=LNAH|LNAL|LNAW,
+        /// bandwidth=FREQ, ppm=N, channel=N and calibrate=0
         #[arg(long, default_value = "")]
         sdr: String,
         /// Tuner gain in dB (hardware AGC when omitted)

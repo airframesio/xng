@@ -1,7 +1,7 @@
 //! `xng devices` — enumerate SDR hardware.
 //!
-//! Native backends (libairspy/libairspyhf, and the bladeRF, Pluto and USRP
-//! ones of `sdr_open_native`) are listed first when compiled in;
+//! Native backends (libairspy/libairspyhf, LimeSuite, and the bladeRF, Pluto
+//! and USRP ones of `sdr_open_native`) are listed first when compiled in;
 //! SoapySDR enumeration follows and honors the filter string. A device with
 //! both a native backend and a Soapy module installed appears in both lists —
 //! the native line shows the exact `--sdr` args that select the native path.
@@ -13,8 +13,8 @@ pub struct DeviceEntry {
     pub selector: String,
     /// Human-readable name (the device's label, or its driver).
     pub label: String,
-    /// Backend that serves it: "airspy", "airspyhf", "bladerf", "pluto",
-    /// "usrp" or "soapysdr".
+    /// Backend that serves it: "airspy", "airspyhf", "limesdr", "bladerf",
+    /// "pluto", "usrp" or "soapysdr".
     pub backend: &'static str,
 }
 
@@ -45,6 +45,7 @@ fn soapy_or_native<T>(found: anyhow::Result<Vec<T>>, have_native: bool) -> anyho
     feature = "soapy",
     feature = "airspy",
     feature = "airspyhf",
+    feature = "limesdr",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -65,6 +66,14 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             selector: format!("driver=airspyhf,serial={sn:016X}"),
             label: format!("Airspy HF+ {sn:016X}"),
             backend: "airspyhf",
+        });
+    }
+    #[cfg(feature = "limesdr")]
+    for d in xng_sdr::limesdr::enumerate()? {
+        out.push(DeviceEntry {
+            selector: format!("driver=lime,serial={}", d.serial),
+            label: format!("{} {}", d.name, d.serial),
+            backend: "limesdr",
         });
     }
     for (selector, label, backend) in crate::sdr_open_native::list() {
@@ -90,6 +99,7 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     feature = "soapy",
     feature = "airspy",
     feature = "airspyhf",
+    feature = "limesdr",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -102,6 +112,7 @@ pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     feature = "soapy",
     feature = "airspy",
     feature = "airspyhf",
+    feature = "limesdr",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -114,6 +125,7 @@ pub fn run(_filter: &str) -> anyhow::Result<()> {
     feature = "soapy",
     feature = "airspy",
     feature = "airspyhf",
+    feature = "limesdr",
     feature = "bladerf",
     feature = "pluto",
     feature = "usrp"
@@ -128,6 +140,10 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     #[cfg(feature = "airspyhf")]
     for sn in xng_sdr::airspyhf::enumerate()? {
         lines.push(format!("driver=airspyhf,serial={sn:016X} (native libairspyhf)"));
+    }
+    #[cfg(feature = "limesdr")]
+    for d in xng_sdr::limesdr::enumerate()? {
+        lines.push(format!("driver=lime,serial={} {} (native LimeSuite)", d.serial, d.name));
     }
     for (selector, label, backend) in crate::sdr_open_native::list() {
         lines.push(format!("{selector} {label} (native {backend})"));

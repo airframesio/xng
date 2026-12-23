@@ -128,6 +128,11 @@ airspy = ["xng-sdr/airspy"]
 airspyhf = ["xng-sdr/airspyhf"]
 # Native HackRF One / Pro support (libhackrf).
 hackrf = ["xng-sdr/hackrf"]
+# Native LimeSDR-USB / LimeSDR Mini support (LimeSuite).
+limesdr = ["xng-sdr/limesdr"]
+# The native LimeSDR backend on LimeSuiteNG instead of LimeSuite: every
+# board above plus the LimeSDR XTRX. Use one or the other.
+limesdr-ng = ["limesdr", "xng-sdr/limesdr-ng"]
 # Native bladeRF support (libbladeRF).
 bladerf = ["xng-sdr/bladerf"]
 # Native ADALM-Pluto support (libiio).

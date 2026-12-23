@@ -48,6 +48,13 @@ fn main() {
     link("CARGO_FEATURE_AIRSPY", "libairspy", "airspy");
     link("CARGO_FEATURE_AIRSPYHF", "libairspyhf", "airspyhf");
     link("CARGO_FEATURE_HACKRF", "libhackrf", "hackrf");
+    // LimeSuiteNG ships the same C API in its own library; it has no .pc
+    // file for it, so the fallback paths (or RUSTFLAGS -L) find it.
+    if std::env::var_os("CARGO_FEATURE_LIMESDR_NG").is_some() {
+        link("CARGO_FEATURE_LIMESDR_NG", "limesuiteng-legacyapi", "limesuiteng-legacyapi");
+    } else {
+        link("CARGO_FEATURE_LIMESDR", "LimeSuite", "LimeSuite");
+    }
     link("CARGO_FEATURE_BLADERF", "libbladeRF", "bladeRF");
     link("CARGO_FEATURE_PLUTO", "libiio", "iio");
     link_alone("CARGO_FEATURE_USRP", "uhd", "uhd");
