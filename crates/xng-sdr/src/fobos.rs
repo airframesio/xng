@@ -342,6 +342,9 @@ struct StreamStats {
     transfers: AtomicU64,
     /// Samples dropped this side: transfers that found the channel full.
     chan_dropped: AtomicU64,
+    /// HF inputs: raw samples dropped that do not yet make up a whole
+    /// output sample, carried to the next dropped transfer.
+    drop_rem: AtomicU64,
     /// Transfers still to throw away after a retune (old-frequency samples).
     skip: AtomicU64,
     /// Held by the callback from its skip check through its send, and by a
@@ -435,7 +438,14 @@ unsafe extern "C" fn rx_callback(buf: *mut f32, buf_length: u32, ctx: *mut c_voi
     let dropped = match &ctx.sink {
         Sink::Iq(tx) => if tx.try_send(convert(raw)).is_err() { n as u64 } else { 0 },
         Sink::Real { tx, channel, decim } => {
-            if tx.try_send(one_channel(raw, *channel)).is_err() { n as u64 / decim } else { 0 }
+            if tx.try_send(one_channel(raw, *channel)).is_err() {
+                // Only this callback touches `drop_rem`.
+                let raw_lost = ctx.stats.drop_rem.load(Ordering::Relaxed) + n as u64;
+                ctx.stats.drop_rem.store(raw_lost % decim, Ordering::Relaxed);
+                raw_lost / decim
+            } else {
+                0
+            }
         }
     };
     ctx.stats.chan_dropped.fetch_add(dropped, Ordering::Relaxed);
@@ -616,7 +626,7 @@ impl FobosIqSource {
         Ok(Self {
             dev,
             pump,
-            sample_rate: cfg.sample_rate,
+            sample_rate: rate as f64,
             center_freq_hz: cfg.center_freq_hz,
             ppm: cfg.ppm,
             info,

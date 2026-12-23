@@ -318,7 +318,9 @@ fn fobos_clock(args: &crate::sdr_args::SdrArgs) -> anyhow::Result<bool> {
 #[cfg(feature = "fobos")]
 fn fobos_gain(args: &crate::sdr_args::SdrArgs, gain: Option<f64>) -> anyhow::Result<xng_sdr::fobos::FobosGain> {
     use xng_sdr::fobos::FobosGain;
-    let stage = |name: &str| args.gain_elements.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, db)| *db);
+    // The last of a repeated stage wins, as on the other native backends.
+    let stage =
+        |name: &str| args.gain_elements.iter().rev().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, db)| *db);
     let unknown: Vec<&str> = args
         .gain_elements
         .iter()
@@ -884,18 +886,20 @@ pub fn device_gain(sdr: &str) -> Option<String> {
             return hackrf_gain(&args, None, None).ok().map(|g| g.to_string());
         }
     }
-    // The native Fobos SDR with both stages named, likewise.
+    // The native Fobos SDR with both stages named, likewise; and on its HF
+    // inputs, whose gain is fixed, no gain setting does anything.
     #[cfg(feature = "fobos")]
     {
         let args = crate::sdr_args::SdrArgs::parse(sdr);
         let named = |k: &str| args.gain_elements.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
-        if args.errors.is_empty()
-            && !args.force_soapy
-            && args.driver.as_deref() == Some("fobos")
-            && fobos_input(&args).is_ok_and(|i| !i.is_direct())
-            && ["lna", "vga"].iter().all(|k| named(k))
-        {
-            return fobos_gain(&args, None).ok().map(|g| g.to_string());
+        if args.errors.is_empty() && !args.force_soapy && args.driver.as_deref() == Some("fobos") {
+            match fobos_input(&args) {
+                Ok(i) if i.is_direct() => return Some("the HF input's fixed gain".to_owned()),
+                Ok(_) if ["lna", "vga"].iter().all(|k| named(k)) => {
+                    return fobos_gain(&args, None).ok().map(|g| g.to_string());
+                }
+                _ => {}
+            }
         }
     }
     // The native RTL-SDR with its tuner gain named: an overall gain then
@@ -1187,7 +1191,13 @@ mod fobos_tests {
         assert!(err("driver=fobos,antenna=HF1", 1e6, 131_550_000).contains("up to 25 MHz"));
         assert!(err("driver=fobos,antenna=HF9", 1e6, 8_927_000).contains("RF, HF1 and HF2"));
         // Named gains are no device gain there: the HF inputs ignore them.
-        assert!(super::device_gain("driver=fobos,antenna=HF1,gain.LNA=33,gain.VGA=20").is_none());
+        assert_eq!(super::device_gain("driver=fobos,antenna=HF1").as_deref(), Some("the HF input's fixed gain"));
+        assert_eq!(
+            super::fobos_gain(&crate::sdr_args::SdrArgs::parse("driver=fobos,gain.VGA=0,gain.VGA=30"), None)
+                .unwrap()
+                .vga_db(),
+            30
+        );
     }
 
     #[test]
