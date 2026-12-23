@@ -139,6 +139,12 @@ limesdr = ["xng-sdr/limesdr"]
 # The native LimeSDR backend on LimeSuiteNG instead of LimeSuite: every
 # board above plus the LimeSDR XTRX. Use one or the other.
 limesdr-ng = ["limesdr", "xng-sdr/limesdr-ng"]
+# Native bladeRF support (libbladeRF).
+bladerf = ["xng-sdr/bladerf"]
+# Native ADALM-Pluto support (libiio).
+pluto = ["xng-sdr/pluto"]
+# Native USRP support (UHD).
+usrp = ["xng-sdr/usrp"]
 
 [dependencies]
 anyhow.workspace = true

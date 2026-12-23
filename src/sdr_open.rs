@@ -7,6 +7,8 @@
 /// `driver=lime` / `driver=rx888` / `driver=sdrplay` use the native backends
 /// when compiled in (falling through to SoapySDR otherwise, where a
 /// module for the radio may exist); `backend=soapy` forces the fallthrough.
+/// `driver=bladerf`, `driver=plutosdr` and `driver=uhd` do the same through
+/// [`crate::sdr_open_native`].
 pub fn open_sdr(
     sdr: &str,
     sample_rate: f64,
@@ -120,7 +122,12 @@ pub fn open_sdr_for(
                 return Ok((Box::new(src), "airspyhf"));
             }
         }
-        _ => {}
+        // bladeRF, Pluto and USRP, where their backends are compiled in.
+        _ => {
+            if let Some(opened) = crate::sdr_open_native::open(&args, sample_rate, center_hz, gain) {
+                return opened;
+            }
+        }
     }
     open_soapy(&args, sample_rate, center_hz, gain, mode)
 }
@@ -741,7 +748,11 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
                     return RateCaps::Ranges(vec![(min, max, 0.0)]);
                 }
             }
-            _ => {}
+            _ => {
+                if let Some(caps) = crate::sdr_open_native::rate_caps(&args) {
+                    return caps;
+                }
+            }
         }
     }
     #[cfg(feature = "soapy")]

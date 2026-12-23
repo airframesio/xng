@@ -148,6 +148,40 @@ The loss accounting from the sample counter and the retune handling are
 original. **Not yet run against hardware**: everything above is from the
 header, the library source and tests without a radio attached.
 
+## Native bladeRF, Pluto and USRP backends (`bladerf`, `pluto`, `usrp` features)
+
+Direct FFI against **libbladeRF** (LGPL-2.1-or-later), **libiio** 0.x
+(LGPL-2.1-or-later) and **UHD**'s C interface (GPL-3.0-or-later), all linked
+dynamically and only when their feature is on. The `extern "C"` declarations
+in `src/bladerf.rs`, `src/pluto.rs` and `src/usrp.rs` are transcribed from
+the projects' public headers (`libbladeRF.h`, `bladeRF2.h`, `iio.h`,
+`uhd/usrp/usrp.h`, `uhd/types/*.h`); no C or C++ source is ported. Specific
+facts taken from those projects:
+
+- libbladeRF.h: the metadata stream format (`BLADERF_FORMAT_SC16_Q11_META`)
+  whose per-block timestamp is the FPGA's sample counter, `RX_NOW`, the
+  overrun status flag, the "buffer size is a multiple of 1024" rule, SC16 Q11
+  scaling (2048 = full scale).
+- SoapyPlutoSDR (`PlutoSDR_Settings.cpp`, read for the device's attribute
+  names, not copied): devices `ad9361-phy` and `cf-ad9361-lpc`, the
+  `sampling_frequency` / `rf_bandwidth` / `gain_control_mode` /
+  `hardwaregain` / `rf_port_select` attributes, RX LO on `altvoltage0`, and
+  the divide-by-8 path for rates below 25 MHz / 12 (the receive core's own
+  `sampling_frequency`).
+- libiio `iio_adi_xflow_check`: the receive core's status register
+  `0x80000088`, bit 2 = overflow, write-back to clear.
+- UHD headers: the stream and tune request structs, the stream modes and the
+  receive error codes (`OVERFLOW` = 0x8).
+
+The reader thread (`src/reader.rs`: blocking call -> bounded channel ->
+`IqSource::read`, loss counting, dropping blocks read before a retune) is
+original.
+
+Verification so far: unit tests, linking and "no radio" paths against the
+real libraries, and the Pluto backend end to end against Analog Devices'
+`iio-emu` (attribute writes, the divide-by-8 plan, sample conversion, retune
+and shutdown). None of the three has been run on real hardware yet.
+
 ## IQ file sources
 
 Original code.

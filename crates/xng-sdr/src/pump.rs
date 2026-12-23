@@ -1,6 +1,8 @@
 //! Bounded channel between a vendor USB callback thread and [`crate::IqSource::read`].
 //!
-//! The vendor libraries deliver samples on their own thread via a C callback.
+//! The vendor libraries deliver samples on their own thread via a C callback
+//! (the bladeRF, Pluto and USRP backends run a thread that does the same,
+//! see `reader.rs`).
 //! The callback converts each transfer into an owned `Vec` and `try_send`s it;
 //! a full channel drops the transfer (slow consumer) rather than stalling the
 //! USB thread, which would overflow the device's own buffers anyway.
@@ -28,7 +30,18 @@ pub(crate) struct SamplePump {
 impl SamplePump {
     /// Throw away every sample already queued or half-read (after a retune,
     /// say), without waiting for more.
-    #[cfg_attr(not(any(feature = "hackrf", feature = "rx888", feature = "sdrplay")), allow(dead_code))] // the HackRF, RX-888 and SDRplay retunes
+    // The retunes of the HackRF, RX-888, SDRplay and reader-thread backends.
+    #[cfg_attr(
+        not(any(
+            feature = "hackrf",
+            feature = "rx888",
+            feature = "sdrplay",
+            feature = "bladerf",
+            feature = "pluto",
+            feature = "usrp"
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn discard_queued(&mut self) {
         self.pending.clear();
         self.pos = 0;
