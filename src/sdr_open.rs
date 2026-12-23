@@ -428,6 +428,19 @@ pub fn device_gain(sdr: &str) -> Option<String> {
             return hackrf_gain(&args, None, None).ok().map(|g| g.to_string());
         }
     }
+    // The native Fobos SDR with both stages named, likewise.
+    #[cfg(feature = "fobos")]
+    {
+        let args = crate::sdr_args::SdrArgs::parse(sdr);
+        let named = |k: &str| args.gain_elements.iter().any(|(n, _)| n.eq_ignore_ascii_case(k));
+        if args.errors.is_empty()
+            && !args.force_soapy
+            && args.driver.as_deref() == Some("fobos")
+            && ["lna", "vga"].iter().all(|k| named(k))
+        {
+            return fobos_gain(&args, None).ok().map(|g| g.to_string());
+        }
+    }
     let _ = sdr;
     None
 }
@@ -642,6 +655,14 @@ mod fobos_tests {
         assert_eq!(g("driver=fobos,gain.lna=17", None), "LNA 17 dB, VGA 20 dB");
         assert_eq!(g("driver=fobos,gain.LNA=0,gain.VGA=62", Some(5.0)), "LNA 0 dB, VGA 62 dB");
         assert!(fobos_gain(&SdrArgs::parse("driver=fobos,gain.AMP=14"), None).is_err());
+    }
+
+    #[test]
+    fn both_named_stages_are_a_device_gain() {
+        use super::device_gain;
+        assert_eq!(device_gain("driver=fobos,gain.LNA=33,gain.VGA=20").as_deref(), Some("LNA 33 dB, VGA 20 dB"));
+        assert!(device_gain("driver=fobos,gain.VGA=20").is_none());
+        assert!(device_gain("driver=fobos,backend=soapy,gain.LNA=33,gain.VGA=20").is_none());
     }
 
     #[test]

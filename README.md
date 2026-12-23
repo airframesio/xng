@@ -311,7 +311,7 @@ xng devices                               # driver=fobos,serial=... (native libf
 
 `cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
 is a first-light check: it prints the unit's hardware and firmware versions,
-the sample rate it measures, the signal level and the strongest carrier.
+the sample rate it measures, the signal level and where a dominant carrier sits.
 
 No hardware? Everything works from IQ recordings (`xng decode`,
 `xng tui --file`), and `cargo build --no-default-features` skips SoapySDR

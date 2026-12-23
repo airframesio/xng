@@ -9,8 +9,9 @@
 //!
 //! It prints the unit's hardware and firmware versions, the sample rate
 //! measured against the computer's clock, the signal level, the DC offset
-//! left after libfobos's own correction, and the frequency of the strongest
-//! steady carrier relative to the centre. `--retune` moves to a second
+//! left after libfobos's own correction, and the power-weighted mean
+//! frequency offset from the centre (the offset of the carrier when one
+//! strong carrier dominates the capture; meaningless across several). `--retune` moves to a second
 //! frequency halfway through; `--out` keeps the samples as interleaved
 //! float32 IQ, which `xng iq-info` and `xng decode` read.
 
@@ -60,7 +61,7 @@ impl Stats {
         let n = self.n as f64;
         let db = |p: f64| 10.0 * p.max(1e-20).log10();
         println!(
-            "{what}: {} samples, {:.4} MS/s over {secs:.2} s (asked {:.4}); level {:.1} dBFS, DC {:.1} dBFS, carrier {:+.1} kHz",
+            "{what}: {} samples, {:.4} MS/s over {secs:.2} s (asked {:.4}); level {:.1} dBFS, DC {:.1} dBFS, mean offset {:+.1} kHz",
             self.n,
             timed as f64 / secs.max(1e-9) / 1e6,
             rate / 1e6,
