@@ -56,9 +56,11 @@ other projects and documents:
   order of the start-up requests against a second and third implementation;
   no code or structure was taken from them.
 
-The firmware image itself (`SDDC_FX3.img`, built from ExtIO_sddc's
-`SDDC_FX3` source with Cypress's FX3 SDK) is not in this repository; the
-user supplies it.
+The firmware image (`firmware/SDDC_FX3.img`) is ExtIO_sddc's, unmodified,
+bundled at Kevin's decision (2026-12-23). It is built from that project's
+MIT-licensed `SDDC_FX3` source with Cypress's FX3 SDK and is under their
+licences, not xng's; `firmware/README.md` has the commit, checksum and
+licence texts.
 
 The real-to-complex converter (`src/rx888/ddc.rs`: oscillator folded into
 the first half-band's taps, Kaiser-windowed half-band chain, exact second
@@ -67,7 +69,7 @@ oscillator) is original.
 **Not validated on hardware**: no RX-888 was available when this was
 written. Unit tests cover the converter (level, frequency, alias and image
 rejection against synthetic tones), the firmware image reader (synthetic
-images, and the real `SDDC_FX3.img` when `XNG_RX888_FIRMWARE` names it),
+images and the bundled one),
 gain codes, the ADC rate plan and the device-string keys.
 
 ## IQ file sources

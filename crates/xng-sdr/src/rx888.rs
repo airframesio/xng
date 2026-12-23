@@ -9,7 +9,7 @@
 //! - talks to the FX3 with the pure-Rust `nusb` crate, so there is no vendor
 //!   library, SoapySDR module or libusb to install;
 //! - uploads the radio's firmware when it is still in its boot loader (the
-//!   RX-888 stores none; see [`fx3`] and [`find_firmware`]);
+//!   RX-888 stores none; see [`fx3`] and [`firmware_image`]);
 //! - runs the ADC at a power-of-two multiple of the wanted sample rate and
 //!   converts the real samples to complex baseband at the wanted centre
 //!   frequency ([`ddc`]). Retuning only moves the software oscillator, so it
@@ -44,10 +44,6 @@ use std::time::{Duration, Instant};
 pub const USB_VID: u16 = 0x04b4;
 pub const USB_PID_BOOT: u16 = 0x00f3;
 pub const USB_PID_APP: u16 = 0x00f1;
-/// The firmware image's usual file name.
-pub const FIRMWARE_FILE: &str = "SDDC_FX3.img";
-/// Where to get it, for error messages.
-pub const FIRMWARE_URL: &str = "https://github.com/ik1xpv/ExtIO_sddc (SDDC_FX3.img)";
 
 /// The LTC2208's rated maximum, and the lowest rate this backend clocks it at.
 pub const ADC_MAX_HZ: f64 = 130e6;
@@ -265,46 +261,26 @@ pub struct Rx888Config {
     pub pga: bool,
     /// The radio's clock error in ppm: positive when its clock runs fast.
     pub ppm: f64,
-    /// The firmware image, for a radio still in its boot loader; `None`
-    /// looks in the usual places ([`find_firmware`]).
+    /// A firmware image file to upload in place of the bundled one
+    /// ([`firmware_image`]).
     pub firmware: Option<PathBuf>,
 }
 
-/// The firmware image to upload: the given path, else `$XNG_RX888_FIRMWARE`,
-/// else `SDDC_FX3.img` in xng's data directory, beside the program, in the
-/// working directory, or where ka9q-radio installs it.
-pub fn find_firmware(explicit: Option<&Path>) -> Result<PathBuf, SdrError> {
-    if let Some(p) = explicit {
-        return if p.is_file() {
-            Ok(p.to_owned())
-        } else {
-            Err(SdrError::Config(format!("rx888 firmware {} is not a file", p.display())))
-        };
+/// The firmware image xng carries: ExtIO_sddc's `SDDC_FX3.img` (see
+/// `firmware/README.md` for its source and licences).
+pub const BUNDLED_FIRMWARE: &[u8] = include_bytes!("../firmware/SDDC_FX3.img");
+
+/// The firmware image to upload and where it came from: the given file,
+/// else the file `$XNG_RX888_FIRMWARE` names, else the bundled image.
+pub fn firmware_image(explicit: Option<&Path>) -> Result<(std::borrow::Cow<'static, [u8]>, String), SdrError> {
+    let env = std::env::var_os("XNG_RX888_FIRMWARE").map(PathBuf::from);
+    match explicit.or(env.as_deref()) {
+        Some(p) => match std::fs::read(p) {
+            Ok(bytes) => Ok((bytes.into(), p.display().to_string())),
+            Err(e) => Err(SdrError::Config(format!("rx888 firmware {}: {e}", p.display()))),
+        },
+        None => Ok((BUNDLED_FIRMWARE.into(), "bundled".into())),
     }
-    let mut places: Vec<PathBuf> = Vec::new();
-    if let Some(p) = std::env::var_os("XNG_RX888_FIRMWARE") {
-        places.push(p.into());
-    }
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
-    if let Some(d) = data_home {
-        places.push(d.join("xng").join(FIRMWARE_FILE));
-    }
-    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_owned)) {
-        places.push(d.join(FIRMWARE_FILE));
-    }
-    places.push(FIRMWARE_FILE.into());
-    for dir in ["/usr/local/share/xng", "/usr/share/xng", "/usr/local/share/ka9q-radio", "/usr/share/ka9q-radio"] {
-        places.push(Path::new(dir).join(FIRMWARE_FILE));
-    }
-    places.iter().find(|p| p.is_file()).cloned().ok_or_else(|| {
-        SdrError::Config(format!(
-            "the RX-888 needs its firmware uploaded and no {FIRMWARE_FILE} was found. Get it from {FIRMWARE_URL} and \
-             pass set.firmware=PATH, set XNG_RX888_FIRMWARE, or put it at {}",
-            places.get(1).unwrap_or(&places[0]).display()
-        ))
-    })
 }
 
 fn usb_err(what: &str, e: impl std::fmt::Display) -> SdrError {
@@ -373,14 +349,12 @@ fn locate(cfg: &Rx888Config) -> Result<nusb::DeviceInfo, SdrError> {
             if cfg.serial.is_some() { " with that serial" } else { "" }
         )));
     }
-    let path = find_firmware(cfg.firmware.as_deref())?;
-    let bytes = std::fs::read(&path)?;
-    let image = fx3::parse(&bytes)
-        .map_err(|e| SdrError::Config(format!("rx888 firmware {}: {e}", path.display())))?;
+    let (bytes, from) = firmware_image(cfg.firmware.as_deref())?;
+    let image = fx3::parse(&bytes).map_err(|e| SdrError::Config(format!("rx888 firmware ({from}): {e}")))?;
     for b in &boots {
         boot(b, &image)?;
     }
-    eprintln!("rx888: uploaded firmware {} to {} device(s)", path.display(), boots.len());
+    eprintln!("rx888: uploaded firmware ({from}) to {} device(s)", boots.len());
     // The FX3 leaves the bus and comes back as the firmware's device.
     let until = Instant::now() + Duration::from_secs(8);
     loop {
@@ -942,12 +916,15 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_firmware_file_says_where_to_put_one() {
-        let e = find_firmware(Some(Path::new("/nonexistent/SDDC_FX3.img"))).unwrap_err().to_string();
-        assert!(e.contains("is not a file"), "{e}");
+    fn the_bundled_firmware_is_a_whole_image_and_a_named_file_replaces_it() {
+        let img = fx3::parse(BUNDLED_FIRMWARE).expect("bundled image");
+        assert!(img.sections.iter().map(|s| s.1.len()).sum::<usize>() > 100_000);
+        let e = firmware_image(Some(Path::new("/nonexistent/SDDC_FX3.img"))).unwrap_err().to_string();
+        assert!(e.contains("/nonexistent/SDDC_FX3.img"), "{e}");
         let dir = tempfile::tempdir().unwrap();
         let f = dir.path().join("fw.img");
         std::fs::write(&f, b"CY").unwrap();
-        assert_eq!(find_firmware(Some(&f)).unwrap(), f);
+        let (bytes, from) = firmware_image(Some(&f)).unwrap();
+        assert_eq!((&bytes[..], from), (&b"CY"[..], f.display().to_string()));
     }
 }

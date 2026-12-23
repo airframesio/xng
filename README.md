@@ -124,7 +124,7 @@ second-class path — they get every xng output and the application layer.
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true` |
 | HackRF One / HackRF Pro | `driver=hackrf` | **native** (libhackrf, `--features hackrf`) or SoapySDR | No AGC: without a gain xng sets `AMP`/`LNA`/`VGA` per mode (L-band: 14/40/20 dB, amplifier off when `bias=1` powers an active antenna; elsewhere 0/32/20); set your own with `gain.AMP=0\|14,gain.LNA=0..40,gain.VGA=0..62`. Auto-tune runs 8 MS/s or more (10 for Iridium, which then covers most of the band): lower rates alias. The baseband filter follows the rate unless `bandwidth=` is given. The native backend also takes `ppm=` (corrects tuning and rate) and warns when the firmware or xng drops samples; `backend=soapy` keeps SoapySDR |
-| RX-888 mkII | `driver=rx888` | **native** (pure Rust USB, built in) | HF input, 0-64 MHz, 16-bit: the ADC samples the whole band (64 MS/s by default) and xng does the tuning, so one radio can hold every HF band at once (`-r 32M -c 16M` is 0-32 MHz) or any slice of it. Needs its firmware file once per power-up (see below). `gain.ATT=0..31.5` (attenuator, dB) and `gain.VGA=-25..34` (amplifier, dB), `bias=1`, `ppm=`, `set.adc_rate=128M` (nothing folds below 64 MHz, at twice the USB and CPU load). Written from the protocol documentation: **not yet tried on a radio**. The VHF tuner input is not supported; `backend=soapy` uses SoapySDDC |
+| RX-888 mkII | `driver=rx888` | **native** (pure Rust USB, built in) | HF input, 0-64 MHz, 16-bit: the ADC samples the whole band (64 MS/s by default) and xng does the tuning, so one radio can hold every HF band at once (`-r 32M -c 16M` is 0-32 MHz) or any slice of it. xng uploads its firmware at each power-up. `gain.ATT=0..31.5` (attenuator, dB) and `gain.VGA=-25..34` (amplifier, dB), `bias=1`, `ppm=`, `set.adc_rate=128M` (nothing folds below 64 MHz, at twice the USB and CPU load). Written from the protocol documentation: **not yet tried on a radio**. The VHF tuner input is not supported; `backend=soapy` uses SoapySDDC |
 | Anything else | per its Soapy module | SoapySDR | LimeSDR, USRP, BladeRF, … |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
@@ -132,9 +132,8 @@ Mini backend (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Air
 `bandwidth=8M` sets a SoapySDR radio's analog filter.
 
 The RX-888 keeps no firmware of its own: each time it is plugged in, xng
-uploads `SDDC_FX3.img` to it. xng does not ship that file. Take it from
-[ExtIO_sddc](https://github.com/ik1xpv/ExtIO_sddc) (ka9q-radio installs the
-same file) and put it at `~/.local/share/xng/SDDC_FX3.img`, or name it with
+uploads the firmware it carries (ExtIO_sddc's `SDDC_FX3.img`, under its own
+licences: see `crates/xng-sdr/firmware/`). Another build can be named with
 `set.firmware=PATH` or `XNG_RX888_FIRMWARE`. On Linux the user running xng
 needs access to USB devices `04b4:00f3` (before the upload) and `04b4:00f1`
 (after), for example with a udev rule:

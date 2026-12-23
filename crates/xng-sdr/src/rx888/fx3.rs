@@ -136,13 +136,4 @@ mod tests {
         bad[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(parse(&bad).is_err());
     }
-
-    /// With `XNG_RX888_FIRMWARE` pointing at a real `SDDC_FX3.img`, check it
-    /// reads as one.
-    #[test]
-    fn the_real_firmware_image_parses_when_given() {
-        let Some(path) = std::env::var_os("XNG_RX888_FIRMWARE") else { return };
-        let img = parse(&std::fs::read(path).unwrap()).unwrap();
-        assert!(img.sections.iter().map(|s| s.1.len()).sum::<usize>() > 50_000);
-    }
 }
