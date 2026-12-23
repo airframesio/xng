@@ -1,6 +1,7 @@
 //! `xng devices` — enumerate SDR hardware.
 //!
-//! Native backends (libairspy/libairspyhf, LimeSuite, libfobos) are listed first when compiled in;
+//! Native backends (libairspy/libairspyhf, LimeSuite, SDRplay's API, libfobos, and the
+//! bladeRF, Pluto and USRP ones of `sdr_open_native`) are listed first when compiled in;
 //! SoapySDR enumeration follows and honors the filter string. A device with
 //! both a native backend and a Soapy module installed appears in both lists —
 //! the native line shows the exact `--sdr` args that select the native path.
@@ -12,7 +13,8 @@ pub struct DeviceEntry {
     pub selector: String,
     /// Human-readable name (the device's label, or its driver).
     pub label: String,
-    /// Backend that serves it: "airspy", "airspyhf", "limesdr", "fobos" or "soapysdr".
+    /// Backend that serves it: "airspy", "airspyhf", "limesdr", "sdrplay", "fobos",
+    /// "bladerf", "pluto", "usrp" or "soapysdr".
     pub backend: &'static str,
 }
 
@@ -36,10 +38,49 @@ fn soapy_or_native<T>(found: anyhow::Result<Vec<T>>, have_native: bool) -> anyho
     }
 }
 
+/// What tells one radio from another in a selector: its driver and its
+/// serial number (or, for a Pluto, its libiio URI), lower-cased. `None`
+/// when the selector has neither.
+#[cfg_attr(not(feature = "soapy"), allow(dead_code))]
+fn radio_key(selector: &str) -> Option<(String, String)> {
+    let get = |key: &str| {
+        selector
+            .split(',')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, v)| k.trim() == key && !v.trim().is_empty())
+            .map(|(_, v)| v.trim().to_ascii_lowercase())
+    };
+    Some((get("driver")?, get("serial").or_else(|| get("uri"))?))
+}
+
+/// RSPs the native SDRplay backend can open. Most machines have no SDRplay
+/// API installed, or no service running: that is not an error here, just no
+/// RSPs.
+#[cfg(feature = "sdrplay")]
+fn sdrplay_devices() -> Vec<xng_sdr::sdrplay::DeviceInfo> {
+    if !xng_sdr::sdrplay::available() {
+        return Vec::new();
+    }
+    xng_sdr::sdrplay::enumerate().unwrap_or_else(|e| {
+        tracing::debug!("SDRplay RSPs not listed: {e}");
+        Vec::new()
+    })
+}
+
 /// Enumerate every device the compiled-in backends can see. Native
 /// backends come first; SoapySDR results honour `filter` (e.g.
 /// "driver=rtlsdr").
-#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "fobos"))]
+#[cfg(any(
+    feature = "soapy",
+    feature = "airspy",
+    feature = "airspyhf",
+    feature = "limesdr",
+    feature = "sdrplay",
+    feature = "bladerf",
+    feature = "pluto",
+    feature = "usrp",
+    feature = "fobos"
+))]
 pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     let mut out = Vec::new();
     #[cfg(feature = "airspy")]
@@ -66,6 +107,14 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             backend: "fobos",
         });
     }
+    #[cfg(feature = "sdrplay")]
+    for d in sdrplay_devices() {
+        out.push(DeviceEntry {
+            selector: format!("driver=sdrplay,serial={}", d.serial),
+            label: format!("SDRplay {} {}", d.model.name(), d.serial),
+            backend: "sdrplay",
+        });
+    }
     #[cfg(feature = "limesdr")]
     for d in xng_sdr::limesdr::enumerate()? {
         out.push(DeviceEntry {
@@ -74,8 +123,19 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
             backend: "limesdr",
         });
     }
+    for (selector, label, backend) in crate::sdr_open_native::list() {
+        out.push(DeviceEntry { selector, label, backend });
+    }
+    #[cfg(feature = "soapy")]
+    let native: Vec<(String, String)> = out.iter().filter_map(|d| radio_key(&d.selector)).collect();
     #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !out.is_empty())? {
+        // A radio a native backend already listed is one radio, not two:
+        // callers that plan work per entry (`xng atc setup`) would
+        // otherwise give it two jobs.
+        if radio_key(&d.args).is_some_and(|k| native.contains(&k)) {
+            continue;
+        }
         let label = if d.label.is_empty() { d.driver.clone() } else { d.label.clone() };
         // `backend=soapy` pins the SoapySDR path, so an Airspy that Soapy
         // enumerates is opened by the backend this entry names rather than
@@ -90,17 +150,47 @@ pub fn list(filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
 }
 
 /// Built without any SDR backend: nothing to list.
-#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "fobos")))]
+#[cfg(not(any(
+    feature = "soapy",
+    feature = "airspy",
+    feature = "airspyhf",
+    feature = "limesdr",
+    feature = "sdrplay",
+    feature = "bladerf",
+    feature = "pluto",
+    feature = "usrp",
+    feature = "fobos"
+)))]
 pub fn list(_filter: &str) -> anyhow::Result<Vec<DeviceEntry>> {
     Ok(Vec::new())
 }
 
-#[cfg(not(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "fobos")))]
+#[cfg(not(any(
+    feature = "soapy",
+    feature = "airspy",
+    feature = "airspyhf",
+    feature = "limesdr",
+    feature = "sdrplay",
+    feature = "bladerf",
+    feature = "pluto",
+    feature = "usrp",
+    feature = "fobos"
+)))]
 pub fn run(_filter: &str) -> anyhow::Result<()> {
     anyhow::bail!("xng was built without SDR device support; rebuild with --features soapy")
 }
 
-#[cfg(any(feature = "soapy", feature = "airspy", feature = "airspyhf", feature = "limesdr", feature = "fobos"))]
+#[cfg(any(
+    feature = "soapy",
+    feature = "airspy",
+    feature = "airspyhf",
+    feature = "limesdr",
+    feature = "sdrplay",
+    feature = "bladerf",
+    feature = "pluto",
+    feature = "usrp",
+    feature = "fobos"
+))]
 pub fn run(filter: &str) -> anyhow::Result<()> {
     let mut lines: Vec<String> = Vec::new();
 
@@ -116,9 +206,16 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     for sn in xng_sdr::fobos::enumerate()? {
         lines.push(format!("driver=fobos,serial={sn} (native libfobos)"));
     }
+    #[cfg(feature = "sdrplay")]
+    for d in sdrplay_devices() {
+        lines.push(format!("driver=sdrplay,serial={} ({}, native SDRplay API)", d.serial, d.model.name()));
+    }
     #[cfg(feature = "limesdr")]
     for d in xng_sdr::limesdr::enumerate()? {
         lines.push(format!("driver=lime,serial={} {} (native LimeSuite)", d.serial, d.name));
+    }
+    for (selector, label, backend) in crate::sdr_open_native::list() {
+        lines.push(format!("{selector} {label} (native {backend})"));
     }
     #[cfg(feature = "soapy")]
     for d in soapy_devices(filter, !lines.is_empty())? {
@@ -145,6 +242,18 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
 #[cfg(all(test, feature = "soapy"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_radio_is_known_by_driver_and_serial_or_uri() {
+        let key = |d: &str, s: &str| Some((d.to_owned(), s.to_owned()));
+        assert_eq!(radio_key("driver=bladerf,serial=ABC123"), key("bladerf", "abc123"));
+        assert_eq!(radio_key("driver=bladerf,label=x,serial=abc123,backend=soapy"), key("bladerf", "abc123"));
+        assert_eq!(radio_key("driver=uhd,type=b200,serial=31A6F9B"), key("uhd", "31a6f9b"));
+        assert_eq!(radio_key("driver=plutosdr,uri=usb:1.2.5"), key("plutosdr", "usb:1.2.5"));
+        assert_ne!(radio_key("driver=rtlsdr,serial=abc123"), radio_key("driver=bladerf,serial=abc123"));
+        assert_eq!(radio_key("driver=rtlsdr"), None);
+        assert_eq!(radio_key("driver=rtlsdr,serial="), None);
+    }
 
     #[test]
     fn a_soapy_failure_keeps_native_devices_but_is_the_answer_without_them() {

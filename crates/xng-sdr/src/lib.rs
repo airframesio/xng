@@ -2,10 +2,11 @@
 //!
 //! Everything downstream of this crate consumes the [`IqSource`] trait, so
 //! decode cores are agnostic to whether samples come from hardware — SoapySDR
-//! behind the `soapy` feature, or native backends behind `airspy`
-//! (R2/Mini, libairspy), `airspyhf` (HF+/Discovery, libairspyhf), `hackrf`
-//! (libhackrf), `limesdr` (LimeSuite), `rx888` (RX-888 mkII, pure Rust USB)
-//! and `fobos` (RigExpert Fobos SDR, libfobos) — or from
+//! behind the `soapy` feature, or native backends behind `airspy` (R2/Mini,
+//! libairspy), `airspyhf` (HF+/Discovery, libairspyhf), `hackrf` (libhackrf),
+//! `limesdr` (LimeSuite), `rx888` (RX-888 mkII, pure Rust USB), `sdrplay`
+//! (SDRplay's API, loaded at run time), `bladerf` (libbladeRF), `pluto`
+//! (libiio), `usrp` (UHD) and `fobos` (RigExpert Fobos SDR, libfobos) — or from
 //! recorded IQ files (always available — the basis for regression testing
 //! decode cores against golden captures).
 
@@ -21,12 +22,32 @@ pub mod hackrf;
 pub mod rx888;
 #[cfg(feature = "limesdr")]
 pub mod limesdr;
+#[cfg(feature = "bladerf")]
+pub mod bladerf;
+#[cfg(feature = "pluto")]
+pub mod pluto;
+#[cfg(feature = "usrp")]
+pub mod usrp;
 pub mod audio;
 pub mod file;
-#[cfg(any(feature = "airspy", feature = "airspyhf", feature = "hackrf", feature = "rx888", feature = "fobos"))]
+#[cfg(any(
+    feature = "airspy",
+    feature = "airspyhf",
+    feature = "hackrf",
+    feature = "rx888",
+    feature = "sdrplay",
+    feature = "bladerf",
+    feature = "pluto",
+    feature = "usrp",
+    feature = "fobos"
+))]
 mod pump;
 #[cfg(feature = "fobos")]
 pub mod realddc;
+#[cfg(any(feature = "bladerf", feature = "pluto", feature = "usrp"))]
+mod reader;
+#[cfg(feature = "sdrplay")]
+pub mod sdrplay;
 #[cfg(feature = "soapy")]
 pub mod soapy;
 pub mod soapy_runtime;
@@ -256,13 +277,13 @@ impl<S: IqSource> IqSource for OffsetSource<S> {
 /// The frequency (or rate) to ask a radio with this clock error for, to get
 /// `hz`. `ppm` is positive when the radio's clock runs fast, so that carriers
 /// read low; a carrier that reads N ppm high needs `ppm = -N`.
-#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "fobos", test))]
+#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp", feature = "fobos", test))]
 pub(crate) fn clock_corrected(hz: f64, ppm: f64) -> f64 {
     hz / (1.0 + ppm * 1e-6)
 }
 
 /// Refuse a clock correction no radio needs (a typo, or Hz given as ppm).
-#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "fobos", test))]
+#[cfg(any(feature = "airspy", feature = "hackrf", feature = "limesdr", feature = "rx888", feature = "bladerf", feature = "pluto", feature = "usrp", feature = "fobos", test))]
 pub(crate) fn check_ppm(radio: &str, ppm: f64) -> Result<(), SdrError> {
     if ppm.is_finite() && ppm.abs() <= 200.0 {
         Ok(())

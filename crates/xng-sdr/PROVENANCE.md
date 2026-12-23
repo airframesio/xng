@@ -31,6 +31,41 @@ dropping transfers when the consumer lags) is original; the drop-don't-block
 choice follows from USB callback semantics, not from any reference
 implementation.
 
+## Native SDRplay backend (`sdrplay` feature)
+
+Calls **SDRplay's API** (version 3.x, proprietary, SDRplay Limited) through
+a library loaded at run time. Nothing of SDRplay's is in this repository or
+in any xng build: no header, no library, no service. The declarations in
+`src/sdrplay.rs` (`mod ffi`: constants, structure layouts, function
+signatures) are written in Rust from the interface SDRplay publishes with
+its API (`sdrplay_api*.h`, API 3.15) so that xng can interoperate with it;
+the layout test pins their sizes and offsets to what a C compiler produces
+from those headers.
+
+How the API is driven follows **SoapySDRPlay3** (MIT, pothosware; Charles
+J. Cliffe, Franco Venturi), read as a reference, no code copied:
+
+- the call order (Open, LockDeviceApi, GetDevices, SelectDevice,
+  GetDeviceParams, Init; Uninit, ReleaseDevice), and one tuner of an RSPduo
+  chosen by antenna in Single Tuner mode;
+- low-IF (1620 kHz, ADC at 6 MS/s) for 2 MS/s and its halves, zero-IF with
+  power-of-two decimation and `wideBandSignal` otherwise; the IF filter as
+  the widest no wider than the rate;
+- AGC set point -30 dBFS, DC offset tracking `dcCal=4, trackTime=63`;
+- the gain names (`IFGR`, `RFGR`), the antenna names, the setting names
+  (`rfnotch_ctrl`, `dabnotch_ctrl`, `biasT_ctrl`, `hdr_ctrl`, `iqcorr_ctrl`,
+  `agc_setpoint`, `rfgain_sel`), the LNA state counts per model, and which
+  structure holds each model's bias tee, notch and antenna settings;
+- acknowledging every power-overload event.
+
+Original here: any output rate the ADC and decimation reach (not a fixed
+list), loss counting from the API's sample numbering, overload counting,
+and retunes that drop everything up to the packet the API flags.
+
+`tests/sdrplay_stub/sdrplay_stub.c` is an original stand-in for the API
+library for tests; it includes SDRplay's headers when built and so is not
+built by cargo or CI.
+
 ## Native RX-888 mkII backend (`rx888` feature)
 
 Original Rust code over the `nusb` crate (Apache-2.0/MIT, pure Rust USB). No
@@ -112,6 +147,40 @@ which also opens the LimeSDR XTRX. Differences taken from reading its source
 The loss accounting from the sample counter and the retune handling are
 original. **Not yet run against hardware**: everything above is from the
 header, the library source and tests without a radio attached.
+
+## Native bladeRF, Pluto and USRP backends (`bladerf`, `pluto`, `usrp` features)
+
+Direct FFI against **libbladeRF** (LGPL-2.1-or-later), **libiio** 0.x
+(LGPL-2.1-or-later) and **UHD**'s C interface (GPL-3.0-or-later), all linked
+dynamically and only when their feature is on. The `extern "C"` declarations
+in `src/bladerf.rs`, `src/pluto.rs` and `src/usrp.rs` are transcribed from
+the projects' public headers (`libbladeRF.h`, `bladeRF2.h`, `iio.h`,
+`uhd/usrp/usrp.h`, `uhd/types/*.h`); no C or C++ source is ported. Specific
+facts taken from those projects:
+
+- libbladeRF.h: the metadata stream format (`BLADERF_FORMAT_SC16_Q11_META`)
+  whose per-block timestamp is the FPGA's sample counter, `RX_NOW`, the
+  overrun status flag, the "buffer size is a multiple of 1024" rule, SC16 Q11
+  scaling (2048 = full scale).
+- SoapyPlutoSDR (`PlutoSDR_Settings.cpp`, read for the device's attribute
+  names, not copied): devices `ad9361-phy` and `cf-ad9361-lpc`, the
+  `sampling_frequency` / `rf_bandwidth` / `gain_control_mode` /
+  `hardwaregain` / `rf_port_select` attributes, RX LO on `altvoltage0`, and
+  the divide-by-8 path for rates below 25 MHz / 12 (the receive core's own
+  `sampling_frequency`).
+- libiio `iio_adi_xflow_check`: the receive core's status register
+  `0x80000088`, bit 2 = overflow, write-back to clear.
+- UHD headers: the stream and tune request structs, the stream modes and the
+  receive error codes (`OVERFLOW` = 0x8).
+
+The reader thread (`src/reader.rs`: blocking call -> bounded channel ->
+`IqSource::read`, loss counting, dropping blocks read before a retune) is
+original.
+
+Verification so far: unit tests, linking and "no radio" paths against the
+real libraries, and the Pluto backend end to end against Analog Devices'
+`iio-emu` (attribute writes, the divide-by-8 plan, sample conversion, retune
+and shutdown). None of the three has been run on real hardware yet.
 
 ## IQ file sources
 
