@@ -145,6 +145,8 @@ bladerf = ["xng-sdr/bladerf"]
 pluto = ["xng-sdr/pluto"]
 # Native USRP support (UHD).
 usrp = ["xng-sdr/usrp"]
+# Native RTL-SDR support (librtlsdr) — no SoapyRTLSDR module needed.
+rtlsdr = ["xng-sdr/rtlsdr"]
 
 [dependencies]
 anyhow.workspace = true

@@ -24,8 +24,8 @@ pub struct SdrArgs {
     /// `antenna=NAME`: RX antenna port (SoapySDR, and the native LimeSDR
     /// backend: `LNAH`, `LNAL` or `LNAW`).
     pub antenna: Option<String>,
-    /// `ppm=N`: frequency correction in ppm (SoapySDR, the native HackRF
-    /// and LimeSDR backends, which correct the tuning and the sample rate, and the native
+    /// `ppm=N`: frequency correction in ppm (SoapySDR, the native HackRF,
+    /// RTL-SDR and LimeSDR backends, which correct the tuning and the sample rate, and the native
     /// Airspy R2/Mini backend, which corrects the tuning).
     pub ppm: Option<f64>,
     /// `offset=FREQ`: added to every tuned frequency, for an upconverter

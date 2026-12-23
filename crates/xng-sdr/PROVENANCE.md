@@ -182,6 +182,29 @@ real libraries, and the Pluto backend end to end against Analog Devices'
 `iio-emu` (attribute writes, the divide-by-8 plan, sample conversion, retune
 and shutdown). None of the three has been run on real hardware yet.
 
+## Native RTL-SDR backend (`rtlsdr` feature)
+
+Direct FFI against **librtlsdr** (osmocom rtl-sdr, GPL-2.0-or-later, linked
+dynamically). The `extern "C"` declarations in `src/rtlsdr.rs` are
+transcribed from the public header (`rtl-sdr.h`); no C source code is
+ported. Facts taken from that project:
+
+- rtl-sdr.h: function signatures, the tuner enum order, the 256-byte USB
+  string buffers, `rtlsdr_get_tuner_gains(dev, NULL) -> count` (gains in
+  tenths of a dB), the default of 15 transfers and the 16384-byte URB.
+- librtlsdr.c: the sample rates `rtlsdr_set_sample_rate` accepts
+  (225001-300000 and 900001-3200000 S/s), `rtlsdr_set_freq_correction`
+  returning -2 when the value is unchanged, whole-ppm correction applying to
+  the tuning and the sample rate, and `rtlsdr_read_async` returning once a
+  transfer fails (device lost).
+- SoapyRTLSDR (MIT): the setting names kept for device strings
+  (`direct_samp`, `offset_tune`, `digital_agc`, `iq_swap`, `biastee`) and the
+  `rtl=N` index key.
+
+The split of a fractional ppm (whole part to the device, the rest to the
+tuned frequency), the rate-scaled transfer size and the retune skip are
+original. `rtlsdr_set_bias_tee` needs librtlsdr 0.6.0 or later.
+
 ## IQ file sources
 
 Original code.

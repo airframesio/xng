@@ -27,6 +27,7 @@ default = ["soapy"]
 soapy = ["xng/soapy"]
 airspy = ["xng/airspy"]
 airspyhf = ["xng/airspyhf"]
+rtlsdr = ["xng/rtlsdr"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

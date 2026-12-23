@@ -119,7 +119,7 @@ second-class path — they get every xng output and the application layer.
 
 | Device | `--sdr` | Backend | Notes |
 |---|---|---|---|
-| RTL-SDR | `driver=rtlsdr` | SoapySDR | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B |
+| RTL-SDR | `driver=rtlsdr` | SoapySDR, or **native** (librtlsdr, `--features rtlsdr`) | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B. The native backend needs no SoapyRTLSDR module: `serial=…` (or `rtl=N`) selects a dongle, `--gain` snaps to the tuner's nearest step (`gain.TUNER=` does the same), `ppm=` takes fractions (whole ppm go to the dongle, the rest to the tuning), `bias=1` powers an LNA, and SoapyRTLSDR's `set.direct_samp=1\|2` (HF direct sampling), `set.offset_tune`, `set.digital_agc` and `set.iq_swap` keep their meaning; `backend=soapy` keeps SoapySDR. Not yet tried on a dongle |
 | Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA, `ppm=` corrects the tuning for the radio's clock error. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | **native** (SDRplay's API, `--features sdrplay`) or SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true`. The native backend needs no SoapySDRPlay3 module, takes the same device strings, samples at any rate from 62.5 kS/s to 10.66 MS/s, and warns when samples are lost or the ADC overloads; it opens one tuner of an RSPduo (`antenna=Tuner 2 50 ohm` for the second), and `mode=DT`/`MA`/`SL` or `backend=soapy` keep SoapySDR. Not yet tried on a radio (see below) |
@@ -132,7 +132,7 @@ second-class path — they get every xng output and the application layer.
 | Anything else | per its Soapy module | SoapySDR | Any other radio with a SoapySDR module |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
-Mini, HackRF and SDRplay backends (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
+Mini, HackRF, SDRplay and RTL-SDR backends (the HF+ has none) and on SoapySDR HackRF, SDRplay, RTL-SDR and Airspy radios.
 `bandwidth=8M` sets a SoapySDR radio's analog filter.
 
 The RX-888 keeps no firmware of its own: each time it is plugged in, xng
@@ -331,6 +331,17 @@ the library when it is not in a standard place. This backend has been
 tested against SDRplay's API library and service and against a simulated
 radio, but not yet on an RSP: the release binaries and the Docker image
 still open RSPs through SoapySDR.
+
+An RTL-SDR has a native backend as well (librtlsdr), behind
+`--features rtlsdr`:
+
+```bash
+sudo apt install librtlsdr-dev   # or: brew install librtlsdr
+cargo build --release --features rtlsdr
+```
+
+The release packages are built without it, so there an RTL-SDR keeps using
+SoapySDR.
 
 bladeRF, ADALM-Pluto and USRP have native backends too (libbladeRF, libiio,
 UHD), each behind its own feature:
