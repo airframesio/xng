@@ -695,18 +695,13 @@ impl IqSource for LimeIqSource {
 
     fn retune(&mut self, center_hz: u64) -> Result<(), SdrError> {
         let tuned = crate::clock_corrected(center_hz as f64, self.ppm).round();
+        // Losses up to here are real: count them before the retune's own
+        // status call clears the library's counters.
+        self.poll_status();
         check("LMS_SetLOFrequency", unsafe {
             ffi::LMS_SetLOFrequency(self.dev, ffi::LMS_CH_RX, self.channel, tuned)
         })?;
-        if let Some((p, _)) = default_port(&self.follow_ports, tuned) {
-            if self.port != Some(p.index) {
-                let (index, name) = (p.index, p.name.clone());
-                check("LMS_SetAntenna", unsafe { ffi::LMS_SetAntenna(self.dev, ffi::LMS_CH_RX, self.channel, index) })?;
-                self.port = Some(index);
-                self.setup.antenna = Some(name);
-            }
-        }
-        // Samples from before the retune must not pass as the new
+        // The radio has moved. Samples from before must not pass as the new
         // frequency's: `read` drops every block that starts before the
         // newest sample the library holds now, plus what may still be on its
         // way. (The PLL's settling is the caller's to allow.) The FIFO may
@@ -716,6 +711,16 @@ impl IqSource for LimeIqSource {
         unsafe { ffi::LMS_GetStreamStatus(&mut *self.stream, &mut st) };
         self.timeline.retuned(st.timestamp, st.fifo_filled_count as u64, (self.sample_rate * RETUNE_IN_FLIGHT_S) as u64);
         self.center_freq_hz = center_hz;
+        // Last, the port, on a board where it follows the frequency: a
+        // failure here is reported with the rest of the retune in place.
+        if let Some((p, _)) = default_port(&self.follow_ports, tuned) {
+            if self.port != Some(p.index) {
+                let (index, name) = (p.index, p.name.clone());
+                check("LMS_SetAntenna", unsafe { ffi::LMS_SetAntenna(self.dev, ffi::LMS_CH_RX, self.channel, index) })?;
+                self.port = Some(index);
+                self.setup.antenna = Some(name);
+            }
+        }
         Ok(())
     }
 

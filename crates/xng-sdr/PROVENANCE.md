@@ -63,8 +63,10 @@ which also opens the LimeSDR XTRX. Differences taken from reading its source
   backend applies LimeSuite's Mini rule itself (LNAW below 1.7 GHz, LNAH
   above) and again on a retune. An XTRX lists `None, LNAH, LNAL, LNAW, LB1,
   LB2`.
-- `LMS_RecvStream` ignores its timeout, so a retune does not try to drain
-  the FIFO: it drops blocks by sample counter instead (on both libraries).
+- `LMS_RecvStream` ignores the caller's timeout and waits up to 1 s of its
+  own (`TRXLooper::Receive`), returning 0 samples on a stall. So a stalled
+  stream still ends a read, and a retune does not try to drain the FIFO: it
+  drops blocks by sample counter instead (on both libraries).
 
 The loss accounting from the sample counter and the retune handling are
 original. **Not yet run against hardware**: everything above is from the
