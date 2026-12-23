@@ -3,7 +3,8 @@
 //! embedding the decode engine (e.g. the desktop app).
 
 /// Open an SDR from `--sdr` args, returning the source and the backend that
-/// served it. `driver=airspy` / `driver=airspyhf` use the native backends
+/// served it. `driver=airspy` / `driver=airspyhf` / `driver=hackrf` /
+/// `driver=lime` use the native backends
 /// when compiled in (falling through to SoapySDR otherwise, where a
 /// SoapyAirspy module may exist); `backend=soapy` forces the fallthrough.
 pub fn open_sdr(
@@ -76,6 +77,12 @@ pub fn open_sdr_for(
             #[cfg(feature = "hackrf")]
             {
                 return open_hackrf(&args, sample_rate, center_hz, gain, mode);
+            }
+        }
+        Some("lime" | "limesdr") if !args.force_soapy => {
+            #[cfg(feature = "limesdr")]
+            {
+                return open_limesdr(&args, sample_rate, center_hz, gain);
             }
         }
         Some("airspyhf") if !args.force_soapy => {
@@ -177,6 +184,85 @@ fn open_hackrf(
         return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "hackrf"));
     }
     Ok((Box::new(src), "hackrf"))
+}
+
+/// The gain a LimeSDR starts at when none is given (it has no AGC): a
+/// middling setting of its 0-73 dB, to be tuned per antenna with `--gain`.
+#[cfg_attr(not(feature = "limesdr"), allow(dead_code))]
+const LIMESDR_DEFAULT_GAIN_DB: u32 = 50;
+
+/// The native LimeSDR's combined gain for `--gain`: whole dB within the
+/// range LimeSuite takes, [`LIMESDR_DEFAULT_GAIN_DB`] when none is given.
+#[cfg_attr(not(feature = "limesdr"), allow(dead_code))]
+fn limesdr_gain(gain: Option<f64>, max_db: u32) -> u32 {
+    match gain {
+        Some(g) if g.is_finite() => (g.round().max(0.0) as u32).min(max_db),
+        _ => LIMESDR_DEFAULT_GAIN_DB.min(max_db),
+    }
+}
+
+/// The native LimeSDR backend (`driver=lime`, SoapyLMS7's name, or
+/// `driver=limesdr`): an overall `gain` is spread over the LNA, TIA and PGA
+/// by LimeSuite, `antenna` names the receive port, `bandwidth` the analog
+/// low-pass filter, `ppm` corrects the radio's clock at the source, and
+/// `offset` a frequency converter. `calibrate=0` skips the chip's
+/// calibration at start.
+#[cfg(feature = "limesdr")]
+fn open_limesdr(
+    args: &crate::sdr_args::SdrArgs,
+    sample_rate: f64,
+    center_hz: u64,
+    gain: Option<f64>,
+) -> anyhow::Result<(Box<dyn xng_sdr::IqSource>, &'static str)> {
+    use xng_sdr::limesdr::{LimeConfig, LimeIqSource, GAIN_MAX_DB};
+    if !args.gain_elements.is_empty() {
+        anyhow::bail!(
+            "--sdr gain.{}: the native LimeSDR backend takes one overall gain (0-{GAIN_MAX_DB} dB); add backend=soapy to set the stages through SoapyLMS7",
+            args.gain_elements[0].0
+        );
+    }
+    if !args.settings.is_empty() {
+        tracing::warn!("--sdr set.* keys are SoapySDR keys and are ignored by the native limesdr backend");
+    }
+    if args.bias == Some(true) {
+        tracing::warn!("--sdr bias=1: a LimeSDR has no bias tee; ignored");
+    }
+    if gain.is_none() {
+        tracing::info!("LimeSDR: no gain set, using {LIMESDR_DEFAULT_GAIN_DB} dB (it has no AGC)");
+    }
+    let tuned = xng_sdr::converter_tuned_hz(center_hz, args.offset_hz)?;
+    let cfg = LimeConfig {
+        serial: args.serial.clone(),
+        channel: args.channel.unwrap_or(0),
+        sample_rate,
+        center_freq_hz: tuned,
+        gain_db: limesdr_gain(gain, GAIN_MAX_DB),
+        lpf_hz: args.bandwidth_hz,
+        antenna: args.antenna.clone(),
+        ppm: args.ppm.unwrap_or(0.0),
+        calibrate: args.calibrate.unwrap_or(true),
+    };
+    let src = LimeIqSource::open(&cfg)?;
+    let set = src.setup();
+    tracing::info!(
+        "{} (native, LimeSuite {}): gain {} dB, port {}, filter {:.2} MHz{}{}",
+        set.device,
+        xng_sdr::limesdr::lib_version(),
+        set.gain_db,
+        set.antenna.as_deref().unwrap_or("unchanged"),
+        set.lpf_hz / 1e6,
+        if cfg.ppm != 0.0 { format!(", clock corrected {:+.3} ppm", cfg.ppm) } else { String::new() },
+        match (cfg.calibrate, set.calibrated) {
+            (true, false) => ", calibration FAILED (running uncalibrated)",
+            (false, _) => ", not calibrated",
+            _ => "",
+        }
+    );
+    if args.offset_hz != 0 {
+        log_offset(args.offset_hz, center_hz, tuned);
+        return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "limesdr"));
+    }
+    Ok((Box::new(src), "limesdr"))
 }
 
 /// The native HackRF's stage gains for `--sdr` and `--gain`: named
@@ -404,6 +490,12 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
                     return RateCaps::Discrete(r);
                 }
             }
+            #[cfg(feature = "limesdr")]
+            Some("lime" | "limesdr") => {
+                if let Ok((min, max)) = xng_sdr::limesdr::device_rate_range(args.serial.as_deref()) {
+                    return RateCaps::Ranges(vec![(min, max, 0.0)]);
+                }
+            }
             _ => {}
         }
     }
@@ -547,6 +639,20 @@ mod hackrf_tests {
         assert!(device_gain("driver=hackrf,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_some());
         assert!(device_gain("driver=hackrf,gain.LNA=24,gain.VGA=20").is_none());
         assert!(device_gain("driver=hackrf,backend=soapy,gain.AMP=0,gain.LNA=24,gain.VGA=20").is_none());
+    }
+}
+
+#[cfg(test)]
+mod limesdr_tests {
+    use super::{limesdr_gain, LIMESDR_DEFAULT_GAIN_DB};
+
+    #[test]
+    fn the_overall_gain_is_whole_db_within_the_range() {
+        assert_eq!(limesdr_gain(Some(38.6), 73), 39);
+        assert_eq!(limesdr_gain(Some(200.0), 73), 73);
+        assert_eq!(limesdr_gain(Some(-3.0), 73), 0);
+        assert_eq!(limesdr_gain(None, 73), LIMESDR_DEFAULT_GAIN_DB);
+        assert_eq!(limesdr_gain(Some(f64::NAN), 73), LIMESDR_DEFAULT_GAIN_DB);
     }
 }
 

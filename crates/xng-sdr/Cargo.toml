@@ -18,6 +18,11 @@ airspy = []
 airspyhf = []
 # Native HackRF One / Pro capture via libhackrf (no SoapyHackRF needed).
 hackrf = []
+# Native LimeSDR-USB / LimeSDR Mini capture via LimeSuite (no SoapyLMS7 needed).
+limesdr = []
+# The same backend linked against LimeSuiteNG's legacy API library
+# (limesuiteng-legacyapi) instead of LimeSuite: adds the LimeSDR XTRX.
+limesdr-ng = ["limesdr"]
 
 [dependencies]
 num-complex.workspace = true
