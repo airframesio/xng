@@ -18,7 +18,15 @@ const LAST_STAGE_MAX: usize = 16;
 /// The FIR stages decimating `input_rate` by `decim` with ±`passband_hz` kept:
 /// each one's cutoff (relative to its input rate), taps and decimation. Errors
 /// when a stage can't have the passband or needs more than [`MAX_TAPS`].
-fn plan_stages(input_rate: f64, decim: usize, passband_hz: f64) -> Result<Vec<(f64, usize, usize)>, String> {
+///
+/// The last stage stops what would alias at its own output rate, or at
+/// `final_rate` when that is given: the rate a resampler goes down to.
+fn plan_stages(
+    input_rate: f64,
+    decim: usize,
+    passband_hz: f64,
+    final_rate: Option<f64>,
+) -> Result<Vec<(f64, usize, usize)>, String> {
     // Split a large decimation into two stages: a cheap coarse stage and
     // a sharp final stage at the low rate.
     let factors: Vec<usize> = if decim <= LAST_STAGE_MAX {
@@ -37,9 +45,10 @@ fn plan_stages(input_rate: f64, decim: usize, passband_hz: f64) -> Result<Vec<(f
         let out = rate / d as f64;
         // Anti-alias: pass `passband_hz`, stop where aliases would fold
         // back into the passband (out - passband).
-        let transition = out - 2.0 * passband_hz;
+        let alias_rate = if i == last { final_rate.unwrap_or(out) } else { out };
+        let transition = alias_rate - 2.0 * passband_hz;
         if transition <= 0.0 {
-            return Err(format!("stage output rate {out} too low for ±{passband_hz} Hz passband"));
+            return Err(format!("stage output rate {alias_rate} too low for ±{passband_hz} Hz passband"));
         }
         let mut ntaps = ((TAPS_PER_TRANSITION * rate / transition).ceil() as usize | 1).max(9);
         // Extreme-ratio (very narrow) final stages must also be sharp enough
@@ -116,16 +125,17 @@ impl Ddc {
         // Some decimations need a stage with more taps than allowed: one with
         // no factor for the final stage (1333 = 31·43, 32 MS/s to 24 kHz), or
         // one that leaves the coarse stage too much (2666 = 2·1333). Take the
-        // next one down that fits, and let the resampler make up the slightly
-        // larger remainder. A multiple of 16 is never far.
-        let lowest = match input_rate / decim as f64 > 2.0 * passband_hz {
-            true => decim.saturating_sub(LAST_STAGE_MAX).max(1),
-            false => decim, // no room for the passband: that is the error
-        };
-        let (decim, stages) = (lowest..=decim)
-            .rev()
-            .find_map(|d| Some((d, plan_stages(input_rate, d, passband_hz).ok()?)))
-            .map_or_else(|| plan_stages(input_rate, decim, passband_hz).map(|s| (decim, s)), Ok)
+        // next one down that fits, and let the resampler make up the larger
+        // remainder: its aliases have to be filtered out before it, too. A
+        // multiple of 16 is never far.
+        let (decim, stages) = plan_stages(input_rate, decim, passband_hz, None)
+            .map(|s| (decim, s))
+            .or_else(|e| {
+                (decim.saturating_sub(LAST_STAGE_MAX).max(1)..decim)
+                    .rev()
+                    .find_map(|d| Some((d, plan_stages(input_rate, d, passband_hz, Some(output_rate)).ok()?)))
+                    .ok_or(e)
+            })
             .map_err(|e| format!("{output_rate} S/s from {input_rate} S/s: {e}"))?;
         let stages = stages
             .into_iter()
@@ -254,7 +264,7 @@ mod tests {
     #[test]
     fn a_decimation_that_does_not_split_takes_a_neighbour_that_does() {
         let (fs, out_rate, offset) = (32e6, 24_000.0, 3_025_000.0);
-        assert!(plan_stages(fs, 1333, 5_000.0).is_err());
+        assert!(plan_stages(fs, 1333, 5_000.0, None).is_err());
         let gain = |f: f64| {
             let mut ddc = Ddc::new(fs, out_rate, offset, 5_000.0).unwrap();
             let mut out = Vec::new();
@@ -268,6 +278,25 @@ mod tests {
         let (amp, freq) = gain(1_000.0);
         assert!((amp - 1.0).abs() < 0.05 && (freq - 1_000.0).abs() < 1.0, "gain {amp} at {freq} Hz");
         assert!(gain(25_000.0).0 < 0.01, "adjacent channel");
+    }
+
+    /// Stepping a small decimation down leaves the resampler a lot to do, so
+    /// the filter must stop what aliases there: a tone just past the output's
+    /// own Nyquist stays out, and where no filter can do that, it is an error.
+    #[test]
+    fn a_stepped_down_decimation_still_stops_the_resamplers_aliases() {
+        assert!(Ddc::new(48_000.0, 24_000.0, 0.0, 11_999.0).is_err());
+        // 127 is prime and too long as one stage; 126 leaves 24.19 kHz.
+        let (fs, out_rate, pb) = (127.0 * 24_000.0, 24_000.0, 11_000.0);
+        let mut ddc = Ddc::new(fs, out_rate, 0.0, pb).unwrap();
+        assert!(ddc.resampler.is_some());
+        for (f, want) in [(13_050.0, 0.0), (-13_050.0, 0.0), (1_000.0, 1.0)] {
+            let mut out = Vec::new();
+            ddc.process(&tone(f, fs, 1_524_000), &mut out);
+            let settled = &out[out.len() / 2..];
+            let amp = settled.iter().map(|s| s.norm()).sum::<f32>() / settled.len() as f32;
+            assert!((amp - want).abs() < 0.01, "{f} Hz comes out at {amp}");
+        }
     }
 
     /// Too large a ratio for the narrow passband, whatever the decimation: the
@@ -285,7 +314,7 @@ mod tests {
         for (fs, out, pb) in [(2.4e6_f64, 24e3, 5e3), (10e6, 24e3, 5e3), (10e6, 100e3, 8.5e3), (20e6, 12e3, 2e3), (2.048e6, 24e3, 5e3), (2e6, 48e3, 6.5e3)] {
             let decim = (fs / out).floor() as usize;
             let ddc = Ddc::new(fs, out, 0.0, pb).unwrap();
-            let want = plan_stages(fs, decim, pb).unwrap();
+            let want = plan_stages(fs, decim, pb, None).unwrap();
             let got: Vec<(usize, usize)> = ddc.stages.iter().map(|f| (f.taps().len(), f.decimation())).collect();
             let want: Vec<(usize, usize)> = want.iter().map(|&(_, taps, d)| (taps, d)).collect();
             assert_eq!(got, want, "{fs} to {out}");
