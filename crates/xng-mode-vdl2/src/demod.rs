@@ -15,7 +15,9 @@
 //! transmission length, and the burst completes through deinterleave/RS
 //! into an AVLC bit stream. A burst that fails header, RS or FCS under
 //! DF-DD is retried with plain differential detection and at slightly
-//! shifted symbol timings (`RETIME_SHIFTS`) before it is given up.
+//! shifted symbol timings (`RETIME_SHIFTS`) before it is given up. A pass
+//! ends early when the power leaves (`DROPOUT_RATIO`) or the symbols turn out
+//! not to be 8PSK (`JUNK_RESIDUAL`).
 
 use crate::avlc;
 use crate::header::{self, HEADER_BITS};
@@ -43,6 +45,11 @@ pub static STAT_FCS_FAIL: AtomicUsize = AtomicUsize::new(0);
 /// false lock whose tail decayed into silence (or a pure noise lock with a
 /// large bogus declared length), not a real transmission.
 pub static STAT_COLLECT_DROPOUT: AtomicUsize = AtomicUsize::new(0);
+/// Collections abandoned because their symbols were not 8PSK
+/// (`JUNK_RESIDUAL`): a false lock on noise strong enough to pass the
+/// energy-dropout gate, or now and then a real burst too weak to decode.
+/// Without the gate these would end in `STAT_RS_FAIL` or `STAT_FCS_FAIL`.
+pub static STAT_COLLECT_JUNK: AtomicUsize = AtomicUsize::new(0);
 use xng_dsp::rs::ReedSolomon;
 
 pub const SYMBOL_RATE: f64 = 10_500.0;
@@ -97,6 +104,19 @@ const DROPOUT_RATIO: f32 = 8.0;
 /// corpus), but requiring two independent confirmations costs nothing in
 /// practice and guards against a one-off noisy reading mid-burst.
 const DROPOUT_BLOCKS: u32 = 2;
+/// Abandon a `Collect` whose symbols so far average more than this phase
+/// residual (rad), checked every `JUNK_SYMS` symbols. Random phases are
+/// uniform within ±π/8 of the nearest step, so noise averages π/16 = 0.196
+/// (sd 0.010 over 128 symbols). Of the 79 bursts at least this long that
+/// decoded in 5 minutes of off-air channels, the worst averaged 0.123.
+/// Without this gate, wideband noise that pulses (so the floor estimate stays
+/// low) keeps one false lock after another running to a declared length of up
+/// to 16,000 bits, once per pass in `PASSES`, and the decoder falls behind
+/// real time.
+const JUNK_RESIDUAL: f32 = 0.175;
+/// Symbols between `JUNK_RESIDUAL` checks. Shorter bursts are never judged:
+/// they are cheap, and good ones reach 0.18.
+const JUNK_SYMS: usize = 128;
 const ENERGY_FACTOR: f32 = 12.0;
 const NOISE_ALPHA: f32 = 1e-4;
 /// Carrier-drift loop gain (rad of correction per rad of decision residual).
@@ -275,6 +295,7 @@ enum Pass0Fail {
     None,
     Header,
     Dropout,
+    Junk,
     Fcs,
     Rs,
     /// The input ended inside Pass 0 (see [`Vdl2Demod::finish`]).
@@ -352,6 +373,8 @@ enum CollectFail {
     Header,
     /// The energy-dropout gate fired (PERF-21): see `DROPOUT_RATIO`.
     Dropout,
+    /// The symbols are not 8PSK: see `JUNK_RESIDUAL`.
+    Junk,
 }
 
 enum State {
@@ -659,7 +682,7 @@ impl Vdl2Demod {
 
     /// Advance a collection; returns Some(result) when the burst ends.
     /// `Ok(bits)` = complete, `Err(CollectFail)` = abandoned (header FEC
-    /// failure, or the PERF-21 energy-dropout gate).
+    /// failure, the PERF-21 energy-dropout gate, or the `JUNK_RESIDUAL` gate).
     fn collect(&self, c: &mut Collecting) -> Option<Result<(), CollectFail>> {
         loop {
             if c.needed.is_none() && c.bits.len() >= HEADER_BITS {
@@ -733,6 +756,14 @@ impl Vdl2Demod {
             let (x, y, z) = GRAY_INV[idx];
             for b in [x, y, z] {
                 c.bits.push(b ^ c.scr.next_bit());
+            }
+            // A burst this symbol completes goes to RS: stopping saves nothing.
+            let n = c.conf.len();
+            if n.is_multiple_of(JUNK_SYMS)
+                && c.needed.is_some_and(|need| c.bits.len() < need)
+                && c.conf.iter().sum::<f32>() > JUNK_RESIDUAL * n as f32
+            {
+                return Some(Err(CollectFail::Junk));
             }
         }
     }
@@ -819,7 +850,7 @@ impl Vdl2Demod {
     }
 
     /// Record final failure statistics and rewind/cursor state using Pass 0's
-    /// outcome (so a shifted pass's header/dropout failure cannot mask a
+    /// outcome (so a shifted pass's header/dropout/junk failure cannot mask a
     /// Pass 0 RS/FCS rewind, nor arm `last_rs_fail` on a Pass 0 false lock).
     fn finalize_failure(&mut self, c: Collecting, cur_fail: Pass0Fail) {
         let fail = if c.pass == 0 { cur_fail } else { c.pass0_fail };
@@ -836,6 +867,15 @@ impl Vdl2Demod {
                 // Same rewind as an RS/FCS failure: the header passed FEC on
                 // this lock, so it is deterministic and would immediately
                 // re-dropout if re-hunted from the same position.
+                self.last_rs_fail = c.uw_start;
+                self.set_cursor(c.uw_start + 1.0);
+            }
+            Pass0Fail::Junk => {
+                if self.debug {
+                    eprintln!("JUNK uw={}", c.uw_start);
+                }
+                STAT_COLLECT_JUNK.fetch_add(1, AOrd::Relaxed);
+                // Rewind as for a dropout: a real burst may start inside.
                 self.last_rs_fail = c.uw_start;
                 self.set_cursor(c.uw_start + 1.0);
             }
@@ -998,6 +1038,11 @@ impl Vdl2Demod {
                         } else {
                             self.next_pass(*c, Pass0Fail::Dropout);
                         }
+                    }
+                    Some(Err(CollectFail::Junk)) => {
+                        // A weak burst can look like this on one pass and
+                        // decode on a later one.
+                        self.next_pass(*c, Pass0Fail::Junk);
                     }
                     Some(Ok(())) => {
                         let n = c.needed.unwrap();
@@ -1418,5 +1463,68 @@ mod tests {
         assert!(got.iter().any(|b| b.bits == truth), "B decoded at end of input");
         assert!(matches!(d.state, State::Hunt));
         assert!(d.finish(&rs).is_empty(), "nothing left on a second finish");
+    }
+
+    /// The start of a real 1,000-octet burst (preamble and header intact),
+    /// then `noise` symbols of full-power random phases: no 8PSK to demodulate,
+    /// under a header that asks for thousands of symbols.
+    fn false_lock(noise: usize) -> Vec<Complex<f32>> {
+        let mut f = frames(7);
+        f[0].extend((0..1_000usize).map(|i| (i * 29) as u8));
+        let mut b = burst_iq_shaped(&f, RATE, 0.0, 0.5);
+        let from = (45.0 * RATE / SYMBOL_RATE) as usize;
+        b.truncate(from + (noise as f64 * RATE / SYMBOL_RATE) as usize);
+        let mut r = rng(0x7a57);
+        for s in &mut b[from..] {
+            *s = Complex::from_polar(0.5, r() * PI);
+        }
+        b
+    }
+
+    #[test]
+    fn a_false_lock_on_strong_noise_is_dropped_early() {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(false_lock(400));
+        add_noise(&mut iq, 6);
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
+        assert!(matches!(d.collect(&mut c), Some(Err(CollectFail::Junk))));
+        assert_eq!(c.conf.len() % JUNK_SYMS, 0);
+        assert!(c.conf.len() <= 2 * JUNK_SYMS, "{} symbols", c.conf.len());
+        assert!(c.needed.unwrap() > 10 * 3 * c.conf.len(), "the header asked for far more");
+    }
+
+    #[test]
+    fn a_burst_inside_a_junk_locks_declared_length_decodes() {
+        let b_frames = frames(23);
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(false_lock(400));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 200]);
+        iq.extend(burst_iq_shaped(&b_frames, RATE, 0.0, 0.5));
+        iq.extend(vec![Complex::new(0.0f32, 0.0); 2_000]);
+        add_noise(&mut iq, 8);
+        let rs = interleave::vdl2_rs();
+        let junk = STAT_COLLECT_JUNK.load(AOrd::Relaxed);
+        let mut d = holding(&iq);
+        // `process` alone: a lock still waiting for its declared length would
+        // hold the burst back until `finish`.
+        let got = d.process(&[], &rs);
+        assert!(got.iter().any(|b| b.bits == avlc::build(&b_frames)), "the burst behind it decodes");
+        assert!(STAT_COLLECT_JUNK.load(AOrd::Relaxed) > junk);
+    }
+
+    #[test]
+    fn a_complete_burst_is_never_junk() {
+        // The same lock, declared to end exactly on a `JUNK_SYMS` check.
+        let mut iq = vec![Complex::new(0.0f32, 0.0); 5_000];
+        iq.extend(false_lock(400));
+        add_noise(&mut iq, 6);
+        let mut d = holding(&iq);
+        let (uw, theta) = d.hunt().expect("UW");
+        let mut c = d.start_collect(uw, theta, 0, Pass0Fail::None, d.noise).unwrap();
+        c.needed = Some(3 * JUNK_SYMS);
+        assert!(matches!(d.collect(&mut c), Some(Ok(()))));
+        assert_eq!(c.conf.len(), JUNK_SYMS);
     }
 }

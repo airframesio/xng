@@ -53,10 +53,13 @@ fn main() {
     println!("total: {n} frames");
     use std::sync::atomic::Ordering;
     eprintln!(
-        "stats: fit_pass={} hdr_fail={} rs_fail={} soft_ok={} burst_ok={}",
+        "stats: fit_pass={} hdr_fail={} dropout={} junk={} rs_fail={} fcs_fail={} soft_ok={} burst_ok={}",
         xng_mode_vdl2::demod::STAT_FIT_PASS.load(Ordering::Relaxed),
         xng_mode_vdl2::demod::STAT_HDR_FAIL.load(Ordering::Relaxed),
+        xng_mode_vdl2::demod::STAT_COLLECT_DROPOUT.load(Ordering::Relaxed),
+        xng_mode_vdl2::demod::STAT_COLLECT_JUNK.load(Ordering::Relaxed),
         xng_mode_vdl2::demod::STAT_RS_FAIL.load(Ordering::Relaxed),
+        xng_mode_vdl2::demod::STAT_FCS_FAIL.load(Ordering::Relaxed),
         xng_mode_vdl2::demod::STAT_SOFT_OK.load(Ordering::Relaxed),
         xng_mode_vdl2::demod::STAT_BURST_OK.load(Ordering::Relaxed),
     );

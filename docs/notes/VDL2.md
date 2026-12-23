@@ -138,7 +138,7 @@ threshold safe: a false header decode that fails RS rewinds without
 swallowing a real burst. Worst case (max TL) this holds ~150 KB at
 50 kS/s.
 
-Two guards in demod acceptance:
+Three guards in demod acceptance:
 
 - Bogus-length cap: header lengths above 16 000 bits are rejected
   outright (false locks have passed FEC with absurd lengths — up to
@@ -146,6 +146,11 @@ Two guards in demod acceptance:
 - A burst that already failed RS is deterministic; a re-detection that
   refines to the same UW position is skipped past, not retried (it would
   livelock until the noise floor rises).
+- A lock whose symbols are not 8PSK is given up at the next multiple of 128
+  symbols: noise averages a phase residual of π/16 = 0.196 rad, and the limit
+  is 0.175 (`JUNK_RESIDUAL`). Without it, pulsing wideband noise (a motor
+  nearby) keeps the decoder collecting false locks to their declared lengths,
+  and it falls behind real time.
 
 ## FEC: RS(255,249) and the octet convention
 
