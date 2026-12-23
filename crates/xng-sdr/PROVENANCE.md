@@ -31,6 +31,45 @@ dropping transfers when the consumer lags) is original; the drop-don't-block
 choice follows from USB callback semantics, not from any reference
 implementation.
 
+## Native RX-888 mkII backend (`rx888` feature)
+
+Original Rust code over the `nusb` crate (Apache-2.0/MIT, pure Rust USB). No
+vendor library is linked and no source code is ported. Facts taken from
+other projects and documents:
+
+- **ExtIO_sddc** (github.com/ik1xpv/ExtIO_sddc, MIT; the reference host
+  software and the firmware's source). `Interface.h`: the firmware's vendor
+  requests (`STARTFX3` 0xAA, `STOPFX3` 0xAB, `TESTFX3` 0xAC, `GPIOFX3` 0xAD,
+  `STARTADC` 0xB2, `SETARGFX3` 0xB6, `TUNERSTDBY` 0xB8), the GPIO bits, the
+  `SETARGFX3` argument numbers and the radio model numbers.
+  `Core/radio/RX888R2Radio.cpp`: the attenuator code (half-dB steps) and the
+  amplifier's two ranges (0.059 and 0.409 per code step, low range up to
+  code 19, high range from code 4). `Core/config.h`: 131072-byte transfers,
+  32 queued. `Core/arch/linux/FX3handler.cpp`: request payload sizes.
+  `SDDC_FX3/radio/rx888r2.c`: what each GPIO bit and argument does on the
+  mkII board.
+- **Cypress AN76405** ("EZ-USB FX3 Boot Options"): the firmware image format
+  and the boot loader's vendor request 0xA0 (`src/rx888/fx3.rs`).
+- **LTC2208 data sheet**: the output randomiser (every bit but the least
+  significant is XORed with it), 130 MS/s rating.
+- rx888_stream and ka9q-radio (both GPL-3.0) were read only to confirm the
+  order of the start-up requests against a second and third implementation;
+  no code or structure was taken from them.
+
+The firmware image itself (`SDDC_FX3.img`, built from ExtIO_sddc's
+`SDDC_FX3` source with Cypress's FX3 SDK) is not in this repository; the
+user supplies it.
+
+The real-to-complex converter (`src/rx888/ddc.rs`: oscillator folded into
+the first half-band's taps, Kaiser-windowed half-band chain, exact second
+oscillator) is original.
+
+**Not validated on hardware**: no RX-888 was available when this was
+written. Unit tests cover the converter (level, frequency, alias and image
+rejection against synthetic tones), the firmware image reader (synthetic
+images, and the real `SDDC_FX3.img` when `XNG_RX888_FIRMWARE` names it),
+gain codes, the ADC rate plan and the device-string keys.
+
 ## IQ file sources
 
 Original code.
