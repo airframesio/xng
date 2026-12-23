@@ -578,6 +578,17 @@ pub struct LinkStatus {
     pub last_disconnect: String,
 }
 
+/// What [`Uplink::send`] did with a message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sent {
+    /// The feed's writer took it, or the feed holds it until the gateway opens it.
+    Taken,
+    /// Not now; a later try may take it.
+    Retry,
+    /// Not through the gateway: send it the per-port way, or drop it.
+    Refused,
+}
+
 /// Handle to the uplink task.
 pub struct Uplink {
     tx: mpsc::Sender<Item>,
@@ -688,17 +699,22 @@ impl Uplink {
         }
     }
 
-    /// Writes one message to its feed. Returns true once the feed's writer
+    /// Writes one message to its feed. [`Sent::Taken`] once the feed's writer
     /// took it (or, with `hold`, the feed holds it until the gateway opens
-    /// it). False: send it the per-port way instead (not connected, feed not
-    /// open yet, refused, closed, or its queue full).
+    /// it). Otherwise the caller decides: [`Sent::Refused`] is for the
+    /// per-port way (feed not offered, refused, or the message too big);
+    /// [`Sent::Retry`] is a message that may well be taken a moment later (not
+    /// connected, the writer's queue full or its stream ended, the hold full).
     ///
     /// `hold` is for gateway-only modes, which have no per-port path: their
     /// first messages wait (up to [`HOLD_MAX`]) for the gateway to accept
     /// the feed instead of being dropped.
-    pub fn send(&self, spec: &FeedSpec, capture_us: u64, msg: Vec<u8>, hold: bool) -> bool {
-        if !self.shared.connected.load(Ordering::Relaxed) || msg.len() > MAX_MESSAGE {
-            return false;
+    pub fn send(&self, spec: &FeedSpec, capture_us: u64, msg: Vec<u8>, hold: bool) -> Sent {
+        if msg.len() > MAX_MESSAGE {
+            return Sent::Refused;
+        }
+        if !self.shared.connected.load(Ordering::Relaxed) {
+            return Sent::Retry;
         }
         let feed = {
             let mut feeds = self.shared.feeds.lock().unwrap();
@@ -706,8 +722,10 @@ impl Uplink {
                 Some(f) => f.clone(),
                 None => {
                     let f = Arc::new(Feed::new(spec.clone()));
-                    if self.tx.try_send(Item { spec: spec.clone() }).is_err() {
-                        return false;
+                    match self.tx.try_send(Item { spec: spec.clone() }) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => return Sent::Retry,
+                        Err(mpsc::error::TrySendError::Closed(_)) => return Sent::Refused,
                     }
                     feeds.insert(spec.key.clone(), f.clone());
                     f
@@ -716,34 +734,44 @@ impl Uplink {
         };
         feed.decoded.fetch_add(1, Ordering::Relaxed);
         feed.last_us.store(capture_us, Ordering::Relaxed);
-        let payload = data_payload(capture_us, &msg);
+        let sent = self.offer(spec, &feed, &data_payload(capture_us, &msg), hold);
+        if sent == Sent::Retry {
+            // Offered again later: it is decoded once.
+            feed.decoded.fetch_sub(1, Ordering::Relaxed);
+        }
+        sent
+    }
+
+    fn offer(&self, spec: &FeedSpec, feed: &Arc<Feed>, payload: &[u8], hold: bool) -> Sent {
         match feed.state.load(Ordering::Relaxed) {
-            OPEN_OK => self.write_open(spec, &feed, &payload),
+            OPEN_OK => self.write_open(spec, feed, payload),
             PENDING if hold => {
                 let mut held = feed.held.lock().unwrap();
                 // OPENED may have arrived meanwhile (it flushes under this lock).
                 if feed.state.load(Ordering::Relaxed) == OPEN_OK {
                     drop(held);
-                    return self.write_open(spec, &feed, &payload);
+                    return self.write_open(spec, feed, payload);
                 }
                 if held.len() >= HOLD_MAX {
                     feed.dropped.fetch_add(1, Ordering::Relaxed);
-                    return false;
+                    return Sent::Retry;
                 }
-                held.push(payload);
-                true
+                held.push(payload.to_vec());
+                Sent::Taken
             }
-            _ => false,
+            _ => Sent::Refused,
         }
     }
 
-    fn write_open(&self, spec: &FeedSpec, feed: &Arc<Feed>, payload: &[u8]) -> bool {
+    fn write_open(&self, spec: &FeedSpec, feed: &Arc<Feed>, payload: &[u8]) -> Sent {
         match feed.write(payload) {
-            Ok(taken) => taken,
+            Ok(true) => Sent::Taken,
+            // The queue is full (the link's own frames share it).
+            Ok(false) => Sent::Retry,
             Err(()) => {
                 // Its stream ended: forget it, so the next message reopens it.
                 self.shared.forget(&spec.key, feed);
-                false
+                Sent::Retry
             }
         }
     }
@@ -2154,7 +2182,7 @@ mod tests {
         assert_eq!(up.shared.status()["feeds"][0]["station_uuid"], "99999999-2222-3333-4444-555555555555");
 
         // Its messages go on the same feed (no second OPEN).
-        assert!(up.send(&test_spec(), 7, b"{}".to_vec(), false));
+        assert_eq!(up.send(&test_spec(), 7, b"{}".to_vec(), false), Sent::Taken);
         let (t, p) = next_frame(&mut seen).await;
         assert_eq!((t, p[2]), (STREAM, DATA));
 
@@ -2403,5 +2431,105 @@ mod tests {
         assert_eq!(format_for(Mode::Ais), Some("aiscatcher"));
         assert_eq!(format_for(Mode::Sonde), Some("payload-summary"));
         assert_eq!(format_for(Mode::Adsb), None);
+    }
+
+    /// An uplink that is connected, with no network: a test puts feeds in it.
+    fn bare_uplink() -> (Uplink, mpsc::Receiver<Item>) {
+        let (tx, rx) = mpsc::channel(8);
+        let shared = Arc::new(Shared {
+            connected: AtomicBool::new(true),
+            feeds: Mutex::new(HashMap::new()),
+            link: Mutex::new(LinkStatus::default()),
+            ingests: Mutex::new(None),
+            clock: Mutex::new(unknown_clock()),
+            declared: Mutex::new(Vec::new()),
+            endpoint: String::new(),
+            started: Instant::now(),
+            writers: Mutex::new(Vec::new()),
+            input_ended: AtomicBool::new(false),
+            ended: tokio::sync::Notify::new(),
+        });
+        (Uplink { tx, shared, task: tokio::spawn(async {}) }, rx)
+    }
+
+    /// Puts a feed for `spec` in `up`, in `state`, with `writer` as its queue.
+    fn put_feed(up: &Uplink, spec: &FeedSpec, state: u8, writer: Option<mpsc::Sender<Vec<u8>>>) -> Arc<Feed> {
+        let feed = Arc::new(Feed::new(spec.clone()));
+        feed.state.store(state, Ordering::Relaxed);
+        *feed.writer.lock().unwrap() = writer.map(|tx| (tx, None));
+        up.shared.feeds.lock().unwrap().insert(spec.key.clone(), feed.clone());
+        feed
+    }
+
+    // The link's own frames (STATS) share the feed writer's queue, so a feed
+    // that had room a moment ago can be full when the message is written.
+    #[tokio::test]
+    async fn a_writer_with_no_room_is_a_retry_and_the_message_is_not_counted() {
+        let (up, _items) = bare_uplink();
+        let spec = test_spec();
+        let (tx, _frames) = mpsc::channel(1);
+        tx.try_send(vec![]).unwrap();
+        let feed = put_feed(&up, &spec, OPEN_OK, Some(tx));
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry);
+        assert_eq!(feed.decoded.load(Ordering::Relaxed), 0, "counted when it is taken, not each try");
+    }
+
+    #[tokio::test]
+    async fn an_ended_writer_is_a_retry_and_the_next_message_reopens_the_feed() {
+        let (up, mut items) = bare_uplink();
+        let spec = test_spec();
+        let (tx, frames) = mpsc::channel(4);
+        drop(frames);
+        put_feed(&up, &spec, OPEN_OK, Some(tx));
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry);
+        assert!(up.shared.feeds.lock().unwrap().get(&spec.key).is_none(), "the ended feed is forgotten");
+        assert_eq!(up.send(&spec, 2, b"{}".to_vec(), true), Sent::Taken);
+        assert_eq!(items.try_recv().unwrap().spec.key, spec.key, "a new OPEN is asked for");
+    }
+
+    #[tokio::test]
+    async fn what_the_gateway_cannot_take_is_refused_and_what_may_fit_later_is_a_retry() {
+        let (up, _items) = bare_uplink();
+        let spec = test_spec();
+        assert_eq!(up.send(&spec, 1, vec![0; MAX_MESSAGE + 1], true), Sent::Refused, "too big for a frame");
+        let feed = put_feed(&up, &spec, PENDING, None);
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), false), Sent::Refused, "no hold: per port");
+        *feed.held.lock().unwrap() = vec![Vec::new(); HOLD_MAX];
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry, "the hold is full");
+        up.shared.connected.store(false, Ordering::Relaxed);
+        assert_eq!(up.send(&spec, 1, b"{}".to_vec(), true), Sent::Retry, "not connected");
+    }
+
+    // A message that waits for its feed is not lost because the feed's stream
+    // ended after the room check: it stays, in order, and the reopened feed
+    // takes it.
+    #[tokio::test]
+    async fn a_waiting_message_whose_feed_ended_stays_for_the_reopened_feed() {
+        use crate::outputs::airframes::{message_feed_key, send_waiting, AirframesTarget, Proto, Waiting};
+        let (up, _items) = bare_uplink();
+        *up.shared.ingests.lock().unwrap() = Some(vec![(XNG_FORMAT.into(), Mode::Ble.as_str().into())]);
+        let target = AirframesTarget { host: String::new(), port: 0, proto: Proto::Gateway, station_id: "XX-TEST".into(), station_uuid: None };
+        let msgs: Vec<_> = (0..3).map(|n| test_message_n(Mode::Ble, n)).collect();
+        let key = message_feed_key(&msgs[0], None, &target);
+        // The stream ended, but nothing has noticed: the feed still shows room.
+        let (tx, frames) = mpsc::channel(4);
+        drop(frames);
+        put_feed(&up, &FeedSpec { key: key.clone(), ..test_spec() }, OPEN_OK, Some(tx));
+        let mut waiting: std::collections::VecDeque<Waiting> =
+            msgs.iter().map(|m| (m.clone(), None, target.clone(), std::time::Instant::now())).collect();
+        let (mut via, mut dropped) = (0, 0);
+        send_waiting(&up, &mut waiting, &mut via, &mut dropped);
+        assert_eq!((waiting.len(), via, dropped), (3, 0, 0), "none lost, none sent past the one that failed");
+        send_waiting(&up, &mut waiting, &mut via, &mut dropped);
+        assert_eq!((waiting.len(), via, dropped), (0, 3, 0));
+        let feed = up.shared.feeds.lock().unwrap().get(&key).unwrap().clone();
+        let order: Vec<u64> = feed
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| serde_json::from_slice::<Value>(&p[8..]).unwrap()["message"]["frequency_hz"].as_u64().unwrap())
+            .collect();
+        assert_eq!(order, vec![0, 1, 2], "in order");
     }
 }

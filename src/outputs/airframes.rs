@@ -29,6 +29,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{broadcast, mpsc};
 use xng_types::{Message, Mode};
+use crate::outputs::airframes_quic::Sent;
 
 /// Public Airframes ingest host.
 pub const AIRFRAMES_HOST: &str = "feed.airframes.io";
@@ -701,9 +702,17 @@ pub async fn run(mut rx: broadcast::Receiver<Arc<Message>>, mut router: Airframe
                                 Gate::Send => {}
                             }
                         }
-                        if quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
-                            via_quic += 1;
-                            continue;
+                        match quic_send(up, &msg, sdr_id, target, target.proto == Proto::Gateway) {
+                            Sent::Taken => {
+                                via_quic += 1;
+                                continue;
+                            }
+                            // Nothing waited (the gate said send): it waits now.
+                            Sent::Retry if target.proto == Proto::Gateway => {
+                                waiting.push_back((msg.clone(), sdr_id.map(str::to_string), target.clone(), std::time::Instant::now()));
+                                continue;
+                            }
+                            _ => {}
                         }
                     }
                     let endpoint = target.endpoint();
@@ -859,7 +868,7 @@ fn via_gateway(target: &AirframesTarget) -> bool {
 
 /// A message that waits for the gateway: with its session's SDR id and the
 /// target it is for.
-type Waiting = (Arc<Message>, Option<String>, AirframesTarget, std::time::Instant);
+pub(crate) type Waiting = (Arc<Message>, Option<String>, AirframesTarget, std::time::Instant);
 
 /// A message that has waited longer than this is stale (a live session whose
 /// gateway was down for a long while): it is dropped, not sent late.
@@ -895,7 +904,7 @@ fn gate(waiting: usize, connected: bool, room: impl FnOnce() -> bool) -> Gate {
 }
 
 /// Send what waited, once the gateway is connected.
-fn send_waiting(
+pub(crate) fn send_waiting(
     up: &crate::outputs::airframes_quic::Uplink,
     waiting: &mut std::collections::VecDeque<Waiting>,
     via_quic: &mut u64,
@@ -919,17 +928,24 @@ fn send_waiting(
         if full.contains(&key) || !up.has_room(&key) {
             full.insert(key);
             kept.push_back((msg, sdr_id, target, queued));
-        } else if quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
-            *via_quic += 1;
         } else {
-            *dropped += 1;
+            match quic_send(up, &msg, sdr_id.as_deref(), &target, true) {
+                Sent::Taken => *via_quic += 1,
+                // The feed took no more after all (its writer's queue filled,
+                // or its stream ended): it stays, in order, for the next call.
+                Sent::Retry => {
+                    full.insert(key);
+                    kept.push_back((msg, sdr_id, target, queued));
+                }
+                Sent::Refused => *dropped += 1,
+            }
         }
     }
     *waiting = kept;
 }
 
 /// The key of the feed a message goes to (see [`quic_send`]).
-fn message_feed_key(msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget) -> String {
+pub(crate) fn message_feed_key(msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget) -> String {
     // xng extern feeds are named for the decoder they wrap, so one instance
     // running xng and acarsdec on the same mode keeps two feeds.
     let mut decoder_tag = if msg.source.app.name == "xng" { String::new() } else { format!(":{}", msg.source.app.name) };
@@ -991,33 +1007,33 @@ fn declared_feeds(router: &AirframesRouter) -> Vec<crate::outputs::airframes_qui
     out
 }
 
-/// Offer a message to the feed gateway uplink. False: send it per port.
+/// Offer a message to the feed gateway uplink. [`Sent::Refused`]: send it per port.
 /// `hold`: a gateway-only mode, kept until the gateway decides on its feed.
-fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> bool {
+fn quic_send(up: &crate::outputs::airframes_quic::Uplink, msg: &Message, sdr_id: Option<&str>, target: &AirframesTarget, hold: bool) -> Sent {
     use crate::outputs::airframes_quic::{xng_payload, FeedSpec, XNG_FORMAT};
     // A receiver may have simultaneous ACARS and telemetry streams. Never
     // pass a full Iridium body to the unrestricted xng serializer.
     let telemetry = matches!(&msg.body, xng_types::MessageBody::Iridium { .. });
     let format = if telemetry {
-        if !up.takes_iridium_telemetry() { return false; }
+        if !up.takes_iridium_telemetry() { return Sent::Refused; }
         XNG_FORMAT
     } else {
-        let Some(format) = up.wire_format(msg.mode) else { return false };
-        if msg.mode == Mode::Iridium && format == XNG_FORMAT { return false; }
+        let Some(format) = up.wire_format(msg.mode) else { return Sent::Refused };
+        if msg.mode == Mode::Iridium && format == XNG_FORMAT { return Sent::Refused; }
         format
     };
     let bytes = if telemetry {
-        let Some(b) = super::iridium_telemetry::payload(msg, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        let Some(b) = super::iridium_telemetry::payload(msg, &target.station_id, target.station_uuid.as_deref()) else { return Sent::Refused };
         b
     } else if format == XNG_FORMAT {
-        let Some(b) = xng_payload(msg, &target.station_id) else { return false };
+        let Some(b) = xng_payload(msg, &target.station_id) else { return Sent::Refused };
         b
     } else if msg.mode == Mode::Ais {
         // One single-message batch body per DATA frame (the AIS intake's shape).
-        let Some(v) = crate::outputs::aiscatcher_json::format_aiscatcher(msg) else { return false };
+        let Some(v) = crate::outputs::aiscatcher_json::format_aiscatcher(msg) else { return Sent::Refused };
         crate::outputs::aiscatcher_json::envelope(&target.station_id, target.station_uuid.as_deref(), vec![v]).to_string().into_bytes()
     } else {
-        let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return false };
+        let Some(b) = serialize(msg, msg.mode, &target.station_id, target.station_uuid.as_deref()) else { return Sent::Refused };
         b
     };
     let app = &msg.source.app;
