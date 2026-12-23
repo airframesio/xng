@@ -122,8 +122,12 @@ jobs:
           sudo apt install -y libsoapysdr-dev libairspy-dev libairspyhf-dev \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
       - name: Install dependencies (macOS)
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: brew install soapysdr airspy airspyhf
+      # Homebrew has no Intel macOS bottles any more; see the action.
+      - name: Install dependencies (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        uses: ./.github/actions/soapysdr-macos-intel
       - name: Install PothosSDR (Windows)
         if: runner.os == 'Windows' && !matrix.arm64
         uses: ./.github/actions/pothossdr
