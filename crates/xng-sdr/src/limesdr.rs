@@ -445,9 +445,20 @@ impl LimeIqSource {
         }
         crate::check_ppm("limesdr", cfg.ppm)?;
         let (dev, which) = open_device(cfg.serial.as_deref())?;
-        let mut guard = OpenGuard { dev, stream: None };
         let rx = ffi::LMS_CH_RX;
         let ch = cfg.channel;
+        // Declared before the guard, so that on an error the guard tears the
+        // stream down while this allocation is still alive.
+        let mut stream = Box::new(ffi::Stream {
+            handle: 0,
+            is_tx: false,
+            channel: ch as u32,
+            fifo_size: fifo_samples(cfg.sample_rate),
+            throughput_vs_latency: 0.5,
+            data_fmt: ffi::LMS_FMT_F32,
+            link_fmt: ffi::LMS_LINK_FMT_DEFAULT,
+        });
+        let mut guard = OpenGuard { dev, stream: None };
 
         check("LMS_Init", unsafe { ffi::LMS_Init(dev) })?;
         let channels = unsafe { ffi::LMS_GetNumChannels(dev, rx) };
@@ -528,15 +539,6 @@ impl LimeIqSource {
             last_error();
         }
 
-        let mut stream = Box::new(ffi::Stream {
-            handle: 0,
-            is_tx: false,
-            channel: ch as u32,
-            fifo_size: fifo_samples(cfg.sample_rate),
-            throughput_vs_latency: 0.5,
-            data_fmt: ffi::LMS_FMT_F32,
-            link_fmt: ffi::LMS_LINK_FMT_DEFAULT,
-        });
         check("LMS_SetupStream", unsafe { ffi::LMS_SetupStream(dev, &mut *stream) })?;
         guard.stream = Some(&mut *stream);
         check("LMS_StartStream", unsafe { ffi::LMS_StartStream(&mut *stream) })?;
