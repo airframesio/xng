@@ -339,7 +339,7 @@ struct OutputOpts {
     /// Push raw NMEA AIVDM as UDP datagrams to this target (e.g. host:10110).
     /// Repeat it, or separate targets with commas, to feed several AIS
     /// networks at once; each gets every sentence.
-    #[arg(long, value_delimiter = ',')]
+    #[arg(long, value_delimiter = ',', value_parser = outputs::nmea_udp::check_target)]
     nmea_udp: Vec<String>,
     /// Prefix NMEA output with a tag-block (\s:<station>,c:<unix_ts>*HH\)
     #[arg(long)]

@@ -1,22 +1,35 @@
 //! NMEA-over-UDP output: AIVDM sentences pushed as datagrams to one target
 //! per task — the fire-and-forget transport AIS aggregators/plotters expect
 //! alongside the pull-style TCP server. Several targets (`--nmea-udp a,b`,
-//! `nmea-udp = [..]`) each get their own task and every sentence.
+//! `nmea-udp = [..]`) each get their own task and every sentence. Names
+//! are looked up when the output starts and every few minutes, not per
+//! sentence, and a target that keeps failing warns once a minute.
 //! Optionally prefixes each sentence with an NMEA tag-block
 //! (`\s:<station>,c:<unix_ts>*HH\`).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
 use xng_types::{Message, MessageBody};
+
+/// How long a looked-up address is used before the name is looked up again
+/// (aggregators move hosts now and then).
+const RESOLVE_EVERY: Duration = Duration::from_secs(600);
+/// After a failed lookup or send, wait this long before looking up again.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+/// At most one warning per target this often; the rest are counted.
+const WARN_EVERY: Duration = Duration::from_secs(60);
 
 pub async fn run(
     mut rx: broadcast::Receiver<Arc<Message>>,
     target: String,
     tag_blocks: bool,
 ) -> std::io::Result<()> {
-    let socket = UdpSocket::bind("0.0.0.0:0").await?;
     tracing::info!("NMEA UDP output to {target}");
+    let mut dest = Target::new(target);
+    dest.refresh(Instant::now()).await;
     let mut sent: u64 = 0;
     loop {
         match rx.recv().await {
@@ -35,9 +48,7 @@ pub async fn run(
                     .unwrap_or_default();
                 for sentence in nmea {
                     let line = format!("{prefix}{sentence}\r\n");
-                    if let Err(e) = socket.send_to(line.as_bytes(), &target).await {
-                        tracing::warn!("nmea udp send to {target} failed: {e}");
-                    } else {
+                    if dest.send(line.as_bytes()).await {
                         sent += 1;
                     }
                 }
@@ -46,8 +57,142 @@ pub async fn run(
             Err(_) => break,
         }
     }
-    tracing::info!("nmea udp output to {target}: {sent} sentences sent");
+    tracing::info!("nmea udp output to {}: {sent} sentences sent", dest.name);
     Ok(())
+}
+
+/// One target: its name is looked up when the output starts, every
+/// [`RESOLVE_EVERY`] and after a failed send, never per sentence. The
+/// socket is bound in the address's family, so IPv6 targets work too.
+struct Target {
+    name: String,
+    socket: Option<(UdpSocket, SocketAddr)>,
+    resolved_at: Option<Instant>,
+    retry_at: Option<Instant>,
+    warn: Quiet,
+}
+
+impl Target {
+    fn new(name: String) -> Self {
+        Self { name, socket: None, resolved_at: None, retry_at: None, warn: Quiet::default() }
+    }
+
+    /// Whether to look the name up again at `now`.
+    fn due(&self, now: Instant) -> bool {
+        if self.retry_at.is_some_and(|t| now < t) {
+            return false;
+        }
+        self.socket.is_none()
+            || self.retry_at.is_some()
+            || self.resolved_at.is_none_or(|t| now.duration_since(t) >= RESOLVE_EVERY)
+    }
+
+    async fn refresh(&mut self, now: Instant) {
+        match resolve(&self.name).await {
+            Ok(addr) => {
+                let same_family = self.socket.as_ref().is_some_and(|(_, a)| a.is_ipv6() == addr.is_ipv6());
+                if same_family {
+                    if let Some((_, a)) = self.socket.as_mut() {
+                        *a = addr;
+                    }
+                } else {
+                    match UdpSocket::bind(bind_addr(&addr)).await {
+                        Ok(sock) => self.socket = Some((sock, addr)),
+                        Err(e) => {
+                            self.fail(now, format!("nmea udp to {}: no socket for {addr}: {e}", self.name));
+                            return;
+                        }
+                    }
+                }
+                self.resolved_at = Some(now);
+                self.retry_at = None;
+            }
+            // A failed lookup keeps the address it had, if any.
+            Err(e) => self.fail(now, format!("nmea udp to {}: lookup failed: {e}", self.name)),
+        }
+    }
+
+    fn fail(&mut self, now: Instant, msg: String) {
+        // Failures while waiting don't push the next lookup further out.
+        if self.retry_at.is_none_or(|t| now >= t) {
+            self.retry_at = Some(now + RETRY_AFTER);
+        }
+        if let Some(line) = self.warn.note(now, msg) {
+            tracing::warn!("{line}");
+        }
+    }
+
+    async fn send(&mut self, line: &[u8]) -> bool {
+        let now = Instant::now();
+        if self.due(now) {
+            self.refresh(now).await;
+        }
+        let Some((sock, addr)) = &self.socket else { return false };
+        let addr = *addr;
+        match sock.send_to(line, addr).await {
+            Ok(_) => {
+                if self.warn.recover() {
+                    tracing::info!("nmea udp to {} ({addr}) is sending again", self.name);
+                }
+                true
+            }
+            Err(e) => {
+                self.fail(now, format!("nmea udp send to {} ({addr}) failed: {e}", self.name));
+                false
+            }
+        }
+    }
+}
+
+async fn resolve(name: &str) -> std::io::Result<SocketAddr> {
+    tokio::net::lookup_host(name)
+        .await?
+        .next()
+        .ok_or_else(|| std::io::Error::other("no address"))
+}
+
+/// The local address to bind for sending to `to`.
+fn bind_addr(to: &SocketAddr) -> &'static str {
+    if to.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" }
+}
+
+/// Rate limit for one target's warnings: the first one is logged, then at
+/// most one per [`WARN_EVERY`] with the count of those left out.
+#[derive(Default)]
+struct Quiet {
+    last: Option<Instant>,
+    skipped: u64,
+    failing: bool,
+}
+
+impl Quiet {
+    fn note(&mut self, now: Instant, msg: String) -> Option<String> {
+        self.failing = true;
+        if self.last.is_some_and(|t| now.duration_since(t) < WARN_EVERY) {
+            self.skipped += 1;
+            return None;
+        }
+        self.last = Some(now);
+        let skipped = std::mem::take(&mut self.skipped);
+        Some(if skipped > 0 { format!("{msg} ({skipped} more since the last warning)") } else { msg })
+    }
+
+    /// A success after failures: true once, so the recovery is logged.
+    fn recover(&mut self) -> bool {
+        let was = self.failing;
+        *self = Self::default();
+        was
+    }
+}
+
+/// `HOST:PORT` for `--nmea-udp` and `nmea-udp`, checked without resolving the
+/// name. Blank entries (`a:1,`) are allowed and dropped by [`targets`].
+pub fn check_target(t: &str) -> Result<String, String> {
+    let t = t.trim();
+    if t.is_empty() {
+        return Ok(String::new());
+    }
+    crate::outputs::beast_in::check_addr(t)
 }
 
 /// The targets to send to: trimmed (`--nmea-udp "a, b"` leaves a space
@@ -118,6 +263,60 @@ mod tests {
     }
 
     #[test]
+    fn warnings_are_rate_limited_and_recovery_is_logged_once() {
+        let t0 = Instant::now();
+        let mut q = Quiet::default();
+        assert_eq!(q.note(t0, "x".into()).as_deref(), Some("x"));
+        assert_eq!(q.note(t0 + Duration::from_secs(1), "x".into()), None);
+        assert_eq!(q.note(t0 + Duration::from_secs(2), "x".into()), None);
+        assert_eq!(
+            q.note(t0 + WARN_EVERY, "x".into()).as_deref(),
+            Some("x (2 more since the last warning)")
+        );
+        assert!(q.recover(), "first success after failures");
+        assert!(!q.recover(), "only once");
+    }
+
+    #[test]
+    fn names_are_looked_up_again_only_when_due() {
+        let t0 = Instant::now();
+        let mut t = Target::new("h:1".into());
+        assert!(t.due(t0), "never looked up");
+        t.resolved_at = Some(t0);
+        t.retry_at = Some(t0 + RETRY_AFTER);
+        assert!(!t.due(t0 + Duration::from_secs(1)), "waits after a failure");
+        t.fail(t0 + Duration::from_secs(5), "x".into());
+        assert!(t.due(t0 + RETRY_AFTER), "then tries again, however many sends failed meanwhile");
+    }
+
+    #[tokio::test]
+    async fn a_good_target_is_looked_up_once_and_kept() {
+        let listener = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut t = Target::new(listener.local_addr().unwrap().to_string());
+        let t0 = Instant::now();
+        t.refresh(t0).await;
+        assert_eq!(t.socket.as_ref().map(|(_, a)| *a), Some(listener.local_addr().unwrap()));
+        assert!(!t.due(t0 + Duration::from_secs(1)), "no lookup per sentence");
+        assert!(t.due(t0 + RESOLVE_EVERY), "looked up again later");
+        assert!(t.send(b"!AIVDM\r\n").await);
+    }
+
+    #[test]
+    fn ipv6_targets_get_an_ipv6_socket() {
+        assert_eq!(bind_addr(&"[2001:db8::1]:10110".parse().unwrap()), "[::]:0");
+        assert_eq!(bind_addr(&"192.0.2.1:10110".parse().unwrap()), "0.0.0.0:0");
+    }
+
+    #[test]
+    fn targets_are_checked_without_a_lookup() {
+        assert_eq!(check_target(" data.aishub.net:2345").unwrap(), "data.aishub.net:2345");
+        assert_eq!(check_target("[2001:db8::1]:10110").unwrap(), "[2001:db8::1]:10110");
+        assert_eq!(check_target("").unwrap(), "", "a trailing comma is fine");
+        assert!(check_target("data.aishub.net").is_err(), "no port");
+        assert!(check_target("host:0").is_err());
+    }
+
+    #[test]
     fn targets_are_trimmed_and_listed_once() {
         let list = ["a:1".to_string(), " b:2".into(), "".into(), "  ".into(), "a:1".into()];
         assert_eq!(super::targets(&list), vec!["a:1".to_string(), "b:2".into()]);
@@ -133,7 +332,8 @@ mod tests {
         for target in [a.local_addr().unwrap().to_string(), b.local_addr().unwrap().to_string()] {
             tokio::spawn(super::run(tx.subscribe(), target, false));
         }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        // Both receivers subscribed before the tasks were spawned, so the
+        // sentence is already queued for each; no wait needed.
         tx.send(Arc::new(ais_msg("!AIVDM,1,1,,A,15M,0*7B"))).unwrap();
         for sock in [&a, &b] {
             let mut buf = [0u8; 256];

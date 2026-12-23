@@ -457,6 +457,10 @@ pub fn load(path: &Path) -> anyhow::Result<StationFile> {
         crate::outputs::beast_in::check_addr(addr)
             .map_err(|e| anyhow::anyhow!("{}: beast-in: {e}", path.display()))?;
     }
+    for target in &f.outputs.nmea_udp {
+        crate::outputs::nmea_udp::check_target(target)
+            .map_err(|e| anyhow::anyhow!("{}: nmea-udp: {e}", path.display()))?;
+    }
     for (i, sess) in f.sessions.iter().enumerate() {
         anyhow::ensure!(
             sess.sdr.is_some() ^ sess.file.is_some(),
@@ -573,7 +577,8 @@ pub fn build(
         sbs: st.outputs.sbs.clone(),
         beast: st.outputs.beast.clone(),
         nmea_tcp: st.outputs.nmea_tcp.clone(),
-        nmea_udp: st.outputs.nmea_udp.iter().map(|t| t.trim()).filter(|t| !t.is_empty()).map(str::to_owned).collect(),
+        // Trimmed and deduplicated by the output (`nmea_udp::targets`).
+        nmea_udp: st.outputs.nmea_udp.clone(),
         nmea_tag_blocks: st.outputs.nmea_tag_blocks.unwrap_or(false),
         gsmtap: st.outputs.gsmtap.clone(),
         iridium_satmap: st.outputs.iridium_satmap.clone(),
@@ -1595,6 +1600,8 @@ mode = "acars"
             vec!["5.9.207.224:10412", "ais.vesselfinder.com:5733"]
         );
         assert!(parse("nmea-tcp = \"0.0.0.0:10110\"").is_empty(), "no target, no output");
+        // Blanks parse as sent; the output drops them (`nmea_udp::targets`).
+        assert_eq!(parse("nmea-udp = [\"a:1\", \"\"]"), vec!["a:1", ""]);
     }
 
     #[test]
