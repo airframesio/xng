@@ -548,7 +548,7 @@ impl OutputOpts {
 
 #[derive(Subcommand)]
 enum Command {
-    /// List available SDR devices (native Airspy backends + SoapySDR)
+    /// List available SDR devices (native backends + SoapySDR)
     Devices {
         /// SoapySDR filter args, e.g. "driver=rtlsdr" (native devices
         /// are always listed)
@@ -575,14 +575,18 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf/hackrf/rtlsdr; add backend=soapy to
-        /// override). SoapySDR devices also take antenna=NAME, ppm=N (frequency
+        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr; add backend=soapy to override).
+        /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
+        /// are native too when built with --features bladerf/pluto/usrp.
+        /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
         /// correction; native Airspy R2/Mini, HackRF and RTL-SDR too), offset=FREQ (a frequency converter in front of the
         /// radio, any backend: offset=120M for a SpyVerter, 125M for a Ham
         /// It Up; negative, or downconverter=FREQ, for a downconverter),
         /// gain.NAME=dB (one gain stage) and set.KEY=VALUE (a driver setting).
         /// Airspy R2/Mini take linearity=N or sensitivity=N (0-21), or
-        /// lna=N,mixer=N,vga=N, which win over --gain
+        /// lna=N,mixer=N,vga=N, which win over --gain. A native LimeSDR
+        /// (driver=lime, --features limesdr) takes antenna=LNAH|LNAL|LNAW,
+        /// bandwidth=FREQ, ppm=N, channel=N and calibrate=0
         #[arg(long, default_value = "")]
         sdr: String,
         /// Tuner gain in dB (hardware AGC when omitted)
