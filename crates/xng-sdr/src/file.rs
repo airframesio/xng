@@ -336,15 +336,22 @@ pub fn stop_stdin() {
 
 /// Standard input read on a helper thread, so a read can give up when
 /// [`stop_stdin`] was called.
-struct StoppableStdin {
+pub struct StoppableStdin {
     rx: std::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     pending: Vec<u8>,
     at: usize,
     done: bool,
 }
 
+impl Default for StoppableStdin {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl StoppableStdin {
-    fn new() -> Self {
+    /// Start reading standard input.
+    pub fn new() -> Self {
         Self::from_reader(std::io::stdin())
     }
 

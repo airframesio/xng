@@ -6,7 +6,7 @@
 //! The SDR route to the same decoders is `xng listen --mode rid-wifi`.
 
 use crate::bus::MessageBus;
-use crate::commands::extern_cmd::{finish_outputs, spawn_outputs};
+use crate::commands::extern_cmd::{finish_outputs, runtime, spawn_outputs};
 use crate::runtime::OutputConfig;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -110,7 +110,10 @@ fn replay<R: std::io::Read>(
             // A capture cut off mid-packet (a killed tcpdump) still yields
             // everything before the cut.
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-                tracing::warn!("capture ends mid-packet: {e}");
+                // A stop that cut the read short is not news.
+                if !stop.load(Ordering::Relaxed) {
+                    tracing::warn!("capture ends mid-packet: {e}");
+                }
                 break;
             }
             Err(e) => return Err(e.into()),
@@ -196,19 +199,13 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
     let station = StationIdentity::new(station_ident);
     let source =
         Provenance { station: station.clone(), app: AppInfo::xng(), sdr: None, channel: None };
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
+    let rt = runtime()?;
+    let result = rt.block_on(async {
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
         let stop = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
-        });
+        // A second Ctrl-C quits if an output cannot drain.
+        crate::runtime::spawn_interrupt_handler(stop.clone(), "wifi");
         let worker = tokio::task::spawn_blocking({
             let (bus, stop) = (bus.clone(), stop.clone());
             move || -> anyhow::Result<String> {
@@ -216,8 +213,12 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
                 match (&opts.pcap, &opts.iface) {
                     (Some(path), _) if path.as_os_str() == "-" => {
                         tracing::info!("reading a pcap stream from stdin");
-                        let reader = PcapReader::new(std::io::stdin().lock())?;
-                        replay(reader, &opts, &mut decoders, &source, &bus, &stop)?;
+                        match PcapReader::new(xng_sdr::file::StoppableStdin::new()) {
+                            Ok(reader) => replay(reader, &opts, &mut decoders, &source, &bus, &stop)?,
+                            // Stopped before the header arrived: not a bad capture.
+                            Err(e) if stopped_before_header(&e, &stop) => {}
+                            Err(e) => return Err(e.into()),
+                        }
                     }
                     (Some(path), _) => {
                         let reader = PcapReader::open(path).map_err(|e| {
@@ -238,5 +239,28 @@ pub fn run(opts: WifiOpts, station_ident: String, outputs: OutputConfig) -> anyh
         let summary = result.map_err(|e| anyhow::anyhow!("wifi worker failed: {e}"))??;
         tracing::info!("wifi session: {summary}");
         Ok(())
-    })
+    });
+    // An output stuck in a write can't be cancelled; do not wait for it.
+    rt.shutdown_background();
+    result
+}
+
+/// A stop hides only a header that the stop cut short, not a bad capture.
+fn stopped_before_header(e: &std::io::Error, stop: &AtomicBool) -> bool {
+    e.kind() == std::io::ErrorKind::UnexpectedEof && stop.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stop_hides_only_a_cut_header() {
+        let stopped = AtomicBool::new(true);
+        let cut = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        let bad = std::io::Error::from(std::io::ErrorKind::InvalidData);
+        assert!(stopped_before_header(&cut, &stopped));
+        assert!(!stopped_before_header(&bad, &stopped));
+        assert!(!stopped_before_header(&cut, &AtomicBool::new(false)));
+    }
 }

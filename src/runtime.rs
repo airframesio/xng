@@ -1873,84 +1873,82 @@ pub(crate) fn spawn_outputs(
     station: &StationIdentity,
     sessions: &[serde_json::Value],
 ) -> Vec<tokio::task::JoinHandle<Result<(), std::io::Error>>> {
+    spawn_named_outputs(bus, outputs, station, sessions).into_iter().map(|(_, t)| t).collect()
+}
+
+/// [`spawn_outputs`], each task with its output's name.
+pub(crate) fn spawn_named_outputs(
+    bus: &MessageBus,
+    outputs: &OutputConfig,
+    station: &StationIdentity,
+    sessions: &[serde_json::Value],
+) -> Vec<(&'static str, tokio::task::JoinHandle<Result<(), std::io::Error>>)> {
     let mut output_tasks = Vec::new();
     if outputs.console != ConsoleFormat::Off {
-        output_tasks.push(tokio::spawn({
+        output_tasks.push(("console", tokio::spawn({
             let rx = bus.subscribe();
             let fmt = outputs.console;
             async move {
                 console::run(rx, fmt).await;
                 Ok::<(), std::io::Error>(())
             }
-        }));
+        })));
     }
     if let Some(path) = outputs.jsonl.clone() {
         let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(async move { jsonl::run(rx, &path).await }));
+        output_tasks.push(("jsonl", tokio::spawn(async move { jsonl::run(rx, &path).await })));
     }
     for target in outputs.udp.clone() {
         let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(acarsdec_json::run(rx, target)));
+        output_tasks.push(("udp", tokio::spawn(acarsdec_json::run(rx, target))));
     }
     for sink in outputs.hfdl.clone() {
         let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(crate::outputs::hfdl_output::run(rx, sink)));
+        output_tasks.push(("hfdl", tokio::spawn(crate::outputs::hfdl_output::run(rx, sink))));
     }
     if let Some(router) = outputs.airframes.clone() {
         if !router.is_empty() {
             let rx = bus.subscribe();
-            output_tasks.push(tokio::spawn(crate::outputs::airframes::run(rx, router)));
+            output_tasks.push(("airframes", tokio::spawn(crate::outputs::airframes::run(rx, router))));
         }
     }
-    if let Some(addr) = outputs.sbs.clone() {
-        let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(crate::outputs::sbs::run(rx, addr)));
-    }
-    if let Some(addr) = outputs.beast.clone() {
-        let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(crate::outputs::beast::run(rx, addr)));
-    }
-    if let Some(addr) = outputs.nmea_tcp.clone() {
-        let rx = bus.subscribe();
-        let tags = outputs.nmea_tag_blocks;
-        output_tasks.push(tokio::spawn(crate::outputs::nmea_tcp::run(rx, addr, tags)));
-    }
+    output_tasks.extend(spawn_servers(bus, outputs).into_iter().map(|t| ("server", t)));
     if let Some(target) = outputs.nmea_udp.clone() {
         let rx = bus.subscribe();
         let tags = outputs.nmea_tag_blocks;
-        output_tasks.push(tokio::spawn(crate::outputs::nmea_udp::run(rx, target, tags)));
+        output_tasks.push(("nmea-udp", tokio::spawn(crate::outputs::nmea_udp::run(rx, target, tags))));
     }
     if let Some(addr) = outputs.gsmtap.clone() {
         let rx = bus.subscribe();
-        output_tasks.push(tokio::spawn(crate::outputs::gsmtap::run(rx, addr)));
+        output_tasks.push(("gsmtap", tokio::spawn(crate::outputs::gsmtap::run(rx, addr))));
     }
     if let Some(addr) = outputs.http.clone() {
         let rx = bus.subscribe();
         let ident = station.ident.clone();
         let sessions = sessions.to_vec();
         let map = outputs.map.clone();
-        output_tasks.push(tokio::spawn(crate::outputs::http::run(rx, addr, ident, sessions, map)));
+        output_tasks.push(("http", tokio::spawn(crate::outputs::http::run(rx, addr, ident, sessions, map))));
     }
     if let Some(url) = outputs.mqtt.clone() {
         let rx = bus.subscribe();
         let topic = outputs.mqtt_topic.clone();
         let ident = station.ident.clone();
-        output_tasks.push(tokio::spawn(async move {
+        output_tasks.push(("mqtt", tokio::spawn(async move {
             if let Err(e) = crate::outputs::mqtt::run(rx, url, topic, ident).await {
                 tracing::error!("mqtt output: {e}");
             }
             Ok(())
-        }));
+        })));
     }
     if !outputs.zmq.is_empty() {
         let rx = bus.subscribe();
         let endpoints = outputs.zmq.clone();
-        output_tasks.push(tokio::spawn(async move {
+        output_tasks.push(("zmq", tokio::spawn(async move {
             if let Err(e) = crate::outputs::zmq::run(rx, endpoints).await {
                 tracing::error!("zmq output: {e}");
             }
             Ok(())
-        }));
+        })));
     }
     // Sonde tracker (dashboard flights, history) and SondeHub/APRS uploads.
     let sonde_session = sessions.iter().any(|s| s["mode"] == "sonde");
@@ -1958,9 +1956,35 @@ pub(crate) fn spawn_outputs(
         let p = s.get("receiver_pos")?.as_array()?;
         Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?))
     });
-    crate::outputs::sonde::spawn(bus, &outputs.sonde, sonde_session, receiver, &mut output_tasks);
-    spawn_airband_outputs(bus, &outputs.airband, station, sessions, &mut output_tasks);
+    let mut tasks = Vec::new();
+    crate::outputs::sonde::spawn(bus, &outputs.sonde, sonde_session, receiver, &mut tasks);
+    output_tasks.extend(tasks.drain(..).map(|t| ("sonde", t)));
+    spawn_airband_outputs(bus, &outputs.airband, station, sessions, &mut tasks);
+    output_tasks.extend(tasks.into_iter().map(|t| ("airband", t)));
     output_tasks
+}
+
+/// The TCP server outputs. Unlike the rest, they don't end when the bus
+/// closes.
+pub(crate) fn spawn_servers(
+    bus: &MessageBus,
+    outputs: &OutputConfig,
+) -> Vec<tokio::task::JoinHandle<Result<(), std::io::Error>>> {
+    let mut tasks = Vec::new();
+    if let Some(addr) = outputs.sbs.clone() {
+        let rx = bus.subscribe();
+        tasks.push(tokio::spawn(crate::outputs::sbs::run(rx, addr)));
+    }
+    if let Some(addr) = outputs.beast.clone() {
+        let rx = bus.subscribe();
+        tasks.push(tokio::spawn(crate::outputs::beast::run(rx, addr)));
+    }
+    if let Some(addr) = outputs.nmea_tcp.clone() {
+        let rx = bus.subscribe();
+        let tags = outputs.nmea_tag_blocks;
+        tasks.push(tokio::spawn(crate::outputs::nmea_tcp::run(rx, addr, tags)));
+    }
+    tasks
 }
 
 /// Airband audio outputs. They read the audio hub and end when the bus

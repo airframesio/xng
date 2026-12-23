@@ -5,9 +5,7 @@
 
 use crate::bus::{MessageBus, WeakBus};
 use crate::engine::EngineState;
-use crate::outputs::console;
-use crate::outputs::{acarsdec_json, jsonl};
-use crate::runtime::OutputConfig;
+use crate::runtime::{self, OutputConfig};
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -178,53 +176,89 @@ pub fn parse_line(line: &str, format: ExternFormat, station: &StationIdentity) -
 
 pub(crate) type OutputTask = tokio::task::JoinHandle<Result<(), std::io::Error>>;
 
-/// Start the outputs a wrapped decoder supports: console, JSONL, UDP, the
-/// per-mode Airframes feeds and the web dashboard.
-pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Vec<OutputTask> {
-    let mut tasks = Vec::new();
-    if outputs.console != console::ConsoleFormat::Off {
-        tasks.push(tokio::spawn({
-            let rx = bus.subscribe();
-            let fmt = outputs.console;
-            async move {
-                console::run(rx, fmt).await;
-                Ok::<(), std::io::Error>(())
-            }
-        }));
-    }
-    if let Some(path) = outputs.jsonl.clone() {
-        let rx = bus.subscribe();
-        tasks.push(tokio::spawn(async move { jsonl::run(rx, &path).await }));
-    }
-    for target in outputs.udp.clone() {
-        tasks.push(tokio::spawn(acarsdec_json::run(bus.subscribe(), target)));
-    }
-    for sink in outputs.hfdl.clone() {
-        tasks.push(tokio::spawn(crate::outputs::hfdl_output::run(bus.subscribe(), sink)));
-    }
-    if let Some(router) = outputs.airframes.clone().filter(|r| !r.is_empty()) {
-        tasks.push(tokio::spawn(crate::outputs::airframes::run(bus.subscribe(), router)));
-    }
-    if let Some(addr) = outputs.http.clone() {
-        tasks.push(tokio::spawn(crate::outputs::http::run(
-            bus.subscribe(),
-            addr,
-            station.ident.clone(),
-            Vec::new(),
-            outputs.map.clone(),
-        )));
-    }
-    tasks
+/// The running outputs. The TCP servers are held apart: they never end on
+/// their own, and a wrapped input must still exit when it runs out.
+pub(crate) struct Outputs {
+    tasks: Vec<(&'static str, OutputTask)>,
+    servers: Vec<OutputTask>,
 }
 
-/// Close the bus and let every output drain.
-pub(crate) async fn finish_outputs(bus: MessageBus, tasks: Vec<OutputTask>) {
+/// Start the configured outputs, the same set a decode session gets, except
+/// the sonde and Airband ones: nothing here produces sondes, so the tracker
+/// would only prune the history of the station that does, and the audio hub
+/// is process-wide, so its audio is not this session's to forward.
+pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &StationIdentity) -> Outputs {
+    if outputs.metrics.is_some() {
+        tracing::warn!("--metrics is ignored here: a wrapped decoder or packet capture has no channel statistics");
+    }
+    if outputs.sonde.configured() {
+        tracing::warn!("the sonde outputs are ignored here: a wrapped decoder or packet capture has no radiosondes");
+    }
+    if outputs.airband != Default::default() {
+        tracing::warn!("the airband outputs are ignored here: a wrapped decoder or packet capture has no audio");
+    }
+    let rest = OutputConfig {
+        sbs: None,
+        beast: None,
+        nmea_tcp: None,
+        sonde: Default::default(),
+        airband: Default::default(),
+        ..outputs.clone()
+    };
+    Outputs {
+        tasks: runtime::spawn_named_outputs(bus, &rest, station, &[]),
+        servers: runtime::spawn_servers(bus, outputs),
+    }
+}
+
+/// A runtime for a wrapped input or a capture: at least two workers, so an
+/// output stuck in a write doesn't stop the timers and signals on one CPU.
+pub(crate) fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    tokio::runtime::Builder::new_multi_thread().worker_threads(cpus.max(2)).enable_all().build()
+}
+
+/// How long the outputs get, together, to send what is left once the input
+/// has ended. SondeHub uploads on a 15 s interval.
+const DRAIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 3 } else { 20 });
+
+/// Close the bus, let the outputs drain (for at most [`DRAIN`]), then stop
+/// the servers.
+pub(crate) async fn finish_outputs(bus: MessageBus, outputs: Outputs) {
     drop(bus);
-    for t in tasks {
-        match t.await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => tracing::warn!("output error: {e}"),
-            Err(e) => tracing::warn!("output task failed: {e}"),
+    let report = |done: Result<std::io::Result<()>, tokio::task::JoinError>| match done {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::warn!("output error: {e}"),
+        Err(e) => tracing::warn!("output task failed: {e}"),
+    };
+    let deadline = tokio::time::Instant::now() + DRAIN;
+    // One moment for all the abandoned outputs together, not one each.
+    let grace = deadline + std::time::Duration::from_secs(1);
+    for (name, mut t) in outputs.tasks {
+        match tokio::time::timeout_at(deadline, &mut t).await {
+            Ok(done) => report(done),
+            Err(_) => {
+                t.abort();
+                // A blocked write can't be aborted, so wait only a moment.
+                let _ = tokio::time::timeout_at(grace, t).await;
+                tracing::warn!("{name} output did not finish within {}s; abandoned", DRAIN.as_secs());
+            }
+        }
+    }
+    if !outputs.servers.is_empty() {
+        // shortcut: each server's client writers are detached tasks, so they
+        // get a fixed moment to send what is queued; join them if the servers
+        // ever learn to end with the bus.
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    for t in outputs.servers {
+        // One already finished could not bind its address.
+        if t.is_finished() {
+            report(t.await);
+        } else {
+            t.abort();
+            // Its listener holds the address until the task is gone.
+            let _ = t.await;
         }
     }
 }
@@ -334,8 +368,20 @@ async fn pump_child(
         let _ = child.kill().await;
         return Ok((count?, None));
     }
-    let status = child.wait().await.ok();
-    Ok((count?, status))
+    // A decoder can close its output and keep running, so watch `stop` here too.
+    let mut poll = tokio::time::interval(std::time::Duration::from_millis(100));
+    loop {
+        tokio::select! {
+            status = child.wait() => return Ok((count?, status.ok())),
+            _ = poll.tick() => {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = child.kill().await;
+    Ok((count?, None))
 }
 
 pub fn run(
@@ -345,29 +391,29 @@ pub fn run(
     outputs: OutputConfig,
 ) -> anyhow::Result<()> {
     let station = StationIdentity::new(station_ident);
-    let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async {
+    let rt = runtime()?;
+    let result = rt.block_on(async {
         let bus = MessageBus::new();
         let tasks = spawn_outputs(&bus, &outputs, &station);
         let stop = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let stop = stop.clone();
-            async move {
-                if tokio::signal::ctrl_c().await.is_ok() {
-                    stop.store(true, Ordering::Relaxed);
-                }
-            }
-        });
-        let count = if command.is_empty() {
+        // A second Ctrl-C quits if an output cannot drain.
+        crate::runtime::spawn_interrupt_handler(stop.clone(), "extern");
+        let pumped = if command.is_empty() {
             tracing::info!("reading external decoder JSON from stdin");
-            pump_lines(tokio::io::stdin(), format, &station, &bus, &stop).await?
+            pump_lines(tokio::io::stdin(), format, &station, &bus, &stop).await
         } else {
-            pump_child(spawn_child(command, false)?, format, &station, &bus, &stop).await?.0
+            pump_child(spawn_child(command, false)?, format, &station, &bus, &stop).await.map(|(count, _)| count)
         };
+        // What was read before an input error is still delivered; the error
+        // then fails the run.
         finish_outputs(bus, tasks).await;
+        let count = pumped?;
         tracing::info!("extern session: {count} message(s) normalized");
         Ok(())
-    })
+    });
+    // A read of a quiet stdin cannot be cancelled; do not wait for it.
+    rt.shutdown_background();
+    result
 }
 
 /// A wrapped external decoder running in the background, for front ends
@@ -401,7 +447,7 @@ impl ExternSession {
         let thread = std::thread::Builder::new().name("xng-extern".into()).spawn({
             let (stop, state) = (stop.clone(), state.clone());
             move || {
-                let rt = match tokio::runtime::Runtime::new() {
+                let rt = match runtime() {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e.into()));
@@ -492,6 +538,7 @@ impl Drop for ExternSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::outputs::console;
 
     fn station() -> StationIdentity {
         StationIdentity::new("XX-TEST")
@@ -608,6 +655,220 @@ mod tests {
         s.stop();
         wait(&s);
         assert_eq!(s.state(), EngineState::Finished);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_output_is_served_and_does_not_outlive_the_input() {
+        use std::io::{BufRead, Read};
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        // The decoder speaks only once the client is connected.
+        let go = std::env::temp_dir().join(format!("xng-extern-go-{}", std::process::id()));
+        let _ = std::fs::remove_file(&go);
+        let line = r#"{"hfdl":{"position":{"icao":"ABCDEF","lat":51.5,"lon":-0.12}}}"#;
+        let script = format!("while [ ! -e '{}' ]; do sleep 0.05; done; echo '{line}'", go.display());
+        let cmd = vec!["sh".to_string(), "-c".to_string(), script];
+        let outputs = OutputConfig { sbs: Some(addr.clone()), ..quiet() };
+        let s = ExternSession::start(ExternFormat::Dumphfdl, cmd, "XX-TEST".into(), outputs).unwrap();
+        let client = (0..100).find_map(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::net::TcpStream::connect(&addr).ok()
+        });
+        // Let the server take the client before the message is published.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::write(&go, "").unwrap();
+        let mut client = std::io::BufReader::new(client.expect("nothing listens on the --sbs address"));
+        client.get_ref().set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        let mut got = String::new();
+        client.read_line(&mut got).unwrap();
+        assert!(got.starts_with("MSG,3,1,1,ABCDEF,"), "{got}");
+        wait(&s);
+        assert_eq!(s.state(), EngineState::Finished);
+        assert_eq!(client.read(&mut [0u8; 1]).unwrap(), 0, "the server closes the client");
+        let _ = std::fs::remove_file(&go);
+    }
+
+    // The audio hub is process-wide: another session's audio is not this
+    // session's to forward.
+    #[cfg(unix)]
+    #[test]
+    fn a_wrapped_session_does_not_forward_the_audio_hub() {
+        use crate::airband::hub::{hub, AudioEvent, ChannelMeta, StreamId};
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(std::time::Duration::from_millis(300))).unwrap();
+        let airband = crate::airband::AirbandOutputs {
+            udp: vec![sink.local_addr().unwrap().to_string()],
+            ..Default::default()
+        };
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "sleep 30".to_string()];
+        let outputs = OutputConfig { airband, ..quiet() };
+        let s = ExternSession::start(ExternFormat::Acarsdec, cmd, "XX-TEST".into(), outputs).unwrap();
+        // Another session's transmission ends, again and again, so one lands
+        // after the output has subscribed.
+        for _ in 0..10 {
+            hub().publish(AudioEvent::Close {
+                stream: StreamId::Channel(118_300_000),
+                chan: Arc::new(ChannelMeta { freq_hz: 118_300_000, ..ChannelMeta::mix() }),
+                tx: 1,
+                at: Utc::now(),
+                duration_s: 1.0,
+                peak_dbfs: -20.0,
+                noise_dbfs: -60.0,
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let mut buf = [0u8; 64];
+        assert!(sink.recv_from(&mut buf).is_err(), "the session forwarded another session's audio");
+        drop(s);
+    }
+
+    // A blocked write can't be cancelled; the drain limit still has to hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_output_stuck_in_a_write_does_not_hold_up_the_end() {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let stuck: OutputTask = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            let _ = held.recv_timeout(std::time::Duration::from_secs(30));
+            Ok(())
+        });
+        started.await.unwrap();
+        let outputs = Outputs { tasks: vec![("stuck", stuck)], servers: vec![] };
+        let limit = DRAIN + std::time::Duration::from_secs(3);
+        let done = tokio::time::timeout(limit, finish_outputs(MessageBus::new(), outputs)).await;
+        drop(release);
+        done.expect("the drain did not end");
+    }
+
+    // Each stuck output is abandoned at the same deadline: the moment they get
+    // to stop is shared, not one each.
+    // A stuck write holds its worker thread, so there are more than there are stuck outputs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+    async fn outputs_stuck_in_a_write_share_one_grace_period() {
+        let mut held = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let (started_tx, started) = tokio::sync::oneshot::channel();
+            let stuck: OutputTask = tokio::spawn(async move {
+                let _ = started_tx.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(30));
+                Ok(())
+            });
+            started.await.unwrap();
+            held.push(release);
+            tasks.push(("stuck", stuck));
+        }
+        let outputs = Outputs { tasks, servers: vec![] };
+        // One second of grace, however many are stuck; four of their own
+        // would end after DRAIN + 4 s.
+        let limit = DRAIN + std::time::Duration::from_secs(2);
+        let done = tokio::time::timeout(limit, finish_outputs(MessageBus::new(), outputs)).await;
+        drop(held);
+        done.expect("the abandoned outputs each took their own moment");
+    }
+
+    // A listener left behind would fail the next session's bind.
+    #[tokio::test]
+    async fn a_server_is_gone_when_the_outputs_are_finished() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server: OutputTask = tokio::spawn(async move {
+            loop {
+                listener.accept().await?;
+            }
+        });
+        let outputs = Outputs { tasks: vec![], servers: vec![server] };
+        finish_outputs(MessageBus::new(), outputs).await;
+        std::net::TcpListener::bind(addr).expect("the server still holds its address");
+    }
+
+    /// Run `f` on its own thread, so a hang fails the test instead of it.
+    #[cfg(unix)]
+    fn within_secs(secs: u64, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(secs)).expect("did not finish in time");
+    }
+
+    /// A wrapped "decoder" that prints `count` messages, then runs `then`,
+    /// feeding MQTT at `broker`.
+    #[cfg(unix)]
+    fn mqtt_session(count: u32, then: &str, broker: &str) -> ExternSession {
+        let line = r#"{"timestamp":1717000123,"freq":131.55,"channel":0,"level":-20,"error":0,"mode":"2","label":"H1","tail":"N1","flight":"XX0001","text":"T"}"#;
+        let script = format!("i=0; while [ $i -lt {count} ]; do echo '{line}'; i=$((i+1)); done; {then}");
+        let cmd = vec!["sh".to_string(), "-c".to_string(), script];
+        let outputs = OutputConfig { mqtt: Some(format!("mqtt://{broker}")), mqtt_topic: "xng".into(), ..quiet() };
+        ExternSession::start(ExternFormat::Acarsdec, cmd, "XX-TEST".into(), outputs).unwrap()
+    }
+
+    // Port 1 refuses; 200 messages overflow the MQTT client's queue of 64.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_broker_does_not_hold_up_the_end_of_input() {
+        within_secs(15, || {
+            let s = mqtt_session(200, "true", "127.0.0.1:1");
+            wait(&s);
+            assert_eq!(s.state(), EngineState::Finished);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_broker_does_not_hold_up_stop() {
+        let s = mqtt_session(200, "exec sleep 60", "127.0.0.1:1");
+        // Drop only once more has been published than the MQTT client queues.
+        let mut rx = s.subscribe();
+        let mut seen = 0;
+        while seen <= 64 {
+            match rx.blocking_recv() {
+                Ok(_) => seen += 1,
+                Err(broadcast::error::RecvError::Lagged(n)) => seen += n,
+                Err(broadcast::error::RecvError::Closed) => panic!("the session ended early"),
+            }
+        }
+        within_secs(15, move || drop(s));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_short_input_reaches_a_slow_broker() {
+        use std::io::{Read, Write};
+        let broker = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = broker.local_addr().unwrap().to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = broker.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            sock.read(&mut buf).unwrap(); // CONNECT
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            sock.write_all(&[0x20, 0x02, 0x00, 0x00]).unwrap(); // CONNACK
+            let mut got = Vec::new();
+            while let Ok(n @ 1..) = sock.read(&mut buf) {
+                got.extend_from_slice(&buf[..n]);
+                if got.windows(6).any(|w| w == b"XX0001") {
+                    let _ = tx.send(());
+                    break;
+                }
+            }
+        });
+        within_secs(15, move || wait(&mqtt_session(1, "true", &addr)));
+        rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the broker got no PUBLISH");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_ends_a_decoder_that_closed_its_output() {
+        let cmd = vec!["sh".to_string(), "-c".to_string(), "exec >&-; exec sleep 60".to_string()];
+        let s = ExternSession::start(ExternFormat::Acarsdec, cmd, "XX-TEST".into(), quiet()).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!s.is_finished());
+        within_secs(10, move || drop(s));
     }
 
     #[test]
