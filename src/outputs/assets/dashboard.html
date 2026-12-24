@@ -122,7 +122,7 @@
   #head .ver { color: #565f89; font-size: 11px; font-weight: 400; }
   /* Collapsible SDR / receiver status pane (collapsed by default). */
   #sdr, #chan { border-bottom: 1px solid #1c2230; flex: none; }
-  #sdrhdr, #chanhdr { padding: 5px 12px; display: flex; align-items: baseline; gap: 6px; cursor: pointer; user-select: none; color: #8b93b3; }
+  #sdrhdr, #chanhdr { width: 100%; box-sizing: border-box; background: none; border: 0; font: inherit; text-align: left; padding: 5px 12px; display: flex; align-items: baseline; gap: 6px; cursor: pointer; user-select: none; color: #8b93b3; }
   #sdrhdr:hover, #chanhdr:hover { background: #11141c; }
   #sdrhdr .tw, #chanhdr .tw { color: #565f89; width: 1em; display: inline-block; }
   #sdrhdr .sub, #chanhdr .sub { color: #565f89; font-size: 11px; }
@@ -163,11 +163,11 @@
 <div id="side">
   <div id="head"><span><b id="station">xng station</b> <span class="ver" id="ver"></span></span><span class="hr"><span class="sub" id="status"></span><select id="altunit" title="Altitude unit" aria-label="Altitude unit"></select></span></div>
   <div id="sdr">
-    <div id="sdrhdr" title="Show receiver / SDR status"><span class="tw" id="sdrtw">▸</span><span>SDR status</span><span class="sub" id="sdrsum"></span></div>
+    <button type="button" id="sdrhdr" aria-expanded="false" aria-controls="sdrbody" title="Show receiver / SDR status"><span class="tw" id="sdrtw">▸</span><span>SDR status</span><span class="sub" id="sdrsum"></span></button>
     <div id="sdrbody" hidden></div>
   </div>
   <div id="chan" hidden>
-    <div id="chanhdr" title="Channels programmed here, and the ones the network names"><span class="tw" id="chantw">▸</span><span>Channels</span><span class="sub" id="chansum"></span></div>
+    <button type="button" id="chanhdr" aria-expanded="false" aria-controls="chanbody" title="Channels programmed here, and the ones the network names"><span class="tw" id="chantw">▸</span><span>Channels</span><span class="sub" id="chansum"></span></button>
     <div id="chanbody" hidden></div>
   </div>
   <div id="enttabs"></div>
@@ -2840,6 +2840,7 @@ collapseBtn.onclick = () => setLogMin(!document.body.classList.contains('logmin'
 function setSdrOpen(open) {
   document.getElementById('sdrbody').hidden = !open;
   document.getElementById('sdrtw').textContent = open ? '▾' : '▸';
+  document.getElementById('sdrhdr').setAttribute('aria-expanded', open);
   localStorage.setItem('xng.sdr', open ? '1' : '0');
   if (open && state) renderSdr(state);
 }
@@ -2850,6 +2851,7 @@ if (localStorage.getItem('xng.sdr') === '1') setSdrOpen(true);
 function setChanOpen(open) {
   document.getElementById('chanbody').hidden = !open;
   document.getElementById('chantw').textContent = open ? '▾' : '▸';
+  document.getElementById('chanhdr').setAttribute('aria-expanded', open);
   localStorage.setItem('xng.chan', open ? '1' : '0');
   if (open && state) renderChannels(state);
 }

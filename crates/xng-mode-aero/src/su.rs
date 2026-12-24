@@ -505,8 +505,16 @@ pub struct ChannelLists {
     /// First units, with the SUs received since each.
     lists: Vec<([u8; SU_LEN], u8)>,
     /// Q and reference numbers whose next 0xC0 unit isn't a list's, or can't
-    /// be told apart, with the SUs received since their last unit.
-    taken: Vec<(u8, u8)>,
+    /// be told apart.
+    taken: Vec<Taken>,
+}
+
+struct Taken {
+    numbers: u8,
+    /// SUs received since their last unit.
+    age: u8,
+    /// More than one 0xC0 unit can still come, so the first doesn't free them.
+    several: bool,
 }
 
 /// SUs a channel list may wait for its 0xC0 unit, as in [`Reassembler`]. Every
@@ -525,48 +533,56 @@ impl ChannelLists {
         if su.len() < SU_LEN {
             return None;
         }
-        for age in self.lists.iter_mut().map(|l| &mut l.1).chain(self.taken.iter_mut().map(|t| &mut t.1)) {
+        for age in self.lists.iter_mut().map(|l| &mut l.1).chain(self.taken.iter_mut().map(|t| &mut t.age)) {
             *age += 1;
         }
         self.lists.retain(|l| l.1 < MAX_LIST_AGE);
-        self.taken.retain(|t| t.1 < MAX_LIST_AGE);
+        self.taken.retain(|t| t.age < MAX_LIST_AGE);
         match su[0] {
             0x40 | 0x41 => {
                 let waiting = self.lists.iter().position(|(f, _)| f[5] == su[5]).map(|i| self.lists.remove(i).0);
-                if waiting.is_some_and(|f| f[..5] != su[..5]) {
-                    // Two lists with the same numbers: the 0xC0 unit could be for either.
-                    self.take(su[5]);
-                } else if !self.taken.iter().any(|t| t.0 == su[5]) {
+                if waiting.is_some_and(|f| f[..5] != su[..5]) || self.taken.iter().any(|t| t.numbers == su[5]) {
+                    // Another list or message has the same numbers: the 0xC0 unit could be for either.
+                    self.take(su[5], true);
+                } else {
                     self.lists.push((su[..SU_LEN].try_into().ok()?, 0));
                 }
                 None
             }
             // A message with the same numbers, unless it is complete in one unit.
             0x71 if su[6] & 0x3F > 0 => {
-                self.take(su[5]);
+                let several = self.taken.iter().any(|t| t.numbers == su[5]);
+                self.take(su[5], several);
                 None
             }
             0xC0 => {
-                if let Some(i) = self.taken.iter().position(|t| t.0 == su[1]) {
-                    self.taken.remove(i);
+                if let Some(i) = self.taken.iter().position(|t| t.numbers == su[1]) {
+                    if !self.taken[i].several {
+                        self.taken.remove(i);
+                    }
                     return None;
                 }
                 let i = self.lists.iter().position(|(f, _)| f[5] == su[1])?;
                 channel_list(&self.lists.remove(i).0, su)
             }
             0xC1..=0xFF => {
-                self.take(su[1]);
+                self.take(su[1], false);
                 None
             }
             _ => None,
         }
     }
 
-    /// The next 0xC0 unit with these numbers is not for a list.
-    fn take(&mut self, numbers: u8) {
+    /// The next 0xC0 unit with these numbers is not for a list, nor are those
+    /// after it if `several` can come: for a list still waiting, too.
+    fn take(&mut self, numbers: u8, several: bool) {
+        let mut several = several || self.lists.iter().any(|(f, _)| f[5] == numbers);
         self.lists.retain(|(f, _)| f[5] != numbers);
-        self.taken.retain(|t| t.0 != numbers);
-        self.taken.push((numbers, 0));
+        self.taken.retain(|t| {
+            several |= t.several && t.numbers == numbers;
+            t.numbers != numbers
+        });
+        self.taken.push(Taken { numbers, age: 0, several });
     }
 }
 
@@ -1567,16 +1583,35 @@ mod tests {
         let other = build_isu_chain(0xABCDEF, 0xD0, 0xD, 0x3, b"0123456789");
         assert!(t.push(&first).is_none());
         assert!(other.iter().all(|su| t.push(su).is_none()));
+        // Units after which numbers that were in doubt are free again.
+        let filler = unit("0A 00 00 00 00 00 00 00 00 00");
+        let settle = |t: &mut ChannelLists| assert!((0..MAX_LIST_AGE).all(|_| t.push(&filler).is_none()));
+        settle(&mut t);
         // Nor one that falls inside that message.
         assert!(t.push(&other[0]).is_none() && t.push(&first).is_none());
         assert!(other[1..].iter().all(|su| t.push(su).is_none()));
+        settle(&mut t);
         // Two aircraft's lists with the same numbers: neither is reported.
-        assert!(t.push(&first).is_none() && t.push(&unit("40 12 34 56 05 D3 41 01 36 D4")).is_none());
+        let second = unit("40 12 34 56 05 D3 41 01 36 D4");
+        assert!(t.push(&first).is_none() && t.push(&second).is_none());
         assert!(t.push(&last).is_none() && t.push(&last).is_none());
+        settle(&mut t);
+        // Nor a third that starts while one of their units can still come.
+        let third = unit("40 65 43 21 05 D3 41 01 36 D4");
+        for su in [&first, &second, &last, &third, &last, &last] {
+            assert!(t.push(su).is_none());
+        }
+        settle(&mut t);
+        // The same for a message that starts while a list waits.
+        assert!(t.push(&first).is_none() && other.iter().all(|su| t.push(su).is_none()));
+        assert!(t.push(&third).is_none() && t.push(&last).is_none());
+        settle(&mut t);
+        // After a message on its own, the numbers are free at once.
+        assert!(other.iter().all(|su| t.push(su).is_none()));
+        assert!(t.push(&first).is_none() && t.push(&last).is_some());
         // The same unit sent twice is one list.
         assert!(t.push(&first).is_none() && t.push(&first).is_none());
         assert!(t.push(&last).is_some() && t.push(&last).is_none());
-        let filler = unit("0A 00 00 00 00 00 00 00 00 00");
         for (wait, complete) in [(8, true), (9, false)] {
             assert!(t.push(&first).is_none());
             assert!((0..wait).all(|_| t.push(&filler).is_none()));

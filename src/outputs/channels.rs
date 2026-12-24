@@ -80,8 +80,9 @@ struct Service {
     /// Lowest and highest frequency each session's radio receives.
     bands: Vec<(f64, f64)>,
     /// A sonde scanner covers its whole band; what it finds away from the
-    /// programmed channels counts on one row, at the capture's center.
-    scan: Option<u64>,
+    /// programmed channels counts on one row, at the capture's center. Center
+    /// and half the sample rate of each scanner.
+    scans: Vec<(u64, u64)>,
 }
 
 #[derive(Default)]
@@ -114,7 +115,7 @@ impl ChannelList {
                 let half = s["usable_hz"].as_f64().unwrap_or(rate * 0.8) / 2.0;
                 svc.bands.push((center * 1e6 - half, center * 1e6 + half));
                 if mode == "sonde" {
-                    svc.scan = Some(hz(center));
+                    svc.scans.push((hz(center), (rate / 2.0) as u64));
                     if svc.programmed.is_empty() {
                         svc.programmed.insert(hz(center), Programmed { whole_band: true, ..Programmed::default() });
                     }
@@ -181,7 +182,9 @@ impl Service {
         if self.programmed.contains_key(&channel) {
             return self.programmed.get_mut(&channel);
         }
-        let row = self.programmed.entry(self.scan?).or_default();
+        // The scanner whose band it is in, or else the nearest.
+        let (center, _) = self.scans.iter().copied().min_by_key(|(c, half)| (c.abs_diff(channel) > *half, c.abs_diff(channel)))?;
+        let row = self.programmed.entry(center).or_default();
         row.whole_band = true;
         Some(row)
     }
@@ -462,6 +465,13 @@ mod tests {
         assert_eq!(l.snapshot(2).len(), 1);
         l.update(&sonde(403.512), 3);
         assert_eq!((&state(&mut l, 3, 402.7)["frames"], &state(&mut l, 3, 403.0)["frames"]), (&json!(1), &json!(1)));
+        // Two scanners: each counts what is in its own band, even nearer the other's center.
+        let scan = |mhz: f64, rate: f64| json!({ "mode": "sonde", "channels": [], "center_mhz": mhz, "sample_rate": rate });
+        let mut l = ChannelList::new(&[scan(401.0, 1e6), scan(404.0, 5e6)]);
+        for mhz in [400.7, 401.8, 405.5] {
+            l.update(&sonde(mhz), 2);
+        }
+        assert_eq!((&state(&mut l, 3, 401.0)["frames"], &state(&mut l, 3, 404.0)["frames"]), (&json!(1), &json!(2)));
     }
 
     #[test]

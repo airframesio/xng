@@ -269,7 +269,9 @@ emitted as a `message` event. Stale channels age out after 8 frames.
 
 - **frame_number → UTC-of-day** and **channel-frequency formulas**:
   deterministic; cross-checked against inmarsatc `decode_7D` /
-  `uplinkChannelMhz` / `downlinkChannelMhz`. Validated on the real
+  `uplinkChannelMhz`. `downlinkChannelMhz` has the same step but a base
+  0.5 MHz higher (1530.5); ours (1530.0) is measured off air, see
+  `PROVENANCE.md`. Validated on the real
   capture (frame 5987 → 14:22:07; uplink word 0x2748 → 1636.64 MHz,
   inside the L-band uplink band).
 - **Ocean region** (sat/LES bits 7-6: AOR-W / AOR-E / POR / IOR) +
