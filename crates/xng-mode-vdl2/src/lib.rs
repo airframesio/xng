@@ -427,8 +427,6 @@ pub struct Vdl2MultiChannelDecoder {
     /// The demods' time on the last block, added up, over the block's length
     /// (see `PARALLEL_LOAD`).
     load: f64,
-    /// `samples_seen` at the last [`Self::run_backs`].
-    ran_at: u64,
     samples_seen: u64,
     input_rate: f64,
     channel_rate: f64,
@@ -569,7 +567,6 @@ impl Vdl2MultiChannelDecoder {
             front,
             pool,
             load: 0.0,
-            ran_at: 0,
             backs: (0..channels)
                 .map(|_| ChannelBack::new(channel_rate, source))
                 .collect(),
@@ -688,8 +685,9 @@ impl Vdl2MultiChannelDecoder {
             }),
             None => backs.iter_mut().zip(bufs).map(|(back, buf)| run(back, buf)).collect(),
         };
-        let block = (self.samples_seen - self.ran_at) as f64 / self.input_rate;
-        self.ran_at = self.samples_seen;
+        // The front end works a block at a time, so a short input may bring no
+        // channel samples: that says nothing about the load.
+        let block = self.channel_bufs.first().map_or(0, Vec::len) as f64 / self.channel_rate;
         if block > 0.0 {
             self.load = done.iter().map(|(_, busy)| busy).sum::<f64>() / block;
         }
@@ -1132,22 +1130,46 @@ mod tests {
     #[test]
     fn threads_change_nothing_in_the_output() {
         let iq = capture();
-        let run = |threads: bool| {
+        let run = |threads: bool, load: Option<f64>| {
             let mut d = Vdl2MultiChannelDecoder::new(FS, &OFFSETS).unwrap();
             d.pool = threads.then(|| rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap());
             let mut out = Vec::new();
             for block in iq.chunks(40_000) {
-                d.load = 1.0; // as under load, whatever this machine's speed
+                if let Some(load) = load {
+                    d.load = load;
+                }
                 out.extend(d.process(block));
+                assert!(d.load > 0.0, "a block with samples is measured");
             }
             out.extend(d.finish());
             out.into_iter()
                 .flat_map(|(ch, frames)| frames.into_iter().map(move |f| (ch, f.avlc.raw)))
                 .collect::<Vec<_>>()
         };
-        let (one, many) = (run(false), run(true));
+        let one = run(false, None);
         assert_eq!(one.len(), 3 * OFFSETS.len(), "every burst decodes");
-        assert_eq!(one, many, "same frames in the same order");
+        // As under load, whatever this machine's speed, then as measured.
+        assert_eq!(one, run(true, Some(1.0)), "same frames in the same order");
+        assert_eq!(one, run(true, None), "same frames in the same order");
+    }
+
+    #[test]
+    fn input_without_channel_samples_keeps_the_load() {
+        let mut d = Vdl2MultiChannelDecoder::new_fastconv(FS, &OFFSETS).unwrap();
+        assert_eq!(d.load, 0.0, "the first block runs on the caller's thread");
+        let (mut empty, mut full) = (0, 0);
+        for block in capture().chunks(500) {
+            d.load = 7.0;
+            d.process(block);
+            if d.channel_bufs[0].is_empty() {
+                assert_eq!(d.load, 7.0);
+                empty += 1;
+            } else {
+                assert!(d.load > 0.0 && d.load != 7.0);
+                full += 1;
+            }
+        }
+        assert!(empty > 0 && full > 0, "{empty} empty, {full} full");
     }
 
     #[test]
