@@ -144,8 +144,9 @@ struct AeroNet {
     /// The beams each station uses, as broadcast, and when it was last heard.
     stations: BTreeMap<u64, (Value, u64)>,
     /// Longitude (degrees east) of the satellites this is a start channel of, by
-    /// id. One channel can serve several; then none of them is known to be ours.
-    satellites: BTreeMap<u64, f64>,
+    /// id, and when that was last heard. One channel can serve several; then none
+    /// of them is known to be ours.
+    satellites: BTreeMap<u64, (f64, u64)>,
 }
 
 /// Aero system tables for the map: the spot-beam outlines, the stations using
@@ -155,6 +156,11 @@ fn aero_update(d: &mut Dash, freq_hz: u64, kind: &str, details: &Value, now: u64
     match kind {
         "spot-beam-map" => {
             let net = d.aero_nets.entry(freq_hz).or_default();
+            // Another map can be another satellite's: learn anew whose it is.
+            if net.beams.is_array() && net.beams != details["beams"] {
+                net.stations.clear();
+                net.satellites.clear();
+            }
             net.revision = details["revision"].as_u64();
             net.beams = details["beams"].clone();
             net.seen = now;
@@ -174,7 +180,7 @@ fn aero_update(d: &mut Dash, freq_hz: u64, kind: &str, details: &Value, now: u64
                 let east = if details["longitude_dir"] == "W" { -lon } else { lon };
                 let satellites = &mut d.aero_nets.entry(freq_hz).or_default().satellites;
                 if ours {
-                    satellites.insert(id, east);
+                    satellites.insert(id, (east, now));
                 } else {
                     satellites.remove(&id);
                 }
@@ -192,33 +198,38 @@ fn aero_beam_maps(d: &mut Dash, now: u64) -> Vec<Value> {
             net.beams = Value::Null;
         }
         net.stations.retain(|_, s| s.1 + AERO_EXPIRE_S >= now);
+        net.satellites.retain(|_, s| s.1 + AERO_EXPIRE_S >= now);
     }
     let mut maps: Vec<Value> = Vec::new();
+    // For each map the stations' beams, as heard last on any of its channels.
+    let mut stations: Vec<BTreeMap<u64, &(Value, u64)>> = Vec::new();
     for (&freq_hz, net) in d.aero_nets.iter().filter(|(_, n)| n.beams.is_array()) {
         let sat = net.satellites.first_key_value().filter(|_| net.satellites.len() == 1);
-        let sat = sat.map(|(id, lon)| json!({ "id": id, "lon": lon }));
+        let sat = sat.map(|(id, (lon, _))| json!({ "id": id, "lon": lon }));
         let same = maps
-            .iter_mut()
-            .find(|m| m["beams"] == net.beams && (sat.is_none() || m["satellite"].is_null() || m["satellite"] == json!(sat)));
-        let map = match same {
-            Some(m) => m,
-            None => {
-                maps.push(json!({
-                    "revision": net.revision, "beams": net.beams, "satellite": sat, "stations": [], "channels_hz": [],
-                }));
-                maps.last_mut().unwrap()
-            }
-        };
+            .iter()
+            .position(|m| m["beams"] == net.beams && (sat.is_none() || m["satellite"].is_null() || m["satellite"] == json!(sat)));
+        let i = same.unwrap_or_else(|| {
+            maps.push(json!({
+                "revision": net.revision, "beams": net.beams, "satellite": sat, "channels_hz": [],
+            }));
+            stations.push(BTreeMap::new());
+            maps.len() - 1
+        });
+        let map = &mut maps[i];
         if map["satellite"].is_null() {
             map["satellite"] = json!(sat);
         }
         map["channels_hz"].as_array_mut().unwrap().push(json!(freq_hz));
-        let stations = map["stations"].as_array_mut().unwrap();
-        for (id, (beams, _)) in &net.stations {
-            if !stations.iter().any(|s| s["id"] == *id) {
-                stations.push(json!({ "id": id, "beams": beams }));
+        for (id, heard) in &net.stations {
+            let latest = stations[i].entry(*id).or_insert(heard);
+            if heard.1 > latest.1 {
+                *latest = heard;
             }
         }
+    }
+    for (map, stations) in maps.iter_mut().zip(stations) {
+        map["stations"] = stations.into_iter().map(|(id, (beams, _))| json!({ "id": id, "beams": beams })).collect();
     }
     maps
 }
@@ -2921,12 +2932,28 @@ mod tests {
         let maps = snap["aero_beam_maps"].as_array().unwrap();
         assert_eq!(maps.len(), 2);
         assert_eq!(maps[0]["channels_hz"], json!([1_545_020_000u64, 1_545_205_000u64]));
-        assert_eq!(maps[0]["stations"], json!([{"id": 5, "beams": [1]}, {"id": 2, "beams": []}]));
+        assert_eq!(maps[0]["stations"], json!([{"id": 2, "beams": []}, {"id": 5, "beams": [1]}]));
         assert_eq!(maps[0]["satellite"], json!({"id": 0, "lon": -99.0}));
         assert_eq!((&maps[1]["revision"], &maps[1]["satellite"]), (&json!(1), &Value::Null));
         // Not heard for a while: gone.
         assert_eq!(aero_beam_maps(&mut d, now_s() + AERO_EXPIRE_S - 60).len(), 2);
-        assert!(aero_beam_maps(&mut d, now_s() + AERO_EXPIRE_S + 60).is_empty());
+        let later = now_s() + AERO_EXPIRE_S + 60;
+        assert!(aero_beam_maps(&mut d, later).is_empty());
+        // The same map again, but whose it is has to be heard again too.
+        aero_update(&mut d, 1_545_020_000, "spot-beam-map", &map(29, 8), later);
+        assert_eq!(aero_beam_maps(&mut d, later)[0]["satellite"], Value::Null);
+        aero_update(&mut d, 1_545_020_000, "satellite-id", &sat(0, 99.0, 1545.02), later);
+        // A station heard on two channels of a map: the later list counts, whichever channel it is on.
+        aero_update(&mut d, 1_545_205_000, "spot-beam-map", &map(29, 8), later);
+        for (hz, beam, at) in [(1_545_205_000, 1, later), (1_545_020_000, 2, later + 1), (1_545_205_000, 3, later + 2)] {
+            aero_update(&mut d, hz, "ges-beam-support", &json!({"ges_id": 5, "spot_beams": [beam]}), at);
+            assert_eq!(aero_beam_maps(&mut d, at)[0]["stations"], json!([{"id": 5, "beams": [beam]}]));
+        }
+        // Another map on the channel: neither the satellite nor the stations are known to be the same.
+        assert_eq!(aero_beam_maps(&mut d, later + 2)[0]["satellite"]["id"], 0);
+        aero_update(&mut d, 1_545_020_000, "spot-beam-map", &map(3, 20), later + 3);
+        let maps = aero_beam_maps(&mut d, later + 3);
+        assert_eq!((&maps[0]["satellite"], &maps[0]["stations"]), (&Value::Null, &json!([])));
     }
 
     #[test]

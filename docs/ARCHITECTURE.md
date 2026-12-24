@@ -201,8 +201,9 @@ alerting surface after the transmitter goes quiet.
   a filterable streaming message panel, and a **mode-aware layer control**
   (Flights/Ships/Beacons, plus Iridium overlays — satellite tracks,
   spot-beam footprints, the reconstructed 48-beam pattern, mobile terminals
-  — and the spot-beam maps Inmarsat Aero broadcasts, shown only when the corresponding mode is running). Position trails
-  draw for the selected entity (or all, via a toggle). Assets are embedded
+  — shown only when the corresponding mode is running, and the spot-beam maps
+  Inmarsat Aero broadcasts, each listed until six hours after it was last
+  heard). Position trails draw for the selected entity (or all, via a toggle). Assets are embedded
   in the binary; RF-sourced strings are
   HTML-escaped.
 - **Station mode**: one process runs a whole receive site — several
