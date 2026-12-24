@@ -15,6 +15,18 @@ const MAX_TAPS: usize = 8192;
 /// Largest decimation given to the sharp final stage.
 const LAST_STAGE_MAX: usize = 16;
 
+/// Split a large decimation into two stages: a cheap coarse stage and a sharp
+/// final stage at the low rate. One without a small factor stays whole.
+pub(crate) fn split_decimation(decim: usize) -> Vec<usize> {
+    if decim <= LAST_STAGE_MAX {
+        return vec![decim];
+    }
+    match (2..=LAST_STAGE_MAX).rev().find(|d| decim.is_multiple_of(*d)) {
+        Some(last) => vec![decim / last, last],
+        None => vec![decim],
+    }
+}
+
 /// The FIR stages decimating `input_rate` by `decim` with ±`passband_hz` kept:
 /// each one's cutoff (relative to its input rate), taps and decimation. Errors
 /// when a stage can't have the passband or needs more than [`MAX_TAPS`].
@@ -27,17 +39,7 @@ fn plan_stages(
     passband_hz: f64,
     final_rate: Option<f64>,
 ) -> Result<Vec<(f64, usize, usize)>, String> {
-    // Split a large decimation into two stages: a cheap coarse stage and
-    // a sharp final stage at the low rate.
-    let factors: Vec<usize> = if decim <= LAST_STAGE_MAX {
-        vec![decim]
-    } else {
-        match (2..=LAST_STAGE_MAX).rev().find(|d| decim.is_multiple_of(*d)) {
-            Some(d2) => vec![decim / d2, d2],
-            None => vec![decim], // no small factor; single sharp stage
-        }
-    };
-
+    let factors = split_decimation(decim);
     let mut stages = Vec::new();
     let mut rate = input_rate;
     let last = factors.len() - 1;
@@ -82,8 +84,9 @@ pub struct Ddc {
     nco: Nco,
     stages: Vec<Fir>,
     /// Present when the capture rate is not an integer multiple of the output
-    /// rate, or that multiple needs too long a filter: the FIR stages decimate to just above the output rate and this
-    /// corrects the leftover fraction to land exactly on it.
+    /// rate, or that multiple needs too long a filter: the FIR stages decimate
+    /// to just above the output rate and this corrects the leftover fraction
+    /// to land exactly on it.
     resampler: Option<Resampler>,
     /// Mixed copy of the input (the caller's buffer is left untouched so
     /// several channels can share one capture block).
@@ -311,13 +314,23 @@ mod tests {
     /// nothing changes.
     #[test]
     fn other_decimations_keep_their_stages() {
-        for (fs, out, pb) in [(2.4e6_f64, 24e3, 5e3), (10e6, 24e3, 5e3), (10e6, 100e3, 8.5e3), (20e6, 12e3, 2e3), (2.048e6, 24e3, 5e3), (2e6, 48e3, 6.5e3)] {
-            let decim = (fs / out).floor() as usize;
+        // (input rate, output rate, passband, taps and decimation per stage),
+        // as in 0.45.0: written out, so that a changed plan shows.
+        type Case = (f64, f64, f64, &'static [(usize, usize)]);
+        let cases: &[Case] = &[
+            (2.4e6, 24000.0, 5000.0, &[(59, 10), (95, 10)]),
+            (10e6, 24000.0, 5000.0, &[(147, 26), (151, 16)]),
+            (10e6, 100_000.0, 8500.0, &[(57, 10), (67, 10)]),
+            (20e6, 12000.0, 2000.0, &[(671, 119), (117, 14)]),
+            (2.048e6, 24000.0, 5000.0, &[(103, 17), (49, 5)]),
+            (2e6, 48000.0, 6500.0, &[(309, 41)]),
+            (12e6, 12000.0, 2000.0, &[(569, 100), (83, 10)]),
+        ];
+        for &(fs, out, pb, want) in cases {
             let ddc = Ddc::new(fs, out, 0.0, pb).unwrap();
-            let want = plan_stages(fs, decim, pb, None).unwrap();
             let got: Vec<(usize, usize)> = ddc.stages.iter().map(|f| (f.taps().len(), f.decimation())).collect();
-            let want: Vec<(usize, usize)> = want.iter().map(|&(_, taps, d)| (taps, d)).collect();
             assert_eq!(got, want, "{fs} to {out}");
+            let decim: usize = want.iter().map(|s| s.1).product();
             assert_eq!(ddc.resampler.is_some(), (fs / decim as f64 - out).abs() > 1e-6, "{fs} to {out}");
         }
     }
