@@ -198,7 +198,9 @@ alerting surface after the transmitter goes quiet.
   or a replayed file.
 - **Web dashboard** (`--http`): an embedded dark map of decoded aircraft
   (Mode S / UAT / HFDL, merged by ICAO) and vessels (AIS), an entity table,
-  a filterable streaming message panel, and a **mode-aware layer control**
+  a filterable streaming message panel, a **channel list** (programmed
+  channels and the ones the networks name, `outputs/channels.rs`), and a
+  **mode-aware layer control**
   (Flights/Ships/Beacons, plus Iridium overlays — satellite tracks,
   spot-beam footprints, the reconstructed 48-beam pattern, mobile terminals
   — shown only when the corresponding mode is running). Position trails

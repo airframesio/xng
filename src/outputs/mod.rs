@@ -15,6 +15,7 @@ pub mod beast;
 pub mod beast_in;
 #[cfg(feature = "opus")]
 pub mod atc_feed;
+mod channels;
 pub mod console;
 pub mod dbinfo;
 pub mod dumphfdl_json;

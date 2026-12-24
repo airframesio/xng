@@ -830,7 +830,10 @@ details keep updating, and resuming catches the log up). The header shows
 the station id, the running **xng version**, and uptime, with a
 collapsible **SDR-status pane** — one compact row per receiver
 (rx · mode · frequency · channels · a live/stale/dead status dot for
-last-message age). The side-panel splits (table / detail pane / log) are
+last-message age), and a **Channels pane** — every programmed channel with
+its message count and last message, plus the channels the networks themselves
+announce (Aero, STD-C, VDL2, HFDL, ACARS) that are not monitored; the same
+list is `channels` in `/api/state`. The side-panel splits (table / detail pane / log) are
 drag-resizable and persisted. The page is embedded in the binary (CDN
 assets are SRI-pinned; RF-sourced strings are HTML-escaped).
 

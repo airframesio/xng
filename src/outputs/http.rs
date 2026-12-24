@@ -106,6 +106,8 @@ struct Dash {
     beams: crate::beam::BeamReconstructor,
     /// Last unix-secs the beam pattern was persisted.
     beams_saved: u64,
+    /// Programmed channels and the ones the networks name.
+    channels: super::channels::ChannelList,
     recent: VecDeque<Value>,
     totals: HashMap<String, u64>,
     /// Last time (unix secs) a message of each mode was seen — drives
@@ -129,7 +131,8 @@ struct Dash {
 
 impl Dash {
     fn new(station: String, sessions: Vec<Value>) -> Self {
-        let mut dash = Dash { station, started: now_s(), sessions, ..Dash::default() };
+        let channels = super::channels::ChannelList::new(&sessions);
+        let mut dash = Dash { station, started: now_s(), sessions, channels, ..Dash::default() };
         // Resume the accumulated 48-beam pattern across restarts.
         dash.beams =
             crate::beam::BeamReconstructor::load(&crate::beam::BeamReconstructor::default_path());
@@ -1295,6 +1298,8 @@ fn update(d: &mut Dash, m: &Message) {
         }
     }
 
+    d.channels.update(m, now_s());
+
     // Only clean (CRC-valid) frames compose map/table entities. Corrupt frames
     // still count toward totals and reach the message log, but must never plant
     // junk aircraft/vessel/satellite entities (was a live dashboard bug).
@@ -2111,6 +2116,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
                 .map_or(0.0, |d| d.as_secs_f64()),
             SAT_EXPIRE_S as f64,
         ),
+        "channels": d.channels.snapshot(now_s()),
         "messages": if include_messages {
             d.recent.iter().rev().take(RECENT_SENT).collect::<Vec<_>>()
         } else {

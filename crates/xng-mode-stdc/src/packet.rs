@@ -61,10 +61,12 @@ pub fn uplink_mhz(channel_word: u16) -> f64 {
 }
 
 /// L-band downlink (LES→ship) centre frequency in MHz from a 16-bit
-/// channel-number word. Per docs/notes/STDC.md (matches inmarsatc
-/// `downlinkChannelMhz`): MHz = (word − 8000) × 0.0025 + 1530.5.
+/// channel-number word: MHz = (word − 8000) × 0.0025 + 1530.0, the usual
+/// 101.5 MHz below [`uplink_mhz`] of the same channel. inmarsatc adds 1530.5,
+/// 0.5 MHz above the carriers that seven such words name off air (`2B48` is
+/// 1537.700, a listed TDM).
 pub fn downlink_mhz(channel_word: u16) -> f64 {
-    (channel_word as f64 - 8000.0) * 0.0025 + 1530.5
+    (channel_word as f64 - 8000.0) * 0.0025 + 1530.0
 }
 
 /// Round a channel frequency to 4 decimals (0.1 kHz) for stable JSON.
@@ -1269,7 +1271,7 @@ mod tests {
         //   body[7]     lcn                 = 0x21
         //   body[8]     frame_length        = 0x28
         //   body[9]     duration            = 0x0A
-        //   body[10..12] downlink word 8400 -> 1531.5 MHz
+        //   body[10..12] downlink word 8400 -> 1531.0 MHz
         //   body[12..14] uplink word 0x2748 -> 1636.64 MHz
         //   body[14]    frame_offset        = 0x03
         //   body[15]    packetDescriptor1   = 0xAA
@@ -1294,7 +1296,7 @@ mod tests {
         assert_eq!(a.details["lcn"], 0x21);
         assert_eq!(a.details["frame_length"], 0x28);
         assert_eq!(a.details["duration"], 0x0A);
-        assert_eq!(a.details["downlink_mhz"], 1531.5);
+        assert_eq!(a.details["downlink_mhz"], 1531.0);
         assert_eq!(a.details["uplink_mhz"], 1636.64);
         assert_eq!(a.details["frame_offset"], 0x03);
         assert_eq!(a.details["packet_descriptor1"], 0xAA);
@@ -1305,7 +1307,7 @@ mod tests {
         // STDC-2. Record layout per inmarsatc getStations: 6 bytes each
         // [sat/les, servicesStart, iss(16-bit), downlink word(16-bit)].
         // Station 0: sat/les 0x44 (AOR-E les 104), servicesStart 0x01,
-        // iss 0x4020 (SafetyNet+AeroC), downlink word 8400 -> 1531.5 MHz.
+        // iss 0x4020 (SafetyNet+AeroC), downlink word 8400 -> 1531.0 MHz.
         let recs = [0x44, 0x01, 0x40, 0x20, 0x20, 0xD0];
         let v = parse_stations(&recs, 1);
         assert_eq!(v.len(), 1);
@@ -1313,7 +1315,7 @@ mod tests {
         assert_eq!(v[0]["sat_les"]["les"], 104);
         assert_eq!(v[0]["services_start"], 0x01);
         assert_eq!(v[0]["services"], json!(["SafetyNet", "AeroC"]));
-        assert_eq!(v[0]["downlink_mhz"], 1531.5);
+        assert_eq!(v[0]["downlink_mhz"], 1531.0);
         // Short slice → stops early without panicking.
         assert_eq!(parse_stations(&recs[..4], 2).len(), 0);
     }
@@ -1355,7 +1357,7 @@ mod tests {
         let out = parser.parse_frame(&frame);
         let la = out.iter().find(|p| p.name == "login-ack").expect("login-ack parses");
         assert_eq!(la.details["les"], "123456");
-        assert_eq!(la.details["downlink_mhz"], 1531.5);
+        assert_eq!(la.details["downlink_mhz"], 1531.0);
         assert_eq!(la.details["station_start"], 0x77);
         assert_eq!(la.details["station_count"], 1);
         assert_eq!(la.details["stations"][0]["sat_les"]["les"], 104);
@@ -1648,19 +1650,23 @@ mod tests {
 
     #[test]
     fn channel_frequency_formula_matches_oracle() {
-        // STDC-3: formula constants verified against inmarsatc
-        // uplinkChannelMhz/downlinkChannelMhz (docs/notes/STDC.md).
-        // Word 6000 → band edge 1626.5; word 8000 → band edge 1530.5.
+        // STDC-3: the uplink constants match inmarsatc uplinkChannelMhz; the
+        // downlink base is measured off air (docs/notes/STDC.md).
+        // Word 6000 → band edge 1626.5; word 8000 → 1530.0.
         assert!((uplink_mhz(6000) - 1626.5).abs() < 1e-9);
-        assert!((downlink_mhz(8000) - 1530.5).abs() < 1e-9);
+        assert!((downlink_mhz(8000) - 1530.0).abs() < 1e-9);
         // The off-air 0x6C packet carries uplink word 0x2748 = 10056,
         // which lands at 1636.64 MHz — inside the Inmarsat-C L-band
         // uplink range 1626.5–1646.5 MHz.
         let f = uplink_mhz(0x2748);
         assert!((f - 1636.64).abs() < 1e-6, "got {f}");
         assert!((1626.5..=1646.5).contains(&f));
-        // A representative downlink word stays in the 1530.5–1545 band.
-        assert!((1530.5..=1545.0).contains(&downlink_mhz(8400)));
+        // A representative downlink word stays in the 1530–1545 band.
+        assert!((1530.0..=1545.0).contains(&downlink_mhz(8400)));
+        // Carriers received off air, each named by a word in a packet, and
+        // the fixed spacing between a channel's two directions.
+        assert!((downlink_mhz(0x2B48) - 1537.7).abs() < 1e-9);
+        assert!((uplink_mhz(8400) - downlink_mhz(8400) - 101.5).abs() < 1e-9);
     }
 
     #[test]

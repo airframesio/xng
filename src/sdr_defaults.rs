@@ -137,9 +137,9 @@ pub fn usable_width(sdr: &str, rate: f64) -> f64 {
         Family::HackRf => hackrf_filter_hz(rate),
         _ => rate * 0.8,
     };
-    // A filter set with `bandwidth=` narrows what the capture hears.
+    // A filter set with `bandwidth=` replaces the default one.
     match crate::sdr_args::SdrArgs::parse(sdr).bandwidth_hz {
-        Some(bw) if bw > 0.0 => auto.min(bw),
+        Some(bw) if bw > 0.0 => bw.min(rate * 0.8),
         _ => auto,
     }
 }
@@ -152,6 +152,9 @@ mod tests {
     fn an_explicit_filter_limits_the_usable_width() {
         assert_eq!(usable_width("driver=hackrf", 10e6), hackrf_filter_hz(10e6));
         assert_eq!(usable_width("driver=hackrf,bandwidth=1.75M", 10e6), 1.75e6);
+        // Wider than the default filter, up to what the rate allows.
+        assert_eq!(usable_width("driver=hackrf,bandwidth=7.5M", 10e6), 7.5e6);
+        assert_eq!(usable_width("driver=hackrf,bandwidth=9M", 10e6), 8e6);
     }
 
     #[test]
