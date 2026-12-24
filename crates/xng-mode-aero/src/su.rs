@@ -474,8 +474,8 @@ pub struct SpotBeamMap {
     /// received since.
     reported: Vec<u8>,
     since_report: u32,
-    /// A new map joined from more than one broadcast, reported once it is
-    /// received the same again: it could be part old, part new.
+    /// A new map, reported once it is received the same again: its parts can
+    /// be from several broadcasts, so it could be part old, part new.
     unsure: Vec<u8>,
 }
 
@@ -485,10 +485,6 @@ struct BeamParts {
     /// Part 0 last, so the first part (type 0x18) sets the size.
     parts: Vec<Option<[u8; 7]>>,
     first: bool,
-    /// The part received last, and whether the parts are from more than one
-    /// broadcast: within one, each part's number is lower than the last.
-    last: usize,
-    mixed: bool,
 }
 
 /// An unchanged map is reported again after this many SUs (about half an hour
@@ -502,7 +498,7 @@ impl SpotBeamMap {
         self.unsure.clear();
     }
 
-    /// Feed one CRC-valid SU; returns the map when this unit completes it.
+    /// Feed one CRC-valid SU; returns the map when this unit confirms it.
     pub fn push(&mut self, su: &[u8]) -> Option<serde_json::Value> {
         if su.len() < SU_LEN {
             return None;
@@ -520,11 +516,9 @@ impl SpotBeamMap {
                 || (b.first && (index >= b.parts.len() || (su[0] == 0x18 && index + 1 != b.parts.len())))
         };
         if self.beams.as_ref().is_none_or(other) {
-            self.beams = Some(BeamParts { revision: su[1], parts: Vec::new(), first: false, last: usize::MAX, mixed: false });
+            self.beams = Some(BeamParts { revision: su[1], parts: Vec::new(), first: false });
         }
         let table = self.beams.as_mut()?;
-        table.mixed |= index >= table.last;
-        table.last = index;
         if su[0] == 0x18 {
             table.first = true;
             table.parts.resize(index + 1, None);
@@ -536,7 +530,6 @@ impl SpotBeamMap {
             return None;
         }
         let parts: Vec<[u8; 7]> = table.parts.iter().rev().copied().collect::<Option<_>>()?;
-        let mixed = table.mixed;
         // The next map is put together from new parts only.
         self.beams = None;
         let bytes = parts.concat();
@@ -544,7 +537,7 @@ impl SpotBeamMap {
             return None;
         }
         let beams = spot_beams(&bytes)?;
-        if mixed && bytes != self.reported && bytes != self.unsure {
+        if bytes != self.reported && bytes != self.unsure {
             self.unsure = bytes;
             return None;
         }
@@ -1525,14 +1518,14 @@ mod tests {
         }
         // Two corners moved under the same revision: one new map, no mixture.
         let mut t = SpotBeamMap::default();
-        assert_eq!(units.iter().filter(|u| t.push(&unit(u)).is_some()).count(), 1);
+        assert_eq!(units.iter().chain(&units).filter(|u| t.push(&unit(u)).is_some()).count(), 1);
         let mut moved = units;
         moved[3] = "19 1D 04 EF 78 E1 91 B1 D1 8B";
         moved[6] = "19 1D 01 66 44 05 8A 1F 42 66";
         let got: Vec<_> = moved.iter().cycle().take(3 * moved.len()).filter_map(|u| t.push(&unit(u))).collect();
         assert_eq!(got.len(), 1);
         let mut fresh = SpotBeamMap::default();
-        assert_eq!(moved.iter().find_map(|u| fresh.push(&unit(u))).as_ref(), Some(&got[0]));
+        assert_eq!(moved.iter().chain(&moved).find_map(|u| fresh.push(&unit(u))).as_ref(), Some(&got[0]));
         // The map changes while parts are lost, so that old and new ones fill
         // the gaps: the mixture is not reported, the new map is.
         let mut t = SpotBeamMap::default();
@@ -1543,7 +1536,12 @@ mod tests {
         let got: Vec<_> = moved.iter().cycle().take(3 * moved.len()).filter_map(|u| t.push(&unit(u))).collect();
         assert_eq!(got.len(), 1);
         let mut fresh = SpotBeamMap::default();
-        assert_eq!(moved.iter().find_map(|u| fresh.push(&unit(u))).as_ref(), Some(&got[0]));
+        assert_eq!(moved.iter().chain(&moved).find_map(|u| fresh.push(&unit(u))).as_ref(), Some(&got[0]));
+        // The same with the second half of one broadcast and the first half of the next lost.
+        let mut t = SpotBeamMap::default();
+        assert!(units[..4].iter().chain(&moved[4..]).all(|u| t.push(&unit(u)).is_none()));
+        let again: Vec<_> = moved.iter().chain(&moved).filter_map(|u| t.push(&unit(u))).collect();
+        assert_eq!(again, got);
         // Each broadcast lost a part, but the map stays the same: reported.
         let mut t = SpotBeamMap::default();
         let got = (0..6 * units.len()).filter(|k| k % 9 != 4).filter_map(|k| t.push(&unit(units[k % units.len()]))).count();

@@ -304,7 +304,8 @@ JAERO `AEROTypeP`, field layouts = JAERO `aerol.cpp` handlers):
   (`0x18` is the first); the seven bytes of each, joined, hold the number of
   beams, then per beam its number (low 6 bits), a point count and the
   outline, 16 bits a point: (latitude + 90) × 360 + (longitude + 180) in
-  whole degrees. Reported once, again when it changes, and every 5,000 SUs.
+  whole degrees. A new or changed map is reported once received twice the
+  same, an unchanged one every 5,000 SUs.
 - **Remaining control / user-data types** (AERO-1.4, JAERO `AEROTypeP`).
   Only `0x40` carries fields JAERO decodes: `0x40` P/R_channel_control_ISU
   — the GES advertises a Pd (packet-data) carrier: GES = octet 5, bit-rate

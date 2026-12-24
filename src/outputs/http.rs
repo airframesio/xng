@@ -194,8 +194,11 @@ fn aero_update(d: &mut Dash, freq_hz: u64, kind: &str, details: &Value, now: u64
 /// listed together.
 fn aero_beam_maps(d: &mut Dash, now: u64) -> Vec<Value> {
     for net in d.aero_nets.values_mut() {
-        if net.seen + AERO_EXPIRE_S < now {
+        if net.beams.is_array() && net.seen + AERO_EXPIRE_S < now {
+            // The next map can be another satellite's.
             net.beams = Value::Null;
+            net.stations.clear();
+            net.satellites.clear();
         }
         net.stations.retain(|_, s| s.1 + AERO_EXPIRE_S >= now);
         net.satellites.retain(|_, s| s.1 + AERO_EXPIRE_S >= now);
@@ -2939,7 +2942,17 @@ mod tests {
         assert_eq!(aero_beam_maps(&mut d, now_s() + AERO_EXPIRE_S - 60).len(), 2);
         let later = now_s() + AERO_EXPIRE_S + 60;
         assert!(aero_beam_maps(&mut d, later).is_empty());
-        // The same map again, but whose it is has to be heard again too.
+        // The same map again, but whose it is has to be heard again too, even
+        // if the satellite was heard after the old map.
+        aero_update(&mut d, 1_545_110_000, "spot-beam-map", &map(1, 9), later);
+        aero_update(&mut d, 1_545_110_000, "satellite-id", &sat(7, 97.5, 1545.11), later + AERO_EXPIRE_S);
+        aero_update(&mut d, 1_545_110_000, "ges-beam-support", &json!({"ges_id": 8, "spot_beams": [1]}), later + AERO_EXPIRE_S);
+        let later = later + AERO_EXPIRE_S + 1;
+        assert!(aero_beam_maps(&mut d, later).is_empty());
+        aero_update(&mut d, 1_545_110_000, "spot-beam-map", &map(2, 12), later);
+        let maps = aero_beam_maps(&mut d, later);
+        assert_eq!((&maps[0]["satellite"], &maps[0]["stations"]), (&Value::Null, &json!([])));
+        d.aero_nets.remove(&1_545_110_000);
         aero_update(&mut d, 1_545_020_000, "spot-beam-map", &map(29, 8), later);
         assert_eq!(aero_beam_maps(&mut d, later)[0]["satellite"], Value::Null);
         aero_update(&mut d, 1_545_020_000, "satellite-id", &sat(0, 99.0, 1545.02), later);
