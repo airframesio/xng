@@ -22,6 +22,7 @@
 //! above twice that span (no channel may alias). The per-channel sharp stage
 //! then realizes the narrow `passband` selectivity at the low rate.
 
+use crate::ddc::split_decimation;
 use crate::fir::{lowpass_taps, Fir};
 use crate::nco::Nco;
 use crate::resample::Resampler;
@@ -197,7 +198,9 @@ impl SharedDdc {
 }
 
 /// Build the shared coarse decimating lowpass, split into a cheap coarse stage
-/// and a sharp final stage when the decimation is large (mirrors `Ddc::new`).
+/// and a sharp final stage when the decimation is large (as [`Ddc`](crate::Ddc)
+/// does). Unlike `Ddc`, a decimation that needs too long a filter is an error:
+/// the caller has other front ends to fall back on.
 ///
 /// * `cutoff_hz` — the lowpass cutoff (placed beyond the outermost channel
 ///   edge so every channel is in the flat passband).
@@ -209,14 +212,7 @@ fn build_decimation_stages(
     cutoff_hz: f64,
     protect_hz: f64,
 ) -> Result<Vec<Fir>, String> {
-    let factors: Vec<usize> = if decim <= 16 {
-        vec![decim]
-    } else {
-        match (2..=16).rev().find(|d| decim % d == 0) {
-            Some(d2) => vec![decim / d2, d2],
-            None => vec![decim],
-        }
-    };
+    let factors = split_decimation(decim);
 
     let mut stages = Vec::new();
     let mut rate = input_rate;

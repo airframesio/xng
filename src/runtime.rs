@@ -3982,6 +3982,43 @@ mod tests {
         }
     }
 
+    /// ACARS, VDL2, Aero, STD-C, HFDL and airband start, with one channel or
+    /// several, at the rates wideband radios run at. All but airband build
+    /// their channels one by one before a shared front end takes over, so a
+    /// rate has to suit both (HFDL has no shared one).
+    #[test]
+    fn vhf_l_band_and_hf_modes_start_at_wideband_rates() {
+        let mhz = |v: &[f64]| -> Vec<u64> { v.iter().map(|f| (f * 1e6).round() as u64).collect() };
+        for rate in [16e6, 20e6, 24e6, 25e6, 28e6, 30.72e6, 32e6, 40e6, 50e6, 56e6, 61.44e6, 64e6, 80e6] {
+            for (mode, center, freqs) in [
+                (Mode::AcarsPoa, 131_000_000u64, mhz(&[129.125, 131.55, 131.725])),
+                (Mode::Vdl2, 136_000_000, mhz(&[136.65, 136.975])),
+                (Mode::AeroL, 1_545_000_000, mhz(&[1545.075, 1546.0625])),
+                (Mode::StdC, 1_540_000_000, mhz(&[1537.7, 1539.525])),
+                (Mode::Hfdl, 10_000_000, mhz(&[8.927, 10.081])),
+            ] {
+                let groups: Vec<ChannelGroup> = freqs
+                    .iter()
+                    .enumerate()
+                    .map(|(k, &f)| ChannelGroup {
+                        freqs: vec![f],
+                        base_index: k,
+                        dec: ModeChannel::new(mode, rate, f as f64 - center as f64, f, Default::default(), None)
+                            .unwrap_or_else(|e| panic!("{mode} at {rate} S/s: {e}")),
+                    })
+                    .collect();
+                let n = groups.len();
+                let built = collapse_shared_front_ends(groups, rate, center, mode, None, None);
+                assert_eq!(built.len(), if mode == Mode::Hfdl { n } else { 1 }, "{mode} at {rate} S/s");
+            }
+            for offsets in [&[1.5e6][..], &[1.5e6, -2.0e6 + 25e3 / 3.0]] {
+                let cfgs = vec![Default::default(); offsets.len()];
+                xng_mode_airband::AirbandMultiChannelDecoder::new(rate, offsets, cfgs)
+                    .unwrap_or_else(|e| panic!("airband at {rate} S/s: {e}"));
+            }
+        }
+    }
+
     #[test]
     fn decode_loop_shared_vdl2_tags_channels_in_config_order() {
         let per_channel: Vec<ChannelGroup> = VDL2_CHANNELS

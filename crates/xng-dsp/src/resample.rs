@@ -9,7 +9,7 @@
 //! Because the input is already band-limited to the channel passband and the
 //! resample ratio is near unity (the integer stage does the heavy lifting),
 //! cubic interpolation is well below the demodulators' noise floor. Integer
-//! ratios skip this stage entirely.
+//! ratios skip this stage, except the few whose filters would be too long.
 
 use crate::IqSample;
 
