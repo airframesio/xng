@@ -284,8 +284,8 @@ JAERO `AEROTypeP`, field layouts = JAERO `aerol.cpp` handlers):
   call; reuses the C-assignment octet layout (RX/TX channel pair,
   spot-beam flags).
 - **T_channel_assignment `0x51`** (AERO-1.2): reservation T channel for
-  burst data return. JAERO decodes no fields beyond AES/GES, so xng
-  surfaces the named event with addressing only.
+  burst data return. JAERO decodes no fields beyond AES/GES; octet 7 is
+  the Q and reference number of the message the time is for.
 - **AES system-table broadcasts** (AERO-1.3): `0x0C`
   satellite_identification (seqno, satid split across byte3/byte4,
   orbital longitude = byte6 × 1.5° with >180 ⇒ west, Psmc1/Psmc2 carriers
@@ -295,9 +295,12 @@ JAERO `AEROTypeP`, field layouts = JAERO `aerol.cpp` handlers):
   16-bit channels; Rsmc transmit carriers offset +101.5 MHz — naming by
   `lsu`: Psmc(RX)+Rsmc0,1 for lsu≤1, Rsmc2..4 / Rsmc5..7 for lsu 2/3);
   `0x07` GES_beam_support and `0x0A` broadcast_index (named by JAERO with
-  no further field decode, surfaced as named events). byteN = our su[N-1]
-  (JAERO 1-based octet indexing). These three drive the AERO-2 resolver
-  (below).
+  no further field decode, surfaced as named events; an empty `0x0A` is idle
+  filler and not reported). byteN = our su[N-1] (JAERO 1-based octet
+  indexing). `0x0C`, `0x05` and `0x07` drive the AERO-2 resolver (below).
+- **Channel lists** `0x40` + `0xC0` and `0x41` + `0xC0` (`su::ChannelLists`,
+  `pr-channel-list`, `t-channel-list`): the channels given to one aircraft
+  after its log-on. The high nibble of octet 7 counts them over both units.
 - **Remaining control / user-data types** (AERO-1.4, JAERO `AEROTypeP`).
   Only `0x40` carries fields JAERO decodes: `0x40` P/R_channel_control_ISU
   — the GES advertises a Pd (packet-data) carrier: GES = octet 5, bit-rate
@@ -305,9 +308,11 @@ JAERO `AEROTypeP`, field layouts = JAERO `aerol.cpp` handlers):
   9→21000; 8/≥10 reserved → field omitted), Pd channel =
   ((byte9&0x7F)<<8)|byte10 → ×0.0025 + 1510.0 MHz, spot-beam = byte9 bit 7
   (`pd_mhz`, `bit_rate`, `spotbeam`, `ges_id`). `0x28`
-  EIRP_table_broadcast, `0x41` T_channel_control_ISU, `0x61`
-  Request_for_acknowledgement (RQA), `0x62` Acknowledge (RACK/TACK):
-  JAERO names these and decodes no further fields → named events. `0x74`
+  EIRP_table_broadcast and `0x41` T_channel_control_ISU are named events.
+  `0x61` Request_for_acknowledgement (RQA) and `0x62` Acknowledge
+  (RACK/TACK) carry the message's Q and reference number; `0x62` also says
+  whether all of it arrived (`8E`, `0E`) or which one or two units to send
+  again (`10`, `20`). `0x74`
   / `0x76` short-LSDU RLS user-data: JAERO names but does not run through
   the ISU/SSU reassembler → `short-lsdu` event carrying the LSDU octet
   length (3 / 4).

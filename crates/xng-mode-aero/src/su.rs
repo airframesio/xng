@@ -449,14 +449,154 @@ pub fn parse_log_control(su: &[u8]) -> Option<serde_json::Value> {
         _ => return None,
     };
     let (aes_id, ges_id) = aes_ges(su);
-    Some(serde_json::json!({
+    let mut v = serde_json::json!({
         "su_type": "log-control",
         "su_type_hex": format!("0x{:02X}", su[0]),
         "event": event,
         "direction": direction,
         "aes_id": aes_id,
         "ges_id": ges_id,
-    }))
+    });
+    match su[0] {
+        // ARINC 741P2 Attachment 2F-13A, example 2.
+        0x11 => {
+            // 63: the aircraft was not logged on through another satellite.
+            let previous = su[6] >> 2;
+            if previous != 63 {
+                v["previous_satellite_id"] = serde_json::json!(previous);
+            }
+            v["spot_beam"] = serde_json::json!((su[6] & 0x03) << 4 | su[7] >> 4);
+            v["initial_eirp_code"] = serde_json::json!(su[7] & 0x0F);
+            v["aes_class_code"] = serde_json::json!(su[8] >> 6);
+            v["voice_code"] = serde_json::json!(su[8] & 0x3F);
+        }
+        // Example 4: up to three SU types acknowledged, 0 = none.
+        0x15 => {
+            let types: Vec<String> =
+                su[7..10].iter().filter(|&&t| t != 0).map(|t| format!("0x{t:02X}")).collect();
+            v["acknowledged_types"] = serde_json::json!(types);
+        }
+        _ => {}
+    }
+    Some(v)
+}
+
+/// Q number and reference number (octet 6): together they name the message
+/// or list a unit belongs to.
+fn q_ref(b: u8) -> (u8, u8) {
+    (b >> 4, b & 0x0F)
+}
+
+/// Channel number to MHz: downlink base 1510.0, uplink base 1611.5. The top
+/// bit marks a spot-beam carrier.
+fn channel_mhz(hi: u8, lo: u8, base: f64) -> f64 {
+    let n = u16::from_be_bytes([hi & 0x7F, lo]);
+    ((f64::from(n) * 0.0025 + base) * 1e4).round() / 1e4
+}
+
+/// The channel lists an aircraft gets after a log-on: 0x40 (P and R channels)
+/// or 0x41 (T channels), then one 0xC0 unit with the same Q and reference
+/// numbers. The high nibble of octet 7 is the number of channels in both units.
+///
+/// The layout was worked out from off-air units: the channel count and rates
+/// fit all 131 lists of one recording.
+#[derive(Default)]
+pub struct ChannelLists {
+    /// First units, with the SUs received since each.
+    lists: Vec<([u8; SU_LEN], u8)>,
+    /// Q and reference numbers whose next 0xC0 unit isn't a list's, or can't
+    /// be told apart, with the SUs received since their last unit.
+    taken: Vec<(u8, u8)>,
+}
+
+/// SUs a channel list may wait for its 0xC0 unit, as in [`Reassembler`]. Every
+/// long message ends in a 0xC0 unit too, and Q and reference numbers come round
+/// again, so a list whose own unit was lost must not wait for the next one.
+const MAX_LIST_AGE: u8 = 10;
+impl ChannelLists {
+    /// Forget half-received lists after a gap in the input.
+    pub fn suspend(&mut self) {
+        self.lists.clear();
+        self.taken.clear();
+    }
+
+    /// Feed one CRC-valid SU; returns the list this unit completes.
+    pub fn push(&mut self, su: &[u8]) -> Option<serde_json::Value> {
+        if su.len() < SU_LEN {
+            return None;
+        }
+        for age in self.lists.iter_mut().map(|l| &mut l.1).chain(self.taken.iter_mut().map(|t| &mut t.1)) {
+            *age += 1;
+        }
+        self.lists.retain(|l| l.1 < MAX_LIST_AGE);
+        self.taken.retain(|t| t.1 < MAX_LIST_AGE);
+        match su[0] {
+            0x40 | 0x41 => {
+                let waiting = self.lists.iter().position(|(f, _)| f[5] == su[5]).map(|i| self.lists.remove(i).0);
+                if waiting.is_some_and(|f| f[..5] != su[..5]) {
+                    // Two lists with the same numbers: the 0xC0 unit could be for either.
+                    self.take(su[5]);
+                } else if !self.taken.iter().any(|t| t.0 == su[5]) {
+                    self.lists.push((su[..SU_LEN].try_into().ok()?, 0));
+                }
+                None
+            }
+            // A message with the same numbers, unless it is complete in one unit.
+            0x71 if su[6] & 0x3F > 0 => {
+                self.take(su[5]);
+                None
+            }
+            0xC0 => {
+                if let Some(i) = self.taken.iter().position(|t| t.0 == su[1]) {
+                    self.taken.remove(i);
+                    return None;
+                }
+                let i = self.lists.iter().position(|(f, _)| f[5] == su[1])?;
+                channel_list(&self.lists.remove(i).0, su)
+            }
+            0xC1..=0xFF => {
+                self.take(su[1]);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The next 0xC0 unit with these numbers is not for a list.
+    fn take(&mut self, numbers: u8) {
+        self.lists.retain(|(f, _)| f[5] != numbers);
+        self.taken.retain(|t| t.0 != numbers);
+        self.taken.push((numbers, 0));
+    }
+}
+
+/// The channel list of a 0x40 or 0x41 unit and the 0xC0 unit after it.
+fn channel_list(first: &[u8; SU_LEN], rest: &[u8]) -> Option<serde_json::Value> {
+    let (aes_id, ges_id) = aes_ges(first);
+    let count = usize::from(first[6] >> 4);
+    let mut v = serde_json::json!({ "aes_id": aes_id, "ges_id": ges_id });
+    let entry = |hi: u8, lo: u8, base: f64, code: u8| {
+        let mut e = serde_json::json!({ "mhz": channel_mhz(hi, lo, base), "spotbeam": hi & 0x80 != 0 });
+        if let Some(rate) = control_isu_bitrate(code) {
+            e["bit_rate"] = serde_json::json!(rate);
+        }
+        e
+    };
+    if first[0] == 0x40 {
+        // One P channel and up to four R channels, all at one rate.
+        let r = rest[2..10].chunks_exact(2).take(count.checked_sub(1)?);
+        v["su_type"] = serde_json::json!("pr-channel-list");
+        v["p_channel"] = entry(first[8], first[9], 1510.0, first[7] >> 4);
+        v["r_channels"] = r.map(|c| entry(c[0], c[1], 1611.5, first[7] & 0x0F)).collect();
+    } else {
+        // Up to four T channels, each with its own rate, low nibble first.
+        let codes = [first[7] & 0x0F, rest[8] & 0x0F, rest[8] >> 4, rest[9] & 0x0F];
+        let t = [&first[8..10], &rest[2..4], &rest[4..6], &rest[6..8]];
+        v["su_type"] = serde_json::json!("t-channel-list");
+        v["t_channels"] =
+            t.iter().zip(codes).take(count).map(|(c, q)| entry(c[0], c[1], 1611.5, q)).collect();
+    }
+    Some(v)
 }
 
 /// Classify one CRC-valid 12-byte P-channel SU into a structured value,
@@ -534,6 +674,7 @@ pub fn parse_pr_control_isu(su: &[u8]) -> Option<serde_json::Value> {
     let freq = channel as f64 * 0.0025 + 1510.0;
     let mut v = serde_json::json!({
         "su_type": "pr-channel-control-isu",
+        "aes_id": aes_ges(su).0,
         "ges_id": ges_id,
         "pd_mhz": freq,
         "spotbeam": su[8] & 0x80 != 0,
@@ -546,33 +687,63 @@ pub fn parse_pr_control_isu(su: &[u8]) -> Option<serde_json::Value> {
     Some(v)
 }
 
-/// T-channel control ISU (P-channel type 0x41): JAERO names this type and
-/// decodes no further fields; we surface the named event.
+/// T-channel control ISU (P-channel type 0x41): the first unit of a list of
+/// T channels for one aircraft; [`ChannelLists`] reports the whole list.
 pub fn parse_t_control_isu(su: &[u8]) -> Option<serde_json::Value> {
     if su.len() < SU_LEN || su[0] != 0x41 {
         return None;
     }
-    Some(serde_json::json!({ "su_type": "t-channel-control-isu" }))
+    let (aes_id, ges_id) = aes_ges(su);
+    Some(serde_json::json!({
+        "su_type": "t-channel-control-isu",
+        "aes_id": aes_id,
+        "ges_id": ges_id,
+    }))
 }
 
-/// Request for acknowledgement, RQA (P-channel type 0x61): JAERO names
-/// this type (`Request_for_acknowledgement_RQA_P_channel`) and decodes no
-/// further fields; we surface the named event.
+/// Request for acknowledgement, RQA (P-channel type 0x61, JAERO
+/// `Request_for_acknowledgement_RQA_P_channel`), with the Q and reference
+/// numbers of the message it asks about.
 pub fn parse_rqa(su: &[u8]) -> Option<serde_json::Value> {
     if su.len() < SU_LEN || su[0] != 0x61 {
         return None;
     }
-    Some(serde_json::json!({ "su_type": "request-for-acknowledgement" }))
+    let ((aes_id, ges_id), (qno, refno)) = (aes_ges(su), q_ref(su[5]));
+    Some(serde_json::json!({
+        "su_type": "request-for-acknowledgement",
+        "aes_id": aes_id,
+        "ges_id": ges_id,
+        "qno": qno,
+        "refno": refno,
+    }))
 }
 
-/// Acknowledge, RACK/TACK (P-channel type 0x62): JAERO names this type
-/// (`Acknowledge_RACK_TACK_P_channel`) and decodes no further fields; we
-/// surface the named event.
+/// Acknowledge, RACK/TACK (P-channel type 0x62, JAERO
+/// `Acknowledge_RACK_TACK_P_channel`), with the Q and reference numbers of
+/// the message. Octet 7 is `8E` or `0E` when all of it arrived; `10` or `20`
+/// asks for one or two units again, whose sequence numbers follow.
 pub fn parse_rack_tack(su: &[u8]) -> Option<serde_json::Value> {
     if su.len() < SU_LEN || su[0] != 0x62 {
         return None;
     }
-    Some(serde_json::json!({ "su_type": "acknowledge" }))
+    let ((aes_id, ges_id), (qno, refno)) = (aes_ges(su), q_ref(su[5]));
+    let mut v = serde_json::json!({
+        "su_type": "acknowledge",
+        "aes_id": aes_id,
+        "ges_id": ges_id,
+        "qno": qno,
+        "refno": refno,
+    });
+    match su[6] {
+        0x8E | 0x0E => v["complete"] = serde_json::json!(true),
+        0x10 | 0x20 => {
+            let n = usize::from(su[6] >> 4);
+            v["complete"] = serde_json::json!(false);
+            v["resend_seq"] = serde_json::json!(&su[7..7 + n]);
+        }
+        _ => {}
+    }
+    Some(v)
 }
 
 /// Short LSDU user-data ISU (P-channel types 0x74/0x76): JAERO names the
@@ -645,10 +816,14 @@ pub fn parse_t_channel_assignment(su: &[u8]) -> Option<serde_json::Value> {
         return None;
     }
     let (aes_id, ges_id) = aes_ges(su);
+    // Octet 7: Q and reference numbers of the message the time is for.
+    let (qno, refno) = q_ref(su[6]);
     Some(serde_json::json!({
         "su_type": "t-channel-assignment",
         "aes_id": aes_id,
         "ges_id": ges_id,
+        "qno": qno,
+        "refno": refno,
     }))
 }
 
@@ -716,7 +891,8 @@ pub fn parse_smc_channels(su: &[u8]) -> Option<serde_json::Value> {
     let seqno = (byte3 >> 2) & 0x3F;
     let lsu = byte3 & 0x03;
     let ges_id = su[3];
-    let ch = |hi: u8, lo: u8| -> u32 { ((hi as u32) << 8) | lo as u32 };
+    // As in the other channel fields, the top bit marks a spot-beam carrier.
+    let ch = |hi: u8, lo: u8| -> u32 { (((hi & 0x7F) as u32) << 8) | lo as u32 };
     let mut f1 = ch(su[4], su[5]) as f64 * 0.0025 + 1510.0;
     let mut f2 = ch(su[6], su[7]) as f64 * 0.0025 + 1510.0;
     let mut f3 = ch(su[8], su[9]) as f64 * 0.0025 + 1510.0;
@@ -742,9 +918,9 @@ pub fn parse_smc_channels(su: &[u8]) -> Option<serde_json::Value> {
         "lsu": lsu,
         "ges_id": ges_id,
         "channels": [
-            { "name": names[0], "mhz": f1 },
-            { "name": names[1], "mhz": f2 },
-            { "name": names[2], "mhz": f3 },
+            { "name": names[0], "mhz": f1, "spotbeam": su[4] & 0x80 != 0 },
+            { "name": names[1], "mhz": f2, "spotbeam": su[6] & 0x80 != 0 },
+            { "name": names[2], "mhz": f3, "spotbeam": su[8] & 0x80 != 0 },
         ],
     }))
 }
@@ -761,8 +937,11 @@ pub fn parse_beam_support(su: &[u8]) -> Option<serde_json::Value> {
 
 /// AES system-table broadcast: index (P-channel type 0x0A). JAERO names
 /// this type but decodes no further fields; we surface the named broadcast.
+/// With nothing after the sequence number (octet 3) it is filler, sent in turn
+/// with type 0x26 wherever a traffic channel has nothing to say, and is not
+/// reported.
 pub fn parse_broadcast_index(su: &[u8]) -> Option<serde_json::Value> {
-    if su.len() < SU_LEN || su[0] != 0x0A {
+    if su.len() < SU_LEN || su[0] != 0x0A || su[3..10].iter().all(|&b| b == 0) {
         return None;
     }
     Some(serde_json::json!({ "su_type": "broadcast-index" }))
@@ -792,6 +971,7 @@ mod tests {
         let p = |su0: u8| -> serde_json::Value {
             let mut s = vec![0u8; 10];
             s[0] = su0;
+            s[9] = u8::from(su0 == 0x0A); // an empty 0x0A is filler
             parse_p_su(&su_with_crc(s)).unwrap_or(serde_json::Value::Null)
         };
         // Fill (0x01) and the reserved types (0x00/0x18/0x19/0x26) are
@@ -1072,11 +1252,12 @@ mod tests {
         su10[5] = 0x00; // ch1 0x0100
         su10[6] = 0x02;
         su10[7] = 0x00; // ch2 0x0200
-        su10[8] = 0x03;
-        su10[9] = 0x00; // ch3 0x0300
+        su10[8] = 0x83;
+        su10[9] = 0x00; // ch3 0x0300, on a spot beam
         let su = su_with_crc(su10);
         let v = parse_smc_channels(&su).unwrap();
         assert_eq!(v["su_type"], "smc-channels");
+        assert_eq!((&v["channels"][0]["spotbeam"], &v["channels"][2]["spotbeam"]), (&false.into(), &true.into()));
         assert_eq!(v["seq"], 7);
         assert_eq!(v["lsu"], 0);
         assert_eq!(v["ges_id"], 0x2A);
@@ -1119,6 +1300,8 @@ mod tests {
 
         let mut su10 = vec![0u8; 10];
         su10[0] = 0x0A;
+        assert!(parse_p_su(&su_with_crc(su10.clone())).is_none(), "idle filler");
+        su10[5] = 0x15;
         let su = su_with_crc(su10);
         assert_eq!(parse_broadcast_index(&su).unwrap()["su_type"], "broadcast-index");
         assert_eq!(parse_p_su(&su).unwrap()["su_type"], "broadcast-index");
@@ -1349,5 +1532,73 @@ mod tests {
         assert!(!su_crc_ok(&su));
         assert!(su_crc_ok(&fill_su()));
         assert!(su_crc_ok(&[0u8; 12])); // all-zero rule
+    }
+
+    fn unit(hex: &str) -> Vec<u8> {
+        su_with_crc(hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()).collect())
+    }
+
+    /// Channel lists after a log-on, off air except for the aircraft address.
+    #[test]
+    fn channel_lists_from_off_air_units() {
+        let mut t = ChannelLists::default();
+        assert!(t.push(&unit("40 AB CD EF 05 D3 41 01 36 D4")).is_none());
+        assert!(t.push(&unit("41 AB CD EF 05 D4 41 06 34 94")).is_none());
+        // The units after them, in the other order.
+        let v = t.push(&unit("C0 D4 36 EE 36 CB 36 D4 11 01")).unwrap();
+        assert_eq!(v["su_type"], "t-channel-list");
+        assert_eq!((&v["aes_id"], &v["ges_id"]), (&"ABCDEF".into(), &5.into()));
+        let rates: Vec<_> =
+            v["t_channels"].as_array().unwrap().iter().map(|c| c["bit_rate"].as_u64().unwrap()).collect();
+        assert_eq!(rates, [10500, 1200, 1200, 1200]);
+        assert_eq!(v["t_channels"][0]["mhz"], 1645.15);
+
+        let v = t.push(&unit("C0 D3 36 FD 36 FE 36 FF 00 00")).unwrap();
+        assert_eq!(v["su_type"], "pr-channel-list");
+        assert_eq!(v["p_channel"], serde_json::json!({ "mhz": 1545.09, "bit_rate": 600, "spotbeam": false }));
+        assert_eq!(v["r_channels"].as_array().unwrap().len(), 3);
+        assert_eq!(v["r_channels"][0], serde_json::json!({ "mhz": 1646.6925, "bit_rate": 1200, "spotbeam": false }));
+
+        // User data units with no list waiting are left alone.
+        assert!(t.push(&unit("C0 D3 36 FD 36 FE 36 FF 00 00")).is_none());
+        // A list whose own unit was lost doesn't take a later message's.
+        let first = unit("40 AB CD EF 05 D3 41 01 36 D4");
+        let last = unit("C0 D3 36 FD 36 FE 36 FF 00 00");
+        let other = build_isu_chain(0xABCDEF, 0xD0, 0xD, 0x3, b"0123456789");
+        assert!(t.push(&first).is_none());
+        assert!(other.iter().all(|su| t.push(su).is_none()));
+        // Nor one that falls inside that message.
+        assert!(t.push(&other[0]).is_none() && t.push(&first).is_none());
+        assert!(other[1..].iter().all(|su| t.push(su).is_none()));
+        // Two aircraft's lists with the same numbers: neither is reported.
+        assert!(t.push(&first).is_none() && t.push(&unit("40 12 34 56 05 D3 41 01 36 D4")).is_none());
+        assert!(t.push(&last).is_none() && t.push(&last).is_none());
+        // The same unit sent twice is one list.
+        assert!(t.push(&first).is_none() && t.push(&first).is_none());
+        assert!(t.push(&last).is_some() && t.push(&last).is_none());
+        let filler = unit("0A 00 00 00 00 00 00 00 00 00");
+        for (wait, complete) in [(8, true), (9, false)] {
+            assert!(t.push(&first).is_none());
+            assert!((0..wait).all(|_| t.push(&filler).is_none()));
+            assert_eq!(t.push(&last).is_some(), complete, "after {wait} units");
+        }
+    }
+
+    /// Fields worked out from off-air units, addresses replaced.
+    #[test]
+    fn log_on_and_acknowledge_fields() {
+        let v = parse_p_su(&unit("11 AB CD EF 05 DE 00 09 83 1B")).unwrap();
+        assert_eq!((&v["previous_satellite_id"], &v["spot_beam"]), (&0.into(), &0.into()));
+        assert_eq!((&v["initial_eirp_code"], &v["aes_class_code"], &v["voice_code"]), (&9.into(), &2.into(), &3.into()));
+        assert!(parse_p_su(&unit("11 AB CD EF 05 DE FC 0A 84 1C")).unwrap().get("previous_satellite_id").is_none());
+        let v = parse_p_su(&unit("15 AB CD EF 05 D0 10 15 00 00")).unwrap();
+        assert_eq!(v["acknowledged_types"], serde_json::json!(["0x15"]));
+
+        let v = parse_p_su(&unit("62 AB CD EF 05 7E 8E 00 00 00")).unwrap();
+        assert_eq!((&v["qno"], &v["refno"], &v["complete"]), (&7.into(), &14.into(), &true.into()));
+        let v = parse_p_su(&unit("62 AB CD EF 05 7E 20 05 06 00")).unwrap();
+        assert_eq!((&v["complete"], &v["resend_seq"]), (&false.into(), &serde_json::json!([5, 6])));
+        let v = parse_p_su(&unit("51 AB CD EF 05 F0 7E 2E A4 0A")).unwrap();
+        assert_eq!((&v["qno"], &v["refno"]), (&7.into(), &14.into()));
     }
 }
