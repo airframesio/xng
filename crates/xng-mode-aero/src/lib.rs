@@ -112,6 +112,8 @@ struct Framer {
     /// When collecting: soft bits gathered after the UW (header + coded).
     collecting: Option<Vec<f32>>,
     reasm: su::Reassembler,
+    /// The spot-beam map, sent in parts.
+    beam_map: su::SpotBeamMap,
     /// Structured (non-user-data) P-channel SUs decoded this push, drained
     /// per chunk (assignments, log-on/log-off control, call announcements,
     /// system-table broadcasts — see [`su::parse_p_su`]).
@@ -144,6 +146,7 @@ impl Framer {
             shift_bits: 0,
             collecting: None,
             reasm: su::Reassembler::new(),
+            beam_map: su::SpotBeamMap::default(),
             su_events: Vec::new(),
             last_header: None,
             last_fec_corrected: None,
@@ -162,6 +165,7 @@ impl Framer {
         self.lock = state::SuperframeLockStateMachine::new();
         self.collecting = None;
         self.reasm = su::Reassembler::new();
+        self.beam_map.suspend();
         self.bits_since_uw = usize::MAX / 2;
     }
 
@@ -201,6 +205,7 @@ impl Framer {
                             self.resolver.observe(&a);
                             self.su_events.push(a);
                         }
+                        self.su_events.extend(self.beam_map.push(su_bytes));
                         if let Some(u) = self.reasm.push(su_bytes) {
                             out.push(u);
                         }

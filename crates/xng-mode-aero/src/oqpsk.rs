@@ -487,6 +487,8 @@ pub struct HrFramer {
     /// When collecting: (soft bits after UW, rail inversion masks).
     collecting: Option<(Vec<f32>, [f32; 2])>,
     pub reasm: su::Reassembler,
+    /// The spot-beam map, sent in parts.
+    beam_map: su::SpotBeamMap,
     /// Structured (non-user-data) P-channel SUs decoded this push, drained
     /// per chunk (see [`su::parse_p_su`]).
     pub su_events: Vec<serde_json::Value>,
@@ -540,6 +542,7 @@ impl HrFramer {
             shift_bits: 0,
             collecting: None,
             reasm: su::Reassembler::new(),
+            beam_map: su::SpotBeamMap::default(),
             su_events: Vec::new(),
             last_header: None,
             last_fec_corrected: None,
@@ -555,6 +558,7 @@ impl HrFramer {
         self.shift_bits = 0;
         self.collecting = None;
         self.reasm = su::Reassembler::new();
+        self.beam_map.suspend();
         self.bits_since_uw = usize::MAX / 2;
     }
 
@@ -578,6 +582,7 @@ impl HrFramer {
                             self.resolver.observe(&a);
                             self.su_events.push(a);
                         }
+                        self.su_events.extend(self.beam_map.push(su_bytes));
                         if let Some(u) = self.reasm.push(su_bytes) {
                             out.push(u);
                         }
