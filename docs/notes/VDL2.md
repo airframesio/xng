@@ -152,6 +152,11 @@ Three guards in demod acceptance:
   nearby) keeps the decoder collecting false locks to their declared lengths,
   and it falls behind real time.
 
+Several channels from one capture are demodulated on up to four threads of
+the decoder's own while they need more than 10% of a core together, which is
+in heavy traffic or wideband noise; otherwise, and with `--decode-threads 1`,
+on the session's thread. The output is the same either way.
+
 ## FEC: RS(255,249) and the octet convention
 
 `interleave.rs`. Data octets fill a c-row × 255-column table row-major

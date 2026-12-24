@@ -5,7 +5,8 @@
 //! deinterleave + RS(255,249)) → [`avlc`] frame scan → ACARS-over-AVLC via
 //! [`xng_acars::block`] → [`xng_types::Message`].
 //! [`Vdl2MultiChannelDecoder`] replaces the per-channel DDCs with one shared
-//! front end feeding the same per-channel back end.
+//! front end feeding the same per-channel back end, on several threads when
+//! the channels together have enough to do.
 //!
 //! See PROVENANCE.md for clean-room sourcing (no GPL decoder code used).
 
@@ -21,8 +22,11 @@ pub mod modulate;
 pub mod scramble;
 pub mod ulcs;
 
+use std::time::Instant;
+
 use chrono::Utc;
 use num_complex::Complex;
+use rayon::prelude::*;
 use xng_dsp::rs::ReedSolomon;
 use xng_dsp::{ChannelizedDdc, Ddc, FastConvDdc, FastConvPlan, Oversample, SharedDdc};
 use xng_types::{DecodeQuality, Message, MessageBody, Mode, Provenance, SignalQuality};
@@ -394,6 +398,12 @@ impl Front {
     }
 }
 
+/// Threads for the channels' demods, at most.
+const MAX_JOBS: usize = 4;
+/// Use them while the demods, added up, take more than this share of real
+/// time. Below it, waking threads costs more than the demods do.
+const PARALLEL_LOAD: f64 = 0.1;
+
 /// Decodes SEVERAL VDL2 channels out of one wideband capture with a single
 /// shared downconverter front end: the wideband-rate work is done once for all
 /// channels, then each channel runs the same back end as
@@ -410,6 +420,15 @@ pub struct Vdl2MultiChannelDecoder {
     front: Front,
     backs: Vec<ChannelBack>,
     channel_bufs: Vec<Vec<Complex<f32>>>,
+    /// Threads for the channels' demods, of this decoder's own: on the global
+    /// pool, a live radio would wait behind a batch decoder's jobs (an FT8
+    /// slot, say). None for one channel or one decode thread.
+    pool: Option<rayon::ThreadPool>,
+    /// The demods' time on the last block, added up, over the block's length
+    /// (see `PARALLEL_LOAD`).
+    load: f64,
+    /// `samples_seen` at the last [`Self::run_backs`].
+    ran_at: u64,
     samples_seen: u64,
     input_rate: f64,
     channel_rate: f64,
@@ -540,8 +559,17 @@ impl Vdl2MultiChannelDecoder {
             Front::Channelized(_) | Front::FastConv(_) => Selectivity::FrontEnd,
             Front::Shared(_) => Selectivity::BackEnd,
         };
+        let threads = channels.min(MAX_JOBS).min(xng_dsp::decode_threads());
+        // Without its threads (none to spare, or the OS refused) the caller's
+        // own does the work.
+        let pool = (threads > 1)
+            .then(|| rayon::ThreadPoolBuilder::new().num_threads(threads).thread_name(|_| "xng-vdl2".into()).build().ok())
+            .flatten();
         Self {
             front,
+            pool,
+            load: 0.0,
+            ran_at: 0,
             backs: (0..channels)
                 .map(|_| ChannelBack::new(channel_rate, source))
                 .collect(),
@@ -646,14 +674,26 @@ impl Vdl2MultiChannelDecoder {
 
     fn run_backs(&mut self) -> Vec<(usize, Vec<Vdl2Frame>)> {
         let now = self.samples_seen as f64 / self.input_rate;
-        let mut out = Vec::new();
-        for (i, (back, buf)) in self.backs.iter_mut().zip(&self.channel_bufs).enumerate() {
+        let (backs, bufs) = (&mut self.backs, &self.channel_bufs);
+        let run = |back: &mut ChannelBack, buf: &Vec<Complex<f32>>| {
+            let start = Instant::now();
             let frames = back.process(buf, now);
-            if !frames.is_empty() {
-                out.push((i, frames));
-            }
+            (frames, start.elapsed().as_secs_f64())
+        };
+        // Results come back in channel order either way, so the output does
+        // not depend on the choice or on scheduling.
+        let done: Vec<_> = match self.pool.as_ref().filter(|_| self.load > PARALLEL_LOAD) {
+            Some(pool) => pool.install(|| {
+                backs.par_iter_mut().zip(bufs.par_iter()).map(|(back, buf)| run(back, buf)).collect()
+            }),
+            None => backs.iter_mut().zip(bufs).map(|(back, buf)| run(back, buf)).collect(),
+        };
+        let block = (self.samples_seen - self.ran_at) as f64 / self.input_rate;
+        self.ran_at = self.samples_seen;
+        if block > 0.0 {
+            self.load = done.iter().map(|(_, busy)| busy).sum::<f64>() / block;
         }
-        out
+        done.into_iter().map(|(frames, _)| frames).enumerate().filter(|(_, f)| !f.is_empty()).collect()
     }
 
 
@@ -1049,5 +1089,69 @@ mod cotp_pipeline_tests {
         assert_eq!(v1["reassembled"], true);
         assert_eq!(v1["pdu_id"], 0x1234);
         assert_eq!(v1["cotp"]["app"]["pdu"], "send");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::avlc::{encode_address, AddressType};
+    use crate::modulate::burst_iq;
+
+    const FS: f64 = 1_200_000.0;
+    const OFFSETS: [f64; 5] = [-400e3, -150e3, 25e3, 200e3, 450e3];
+
+    /// Three bursts on every channel, all different, over a little noise.
+    fn capture() -> Vec<Complex<f32>> {
+        let mut iq = vec![Complex::new(0.0f32, 0.0); FS as usize];
+        for (ch, &off) in OFFSETS.iter().enumerate() {
+            for n in 0..3 {
+                let mut f = encode_address(AddressType::GroundIcao, 0x10A234, false, false).to_vec();
+                f.extend(encode_address(AddressType::Aircraft, 0xA0_0000 + ch as u32, false, true));
+                f.push(0x01);
+                f.extend((0..100usize).map(|i| (i * 31 + ch * 7 + n) as u8));
+                let at = 100_000 + n * 350_000 + ch * 9_000;
+                for (s, b) in iq[at..].iter_mut().zip(burst_iq(&[f], FS, off, 0.15)) {
+                    *s += b;
+                }
+            }
+        }
+        let mut seed = 0x1234_5678_9abc_def1u64;
+        let mut r = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.004
+        };
+        for s in &mut iq {
+            *s += Complex::new(r(), r());
+        }
+        iq
+    }
+
+    #[test]
+    fn threads_change_nothing_in_the_output() {
+        let iq = capture();
+        let run = |threads: bool| {
+            let mut d = Vdl2MultiChannelDecoder::new(FS, &OFFSETS).unwrap();
+            d.pool = threads.then(|| rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap());
+            let mut out = Vec::new();
+            for block in iq.chunks(40_000) {
+                d.load = 1.0; // as under load, whatever this machine's speed
+                out.extend(d.process(block));
+            }
+            out.extend(d.finish());
+            out.into_iter()
+                .flat_map(|(ch, frames)| frames.into_iter().map(move |f| (ch, f.avlc.raw)))
+                .collect::<Vec<_>>()
+        };
+        let (one, many) = (run(false), run(true));
+        assert_eq!(one.len(), 3 * OFFSETS.len(), "every burst decodes");
+        assert_eq!(one, many, "same frames in the same order");
+    }
+
+    #[test]
+    fn one_channel_starts_no_threads() {
+        assert!(Vdl2MultiChannelDecoder::new(FS, &OFFSETS[..1]).unwrap().pool.is_none());
     }
 }

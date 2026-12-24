@@ -4914,6 +4914,7 @@ version = "0.45.0"
 dependencies = [
  "chrono",
  "num-complex",
+ "rayon",
  "serde",
  "serde_json",
  "xng-acars",
