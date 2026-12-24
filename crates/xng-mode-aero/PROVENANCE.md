@@ -258,7 +258,10 @@ P-channel SUs are classified into JSON values surfaced as
     from the base: lsu≤1 ⇒ {Psmc(RX), Rsmc0(TX), Rsmc1(TX)}; lsu=2 ⇒
     {Rsmc2..4(TX)}; lsu=3 ⇒ {Rsmc5..7(TX)} (JAERO `aerol.cpp`).
   - 0x07 GES_beam_support and 0x0A broadcast_index: named by JAERO with no
-    further field decode; surfaced as named events (raw bytes carried).
+    further field decode. The station and beam bitmap of 0x07 come from
+    off-air units; 0x0A stays a named event (raw bytes carried).
+  - 0x18/0x19 spot-beam map: reserved in JAERO, layout worked out from
+    off-air units of two satellites (docs/notes/AERO.md).
   byteN above = our su[N-1] (JAERO's 1-based octet indexing).
 - AERO-1.4 — remaining P-channel control/user-data types JAERO enumerates
   in `AEROTypeP` (`aerol.h`); only 0x40 carries fields JAERO decodes:

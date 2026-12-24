@@ -459,6 +459,124 @@ pub fn parse_log_control(su: &[u8]) -> Option<serde_json::Value> {
     }))
 }
 
+/// The spot-beam map a P channel broadcasts (types 0x18 and 0x19, not named by
+/// JAERO). Octet 3 counts the parts down to 0; 0x18 is the first part. The
+/// seven bytes of each part, joined, hold the number of beams, then for each
+/// beam a byte with its number (low 6 bits), a point count and the outline's
+/// points, 16 bits each: (latitude + 90) x 360 + (longitude + 180), in degrees.
+///
+/// The layout was worked out from off-air units: 23 beams of two satellites
+/// give closed outlines that share their corners.
+#[derive(Default)]
+pub struct SpotBeamMap {
+    beams: Option<BeamParts>,
+    /// The last map reported, which repeats every few seconds, and the SUs
+    /// received since.
+    reported: Vec<u8>,
+    since_report: u32,
+    /// A new map, reported once it is received the same again: its parts can
+    /// be from several broadcasts, so it could be part old, part new.
+    unsure: Vec<u8>,
+}
+
+struct BeamParts {
+    /// Satellite series and table revision (octet 2).
+    revision: u8,
+    /// Part 0 last, so the first part (type 0x18) sets the size.
+    parts: Vec<Option<[u8; 7]>>,
+    first: bool,
+}
+
+/// An unchanged map is reported again after this many SUs (about half an hour
+/// at 600 bps), for consumers that missed it.
+const REPORT_AGAIN_SUS: u32 = 5_000;
+
+impl SpotBeamMap {
+    /// Forget a half-received map after a gap in the input.
+    pub fn suspend(&mut self) {
+        self.beams = None;
+        self.unsure.clear();
+    }
+
+    /// Feed one CRC-valid SU; returns the map when this unit confirms it.
+    pub fn push(&mut self, su: &[u8]) -> Option<serde_json::Value> {
+        if su.len() < SU_LEN {
+            return None;
+        }
+        self.since_report = self.since_report.saturating_add(1);
+        if !matches!(su[0], 0x18 | 0x19) {
+            return None;
+        }
+        let index = usize::from(su[2]);
+        let part: [u8; 7] = su[3..10].try_into().ok()?;
+        // Parts of another revision, or of a map that changed without one.
+        let other = |b: &BeamParts| {
+            b.revision != su[1]
+                || b.parts.get(index).is_some_and(|p| p.is_some_and(|p| p != part))
+                || (b.first && (index >= b.parts.len() || (su[0] == 0x18 && index + 1 != b.parts.len())))
+        };
+        if self.beams.as_ref().is_none_or(other) {
+            self.beams = Some(BeamParts { revision: su[1], parts: Vec::new(), first: false });
+        }
+        let table = self.beams.as_mut()?;
+        if su[0] == 0x18 {
+            table.first = true;
+            table.parts.resize(index + 1, None);
+        } else if index >= table.parts.len() {
+            table.parts.resize(index + 1, None);
+        }
+        table.parts[index] = Some(part);
+        if !table.first {
+            return None;
+        }
+        let parts: Vec<[u8; 7]> = table.parts.iter().rev().copied().collect::<Option<_>>()?;
+        // The next map is put together from new parts only.
+        self.beams = None;
+        let bytes = parts.concat();
+        if bytes == self.reported && self.since_report < REPORT_AGAIN_SUS {
+            return None;
+        }
+        let beams = spot_beams(&bytes)?;
+        if bytes != self.reported && bytes != self.unsure {
+            self.unsure = bytes;
+            return None;
+        }
+        self.unsure.clear();
+        self.reported = bytes;
+        self.since_report = 0;
+        Some(serde_json::json!({
+            "su_type": "spot-beam-map",
+            "revision": su[1] & 0x3F,
+            "beams": beams,
+        }))
+    }
+}
+
+/// The beams of a joined spot-beam map, or `None` if it does not parse whole
+/// (parts missing at the front, or anything but zeros left over).
+fn spot_beams(bytes: &[u8]) -> Option<Vec<serde_json::Value>> {
+    let (&count, mut rest) = bytes.split_first()?;
+    let mut beams = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let [number, points, tail @ ..] = rest else { return None };
+        let len = usize::from(*points) * 2;
+        if *points < 3 || tail.len() < len {
+            return None;
+        }
+        let outline = tail[..len]
+            .chunks_exact(2)
+            .map(|p| {
+                let v = i32::from(u16::from_be_bytes([p[0], p[1]]));
+                let (lat, lon) = (v / 360 - 90, v % 360 - 180);
+                (lat <= 90).then(|| serde_json::json!([lat, lon]))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        beams.push(serde_json::json!({ "beam": number & 0x3F, "outline": outline }));
+        rest = &tail[len..];
+    }
+    (count > 0 && rest.len() < 7 && rest.iter().all(|&b| b == 0)).then_some(beams)
+}
+
 /// Classify one CRC-valid 12-byte P-channel SU into a structured value,
 /// when its type carries non-user-data control information we decode.
 /// Returns `None` for user-data ISU/SSU (0x71/0xC0|seq) and fill (0x01),
@@ -750,13 +868,21 @@ pub fn parse_smc_channels(su: &[u8]) -> Option<serde_json::Value> {
 }
 
 /// AES system-table broadcast: GES beam support (P-channel type 0x07).
-/// JAERO names this type (`AEROTypeP`) but decodes no further fields; we
-/// surface the named broadcast (the raw SU bytes carry the beam list).
+/// JAERO names this type (`AEROTypeP`) but decodes no further fields. Octet 4
+/// is the station and octets 5-7 are a bitmap, lowest bit first: bit 0 is the
+/// global beam, bit n is beam n of the spot-beam map ([`SpotBeamMap`]).
 pub fn parse_beam_support(su: &[u8]) -> Option<serde_json::Value> {
     if su.len() < SU_LEN || su[0] != 0x07 {
         return None;
     }
-    Some(serde_json::json!({ "su_type": "ges-beam-support" }))
+    let map = u32::from_le_bytes([su[4], su[5], su[6], 0]);
+    let spot: Vec<u32> = (1..24).filter(|n| map >> n & 1 == 1).collect();
+    Some(serde_json::json!({
+        "su_type": "ges-beam-support",
+        "ges_id": su[3],
+        "global_beam": map & 1 == 1,
+        "spot_beams": spot,
+    }))
 }
 
 /// AES system-table broadcast: index (P-channel type 0x0A). JAERO names
@@ -1349,5 +1475,91 @@ mod tests {
         assert!(!su_crc_ok(&su));
         assert!(su_crc_ok(&fill_su()));
         assert!(su_crc_ok(&[0u8; 12])); // all-zero rule
+    }
+
+    fn unit(hex: &str) -> Vec<u8> {
+        su_with_crc(hex.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap()).collect())
+    }
+
+    /// The four-beam map as received off air: complete once, then silent
+    /// while it repeats, and reported again when it changes.
+    #[test]
+    fn spot_beam_map_from_off_air_units() {
+        let units = [
+            "18 1D 07 04 41 06 8A 1E 89 D3",
+            "19 1D 06 B1 33 E1 13 EF 4B EF",
+            "19 1D 05 5E 42 06 8A 1E EF 5E",
+            "19 1D 04 EF 78 E1 91 B1 D1 8A",
+            "19 1D 03 71 43 06 8A 1E 8A 71",
+            "19 1D 02 4F 61 26 7D 2E C6 42",
+            "19 1D 01 66 44 05 8A 1E 42 66",
+            "19 1D 00 2E 80 4B F3 89 D3 00",
+        ];
+        // Joined in the middle of a cycle, so the first part comes late.
+        for start in 0..units.len() {
+            let mut t = SpotBeamMap::default();
+            let mut got = Vec::new();
+            for k in 0..3 * units.len() {
+                got.extend(t.push(&unit(units[(start + k) % units.len()])));
+            }
+            assert_eq!(got.len(), 1, "start {start}");
+            // Sent again after a while, for whoever missed it.
+            let more = units.iter().cycle().take(6_000).filter(|u| t.push(&unit(u)).is_some()).count();
+            assert_eq!(more, 1, "start {start}");
+            let v = &got[0];
+            assert_eq!(v["su_type"], "spot-beam-map");
+            assert_eq!(v["revision"], 29);
+            assert_eq!(v["beams"].as_array().unwrap().len(), 4);
+            assert_eq!(v["beams"][3]["beam"], 4);
+            assert_eq!(
+                v["beams"][0]["outline"],
+                serde_json::json!([[8, -102], [8, -177], [36, -177], [70, -161], [80, -121], [80, -102]])
+            );
+        }
+        // Two corners moved under the same revision: one new map, no mixture.
+        let mut t = SpotBeamMap::default();
+        assert_eq!(units.iter().chain(&units).filter(|u| t.push(&unit(u)).is_some()).count(), 1);
+        let mut moved = units;
+        moved[3] = "19 1D 04 EF 78 E1 91 B1 D1 8B";
+        moved[6] = "19 1D 01 66 44 05 8A 1F 42 66";
+        let got: Vec<_> = moved.iter().cycle().take(3 * moved.len()).filter_map(|u| t.push(&unit(u))).collect();
+        assert_eq!(got.len(), 1);
+        let mut fresh = SpotBeamMap::default();
+        assert_eq!(moved.iter().chain(&moved).find_map(|u| fresh.push(&unit(u))).as_ref(), Some(&got[0]));
+        // The map changes while parts are lost, so that old and new ones fill
+        // the gaps: the mixture is not reported, the new map is.
+        let mut t = SpotBeamMap::default();
+        let lossy = [(&units, 6), (&moved, 3)];
+        for (map, lost) in lossy {
+            assert!(map.iter().enumerate().filter(|(i, _)| *i != lost).all(|(_, u)| t.push(&unit(u)).is_none()));
+        }
+        let got: Vec<_> = moved.iter().cycle().take(3 * moved.len()).filter_map(|u| t.push(&unit(u))).collect();
+        assert_eq!(got.len(), 1);
+        let mut fresh = SpotBeamMap::default();
+        assert_eq!(moved.iter().chain(&moved).find_map(|u| fresh.push(&unit(u))).as_ref(), Some(&got[0]));
+        // The same with the second half of one broadcast and the first half of the next lost.
+        let mut t = SpotBeamMap::default();
+        assert!(units[..4].iter().chain(&moved[4..]).all(|u| t.push(&unit(u)).is_none()));
+        let again: Vec<_> = moved.iter().chain(&moved).filter_map(|u| t.push(&unit(u))).collect();
+        assert_eq!(again, got);
+        // Each broadcast lost a part, but the map stays the same: reported.
+        let mut t = SpotBeamMap::default();
+        let got = (0..6 * units.len()).filter(|k| k % 9 != 4).filter_map(|k| t.push(&unit(units[k % units.len()]))).count();
+        assert_eq!(got, 1);
+        // A part missing: nothing is reported.
+        let mut t = SpotBeamMap::default();
+        for _ in 0..3 {
+            for u in units.iter().filter(|u| !u.starts_with("19 1D 03")) {
+                assert!(t.push(&unit(u)).is_none());
+            }
+        }
+    }
+
+    /// Off air: a station that uses the global beam and spot beams 1-19.
+    #[test]
+    fn beam_support_from_an_off_air_unit() {
+        let v = parse_p_su(&unit("07 5D 00 D0 FF FF 0F 7E 00 27")).unwrap();
+        assert_eq!((&v["ges_id"], &v["global_beam"]), (&0xD0.into(), &true.into()));
+        assert_eq!(v["spot_beams"], serde_json::json!((1..20).collect::<Vec<u32>>()));
     }
 }

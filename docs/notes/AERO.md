@@ -294,10 +294,18 @@ JAERO `AEROTypeP`, field layouts = JAERO `aerol.cpp` handlers):
   GES Psmc/Rsmc channels (seqno/lsu from byte3, GES from byte4, three
   16-bit channels; Rsmc transmit carriers offset +101.5 MHz — naming by
   `lsu`: Psmc(RX)+Rsmc0,1 for lsu≤1, Rsmc2..4 / Rsmc5..7 for lsu 2/3);
-  `0x07` GES_beam_support and `0x0A` broadcast_index (named by JAERO with
-  no further field decode, surfaced as named events). byteN = our su[N-1]
-  (JAERO 1-based octet indexing). These three drive the AERO-2 resolver
-  (below).
+  `0x07` GES_beam_support (station and a beam bitmap: bit 0 global, bit n
+  spot beam n) and `0x0A` broadcast_index (named by JAERO with no further
+  field decode, surfaced as a named event). byteN = our su[N-1] (JAERO
+  1-based octet indexing). `0x0C`, `0x05` and `0x07` drive the AERO-2
+  resolver (below).
+- **Spot-beam map** `0x18` / `0x19` (`su::SpotBeamMap`, `spot-beam-map`):
+  reserved in JAERO, worked out off air. Octet 3 counts the parts down to 0
+  (`0x18` is the first); the seven bytes of each, joined, hold the number of
+  beams, then per beam its number (low 6 bits), a point count and the
+  outline, 16 bits a point: (latitude + 90) × 360 + (longitude + 180) in
+  whole degrees. A new or changed map is reported once received twice the
+  same, an unchanged one every 5,000 SUs.
 - **Remaining control / user-data types** (AERO-1.4, JAERO `AEROTypeP`).
   Only `0x40` carries fields JAERO decodes: `0x40` P/R_channel_control_ISU
   — the GES advertises a Pd (packet-data) carrier: GES = octet 5, bit-rate

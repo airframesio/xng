@@ -8,7 +8,7 @@
 //! serves the JSON snapshot the page polls.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -106,6 +106,9 @@ struct Dash {
     beams: crate::beam::BeamReconstructor,
     /// Last unix-secs the beam pattern was persisted.
     beams_saved: u64,
+    /// Inmarsat Aero spot-beam maps and what identifies their network, keyed
+    /// by the P channel (Hz) that sends them.
+    aero_nets: BTreeMap<u64, AeroNet>,
     recent: VecDeque<Value>,
     totals: HashMap<String, u64>,
     /// Last time (unix secs) a message of each mode was seen — drives
@@ -125,6 +128,113 @@ struct Dash {
     swept: u64,
     /// In the remote store: records are keyed by ICAO address alone.
     by_address: bool,
+}
+
+/// Aero maps and stations not heard for this long are dropped. An unchanged
+/// map comes about twice an hour on the slowest channels.
+const AERO_EXPIRE_S: u64 = 6 * 3600;
+
+/// What one Aero P channel has said about its network.
+#[derive(Default)]
+struct AeroNet {
+    revision: Option<u64>,
+    beams: Value,
+    /// When the map was last heard (unix secs).
+    seen: u64,
+    /// The beams each station uses, as broadcast, and when it was last heard.
+    stations: BTreeMap<u64, (Value, u64)>,
+    /// Longitude (degrees east) of the satellites this is a start channel of, by
+    /// id, and when that was last heard. One channel can serve several; then none
+    /// of them is known to be ours.
+    satellites: BTreeMap<u64, (f64, u64)>,
+}
+
+/// Aero system tables for the map: the spot-beam outlines, the stations using
+/// them, and which satellite this is. A satellite-id broadcast describes every
+/// satellite of the system in turn; ours is the one that lists this channel.
+fn aero_update(d: &mut Dash, freq_hz: u64, kind: &str, details: &Value, now: u64) {
+    match kind {
+        "spot-beam-map" => {
+            let net = d.aero_nets.entry(freq_hz).or_default();
+            // Another map can be another satellite's: learn anew whose it is.
+            if net.beams.is_array() && net.beams != details["beams"] {
+                net.stations.clear();
+                net.satellites.clear();
+            }
+            net.revision = details["revision"].as_u64();
+            net.beams = details["beams"].clone();
+            net.seen = now;
+        }
+        "ges-beam-support" => {
+            if let Some(ges) = details["ges_id"].as_u64() {
+                let net = d.aero_nets.entry(freq_hz).or_default();
+                net.stations.insert(ges, (details["spot_beams"].clone(), now));
+            }
+        }
+        "satellite-id" => {
+            let ours = ["psmc1_mhz", "psmc2_mhz"]
+                .iter()
+                .filter_map(|k| details[*k].as_f64())
+                .any(|mhz| (mhz * 1e6 - freq_hz as f64).abs() < 1_250.0);
+            if let (Some(id), Some(lon)) = (details["satellite_id"].as_u64(), details["longitude_deg"].as_f64()) {
+                let east = if details["longitude_dir"] == "W" { -lon } else { lon };
+                let satellites = &mut d.aero_nets.entry(freq_hz).or_default().satellites;
+                if ours {
+                    satellites.insert(id, (east, now));
+                } else {
+                    satellites.remove(&id);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The spot-beam maps heard, once each: channels that send the same map are
+/// listed together.
+fn aero_beam_maps(d: &mut Dash, now: u64) -> Vec<Value> {
+    for net in d.aero_nets.values_mut() {
+        if net.beams.is_array() && net.seen + AERO_EXPIRE_S < now {
+            // The next map can be another satellite's.
+            net.beams = Value::Null;
+            net.stations.clear();
+            net.satellites.clear();
+        }
+        net.stations.retain(|_, s| s.1 + AERO_EXPIRE_S >= now);
+        net.satellites.retain(|_, s| s.1 + AERO_EXPIRE_S >= now);
+    }
+    let mut maps: Vec<Value> = Vec::new();
+    // For each map the stations' beams, as heard last on any of its channels.
+    let mut stations: Vec<BTreeMap<u64, &(Value, u64)>> = Vec::new();
+    for (&freq_hz, net) in d.aero_nets.iter().filter(|(_, n)| n.beams.is_array()) {
+        let sat = net.satellites.first_key_value().filter(|_| net.satellites.len() == 1);
+        let sat = sat.map(|(id, (lon, _))| json!({ "id": id, "lon": lon }));
+        let same = maps
+            .iter()
+            .position(|m| m["beams"] == net.beams && (sat.is_none() || m["satellite"].is_null() || m["satellite"] == json!(sat)));
+        let i = same.unwrap_or_else(|| {
+            maps.push(json!({
+                "revision": net.revision, "beams": net.beams, "satellite": sat, "channels_hz": [],
+            }));
+            stations.push(BTreeMap::new());
+            maps.len() - 1
+        });
+        let map = &mut maps[i];
+        if map["satellite"].is_null() {
+            map["satellite"] = json!(sat);
+        }
+        map["channels_hz"].as_array_mut().unwrap().push(json!(freq_hz));
+        for (id, heard) in &net.stations {
+            let latest = stations[i].entry(*id).or_insert(heard);
+            if heard.1 > latest.1 {
+                *latest = heard;
+            }
+        }
+    }
+    for (map, stations) in maps.iter_mut().zip(stations) {
+        map["stations"] = stations.into_iter().map(|(id, (beams, _))| json!({ "id": id, "beams": beams })).collect();
+    }
+    maps
 }
 
 impl Dash {
@@ -1751,6 +1861,7 @@ fn update(d: &mut Dash, m: &Message) {
                 }
             }
         }
+        MessageBody::Aero { kind, details } => aero_update(d, m.frequency_hz, kind, details, now_s()),
         // UAT 978 MHz ADS-B downlink: a real aircraft — route through the same
         // aircraft merge so it lands on the map AND coalesces with 1090 ADS-B
         // by ICAO. (FIS-B uplink "fisb" carries weather, not an entity.)
@@ -2111,6 +2222,7 @@ fn snapshot_value(d: &mut Dash, include_messages: bool) -> Value {
                 .map_or(0.0, |d| d.as_secs_f64()),
             SAT_EXPIRE_S as f64,
         ),
+        "aero_beam_maps": aero_beam_maps(d, now_s()),
         "messages": if include_messages {
             d.recent.iter().rev().take(RECENT_SENT).collect::<Vec<_>>()
         } else {
@@ -2788,6 +2900,73 @@ mod tests {
                 channel: None,
             },
         }
+    }
+
+    #[test]
+    fn aero_beam_maps_are_listed_once_with_their_satellite() {
+        let mut d = Dash::default();
+        let map = |rev: u64, lat: i32| {
+            json!({"revision": rev, "beams": [{"beam": 1, "outline": [[lat, -102], [lat, -177], [36, -177]]}]})
+        };
+        let mut hear = |hz: u64, kind: &str, details: Value| {
+            let mut m = iridium("x", json!({}));
+            m.frequency_hz = hz;
+            m.body = MessageBody::Aero { kind: kind.into(), details };
+            update(&mut d, &m);
+        };
+        for hz in [1_545_020_000, 1_545_205_000] {
+            hear(hz, "spot-beam-map", map(29, 8));
+        }
+        hear(1_545_020_000, "ges-beam-support", json!({"ges_id": 5, "spot_beams": [1]}));
+        hear(1_545_205_000, "ges-beam-support", json!({"ges_id": 2, "spot_beams": []}));
+        // Every satellite of the system is broadcast; only one is on this channel.
+        let sat = |id: u64, lon: f64, mhz: f64| {
+            json!({"satellite_id": id, "longitude_deg": lon, "longitude_dir": "W", "psmc1_mhz": mhz})
+        };
+        hear(1_545_020_000, "satellite-id", sat(3, 54.0, 1545.105));
+        // The first channel is a start channel of two satellites, the second only of ours.
+        hear(1_545_020_000, "satellite-id", sat(1, 15.5, 1545.02));
+        hear(1_545_020_000, "satellite-id", sat(0, 99.0, 1545.02));
+        hear(1_545_205_000, "satellite-id", sat(0, 99.0, 1545.205));
+        hear(1_545_110_000, "spot-beam-map", map(1, 9));
+        // A channel without a map adds nothing.
+        hear(1_545_050_000, "ges-beam-support", json!({"ges_id": 5}));
+        let snap = snapshot_value(&mut d, false);
+        let maps = snap["aero_beam_maps"].as_array().unwrap();
+        assert_eq!(maps.len(), 2);
+        assert_eq!(maps[0]["channels_hz"], json!([1_545_020_000u64, 1_545_205_000u64]));
+        assert_eq!(maps[0]["stations"], json!([{"id": 2, "beams": []}, {"id": 5, "beams": [1]}]));
+        assert_eq!(maps[0]["satellite"], json!({"id": 0, "lon": -99.0}));
+        assert_eq!((&maps[1]["revision"], &maps[1]["satellite"]), (&json!(1), &Value::Null));
+        // Not heard for a while: gone.
+        assert_eq!(aero_beam_maps(&mut d, now_s() + AERO_EXPIRE_S - 60).len(), 2);
+        let later = now_s() + AERO_EXPIRE_S + 60;
+        assert!(aero_beam_maps(&mut d, later).is_empty());
+        // The same map again, but whose it is has to be heard again too, even
+        // if the satellite was heard after the old map.
+        aero_update(&mut d, 1_545_110_000, "spot-beam-map", &map(1, 9), later);
+        aero_update(&mut d, 1_545_110_000, "satellite-id", &sat(7, 97.5, 1545.11), later + AERO_EXPIRE_S);
+        aero_update(&mut d, 1_545_110_000, "ges-beam-support", &json!({"ges_id": 8, "spot_beams": [1]}), later + AERO_EXPIRE_S);
+        let later = later + AERO_EXPIRE_S + 1;
+        assert!(aero_beam_maps(&mut d, later).is_empty());
+        aero_update(&mut d, 1_545_110_000, "spot-beam-map", &map(2, 12), later);
+        let maps = aero_beam_maps(&mut d, later);
+        assert_eq!((&maps[0]["satellite"], &maps[0]["stations"]), (&Value::Null, &json!([])));
+        d.aero_nets.remove(&1_545_110_000);
+        aero_update(&mut d, 1_545_020_000, "spot-beam-map", &map(29, 8), later);
+        assert_eq!(aero_beam_maps(&mut d, later)[0]["satellite"], Value::Null);
+        aero_update(&mut d, 1_545_020_000, "satellite-id", &sat(0, 99.0, 1545.02), later);
+        // A station heard on two channels of a map: the later list counts, whichever channel it is on.
+        aero_update(&mut d, 1_545_205_000, "spot-beam-map", &map(29, 8), later);
+        for (hz, beam, at) in [(1_545_205_000, 1, later), (1_545_020_000, 2, later + 1), (1_545_205_000, 3, later + 2)] {
+            aero_update(&mut d, hz, "ges-beam-support", &json!({"ges_id": 5, "spot_beams": [beam]}), at);
+            assert_eq!(aero_beam_maps(&mut d, at)[0]["stations"], json!([{"id": 5, "beams": [beam]}]));
+        }
+        // Another map on the channel: neither the satellite nor the stations are known to be the same.
+        assert_eq!(aero_beam_maps(&mut d, later + 2)[0]["satellite"]["id"], 0);
+        aero_update(&mut d, 1_545_020_000, "spot-beam-map", &map(3, 20), later + 3);
+        let maps = aero_beam_maps(&mut d, later + 3);
+        assert_eq!((&maps[0]["satellite"], &maps[0]["stations"]), (&Value::Null, &json!([])));
     }
 
     #[test]

@@ -2103,6 +2103,9 @@ const BEAM_MODELS = ['cells', 'fcc', 'fcc4'];
 let beamModel = BEAM_MODELS.includes(localStorage.getItem('xng.beamModel'))
   ? localStorage.getItem('xng.beamModel') : 'cells';
 let lastIridiumState = null;
+// Inmarsat Aero spot beams: the outlines the satellite itself broadcasts to
+// aircraft. Fixed on the ground; one overlay per network's map, off until picked.
+let aeroBeamLayers = []; // one per map: { layer, name, drawn, channels }
 // Beams a satellite closes (IBC sv_blocking: on, but no new connections; or
 // some acquisition classes closed) are greyed out; this hides them instead.
 let hideClosedBeams = localStorage.getItem('xng.hideClosedBeams') === '1';
@@ -2236,7 +2239,72 @@ map.on('overlayadd overlayremove', e => {
   localStorage.setItem('xng.ringLayer', map.hasLayer(ringLayer) ? '1' : '0');
   localStorage.setItem('xng.patternLayer', patternShowAll ? '1' : '0');
   localStorage.setItem('xng.deviceLayer', map.hasLayer(deviceLayer) ? '1' : '0');
+  for (const o of aeroBeamLayers) {
+    if (e.layer !== o.layer) continue;
+    for (const f of o.channels) localStorage.setItem('xng.aeroBeams.' + f, map.hasLayer(o.layer) ? '1' : '0');
+  }
 });
+
+const hex2 = n => n.toString(16).toUpperCase().padStart(2, '0');
+function aeroMapName(m) {
+  const sat = m.satellite;
+  return `Aero ${m.beams.length} beams` + (sat ? `, ${Math.abs(sat.lon)}°${sat.lon < 0 ? 'W' : 'E'}` : '');
+}
+// One overlay per spot-beam map. A map changes perhaps once in months, so a
+// layer is redrawn only when its map does. The channels that send a map tell
+// which overlay is its own: revision, satellite and beams can all change. An
+// overlay is on if any it replaces was, and the choice is saved for every channel.
+function syncAeroBeams(s) {
+  if (!layerControl) return;
+  let old = aeroBeamLayers;
+  aeroBeamLayers = [];
+  const saved = f => localStorage.getItem('xng.aeroBeams.' + f);
+  for (const m of s.aero_beam_maps || []) {
+    const joined = old.filter(x => x.channels.some(f => m.channels_hz.includes(f)));
+    old = old.filter(x => !joined.includes(x));
+    const on = joined.length ? joined.some(x => map.hasLayer(x.layer)) : m.channels_hz.some(f => saved(f) === '1');
+    const o = joined.shift() || { layer: L.layerGroup(), name: '', drawn: '' };
+    for (const x of joined) { layerControl.removeLayer(x.layer); map.removeLayer(x.layer); }
+    if (on && !map.hasLayer(o.layer)) o.layer.addTo(map);
+    for (const f of m.channels_hz) if (saved(f) !== (on ? '1' : '0')) localStorage.setItem('xng.aeroBeams.' + f, on ? '1' : '0');
+    o.channels = m.channels_hz;
+    aeroBeamLayers.push(o);
+    const name = aeroMapName(m);
+    if (name !== o.name) {
+      o.name = name;
+      layerControl.removeLayer(o.layer);
+      layerControl.addOverlay(o.layer, `<i class="lyr-ic">⬡</i>${escapeHtml(name)}`);
+    }
+    const drawn = JSON.stringify(m);
+    if (drawn === o.drawn) continue;
+    o.drawn = drawn;
+    o.layer.clearLayers();
+    // Keep each outline, and the beams together, in one piece across the 180°
+    // meridian: start every beam on the satellite's side of the map.
+    const mid = m.satellite ? m.satellite.lon : m.beams[0].outline[0][1];
+    for (const b of m.beams) {
+      let prev = mid;
+      const pts = b.outline.map(([lat, lon]) => {
+        lon += 360 * Math.round((prev - lon) / 360);
+        prev = lon;
+        return [lat, lon];
+      });
+      const col = `hsl(${(b.beam * 137.5) % 360},65%,60%)`;
+      const poly = L.polygon(pts, { color: col, fillColor: col, weight: 1.5, opacity: 0.85, fillOpacity: 0.1 });
+      poly.bindTooltip(String(b.beam), { permanent: true, direction: 'center', className: 'lbl' });
+      poly.bindPopup(entityPopup('', escapeHtml(`Aero spot beam ${b.beam}`), [
+        ['map', name],
+        ['stations', m.stations.filter(x => (x.beams || []).includes(b.beam)).map(x => hex2(x.id)).join(', ')],
+        ['revision', m.revision],
+        ['sent on', m.channels_hz.map(f => (f / 1e6).toFixed(4)).join(', ') + ' MHz (global beam)'],
+        ['', 'outline broadcast by the satellite, whole degrees'],
+      ]));
+      poly.addTo(o.layer);
+    }
+  }
+  // Maps no longer sent.
+  for (const o of old) { layerControl.removeLayer(o.layer); map.removeLayer(o.layer); }
+}
 const satMarkers = new Map();  // sat id -> {marker, trail}
 const ringMarkers = new Map(); // "sat-beam" -> coverage-cell L.circle
 const patternMarkers = new Map(); // "sat-i" -> projected pattern cell (with _sat)
@@ -3454,6 +3522,7 @@ function render() {
     }
   });
   syncIridium(s);
+  syncAeroBeams(s);
   renderReceiverEstimate(s);
   if (!fitted && pts.length) { map.fitBounds(pts, { maxZoom: 9, padding: [40, 40] }); fitted = true; }
   followTracked(true);
