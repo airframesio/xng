@@ -417,7 +417,7 @@ pub enum AreaShape {
     /// C2 = 31 — NAVAREA / METAREA number (C3 = two digits X1X2, 01–21).
     NavMetArea,
     /// C2 = 13 / 73 — coastal warning area, C3 = X1X2 B1 B2 (NAVAREA
-    /// number + coastal-area letter A–Z + subject indicator A/L).
+    /// number + coastal-area letter A–Z + subject indicator).
     Coastal,
     /// C2 = 00 — all ships (no geographic addressing).
     AllShips,
@@ -500,18 +500,17 @@ fn area_roman(n: u8) -> String {
 ///
 /// On-air byte layout (the C2-repeat byte already removed):
 ///   Rectangular (04/34): [0] bit7 N(0)/S(1) | bits6-0 SW-corner lat°,
-///     [1] SW-corner lon°, [2] bit7 E(0)/W(1) | bits6-0 north extent (NM),
-///     [3] east extent (NM).
+///     [1] SW-corner lon°, [2] bit7 E(0)/W(1) | bits6-0 north extent°,
+///     [3] east extent°.
 ///   Circular (14/24/44): [0] bit7 N/S | bits6-0 centre lat°, [1] centre
 ///     lon°, [2] bit7 E/W | bits6-0 radius hi, [3] radius lo (15-bit NM).
 ///   NAVAREA/METAREA (31) and Coastal (13/73): [0] area number (1–21).
 ///
-/// Note on units: the manual's *MSI-provider* C3 string states rectangular
-/// extent in degrees (worked example `60N010W30025` = 30°/25°), but the
-/// LES re-encodes the on-air binary field as nautical miles (Scytale-C); the
-/// circular radius is nautical miles in both. Both the raw on-air integer
-/// (`*_extent_nm` / `radius_nm`) and the derived corner/centre degrees are
-/// surfaced so a map layer can plot without re-deriving the packing.
+/// Units: rectangular extents are whole degrees, as in the manual's C3 string
+/// (`60N010W30025` = 30° north, 25° east), the circular radius is nautical
+/// miles. Scytale-C calls the extents nautical miles, but off air the Arctic
+/// warnings send 50°N 98°W with 18 and 30 (Hudson Bay) and 68°N 170°W with 8
+/// and 32 (Beaufort Sea): sea areas in degrees, specks in miles.
 fn egc_area(service: u8, address: &[u8]) -> Option<serde_json::Value> {
     let (shape, c3_format) = area_shape(service)?;
     let shape_name = match shape {
@@ -553,20 +552,20 @@ fn egc_area(service: u8, address: &[u8]) -> Option<serde_json::Value> {
 }
 
 /// Decode the rectangular-area C3 binary (4 payload bytes) into SW-corner
-/// lat/lon degrees + north/east extent in NM. Layout per Scytale-C
-/// `ReturnRectangularArea` (oracle above).
+/// lat/lon + north/east extent, all in degrees. Layout per Scytale-C
+/// `ReturnRectangularArea`, units per the manual (see [`egc_area`]).
 fn rectangular_geom(p: &[u8]) -> Option<serde_json::Value> {
     if p.len() < 4 {
         return None;
     }
     let lat = (p[0] & 0x7F) as i32 * if p[0] & 0x80 != 0 { -1 } else { 1 };
     let lon = p[1] as i32 * if p[2] & 0x80 != 0 { -1 } else { 1 };
-    let north_nm = (p[2] & 0x7F) as i32;
-    let east_nm = p[3] as i32;
+    let north = (p[2] & 0x7F) as i32;
+    let east = p[3] as i32;
     Some(json!({
         "sw_corner": { "lat_deg": lat, "lon_deg": lon },
-        "north_extent_nm": north_nm,
-        "east_extent_nm": east_nm,
+        "north_extent_deg": north,
+        "east_extent_deg": east,
         "lat_hemisphere": if p[0] & 0x80 != 0 { "S" } else { "N" },
         "lon_hemisphere": if p[2] & 0x80 != 0 { "W" } else { "E" },
     }))
@@ -590,6 +589,26 @@ fn circular_geom(p: &[u8]) -> Option<serde_json::Value> {
     }))
 }
 
+/// Subject indicator of a coastal warning (IMO MSC.1/Circ.1613/Rev.2 §11.3;
+/// H and I are not used).
+fn coastal_subject(letter: char) -> Option<&'static str> {
+    Some(match letter {
+        'A' => "navigational-warnings",
+        'B' => "meteorological-warnings",
+        'C' => "ice-reports",
+        'D' => "search-and-rescue-and-piracy",
+        'E' => "meteorological-forecasts",
+        'F' => "pilot-service",
+        'G' => "ais",
+        'J' => "satellite-navigation",
+        'K' => "other-navigational-aids",
+        'L' => "other-navigational-warnings",
+        'V'..='Y' => "special-services",
+        'Z' => "no-messages-on-hand",
+        _ => return None,
+    })
+}
+
 /// Decode the NAVAREA/METAREA (31) or coastal (13/73) C3 binary: the first
 /// payload byte is the area number (1–21). Layout per Scytale-C
 /// `ReturnNavArea` / `ReturnCoastalArea` (oracle above).
@@ -602,7 +621,7 @@ fn nav_met_geom(shape: AreaShape, p: &[u8]) -> Option<serde_json::Value> {
     });
     if shape == AreaShape::Coastal {
         // Coastal: X1X2 area number, then B1 = coastal-area letter (A–Z),
-        // B2 = subject indicator (A/L navigational, B/E meteorological).
+        // B2 = subject indicator.
         // Per IMO SafetyNET Manual Annex 4 part A §5.3 / part B §3.3.
         let m = obj.as_object_mut().unwrap();
         if let Some(&b1) = p.get(1) {
@@ -613,15 +632,10 @@ fn nav_met_geom(shape: AreaShape, p: &[u8]) -> Option<serde_json::Value> {
         }
         if let Some(&b2) = p.get(2) {
             let c = (b2 & 0x7F) as char;
-            let subj = match c {
-                'A' => Some("navigational-warnings"),
-                'L' => Some("other-navigational-warnings"),
-                'B' => Some("meteorological-warnings"),
-                'E' => Some("meteorological-forecasts"),
-                _ => None,
-            };
-            if let Some(s) = subj {
+            if c.is_ascii_uppercase() {
                 m.insert("subject_indicator".to_string(), json!(c.to_string()));
+            }
+            if let Some(s) = coastal_subject(c) {
                 m.insert("subject".to_string(), json!(s));
             }
         }
@@ -1852,8 +1866,8 @@ mod tests {
         assert_eq!(g["sw_corner"]["lon_deg"], -10);
         assert_eq!(g["lat_hemisphere"], "N");
         assert_eq!(g["lon_hemisphere"], "W");
-        assert_eq!(g["north_extent_nm"], 30);
-        assert_eq!(g["east_extent_nm"], 25);
+        assert_eq!(g["north_extent_deg"], 30);
+        assert_eq!(g["east_extent_deg"], 25);
     }
 
     #[test]
@@ -1918,6 +1932,23 @@ mod tests {
         assert_eq!(gm["coordinator"], "Japan");
         assert_eq!(gm["coastal_area"], "B");
         assert_eq!(gm["subject"], "meteorological-forecasts");
+        // "C" = ice reports. The top bit is parity. "H" is not used: the letter
+        // is shown without a name.
+        let gc = nav_met_geom(AreaShape::Coastal, &[0x05, 0x45, 0x43]).unwrap();
+        assert_eq!((gc["coastal_area"].as_str(), gc["subject"].as_str()), (Some("E"), Some("ice-reports")));
+        let gh = nav_met_geom(AreaShape::Coastal, &[0x05, 0x45, 0xC8]).unwrap();
+        assert_eq!((gh["subject_indicator"].as_str(), gh["subject"].as_str()), (Some("H"), None));
+    }
+
+    /// Off air, 2026-12-23, two Arctic warnings: the extents reach the far side
+    /// of Hudson Bay and of the Beaufort Sea only in degrees.
+    #[test]
+    fn rectangle_extents_are_degrees() {
+        for (p, want) in [([0x32, 0x62, 0x92, 0x1E], [50, -98, 18, 30]), ([0x44, 0xAA, 0x88, 0x20], [68, -170, 8, 32])] {
+            let g = rectangular_geom(&p).unwrap();
+            let got = [&g["sw_corner"]["lat_deg"], &g["sw_corner"]["lon_deg"], &g["north_extent_deg"], &g["east_extent_deg"]];
+            assert_eq!(got.map(|v| v.as_i64().unwrap()), want);
+        }
     }
 
     #[test]

@@ -226,7 +226,7 @@ address as raw bytes (each marks the area decode "TODO" / `lat = NaN`).
 
 | Shape | C2 | On-air C3 bytes (post C2-repeat) | `geometry` fields emitted |
 |---|---|---|---|
-| Rectangular | 04, 34 | `[0]` bit7 N(0)/S(1) ∣ bits6-0 SW-lat°; `[1]` SW-lon°; `[2]` bit7 E(0)/W(1) ∣ bits6-0 north extent NM; `[3]` east extent NM | `sw_corner.{lat_deg,lon_deg}` (signed), `north_extent_nm`, `east_extent_nm`, `lat_hemisphere`, `lon_hemisphere` |
+| Rectangular | 04, 34 | `[0]` bit7 N(0)/S(1) ∣ bits6-0 SW-lat°; `[1]` SW-lon°; `[2]` bit7 E(0)/W(1) ∣ bits6-0 north extent°; `[3]` east extent° | `sw_corner.{lat_deg,lon_deg}` (signed), `north_extent_deg`, `east_extent_deg`, `lat_hemisphere`, `lon_hemisphere` |
 | Circular | 14, 24, 44 | `[0]` bit7 N/S ∣ bits6-0 centre lat°; `[1]` centre lon°; `[2]` bit7 E/W ∣ bits6-0 radius hi; `[3]` radius lo (15-bit NM) | `center.{lat_deg,lon_deg}` (signed), `radius_nm`, `lat_hemisphere`, `lon_hemisphere` |
 | NAVAREA/METAREA | 31 | `[0]` area number 1–21 | `area_number`, `area_roman` (e.g. "XII"), `coordinator` |
 | Coastal / NAVTEX | 13, 73 | `[0]` area number; `[1]` coastal-area letter A–Z; `[2]` subject indicator | `area_number`, `area_roman`, `coordinator`, `coastal_area`, `subject_indicator`, `subject` |
@@ -236,15 +236,19 @@ address as raw bytes (each marks the area decode "TODO" / `lat = NaN`).
   hemisphere bit lives in C3 byte `[2]` bit7 (set → west, negative
   `lon_deg`). Both the signed degrees **and** the explicit
   `lat_hemisphere`/`lon_hemisphere` strings are surfaced.
-- **Units note**: the manual's *MSI-provider* rectangular C3 _string_
-  states the extent in degrees (worked example `60N010W30025` = 30°/25°),
-  but the LES re-encodes the on-air binary field in **nautical miles**
-  (Scytale-C). The raw on-air integer (`*_extent_nm` / `radius_nm`) and
-  the corner/centre degrees are both surfaced so a map layer plots without
-  re-deriving the packing.
-- **Coastal subject indicator** (byte `[2]`, IMO Manual Annex 4 §5.3/§3.3):
-  `A` navigational-warnings, `L` other-navigational-warnings, `B`
-  meteorological-warnings, `E` meteorological-forecasts.
+- **Units note**: rectangular extents are whole **degrees**, as in the
+  manual's C3 string (`60N010W30025` = 30° north, 25° east); the circular
+  radius is nautical miles. Scytale-C calls the extents nautical miles, but
+  off air the Arctic warnings send 50°N 98°W with 18 and 30 (Hudson Bay) and
+  68°N 170°W with 8 and 32 (Beaufort Sea): sea areas in degrees, specks in
+  miles.
+- **Coastal subject indicator** (byte `[2]`, IMO MSC.1/Circ.1613/Rev.2
+  §11.3): `A` navigational-warnings, `B` meteorological-warnings, `C`
+  ice-reports, `D` search-and-rescue-and-piracy, `E`
+  meteorological-forecasts, `F` pilot-service, `G` ais, `J`
+  satellite-navigation, `K` other-navigational-aids, `L`
+  other-navigational-warnings, `V`-`Y` special-services, `Z`
+  no-messages-on-hand. `H` and `I` are not used.
 - **NAVAREA/METAREA coordinator** table (issuing authority for area 1–21)
   is verbatim from Scytale-C `ReturnNavMetAreaCoordinator`.
 
