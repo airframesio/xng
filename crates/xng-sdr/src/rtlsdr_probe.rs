@@ -157,14 +157,23 @@ pub fn soapy_choices<'a>(dongles: &'a [Dongle], sel: Selector<'_>) -> Vec<&'a Do
         Some(sn) => by_serial(sn),
         None => dongles.first(),
     };
-    let older = match (sel.index, sel.serial, sel.label) {
-        (Some(i), _, _) => dongles.iter().find(|d| d.index == i),
-        (None, Some(sn), _) => by_serial(sn),
-        (None, None, Some(label)) => label.rsplit_once(" :: ").and_then(|(_, sn)| by_serial(sn)),
-        (None, None, None) => dongles.first(),
+    // A label names the dongle by librtlsdr's device name and its serial.
+    // Only the serial is known here, so dongles that share it all count.
+    let older: Vec<&Dongle> = match (sel.index, sel.serial, sel.label) {
+        (Some(i), _, _) => dongles.iter().filter(|d| d.index == i).collect(),
+        (None, Some(sn), _) => by_serial(sn).into_iter().collect(),
+        (None, None, Some(label)) => match label.rsplit_once(" :: ") {
+            Some((_, sn)) => dongles.iter().filter(|d| d.serial == sn).collect(),
+            None => Vec::new(),
+        },
+        (None, None, None) => dongles.first().into_iter().collect(),
     };
     let mut out: Vec<&Dongle> = newer.into_iter().collect();
-    out.extend(older.filter(|o| newer.is_none_or(|n| n.index != o.index)));
+    for o in older {
+        if !out.iter().any(|d| d.index == o.index) {
+            out.push(o);
+        }
+    }
     out
 }
 
@@ -248,6 +257,8 @@ mod tests {
         assert_eq!(pick("driver=rtlsdr,rtl=x"), [0]);
         // A label alone: its serial for the older ones, the first for the newer.
         assert_eq!(pick("driver=rtlsdr,label=Generic RTL2832U OEM :: 77"), [0, 2]);
+        // Two dongles carry the label's serial: either may be the one meant.
+        assert_eq!(pick("driver=rtlsdr,label=Generic RTL2832U OEM :: 00000001"), [0, 1]);
         assert!(soapy_choices(&[], Selector::default()).is_empty());
         assert_eq!(three[1].model(), Some(BlogModel::V4));
         assert_eq!(three[0].model(), None);
