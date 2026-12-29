@@ -103,9 +103,12 @@ fn soapy_arg<'a>(args: &'a str, key: &str) -> Option<&'a str> {
 fn soapy_line(d: &xng_sdr::soapy::DeviceSummary) -> String {
     let label = if d.label.is_empty() { &d.args } else { &d.label };
     let serial = soapy_arg(&d.args, "serial").filter(|s| !s.is_empty() && !s.contains(' '));
+    // Where a native backend would take this driver's selector instead,
+    // `backend=soapy` keeps the line true to the device it describes.
+    let pin = if cfg!(feature = "rtlsdr") && d.driver == "rtlsdr" { ",backend=soapy" } else { "" };
     let selector = match serial {
-        Some(sn) => format!("driver={},serial={sn}", d.driver),
-        None => format!("driver={}", d.driver),
+        Some(sn) => format!("driver={},serial={sn}{pin}", d.driver),
+        None => format!("driver={}{pin}", d.driver),
     };
     let model = xng_sdr::rtlsdr_model::BlogModel::from_usb_strings(
         soapy_arg(&d.args, "manufacturer").unwrap_or(""),
@@ -317,7 +320,12 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     for (i, line) in lines.iter().enumerate() {
         println!("  [{i}] {line}");
     }
-    println!("Open one with --sdr and the text before its name, e.g. --sdr {}", first_selector(&lines[0]));
+    // A selector with a space in it (a serial can have one) cannot be read
+    // back out of its line: then the hint goes without an example.
+    match first_selector(&lines[0]) {
+        Some(sel) => println!("Open one with --sdr and the text before its name, e.g. --sdr {sel}"),
+        None => println!("Open one with --sdr and the text before its name (in quotes if it has a space)."),
+    }
     #[cfg(feature = "soapy")]
     if let Some(advice) = advice {
         println!("{advice}");
@@ -341,8 +349,13 @@ pub fn run(filter: &str) -> anyhow::Result<()> {
     )),
     allow(dead_code)
 )]
-fn first_selector(line: &str) -> &str {
-    line.split(' ').next().unwrap_or(line)
+fn first_selector(line: &str) -> Option<&str> {
+    let first = line.split(' ').next()?;
+    // Every selector's last key is serial=, rtl=, uri= or backend=, or it is
+    // a bare driver=: a first word that ends inside a serial is followed by
+    // more of the selector, which shows as a second word holding `=`.
+    let second = line.split(' ').nth(1).unwrap_or("");
+    (!second.contains('=')).then_some(first)
 }
 
 #[cfg(all(test, feature = "soapy"))]
@@ -364,10 +377,16 @@ mod tests {
     #[test]
     fn a_soapy_line_starts_with_what_opens_the_device_and_names_a_v4() {
         let v4 = soapy_line(&soapy_rtl("Blog V4", "00000004"));
-        assert_eq!(v4, "driver=rtlsdr,serial=00000004 Generic RTL2832U OEM :: 00000004 [RTL-SDR Blog V4] (soapysdr)");
-        assert_eq!(first_selector(&v4), "driver=rtlsdr,serial=00000004");
+        // With the native RTL-SDR backend compiled in, the line pins SoapySDR.
+        let pinned = |sel: &str| Some(if cfg!(feature = "rtlsdr") { format!("{sel},backend=soapy") } else { sel.to_owned() });
+        let sel = pinned("driver=rtlsdr,serial=00000004").unwrap();
+        assert_eq!(v4, format!("{sel} Generic RTL2832U OEM :: 00000004 [RTL-SDR Blog V4] (soapysdr)"));
+        assert_eq!(first_selector(&v4), pinned("driver=rtlsdr,serial=00000004").as_deref());
+        // A serial with a space: the first word is not the whole selector.
+        assert_eq!(first_selector("driver=rtlsdr,serial=air band,rtl=1 RTL2838UHIDIR (native librtlsdr)"), None);
+        assert_eq!(first_selector("driver=airspy,serial=AB (native libairspy)"), Some("driver=airspy,serial=AB"));
         let plain = soapy_line(&soapy_rtl("RTL2838UHIDIR", "978uat"));
-        assert_eq!(plain, "driver=rtlsdr,serial=978uat Generic RTL2832U OEM :: 978uat (soapysdr)");
+        assert_eq!(plain, format!("{} Generic RTL2832U OEM :: 978uat (soapysdr)", pinned("driver=rtlsdr,serial=978uat").unwrap()));
         assert!(soapy_line(&soapy_rtl("Blog V4L", "1")).contains("[RTL-SDR Blog V4L]"));
         // No serial, or none a device string can carry: the driver alone.
         let bare = xng_sdr::soapy::DeviceSummary { driver: "audio".into(), label: String::new(), args: "driver=audio".into() };
