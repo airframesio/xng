@@ -118,7 +118,7 @@ RUN set -e; \
 # librtlsdr0 is 0.6.0, which predates both: it tunes a V4 to the wrong
 # frequencies. This one has the same soname (librtlsdr.so.0) and a superset
 # of the interface, so Bookworm's SoapyRTLSDR module loads it unchanged from
-# /usr/local/lib, which the loader searches first.
+# /opt/librtlsdr/lib, which the final stage puts first on the loader's path.
 FROM debian:bookworm-slim AS librtlsdr
 ARG LIBRTLSDR_TAG=v2.0.3
 ARG LIBRTLSDR_COMMIT=797f8143266d983c56d8f35d2d442527529dd8a5
@@ -144,12 +144,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/xng /usr/local/bin/xng
-# In place of Bookworm's librtlsdr 0.6.0 (see the librtlsdr stage); the
-# check fails the build if SoapyRTLSDR would still load the old one.
-COPY --from=librtlsdr /out/lib/ /usr/local/lib/
+# In place of Bookworm's librtlsdr 0.6.0 (see the librtlsdr stage). Its
+# folder gets a loader entry of its own that sorts before every other:
+# /usr/local/lib would not do, since on arm64 and armv7 the loader reads the
+# system library folder (aarch64-linux-gnu.conf, arm-linux-gnueabihf.conf)
+# before it (libc.conf). The check fails the build if SoapyRTLSDR would
+# still load the old one.
+COPY --from=librtlsdr /out/lib/ /opt/librtlsdr/lib/
 COPY --from=librtlsdr /out/doc/ /usr/share/doc/librtlsdr-2.0.3/
-RUN ldconfig && \
-    ldd /usr/lib/*/SoapySDR/modules0.8/librtlsdrSupport.so | grep -F '/usr/local/lib/librtlsdr.so.0'
+RUN echo /opt/librtlsdr/lib > /etc/ld.so.conf.d/00-librtlsdr.conf && ldconfig && \
+    ldd /usr/lib/*/SoapySDR/modules0.8/librtlsdrSupport.so | grep -F '/opt/librtlsdr/lib/librtlsdr.so.0'
 # Off SoapySDR's search path until the entrypoint finds the SDRplay API.
 COPY --from=soapy-sdrplay /out/libsdrPlaySupport.so /usr/local/lib/xng/soapy-sdrplay/
 COPY packaging/docker/entrypoint.sh /usr/local/bin/xng-entrypoint

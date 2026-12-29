@@ -125,13 +125,47 @@ pub fn dongles() -> Option<Vec<Dongle>> {
     list(&load()?.0)
 }
 
-/// The dongle SoapyRTLSDR opens for a device string: the first with the
-/// `serial=` asked for, or the first of all when none is.
-pub fn soapy_choice<'a>(dongles: &'a [Dongle], serial: Option<&str>) -> Option<&'a Dongle> {
-    match serial {
-        Some(sn) => dongles.iter().find(|d| d.serial == sn),
-        None => dongles.first(),
+/// What a SoapyRTLSDR device string says about which dongle to open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Selector<'a> {
+    pub serial: Option<&'a str>,
+    /// `rtl=N`, the device index.
+    pub index: Option<u32>,
+    /// `label=NAME :: SERIAL`, as SoapyRTLSDR's own listing gives it.
+    pub label: Option<&'a str>,
+}
+
+impl<'a> Selector<'a> {
+    /// The selecting keys of a device string (`driver=rtlsdr,serial=1,rtl=0`).
+    pub fn parse(args: &'a str) -> Self {
+        let get = |key: &str| {
+            args.split(',').filter_map(|p| p.split_once('=')).find(|(k, _)| k.trim() == key).map(|(_, v)| v.trim())
+        };
+        Self { serial: get("serial"), index: get("rtl").and_then(|v| v.parse().ok()), label: get("label") }
     }
+}
+
+/// The dongles a device string may open. SoapyRTLSDR 0.3.1 and later open
+/// the first dongle with the `serial=` asked for (the first of all without
+/// one) and ignore the rest; 0.3.0 and earlier go by `rtl=N` first, then
+/// the serial, then the label. Which SoapyRTLSDR is installed is not
+/// known here, so when the two rules pick different dongles both are
+/// returned, the newer rule's first.
+pub fn soapy_choices<'a>(dongles: &'a [Dongle], sel: Selector<'_>) -> Vec<&'a Dongle> {
+    let by_serial = |sn: &str| dongles.iter().find(|d| d.serial == sn);
+    let newer = match sel.serial {
+        Some(sn) => by_serial(sn),
+        None => dongles.first(),
+    };
+    let older = match (sel.index, sel.serial, sel.label) {
+        (Some(i), _, _) => dongles.iter().find(|d| d.index == i),
+        (None, Some(sn), _) => by_serial(sn),
+        (None, None, Some(label)) => label.rsplit_once(" :: ").and_then(|(_, sn)| by_serial(sn)),
+        (None, None, None) => dongles.first(),
+    };
+    let mut out: Vec<&Dongle> = newer.into_iter().collect();
+    out.extend(older.filter(|o| newer.is_none_or(|n| n.index != o.index)));
+    out
 }
 
 fn verdict(lib: &Library, library: &str, index: u32) -> Option<V4Verdict> {
@@ -155,14 +189,14 @@ fn verdict(lib: &Library, library: &str, index: u32) -> Option<V4Verdict> {
     }
 }
 
-/// Whether the librtlsdr in use can drive the RTL-SDR Blog V4 that a
-/// SoapyRTLSDR device string with this `serial=` would open. `None` when
-/// that dongle is not a V4 (nothing is opened then), or when there is no
-/// verdict: no library found, or the dongle could not be opened.
-pub fn v4_verdict(serial: Option<&str>) -> Option<V4Verdict> {
+/// Whether the librtlsdr in use can drive the RTL-SDR Blog V4 at this
+/// index (from [`dongles`]). `None` when that dongle is not a V4 (nothing
+/// is opened then), or when there is no verdict: no library found, or the
+/// dongle could not be opened.
+pub fn v4_verdict(index: u32) -> Option<V4Verdict> {
     let (lib, library) = load()?;
     let dongles = list(&lib)?;
-    let chosen = soapy_choice(&dongles, serial)?;
+    let chosen = dongles.iter().find(|d| d.index == index)?;
     if chosen.model() != Some(BlogModel::V4) {
         return None;
     }
@@ -197,12 +231,24 @@ mod tests {
     fn the_dongle_checked_is_the_one_soapyrtlsdr_would_open() {
         // The three dongles of the report this came from: a V4 and two others.
         let three = [dongle(0, "RTL2838UHIDIR", "00000001"), dongle(1, "Blog V4", "00000001"), dongle(2, "RTL2832U", "77")];
-        assert_eq!(soapy_choice(&three, None).unwrap().index, 0);
-        // A shared serial opens the first that has it, as SoapyRTLSDR does.
-        assert_eq!(soapy_choice(&three, Some("00000001")).unwrap().index, 0);
-        assert_eq!(soapy_choice(&three, Some("77")).unwrap().index, 2);
-        assert!(soapy_choice(&three, Some("nope")).is_none());
-        assert!(soapy_choice(&[], None).is_none());
+        let pick = |args: &str| -> Vec<u32> {
+            soapy_choices(&three, Selector::parse(args)).iter().map(|d| d.index).collect()
+        };
+        assert_eq!(pick("driver=rtlsdr"), [0]);
+        // A shared serial opens the first that has it.
+        assert_eq!(pick("driver=rtlsdr,serial=00000001"), [0]);
+        assert_eq!(pick("driver=rtlsdr, serial=77"), [2]);
+        assert!(pick("driver=rtlsdr,serial=nope").is_empty());
+        // rtl=N decides for SoapyRTLSDR 0.3.0 and is ignored by later ones:
+        // either dongle may be the one opened.
+        assert_eq!(pick("driver=rtlsdr,rtl=1"), [0, 1]);
+        assert_eq!(pick("driver=rtlsdr,serial=77,rtl=1"), [2, 1]);
+        assert_eq!(pick("driver=rtlsdr,serial=77,rtl=2"), [2]);
+        assert_eq!(pick("driver=rtlsdr,rtl=9"), [0]);
+        assert_eq!(pick("driver=rtlsdr,rtl=x"), [0]);
+        // A label alone: its serial for the older ones, the first for the newer.
+        assert_eq!(pick("driver=rtlsdr,label=Generic RTL2832U OEM :: 77"), [0, 2]);
+        assert!(soapy_choices(&[], Selector::default()).is_empty());
         assert_eq!(three[1].model(), Some(BlogModel::V4));
         assert_eq!(three[0].model(), None);
     }
@@ -214,6 +260,6 @@ mod tests {
         if dongles().is_some_and(|d| d.iter().any(|d| d.model().is_some())) {
             return;
         }
-        assert_eq!(v4_verdict(None), None);
+        assert_eq!(v4_verdict(0), None);
     }
 }
