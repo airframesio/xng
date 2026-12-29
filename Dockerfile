@@ -113,6 +113,29 @@ RUN set -e; \
     mkdir -p /out; cp b/libsdrPlaySupport.so /out/; \
     cd /; rm -rf /build/api.run /build/api /build/b /build/src
 
+# librtlsdr with RTL-SDR Blog V4 and V4L support (osmocom rtl-sdr 2.0.3,
+# GPL-2.0-or-later), built for the image's architecture. Bookworm's
+# librtlsdr0 is 0.6.0, which predates both: it tunes a V4 to the wrong
+# frequencies. This one has the same soname (librtlsdr.so.0) and a superset
+# of the interface, so Bookworm's SoapyRTLSDR module loads it unchanged from
+# /usr/local/lib, which the loader searches first.
+FROM debian:bookworm-slim AS librtlsdr
+ARG LIBRTLSDR_TAG=v2.0.3
+ARG LIBRTLSDR_COMMIT=797f8143266d983c56d8f35d2d442527529dd8a5
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git gcc libc6-dev cmake make pkg-config libusb-1.0-0-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+RUN set -e; \
+    git clone -q --depth 1 --branch "$LIBRTLSDR_TAG" https://github.com/osmocom/rtl-sdr src; \
+    test "$(git -C src rev-parse HEAD)" = "$LIBRTLSDR_COMMIT"; \
+    cmake -S src -B b -DCMAKE_BUILD_TYPE=Release -DDETACH_KERNEL_DRIVER=ON; \
+    cmake --build b -j"$(nproc)" --target rtlsdr; \
+    mkdir -p /out/lib /out/doc; \
+    cp -a b/src/librtlsdr.so* /out/lib/; \
+    cp src/COPYING src/AUTHORS /out/doc/; \
+    grep -q 'Blog V4L' /out/lib/librtlsdr.so.0
+
 FROM debian:bookworm-slim
 
 # curl fetches SDRplay's API on devices that accept its license.
@@ -121,6 +144,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/xng /usr/local/bin/xng
+# In place of Bookworm's librtlsdr 0.6.0 (see the librtlsdr stage); the
+# check fails the build if SoapyRTLSDR would still load the old one.
+COPY --from=librtlsdr /out/lib/ /usr/local/lib/
+COPY --from=librtlsdr /out/doc/ /usr/share/doc/librtlsdr-2.0.3/
+RUN ldconfig && \
+    ldd /usr/lib/*/SoapySDR/modules0.8/librtlsdrSupport.so | grep -F '/usr/local/lib/librtlsdr.so.0'
 # Off SoapySDR's search path until the entrypoint finds the SDRplay API.
 COPY --from=soapy-sdrplay /out/libsdrPlaySupport.so /usr/local/lib/xng/soapy-sdrplay/
 COPY packaging/docker/entrypoint.sh /usr/local/bin/xng-entrypoint

@@ -780,6 +780,9 @@ fn open_rtlsdr(
     }
     let src = xng_sdr::rtlsdr::RtlsdrIqSource::open(&cfg)?;
     tracing::info!("rtlsdr (native, librtlsdr): {}", src.summary());
+    if let Some(note) = src.note() {
+        tracing::warn!("{note}");
+    }
     if args.offset_hz != 0 {
         log_offset(args.offset_hz, center_hz, tuned);
         return Ok((Box::new(xng_sdr::OffsetSource::new(src, args.offset_hz)), "rtlsdr"));
@@ -946,8 +949,51 @@ fn open_soapy(
     if args.offset_hz != 0 {
         log_offset(args.offset_hz, center_hz, (center_hz as i64 + args.offset_hz).max(0) as u64);
     }
+    rtlsdr_blog_check(args, center_hz)?;
     let src = xng_sdr::soapy::SoapyIqSource::open_with(&args.soapy, sample_rate, center_hz, gain, &tuning)?;
     Ok((Box::new(src), "soapysdr"))
+}
+
+/// Before SoapyRTLSDR opens an RTL-SDR Blog V4 or V4L: say which dongle it
+/// is, how it receives HF, and refuse a V4 on a librtlsdr that cannot tune
+/// it (see `xng_sdr::rtlsdr_model`). Any other dongle is left alone: the
+/// library is only asked to list what is attached.
+#[cfg(feature = "soapy")]
+fn rtlsdr_blog_check(args: &crate::sdr_args::SdrArgs, center_hz: u64) -> anyhow::Result<()> {
+    use xng_sdr::rtlsdr_model::{self as model, BlogModel};
+    use xng_sdr::rtlsdr_probe as probe;
+
+    if args.driver.as_deref() != Some("rtlsdr") {
+        return Ok(());
+    }
+    let serial = args.serial.as_deref();
+    let Some(kind) = probe::dongles().and_then(|d| probe::soapy_choice(&d, serial).and_then(|d| d.model())) else {
+        return Ok(());
+    };
+    tracing::info!("rtlsdr: {}", kind.name());
+    let direct = args.settings.iter().any(|(k, v)| k == "direct_samp" && !matches!(v.as_str(), "0" | "false"));
+    let tuned = (center_hz as i64 + args.offset_hz).max(0) as u64;
+    if let Some(note) = model::hf_note(kind, tuned, direct) {
+        tracing::warn!("{note}");
+    }
+    if kind != BlogModel::V4 {
+        return Ok(());
+    }
+    // Listing devices makes SoapySDR load SoapyRTLSDR, and with it the
+    // librtlsdr it will open the dongle with: that copy is the one to ask.
+    let _ = xng_sdr::soapy::enumerate("driver=rtlsdr");
+    match probe::v4_verdict(serial) {
+        Some(v) if !v.supported => {
+            let why = model::v4_unsupported(v.tuner_xtal_hz, Some(&v.library));
+            if model::v4_check_enabled() {
+                anyhow::bail!("--sdr driver=rtlsdr: {why}");
+            }
+            tracing::warn!("rtlsdr: {why}");
+        }
+        Some(v) => tracing::debug!("rtlsdr: {} drives the V4 (tuner clock {} Hz)", v.library, v.tuner_xtal_hz),
+        None => tracing::debug!("rtlsdr: could not check librtlsdr's V4 support"),
+    }
+    Ok(())
 }
 
 #[cfg(not(feature = "soapy"))]

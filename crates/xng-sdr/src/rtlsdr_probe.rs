@@ -1,0 +1,219 @@
+//! Ask the librtlsdr that SoapyRTLSDR uses whether it can drive an RTL-SDR
+//! Blog V4, before SoapySDR opens one.
+//!
+//! Through SoapySDR, xng never calls librtlsdr itself, and SoapyRTLSDR has no
+//! way to say what its library makes of a V4. A library without V4 support
+//! opens the dongle without complaint and then tunes every frequency wrong
+//! (see [`crate::rtlsdr_model`]), which looks like an antenna problem. So
+//! when the dongle about to be opened is a V4, the library is loaded here at
+//! run time (the copy already in the process, once SoapyRTLSDR has loaded
+//! it), the dongle opened for a moment, and its tuner clock read.
+//!
+//! Nothing here is needed to build xng, and nothing runs unless a V4 is the
+//! dongle being opened. When the library cannot be found or the dongle is
+//! busy there is no verdict, and the open goes ahead as before.
+
+use crate::rtlsdr_model::{v4_tuner_clock_ok, BlogModel};
+use libloading::Library;
+use std::os::raw::{c_char, c_int, c_void};
+
+/// One attached RTL-SDR, as the library lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dongle {
+    pub index: u32,
+    pub manufacturer: String,
+    pub product: String,
+    pub serial: String,
+}
+
+impl Dongle {
+    pub fn model(&self) -> Option<BlogModel> {
+        BlogModel::from_usb_strings(&self.manufacturer, &self.product)
+    }
+}
+
+/// What the library makes of a V4.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct V4Verdict {
+    /// Whether the library runs the V4's tuner from the right clock.
+    pub supported: bool,
+    /// The tuner crystal the library reported, Hz.
+    pub tuner_xtal_hz: u32,
+    /// Where the library was loaded from (a path, or the name it was
+    /// found under).
+    pub library: String,
+}
+
+type CountFn = unsafe extern "C" fn() -> u32;
+type StringsFn = unsafe extern "C" fn(u32, *mut c_char, *mut c_char, *mut c_char) -> c_int;
+type OpenFn = unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int;
+type CloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type XtalFn = unsafe extern "C" fn(*mut c_void, *mut u32, *mut u32) -> c_int;
+
+/// The librtlsdr files mapped into this process, from `/proc/self/maps`
+/// text: the copy SoapyRTLSDR brought in, whichever of several installed
+/// ones the loader chose.
+fn mapped_libraries(maps: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for line in maps.lines() {
+        // address perms offset dev inode path
+        let Some(path) = line.splitn(6, ' ').nth(5).map(str::trim) else { continue };
+        let file = path.rsplit('/').next().unwrap_or(path);
+        if file.starts_with("librtlsdr.so") && !out.iter().any(|p| p == path) {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+
+/// Where to look for librtlsdr: what is already loaded first, then the
+/// names it is installed under.
+fn candidates() -> Vec<String> {
+    let mut names = Vec::new();
+    if cfg!(target_os = "linux") {
+        if let Ok(maps) = std::fs::read_to_string("/proc/self/maps") {
+            names.extend(mapped_libraries(&maps));
+        }
+        names.extend(["librtlsdr.so.0", "librtlsdr.so.2", "librtlsdr.so"].map(String::from));
+    } else if cfg!(target_os = "macos") {
+        for dir in ["", "/opt/homebrew/lib/", "/usr/local/lib/"] {
+            for file in ["librtlsdr.0.dylib", "librtlsdr.2.dylib", "librtlsdr.dylib"] {
+                names.push(format!("{dir}{file}"));
+            }
+        }
+    } else if cfg!(windows) {
+        names.extend(["rtlsdr.dll", "librtlsdr.dll"].map(String::from));
+    }
+    names
+}
+
+fn load() -> Option<(Library, String)> {
+    candidates().into_iter().find_map(|name| {
+        // SAFETY: librtlsdr's initialisers do nothing but set up libusb's
+        // defaults; it is the library SoapyRTLSDR loads anyway.
+        unsafe { Library::new(&name) }.ok().map(|lib| (lib, name))
+    })
+}
+
+fn text(buf: &[c_char]) -> String {
+    let bytes: Vec<u8> = buf.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn list(lib: &Library) -> Option<Vec<Dongle>> {
+    // SAFETY: the signatures are librtlsdr's (rtl-sdr.h), unchanged since 0.5.
+    unsafe {
+        let count = lib.get::<CountFn>(b"rtlsdr_get_device_count\0").ok()?;
+        let strings = lib.get::<StringsFn>(b"rtlsdr_get_device_usb_strings\0").ok()?;
+        Some(
+            (0..count())
+                .map(|index| {
+                    // librtlsdr writes up to 256 bytes into each.
+                    let (mut m, mut p, mut s) = ([0 as c_char; 256], [0 as c_char; 256], [0 as c_char; 256]);
+                    let ok = strings(index, m.as_mut_ptr(), p.as_mut_ptr(), s.as_mut_ptr()) == 0;
+                    let get = |b: &[c_char]| if ok { text(b) } else { String::new() };
+                    Dongle { index, manufacturer: get(&m), product: get(&p), serial: get(&s) }
+                })
+                .collect(),
+        )
+    }
+}
+
+/// The attached RTL-SDRs as librtlsdr lists them (it opens none of them),
+/// or `None` when no librtlsdr can be loaded.
+pub fn dongles() -> Option<Vec<Dongle>> {
+    list(&load()?.0)
+}
+
+/// The dongle SoapyRTLSDR opens for a device string: the first with the
+/// `serial=` asked for, or the first of all when none is.
+pub fn soapy_choice<'a>(dongles: &'a [Dongle], serial: Option<&str>) -> Option<&'a Dongle> {
+    match serial {
+        Some(sn) => dongles.iter().find(|d| d.serial == sn),
+        None => dongles.first(),
+    }
+}
+
+fn verdict(lib: &Library, library: &str, index: u32) -> Option<V4Verdict> {
+    // SAFETY: as in `list`; the handle is closed before returning.
+    unsafe {
+        let open = lib.get::<OpenFn>(b"rtlsdr_open\0").ok()?;
+        let close = lib.get::<CloseFn>(b"rtlsdr_close\0").ok()?;
+        let xtal = lib.get::<XtalFn>(b"rtlsdr_get_xtal_freq\0").ok()?;
+        let mut dev: *mut c_void = std::ptr::null_mut();
+        if open(&mut dev, index) != 0 || dev.is_null() {
+            return None;
+        }
+        let mut tuner_xtal_hz = 0u32;
+        let got = xtal(dev, std::ptr::null_mut(), &mut tuner_xtal_hz);
+        close(dev);
+        (got == 0).then(|| V4Verdict {
+            supported: v4_tuner_clock_ok(tuner_xtal_hz),
+            tuner_xtal_hz,
+            library: library.to_owned(),
+        })
+    }
+}
+
+/// Whether the librtlsdr in use can drive the RTL-SDR Blog V4 that a
+/// SoapyRTLSDR device string with this `serial=` would open. `None` when
+/// that dongle is not a V4 (nothing is opened then), or when there is no
+/// verdict: no library found, or the dongle could not be opened.
+pub fn v4_verdict(serial: Option<&str>) -> Option<V4Verdict> {
+    let (lib, library) = load()?;
+    let dongles = list(&lib)?;
+    let chosen = soapy_choice(&dongles, serial)?;
+    if chosen.model() != Some(BlogModel::V4) {
+        return None;
+    }
+    verdict(&lib, &library, chosen.index)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dongle(index: u32, product: &str, serial: &str) -> Dongle {
+        let manufacturer = if product.starts_with("Blog") { "RTLSDRBlog" } else { "Realtek" };
+        Dongle { index, manufacturer: manufacturer.into(), product: product.into(), serial: serial.into() }
+    }
+
+    #[test]
+    fn the_loaded_library_is_found_in_the_process_map() {
+        let maps = "\
+7f1c2a400000-7f1c2a428000 r--p 00000000 fd:01 1311 /usr/lib/x86_64-linux-gnu/libc.so.6
+7f1c2b000000-7f1c2b004000 r--p 00000000 fd:01 2212 /usr/local/lib/librtlsdr.so.0.6git
+7f1c2b004000-7f1c2b010000 r-xp 00004000 fd:01 2212 /usr/local/lib/librtlsdr.so.0.6git
+7f1c2b100000-7f1c2b104000 r--p 00000000 fd:01 2290 /usr/lib/x86_64-linux-gnu/SoapySDR/modules0.8/librtlsdrSupport.so
+7ffd3c1e0000-7ffd3c201000 rw-p 00000000 00:00 0 [stack]
+7f1c2c000000-7f1c2c001000 rw-p 00000000 00:00 0
+";
+        // Once, and not SoapyRTLSDR's own module (librtlsdrSupport.so).
+        assert_eq!(mapped_libraries(maps), ["/usr/local/lib/librtlsdr.so.0.6git"]);
+        assert!(mapped_libraries("").is_empty());
+    }
+
+    #[test]
+    fn the_dongle_checked_is_the_one_soapyrtlsdr_would_open() {
+        // The three dongles of the report this came from: a V4 and two others.
+        let three = [dongle(0, "RTL2838UHIDIR", "00000001"), dongle(1, "Blog V4", "00000001"), dongle(2, "RTL2832U", "77")];
+        assert_eq!(soapy_choice(&three, None).unwrap().index, 0);
+        // A shared serial opens the first that has it, as SoapyRTLSDR does.
+        assert_eq!(soapy_choice(&three, Some("00000001")).unwrap().index, 0);
+        assert_eq!(soapy_choice(&three, Some("77")).unwrap().index, 2);
+        assert!(soapy_choice(&three, Some("nope")).is_none());
+        assert!(soapy_choice(&[], None).is_none());
+        assert_eq!(three[1].model(), Some(BlogModel::V4));
+        assert_eq!(three[0].model(), None);
+    }
+
+    #[test]
+    fn no_v4_attached_means_no_verdict() {
+        // Whatever this machine has: without a V4 as the chosen dongle,
+        // nothing is opened and there is nothing to say.
+        if dongles().is_some_and(|d| d.iter().any(|d| d.model().is_some())) {
+            return;
+        }
+        assert_eq!(v4_verdict(None), None);
+    }
+}

@@ -11,7 +11,7 @@ authors.workspace = true
 default = []
 # SoapySDR-backed device capture. Requires libSoapySDR development files.
 # SoapySDR is the multi-vendor path.
-soapy = ["dep:soapysdr", "dep:tracing"]
+soapy = ["dep:soapysdr", "dep:tracing", "dep:libloading"]
 # Native Airspy R2/Mini capture via libairspy (no SoapyAirspy module needed).
 airspy = []
 # Native Airspy HF+ / Discovery capture via libairspyhf.
