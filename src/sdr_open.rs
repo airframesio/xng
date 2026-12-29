@@ -967,6 +967,9 @@ fn rtlsdr_blog_check(args: &crate::sdr_args::SdrArgs, center_hz: u64) -> anyhow:
         return Ok(());
     }
     let serial = args.serial.as_deref();
+    // On Windows this puts SoapySDR's own folder, where rtlsdr.dll lives,
+    // on the search path the probe uses. A failure is the open's to report.
+    let _ = xng_sdr::soapy_runtime::ensure();
     let Some(kind) = probe::dongles().and_then(|d| probe::soapy_choice(&d, serial).and_then(|d| d.model())) else {
         return Ok(());
     };
