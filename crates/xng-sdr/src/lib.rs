@@ -31,6 +31,9 @@ pub mod pluto;
 pub mod usrp;
 #[cfg(feature = "rtlsdr")]
 pub mod rtlsdr;
+pub mod rtlsdr_model;
+#[cfg(feature = "soapy")]
+pub mod rtlsdr_probe;
 pub mod audio;
 pub mod file;
 #[cfg(any(

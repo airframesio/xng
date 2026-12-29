@@ -120,7 +120,7 @@ second-class path — they get every xng output and the application layer.
 
 | Device | `--sdr` | Backend | Notes |
 |---|---|---|---|
-| RTL-SDR | `driver=rtlsdr` | SoapySDR, or **native** (librtlsdr, `--features rtlsdr`) | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B. The native backend needs no SoapyRTLSDR module: `serial=…` (or `rtl=N`) selects a dongle, `--gain` snaps to the tuner's nearest step (`gain.TUNER=` does the same), `ppm=` takes fractions (whole ppm go to the dongle, the rest to the tuning), `bias=1` powers an LNA, and SoapyRTLSDR's `set.direct_samp=1\|2` (HF direct sampling), `set.offset_tune`, `set.digital_agc` and `set.iq_swap` keep their meaning; `backend=soapy` keeps SoapySDR. Not yet tried on a dongle |
+| RTL-SDR | `driver=rtlsdr` | SoapySDR, or **native** (librtlsdr, `--features rtlsdr`) | The budget workhorse for VHF (ACARS, VDL2, AIS) and — with an L-band antenna + LNA — Aero, STD-C, Iridium, ADS-B. The native backend needs no SoapyRTLSDR module: `serial=…` (or `rtl=N`) selects a dongle, `--gain` snaps to the tuner's nearest step (`gain.TUNER=` does the same), `ppm=` takes fractions (whole ppm go to the dongle, the rest to the tuning), `bias=1` powers an LNA, and SoapyRTLSDR's `set.direct_samp=1\|2` (HF direct sampling), `set.offset_tune`, `set.digital_agc` and `set.iq_swap` keep their meaning; `backend=soapy` keeps SoapySDR. Not yet tried on a dongle. **RTL-SDR Blog V4 / V4L:** recognized on either path; they need librtlsdr 2.0 or later (see [RTL-SDR Blog V4 and V4L](#rtl-sdr-blog-v4-and-v4l)) |
 | Airspy R2 / Mini | `driver=airspy` | **native** (libairspy, `--features airspy`) | 24 MHz–1.75 GHz, 12-bit; `serial=…` (hex) selects a unit, `bias=1` powers an LNA, `ppm=` corrects the tuning for the radio's clock error. Validated live (Mini: off-air ACARS at 6 MS/s; R2: full-band Iridium at 10 MS/s) |
 | Airspy HF+ / Discovery | `driver=airspyhf` | **native** (libairspyhf, `--features airspyhf`) | The classic HFDL receiver; 768 kS/s divides cleanly into every xng HF/VHF channel rate |
 | SDRplay RSP1, RSP1A, RSP1B, RSP2/RSP2pro, RSPduo, RSPdx, RSPdx-R2 | `driver=sdrplay` | **native** (SDRplay's API, `--features sdrplay`) or SoapySDR (SoapySDRPlay3) | Needs SDRplay's API and its service (see below). Gain: AGC, or `gain.IFGR=20..59` (IF gain *reduction*) and `gain.RFGR=0..9` (LNA state; 27 on the RSPdx). Auto-tune runs 6 MS/s, where the IF filter is 6 MHz wide (below 5 MS/s it is 1.5 MHz). `antenna=Antenna B` on the RSP2/RSPdx, `bias=1`, `set.rfnotch_ctrl=true`. The native backend needs no SoapySDRPlay3 module, takes the same device strings, samples at any rate from 62.5 kS/s to 10.66 MS/s, and warns when samples are lost or the ADC overloads; it opens one tuner of an RSPduo (`antenna=Tuner 2 50 ohm` for the second), and `mode=DT`/`MA`/`SL` or `backend=soapy` keep SoapySDR. Not yet tried on a radio (see below) |
@@ -351,6 +351,53 @@ cargo build --release --features rtlsdr
 
 The release packages are built without it, so there an RTL-SDR keeps using
 SoapySDR.
+
+#### RTL-SDR Blog V4 and V4L
+
+The RTL-SDR Blog V4 (R828D tuner, built-in HF upconverter) and V4L ("V4
+Lite", R828S tuner) only work with a librtlsdr that knows them:
+
+| Dongle | Needs | Otherwise |
+|--------|-------|-----------|
+| V4 | librtlsdr 2.0.0 or later, or [RTL-SDR Blog's driver](https://github.com/rtlsdrblog/rtl-sdr-blog) | every frequency is tuned wrong, so nothing is received |
+| V4L | any librtlsdr above 28.8 MHz; 2.0.3 or later (or RTL-SDR Blog's driver) for HF | HF hears nothing |
+
+Debian 13, Ubuntu 24.04 and Homebrew have 2.0 or later. **Debian 12 and
+Ubuntu 22.04 ship 0.6.0, which predates both**: install RTL-SDR Blog's driver
+there (its README has the steps), or use the Docker image, which carries
+librtlsdr 2.0.3.
+
+xng checks this for you. `xng devices` names a V4 or V4L, and when the
+library is too old for a V4, xng stops at start with what to install instead
+of decoding nothing. It asks the library which clock it runs the tuner from,
+so it reads the library actually in use whatever its version says;
+`XNG_RTLSDR_V4_CHECK=0` skips the check.
+
+HF on these two needs no direct sampling and no `offset=`: tune the HF
+frequency itself (`-c 8.927M`) and the library switches the upconverter in.
+
+#### Several RTL-SDRs
+
+`xng devices` lists each dongle with the `--sdr` value that opens it:
+
+```
+3 device(s):
+  [0] driver=rtlsdr,serial=00000001 Generic RTL2832U OEM :: 00000001 (soapysdr)
+  [1] driver=rtlsdr,serial=00000004 Generic RTL2832U OEM :: 00000004 [RTL-SDR Blog V4] (soapysdr)
+  [2] driver=rtlsdr,serial=00000001 Generic RTL2832U OEM :: 00000001 (soapysdr)
+```
+
+A dongle is picked by its serial: `--sdr driver=rtlsdr,serial=00000004`.
+Most ship with the same one (`00000001`), and then the serial opens only the
+first of them. Give each its own once, with rtl-sdr's tool, and replug it:
+
+```bash
+rtl_eeprom                      # lists the dongles with their index
+rtl_eeprom -d 2 -s 00000003     # dongle 2 becomes serial 00000003
+```
+
+A serial that says what the dongle is for (`1090`, `acars`, `ais`) is easier
+to keep straight. `xng devices` points out dongles that share a serial.
 
 bladeRF, ADALM-Pluto and USRP have native backends too (libbladeRF, libiio,
 UHD), each behind its own feature:

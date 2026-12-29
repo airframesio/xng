@@ -21,6 +21,7 @@
 //! [`crate::pump::SamplePump`], as the other native backends do.
 
 use crate::pump::{SamplePump, sample_channel};
+use crate::rtlsdr_model::{self, BlogModel};
 use crate::{IqSource, SdrError};
 use num_complex::Complex;
 use std::ffi::{CStr, CString};
@@ -69,6 +70,7 @@ mod ffi {
         ) -> c_int;
         pub fn rtlsdr_cancel_async(dev: *mut Device) -> c_int;
         pub fn rtlsdr_set_bias_tee(dev: *mut Device, on: c_int) -> c_int;
+        pub fn rtlsdr_get_xtal_freq(dev: *mut Device, rtl_freq: *mut u32, tuner_freq: *mut u32) -> c_int;
     }
 }
 
@@ -113,6 +115,13 @@ pub struct RtlDevice {
     /// The serial in the EEPROM (`rtl_eeprom -s` sets it); often `00000001`
     /// on every dongle until changed. Empty when it could not be read.
     pub serial: String,
+}
+
+impl RtlDevice {
+    /// The RTL-SDR Blog model that needs a library which knows it (V4, V4L).
+    pub fn model(&self) -> Option<BlogModel> {
+        BlogModel::from_usb_strings(&self.manufacturer, &self.product)
+    }
 }
 
 fn c_string(buf: &[c_char]) -> String {
@@ -176,7 +185,8 @@ pub fn select(devices: &[RtlDevice], serial: Option<&str>, index: Option<u32>) -
 }
 
 /// Direct sampling: the RTL2832U's ADC without the tuner, for HF on dongles
-/// wired for it (the Q branch on the RTL-SDR Blog V3).
+/// wired for it (the Q branch on the RTL-SDR Blog V3). The V4 and V4L have
+/// an upconverter instead: tune the HF frequency itself.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DirectSampling {
     #[default]
@@ -351,6 +361,8 @@ pub struct RtlsdrIqSource {
     reader: Option<std::thread::JoinHandle<()>>,
     /// What the open settled on, for the log.
     summary: String,
+    /// Something the owner of this model should know about the settings.
+    note: Option<String>,
     last_check: Instant,
     warned: u64,
 }
@@ -374,7 +386,9 @@ impl RtlsdrIqSource {
         if let Some(sn) = &cfg.serial {
             CString::new(sn.as_str()).map_err(|_| SdrError::Config("rtlsdr serial has a NUL".into()))?;
         }
-        let index = select(&enumerate(), cfg.serial.as_deref(), cfg.index)?;
+        let devices = enumerate();
+        let index = select(&devices, cfg.serial.as_deref(), cfg.index)?;
+        let model = devices.iter().find(|d| d.index == index).and_then(RtlDevice::model);
 
         let mut dev: *mut ffi::Device = std::ptr::null_mut();
         let ret = unsafe { ffi::rtlsdr_open(&mut dev, index) };
@@ -383,6 +397,19 @@ impl RtlsdrIqSource {
         }
         let guard = scopeguard(dev);
 
+        // A V4 on a librtlsdr without V4 support opens fine and then tunes
+        // every frequency wrong: say so here instead.
+        if model == Some(BlogModel::V4) {
+            let mut tuner_xtal = 0u32;
+            let got = unsafe { ffi::rtlsdr_get_xtal_freq(dev, std::ptr::null_mut(), &mut tuner_xtal) };
+            if got == 0 && !rtlsdr_model::v4_tuner_clock_ok(tuner_xtal) {
+                let why = rtlsdr_model::v4_unsupported(tuner_xtal, None);
+                if rtlsdr_model::v4_check_enabled() {
+                    return Err(SdrError::Device(format!("rtlsdr: {why}")));
+                }
+                eprintln!("rtlsdr WARNING: {why}");
+            }
+        }
         check("set_sample_rate", unsafe { ffi::rtlsdr_set_sample_rate(dev, cfg.sample_rate.round() as u32) })?;
         if dev_ppm != 0 {
             // -2: the correction is already that value.
@@ -462,7 +489,11 @@ impl RtlsdrIqSource {
             .map_err(|e| SdrError::Device(format!("rtlsdr reader thread: {e}")))?;
         std::mem::forget(guard);
 
-        let mut summary = format!("{tuner}, {gain}");
+        let mut summary = match model {
+            Some(m) => format!("{}, {tuner}, {gain}", m.name()),
+            None => format!("{tuner}, {gain}"),
+        };
+        let note = model.and_then(|m| rtlsdr_model::hf_note(m, cfg.center_freq_hz, direct != 0));
         if cfg.digital_agc {
             summary.push_str(", digital AGC");
         }
@@ -488,6 +519,7 @@ impl RtlsdrIqSource {
             stats,
             reader: Some(reader),
             summary,
+            note,
             last_check: Instant::now(),
             warned: 0,
         })
@@ -496,6 +528,12 @@ impl RtlsdrIqSource {
     /// The tuner, gain and options the open settled on, for the log.
     pub fn summary(&self) -> &str {
         &self.summary
+    }
+
+    /// A caution about this dongle model and the settings given (how an
+    /// RTL-SDR Blog V4 or V4L receives HF), for the log.
+    pub fn note(&self) -> Option<&str> {
+        self.note.as_deref()
     }
 }
 
