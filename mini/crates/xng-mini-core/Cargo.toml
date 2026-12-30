@@ -1,0 +1,16 @@
+[package]
+name = "xng-mini-core"
+description = "The chip-independent part of xng-mini: finds Remote ID in received frames with xng's own parsers, plans channel hops and writes the lines xng reads"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# xng's own parsers, without their std halves: a fix there reaches both.
+xng-odid = { path = "../../../crates/xng-odid", default-features = false }
+xng-wifi = { path = "../../../crates/xng-wifi", default-features = false }
+xng-mode-rid-wifi = { path = "../../../crates/xng-mode-rid-wifi", default-features = false }
+xng-mode-rid-nan = { path = "../../../crates/xng-mode-rid-nan", default-features = false }

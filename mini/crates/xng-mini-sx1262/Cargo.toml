@@ -1,0 +1,12 @@
+[package]
+name = "xng-mini-sx1262"
+description = "Receive-only LoRa driver for the Semtech SX1262, over embedded-hal 1.0"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+embedded-hal.workspace = true

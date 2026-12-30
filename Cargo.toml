@@ -2,7 +2,9 @@
 members = ["crates/*"]
 # desktop/ is its own workspace (Tauri app): keeps webkit2gtk & co. out of
 # `cargo test --workspace` and the CLI's lockfile.
-exclude = ["legacy", "desktop"]
+# mini/ is xng-mini, firmware for microcontrollers, with its own toolchains,
+# version and releases.
+exclude = ["legacy", "desktop", "mini"]
 resolver = "2"
 
 [workspace.package]

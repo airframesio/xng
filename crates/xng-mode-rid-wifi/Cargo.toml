@@ -7,13 +7,30 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["std"]
+# The decoder: every input, the transmitter tracker and the xng messages.
+# Without it the crate is `no_std` (with `alloc`): finding the Remote ID
+# elements in a beacon, as xng-mini uses it.
+std = [
+    "serde/std",
+    "xng-wifi/std",
+    "dep:serde_json",
+    "dep:chrono",
+    "dep:xng-types",
+    "dep:xng-odid",
+    "dep:xng-mode-rid-nan",
+    "dep:xng-wifi-ofdm",
+    "dep:num-complex",
+]
+
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-xng-types = { workspace = true }
-xng-wifi = { workspace = true }
-xng-odid = { workspace = true }
-xng-mode-rid-nan = { workspace = true }
-xng-wifi-ofdm = { workspace = true }
-num-complex = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+xng-types = { workspace = true, optional = true }
+xng-wifi = { path = "../xng-wifi", default-features = false }
+xng-odid = { workspace = true, optional = true }
+xng-mode-rid-nan = { workspace = true, optional = true }
+xng-wifi-ofdm = { workspace = true, optional = true }
+num-complex = { workspace = true, optional = true }

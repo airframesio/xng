@@ -23,12 +23,28 @@
 //!
 //! See PROVENANCE.md for the sourcing of each protocol fact.
 
+//!
+//! Without the default `std` feature this crate is `no_std` and holds only the
+//! frame parsing below and [`channels`], which is how the xng-mini firmware
+//! (`mini/`) uses it: its radio hands over bare MPDUs.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::{format, string::String, vec::Vec};
+
+#[cfg(feature = "std")]
 pub mod capture;
 pub mod channels;
+#[cfg(feature = "std")]
 pub mod dsss;
+#[cfg(feature = "std")]
 pub mod pcap;
+#[cfg(feature = "std")]
 pub mod radiotap;
 
+#[cfg(feature = "std")]
 use chrono::{DateTime, Utc};
 
 /// Frame Control type field values.
@@ -54,6 +70,7 @@ pub const MGMT_HEADER_LEN: usize = 24;
 pub const BEACON_FIXED_LEN: usize = 12;
 
 /// One received 802.11 frame and its reception metadata.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct WifiFrame {
     /// Reception time (capture timestamp for files, wall clock when live).
@@ -96,6 +113,7 @@ pub struct MacHeader {
     pub body_offset: usize,
 }
 
+#[cfg(feature = "std")]
 impl WifiFrame {
     /// A frame with no reception metadata, for tests and synthetic input.
     pub fn bare(data: Vec<u8>) -> Self {
@@ -122,23 +140,13 @@ impl WifiFrame {
     /// `None` for non-management frames and for protected (encrypted)
     /// management frames.
     pub fn mgmt_body(&self) -> Option<&[u8]> {
-        let mac = self.mac()?;
-        if mac.frame_type != TYPE_MGMT || mac.flags & 0x40 != 0 {
-            return None;
-        }
-        self.data.get(mac.body_offset..)
+        mgmt_body(&self.data)
     }
 
     /// Information elements of a beacon or probe response, past the fixed
     /// fields. `None` for every other frame.
     pub fn beacon_ies(&self) -> Option<&[u8]> {
-        let mac = self.mac()?;
-        if mac.frame_type != TYPE_MGMT
-            || !(mac.subtype == SUBTYPE_BEACON || mac.subtype == SUBTYPE_PROBE_RESP)
-        {
-            return None;
-        }
-        self.mgmt_body()?.get(BEACON_FIXED_LEN..)
+        beacon_ies(&self.data)
     }
 
     /// False only when the source checked the FCS and it failed.
@@ -196,11 +204,31 @@ pub fn parse_mac(data: &[u8]) -> Option<MacHeader> {
     })
 }
 
+/// Body of a management MPDU; `None` for non-management frames
+/// and for protected (encrypted) ones.
+pub fn mgmt_body(mpdu: &[u8]) -> Option<&[u8]> {
+    let mac = parse_mac(mpdu)?;
+    if mac.frame_type != TYPE_MGMT || mac.flags & 0x40 != 0 {
+        return None;
+    }
+    mpdu.get(mac.body_offset..)
+}
+
+/// Information elements of a beacon or probe response MPDU, past the fixed
+/// fields. `None` for every other frame.
+pub fn beacon_ies(mpdu: &[u8]) -> Option<&[u8]> {
+    let mac = parse_mac(mpdu)?;
+    if !(mac.subtype == SUBTYPE_BEACON || mac.subtype == SUBTYPE_PROBE_RESP) {
+        return None;
+    }
+    mgmt_body(mpdu)?.get(BEACON_FIXED_LEN..)
+}
+
 /// Iterate information elements as `(id, value)`. Stops quietly at the
 /// first element whose length runs past the buffer, which is how truncated
 /// captures and trailing garbage are tolerated.
 pub fn ies(mut buf: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
-    std::iter::from_fn(move || {
+    core::iter::from_fn(move || {
         if buf.len() < 2 {
             return None;
         }

@@ -1082,6 +1082,17 @@ Give each line the transmitter's address (`mac=aa:bb:cc:dd:ee:ff`). Bluetooth
 what ties them together; without it only message packs that carry an ID can
 be tracked, and other frames are shown on their own.
 
+### xng-mini: microcontroller receivers
+
+[xng-mini](mini/README.md) is firmware for ESP32-C5, ESP32-S3 and ESP32-P4
+boards, with an optional SX1262, that receives drone Remote ID and FANET and
+sends it to xng over USB serial. It is early, not yet run on real boards, and
+has its own versions and releases (`mini-v…`).
+
+```bash
+(stty 115200 raw -echo; xng extern --format mini --http 0.0.0.0:8080) < /dev/ttyACM0
+```
+
 ## The application layer
 
 ACARS from any carrier flows through one application layer

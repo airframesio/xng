@@ -1,0 +1,195 @@
+name: xng-mini
+
+# Builds, tests and releases xng-mini (mini/), the firmware for
+# microcontrollers. It has its own version (mini/Cargo.toml) and its own
+# schedule: its releases are tagged mini-vX.Y.Z, which the Release workflow
+# (v*) ignores, and are never marked "latest", so xng's download links keep
+# pointing at xng.
+#
+# To release: set the version in mini/Cargo.toml, write
+# mini/releases/mini-vX.Y.Z.md, merge, then either push the tag mini-vX.Y.Z or
+# run this workflow on master with "publish" ticked, which makes the tag.
+#
+# Pull requests and master pushes build every image and keep them as workflow
+# artifacts; nothing is published.
+
+on:
+  push:
+    branches: [ "master" ]
+    tags:
+      - 'mini-v*'
+    # Path filters do not apply to tags. Keep the two lists the same.
+    paths:
+      - "mini/**"
+      - ".github/workflows/mini.yml"
+      # The crates the firmware shares with xng.
+      - "crates/xng-odid/**"
+      - "crates/xng-wifi/**"
+      - "crates/xng-mode-rid-wifi/**"
+      - "crates/xng-mode-rid-nan/**"
+      - "Cargo.toml"
+  pull_request:
+    branches: [ "master" ]
+    paths:
+      - "mini/**"
+      - ".github/workflows/mini.yml"
+      # The crates the firmware shares with xng.
+      - "crates/xng-odid/**"
+      - "crates/xng-wifi/**"
+      - "crates/xng-mode-rid-wifi/**"
+      - "crates/xng-mode-rid-nan/**"
+      - "Cargo.toml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish a release of the version in mini/Cargo.toml (master only)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The esp-hal releases in mini/firmware/Cargo.toml need Rust 1.100.
+  XTENSA_RUST: "1.100.0.0"
+  ESPFLASH: "4.7.0"
+
+# A newer push to a pull request or branch cancels its older run; a run that
+# may publish is never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    outputs:
+      images: ${{ steps.plan.outputs.images }}
+      tag: ${{ steps.plan.outputs.tag }}
+      publish: ${{ steps.plan.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Everything that would stop a release is checked here, before the
+      # builds.
+      - name: Read the version and the images
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' mini/Cargo.toml)
+          tag="mini-v$version"
+          publish=false
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            publish=true
+            if [ "$GITHUB_REF_NAME" != "$tag" ]; then
+              echo "::error::tag $GITHUB_REF_NAME, but mini/Cargo.toml says $version"; exit 1
+            fi
+          elif [ "$PUBLISH_INPUT" = true ]; then
+            publish=true
+            if [ "$GITHUB_REF" != refs/heads/master ]; then
+              echo "::error::releases are published from master"; exit 1
+            fi
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "::error::$tag already exists; raise the version in mini/Cargo.toml"; exit 1
+            fi
+          fi
+          if [ $publish = true ] && [ ! -f "mini/releases/$tag.md" ]; then
+            echo "::error::mini/releases/$tag.md is missing"; exit 1
+          fi
+          {
+            echo "tag=$tag"
+            echo "publish=$publish"
+            echo "images=$(jq -c . mini/images.json)"
+          } >> "$GITHUB_OUTPUT"
+
+  test:
+    name: Test on the host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run tests
+        working-directory: mini
+        run: cargo test --locked
+
+  build:
+    name: ${{ matrix.image.image }}
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.images) }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Rust toolchain (RISC-V)
+        if: startsWith(matrix.image.target, 'riscv')
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.image.target }}
+      - name: Rust toolchain (Xtensa)
+        if: startsWith(matrix.image.target, 'xtensa')
+        uses: esp-rs/xtensa-toolchain@v1.7
+        with:
+          buildtargets: ${{ matrix.image.chip }}
+          version: ${{ env.XTENSA_RUST }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: mini
+          shared-key: mini-${{ matrix.image.chip }}
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Install espflash
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/espflash.zip" \
+            "https://github.com/esp-rs/espflash/releases/download/v$ESPFLASH/espflash-x86_64-unknown-linux-gnu.zip"
+          mkdir -p "$HOME/.local/bin"
+          unzip -q "$RUNNER_TEMP/espflash.zip" -d "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build the image
+        env:
+          IMAGE: ${{ matrix.image.image }}
+        run: mini/build.sh "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xng-mini-${{ matrix.image.image }}
+          path: mini/dist/*.bin
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [plan, test, build]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: xng-mini-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum -- *.bin > SHA256SUMS && cat SHA256SUMS
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          mini/release-notes.sh "$TAG" > notes.md
+          # --target makes the tag when the run was started by hand; an
+          # existing tag is used as it is.
+          gh release create "$TAG" dist/* \
+            --title "xng-mini ${TAG#mini-v}" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA" \
+            --latest=false

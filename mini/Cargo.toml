@@ -1,0 +1,30 @@
+# xng-mini: firmware for microcontrollers. Its own workspace (the root one
+# excludes it), so chip toolchains stay out of the xng build, and its own
+# version: releases are tagged mini-vX.Y.Z and follow their own schedule.
+[workspace]
+members = ["crates/*", "firmware"]
+# The firmware builds only for a chip; everything else builds and tests on the
+# host with a plain `cargo test`.
+default-members = ["crates/*"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/airframesio/xng"
+authors = ["Kevin Elliott", "xng contributors"]
+publish = false
+
+[workspace.dependencies]
+xng-mini-core = { path = "crates/xng-mini-core" }
+xng-mini-sx1262 = { path = "crates/xng-mini-sx1262" }
+embedded-hal = "1"
+
+# esp-hal needs opt-level 2 or 3 for flash operations.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 1
+overflow-checks = true

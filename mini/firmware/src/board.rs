@@ -1,0 +1,83 @@
+//! What each board is and how its radios are wired.
+
+#[cfg(not(any(
+    feature = "board-esp32-c5-devkitc-1",
+    feature = "board-esp32-s3-devkitc-1",
+    feature = "board-lilygo-t-display-s3-long",
+    feature = "board-heltec-wifi-lora-32-v3",
+    feature = "board-esp32-p4-function-ev",
+)))]
+compile_error!("choose a board: build with one `board-*` feature, or use mini/build.sh");
+
+pub const NAME: &str = if cfg!(feature = "board-esp32-c5-devkitc-1") {
+    "ESP32-C5-DevKitC-1"
+} else if cfg!(feature = "board-esp32-s3-devkitc-1") {
+    "ESP32-S3-DevKitC-1"
+} else if cfg!(feature = "board-lilygo-t-display-s3-long") {
+    "LilyGo T-Display S3 Long"
+} else if cfg!(feature = "board-heltec-wifi-lora-32-v3") {
+    "Heltec WiFi LoRa 32 V3"
+} else {
+    "ESP32-P4-Function-EV-Board"
+};
+
+#[cfg(feature = "sx1262")]
+mod wiring {
+    use embedded_hal_bus::spi::ExclusiveDevice;
+    use esp_hal::gpio::{Input, Output};
+    use esp_hal::{delay::Delay, spi::master::Spi, Blocking};
+
+    type Bus = ExclusiveDevice<Spi<'static, Blocking>, Output<'static>, Delay>;
+    pub type Sx1262 = xng_mini_sx1262::Sx1262<Bus, Output<'static>, Input<'static>, Delay>;
+
+    /// Build the driver from a SPI peripheral and pins.
+    macro_rules! wire {
+        ($spi:expr, sck: $sck:expr, mosi: $mosi:expr, miso: $miso:expr, nss: $nss:expr, reset: $reset:expr, busy: $busy:expr) => {{
+            use esp_hal::gpio::{Input, InputConfig, Level, Output, OutputConfig};
+            use esp_hal::{delay::Delay, spi::master, time::Rate};
+            // The radio takes up to 16 MHz; 2 MHz is plenty and kind to
+            // jumper wires. SPI mode 0 is the default.
+            let bus = master::Spi::new($spi, master::Config::default().with_frequency(Rate::from_mhz(2)))
+                .expect("SPI")
+                .with_sck($sck)
+                .with_mosi($mosi)
+                .with_miso($miso);
+            let output = |pin: esp_hal::gpio::AnyPin<'static>| Output::new(pin, Level::High, OutputConfig::default());
+            let device = embedded_hal_bus::spi::ExclusiveDevice::new(bus, output($nss.into()), Delay::new()).expect("NSS");
+            let busy = Input::new($busy, InputConfig::default());
+            xng_mini_sx1262::Sx1262::new(device, output($reset.into()), busy, Delay::new())
+        }};
+    }
+    pub(crate) use wire;
+}
+#[cfg(feature = "sx1262")]
+pub use wiring::Sx1262;
+#[cfg(feature = "sx1262")]
+pub(crate) use wiring::wire;
+
+/// The on-board radio.
+#[cfg(feature = "board-heltec-wifi-lora-32-v3")]
+macro_rules! sx1262 {
+    ($p:ident) => {
+        crate::board::wire!($p.SPI2, sck: $p.GPIO9, mosi: $p.GPIO10, miso: $p.GPIO11, nss: $p.GPIO8, reset: $p.GPIO12, busy: $p.GPIO13)
+    };
+}
+/// A module on the 30-pin header; the wiring is ours and is given in
+/// mini/README.md. GPIO4 to 9 go nowhere else on the board, with or without
+/// the SD slot. The screen has GPIO12 to 14, 16 to 18 and 21, its backlight
+/// GPIO1, the touch panel GPIO10, 11 and 15.
+#[cfg(feature = "board-lilygo-t-display-s3-long")]
+macro_rules! sx1262 {
+    ($p:ident) => {
+        crate::board::wire!($p.SPI2, sck: $p.GPIO9, mosi: $p.GPIO8, miso: $p.GPIO7, nss: $p.GPIO6, reset: $p.GPIO5, busy: $p.GPIO4)
+    };
+}
+/// A module on header J1; the wiring is ours and is given in mini/README.md.
+#[cfg(feature = "board-esp32-p4-function-ev")]
+macro_rules! sx1262 {
+    ($p:ident) => {
+        crate::board::wire!($p.SPI2, sck: $p.GPIO20, mosi: $p.GPIO21, miso: $p.GPIO22, nss: $p.GPIO23, reset: $p.GPIO32, busy: $p.GPIO33)
+    };
+}
+#[cfg(feature = "sx1262")]
+pub(crate) use sx1262;

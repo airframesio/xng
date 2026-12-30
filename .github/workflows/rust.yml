@@ -16,16 +16,24 @@ name: Rust
 on:
   push:
     branches: [ "master" ]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE-*"
+    # mini/ has its own workflow, but a test here reads its serial format.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE-*"
+      - "!mini/**"
+      - "mini/testdata/**"
   pull_request:
     branches: [ "master" ]
-    paths-ignore:
-      - "**.md"
-      - "docs/**"
-      - "LICENSE-*"
+    # mini/ has its own workflow, but a test here reads its serial format.
+    paths:
+      - "**"
+      - "!**.md"
+      - "!docs/**"
+      - "!LICENSE-*"
+      - "!mini/**"
+      - "mini/testdata/**"
 
 permissions:
   contents: read

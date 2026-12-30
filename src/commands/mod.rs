@@ -4,6 +4,7 @@ pub mod atc_setup;
 pub mod ble_sniff;
 pub mod devices;
 pub mod extern_cmd;
+pub mod extern_mini;
 pub mod extern_odid;
 pub mod iq_info;
 pub mod rid_bt;

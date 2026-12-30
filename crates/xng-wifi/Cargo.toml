@@ -7,9 +7,16 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["std"]
+# Capture files, monitor mode and the SDR receiver. Without it the crate is
+# `no_std` (with `alloc`): MAC header and element parsing and the channel
+# plans, as xng-mini uses them.
+std = ["dep:chrono", "dep:num-complex", "dep:libc"]
+
 [dependencies]
-chrono = { workspace = true }
-num-complex = { workspace = true }
+chrono = { workspace = true, optional = true }
+num-complex = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
+libc = { version = "0.2", optional = true }
