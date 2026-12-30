@@ -792,7 +792,7 @@ impl Http {
         let agent = ureq::AgentBuilder::new().timeout_connect(HTTP_TIMEOUT).timeout(HTTP_TIMEOUT).max_idle_connections(0).build();
         let mut http = Self { agent, url: format!("http://{host}/post"), channel: 0 };
         let answer = http.post(pixoo::GET_CHANNEL.as_bytes())?;
-        // Anything but its four channels is a picture someone left there.
+        // It keeps giving this channel while a picture covers it.
         http.channel = answer["SelectIndex"].as_u64().filter(|c| *c <= 3).unwrap_or(0) as u8;
         Ok(http)
     }

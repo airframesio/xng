@@ -88,11 +88,15 @@ fn find_on_network() -> anyhow::Result<Vec<String>> {
     way_out.connect("192.0.2.1:9").map_err(|_| anyhow::anyhow!("not connected"))?;
     let std::net::IpAddr::V4(own) = way_out.local_addr()?.ip() else { anyhow::bail!("no IPv4 address") };
     let near = |n| std::net::Ipv4Addr::new(own.octets()[0], own.octets()[1], own.octets()[2], n);
+    let all: Vec<_> = (1..255).map(near).filter(|a| *a != own).collect();
     let mut found = Vec::new();
-    std::thread::scope(|s| {
-        let asked: Vec<_> = (1..255).map(near).filter(|a| *a != own).map(|a| s.spawn(move || is_divoom((a, 80).into()).then_some(a))).collect();
-        found.extend(asked.into_iter().filter_map(|t| t.join().ok().flatten()));
-    });
+    // macOS lets a program have 256 files and connections open.
+    for some in all.chunks(64) {
+        std::thread::scope(|s| {
+            let asked: Vec<_> = some.iter().map(|&a| s.spawn(move || is_divoom((a, 80).into()).then_some(a))).collect();
+            found.extend(asked.into_iter().filter_map(|t: std::thread::ScopedJoinHandle<_>| t.join().ok().flatten()));
+        });
+    }
     Ok(found.iter().map(|a| format!("--display driver=pixoo-64,address={a}   # a Divoom display with Wi-Fi")).collect())
 }
 

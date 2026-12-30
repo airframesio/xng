@@ -1,12 +1,14 @@
 # Displays (`--display`)
 
 A display is a screen xng puts content on. It may run its maker's own
-firmware, which we can talk to but not replace, like the Divoom Timebox-Evo.
+firmware, which we can talk to but not replace, like the Divoom Timebox-Evo and
+Pixoo 64.
 
 **State:** the messages for the Timebox-Evo match those of an independent
 encoder byte for byte. A real Timebox-Evo showed pictures from xng on a Mac
 (`address=`), and answered stills, animations, brightness and the clock. The
-Linux Bluetooth connection has not been run with a real one yet.
+Linux Bluetooth connection has not been run with a real one yet. A Divoom
+display with Wi-Fi showed pictures from xng over the network.
 
 ## Settings
 
@@ -15,8 +17,8 @@ Linux Bluetooth connection has not been run with a real one yet.
 
 | key | meaning |
 |---|---|
-| `driver` | `timebox-evo`, or `terminal` for a picture of the screen on stderr |
-| `address` | Bluetooth address, `11:22:33:44:55:66` (Linux, macOS) |
+| `driver` | `timebox-evo`, `pixoo-64`, or `terminal` for a picture of the screen on stderr |
+| `address` | `timebox-evo`: Bluetooth address, `11:22:33:44:55:66` (Linux, macOS). `pixoo-64`: IP address or name, `192.168.1.50` |
 | `channel` | RFCOMM channel, with `address` (default 1) |
 | `port` | the serial port the system made for the paired display (Linux `/dev/rfcomm0`; on a Mac use `address`, see below) |
 | `tcp` | `host:port` of anything that passes bytes on to the display unchanged |
@@ -26,10 +28,11 @@ Linux Bluetooth connection has not been run with a real one yet.
 | `size` | for `terminal`, e.g. `64x32` (16x16) |
 
 A real display needs one of `address`, `port` and `tcp`; `terminal` takes none
-of them. Pair the display with the
-computer first; `xng display find` then prints the value to use, and
-`xng display show` puts up a text. A figure with nothing to say is skipped.
-When xng ends, the display goes back to its clock.
+of them, and `pixoo-64` takes only `address`. Pair a Bluetooth display with the
+computer first. `xng display find` prints the value to use for paired displays
+and for those on this network, and `xng display show` puts up a text. A figure with nothing to say is skipped.
+When xng ends, a Timebox-Evo goes back to its clock and a Pixoo 64 to
+the channel it was on.
 
 A display that is off or out of range never holds up decoding: xng tries again
 after 5 seconds, then less and less often, up to every 5 minutes.
@@ -70,13 +73,13 @@ dependencies and does no I/O.
 `MODELS` lists the displays. A new one is an entry there and, if it speaks
 something new, a `Protocol`.
 
-| sender | how it reaches a Timebox-Evo |
-|---|---|
-| xng | built in: `src/outputs/display.rs` |
-| xng desktop app | built in, through xng |
-| Airwaves OS | through the xng it runs, with the container note above |
-| Airwaves apps | the crate, with the phone's or computer's Bluetooth serial connection. iOS only lets apps open Bluetooth Classic accessories in Apple's MFi programme, so an iPhone would need the Bluetooth LE route below |
-| xng-mini | not over Bluetooth Classic: the ESP32-S3 and C5 only have Bluetooth LE. See below |
+| sender | Timebox-Evo | Pixoo 64 |
+|---|---|---|
+| xng | built in: `src/outputs/display.rs` | built in, same file |
+| xng desktop app | built in, through xng | built in, through xng |
+| Airwaves OS | through the xng it runs, with the container note above | through the xng it runs |
+| Airframes apps | the crate, over Bluetooth LE, see below | the crate, over HTTP |
+| xng-mini | not over Bluetooth Classic: the ESP32-S3 and C5 only have Bluetooth LE. See below | not built; the boards have Wi-Fi |
 
 ## Timebox-Evo
 
@@ -95,6 +98,24 @@ end. xng looks only at whether an answer came.
 **Bluetooth LE.** The MIT package
 [divoom-protocol](https://pypi.org/project/divoom-protocol/) reports driving a
 "TimeBox-Evo-audio" over Bluetooth LE, with different framing, a start-up
-sequence of about 30 commands and small differences in the picture header.
-That would let an ESP32-S3 relay cards to one. It is not implemented here and
-needs a real display to check.
+sequence of about 30 commands and small differences in the picture header. A
+real one took the same messages as over Bluetooth Classic, in another wrapper,
+without that sequence or pairing. The Airframes apps use this. It would let an
+ESP32-S3 relay cards to one. xng itself does not use it.
+
+## Pixoo 64
+
+64x64 colour, Wi-Fi. It takes JSON commands over HTTP on port 80, with no
+password and without Divoom's servers: `crates/xng-display/src/pixoo.rs`. Set
+it up on the Wi-Fi with the Divoom app first. Anyone on the network can draw on
+it, so xng only needs the address.
+
+It does not announce itself, so `xng display find` asks every address in this
+computer's /24 network for `GET /get`, which a Divoom display answers with
+`Hello World divoom!`. That does not say which model it is. Give the display a
+fixed address in the router, or `address=` stops working when it changes.
+
+Every picture starts with a reset of the display's picture counter, because
+other users of this interface report that it stops drawing when the counter
+gets high. Text that is too wide scrolls as an animation of up to 60 pictures,
+one message each.
