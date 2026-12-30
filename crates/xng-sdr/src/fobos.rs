@@ -140,11 +140,13 @@ fn library_candidates() -> Vec<PathBuf> {
     let exe = exe.and_then(|p| p.canonicalize());
     if let Some(dir) = exe.ok().as_deref().and_then(Path::parent) {
         v.push(dir.join(LIB_NAME));
-        #[cfg(target_os = "macos")]
-        v.push(dir.join("../Frameworks").join(LIB_NAME));
         #[cfg(unix)]
-        for sub in ["../lib/xng", "../lib/xng-desktop"] {
-            v.push(dir.join(sub).join(LIB_NAME));
+        if let Some(up) = dir.parent() {
+            #[cfg(target_os = "macos")]
+            v.push(up.join("Frameworks").join(LIB_NAME));
+            for sub in ["lib/xng", "lib/xng-desktop"] {
+                v.push(up.join(sub).join(LIB_NAME));
+            }
         }
     }
     #[cfg(target_os = "macos")]
