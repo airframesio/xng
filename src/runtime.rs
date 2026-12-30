@@ -1098,11 +1098,12 @@ impl ModeChannel {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = frames
+                let msgs: Vec<Message> = frames
                     .iter()
                     .map(|f| xng_mode_navtex::to_message(f, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
             Self::Sonde(dec) => {
                 // Every sonde type (RS41, DFM, ...) decodes on the channel.
@@ -1779,7 +1780,8 @@ impl ModeChannel {
                 .map(|f| xng_mode_navtex::to_message(f, freq, level, prov.clone()))
                 .collect();
             let seen = msgs.len() as u64;
-            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
             return;
         }
         if let Self::Flex(dec) = self {
