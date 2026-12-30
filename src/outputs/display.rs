@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
@@ -29,6 +30,13 @@ const PACE: Duration = Duration::from_millis(40);
 /// An unchanged card is sent again after this long, in case the connection
 /// died without a sign.
 const RESEND: Duration = Duration::from_secs(60);
+
+/// A display that could not be shown a card is tried again this soon, however
+/// long a card stays. The screen's own thread spaces out the connections.
+const RETRY: Duration = Duration::from_secs(5);
+
+/// A display that answers late is gone when a picture had no answer this long.
+const LOST: Duration = Duration::from_secs(10);
 
 /// Longest wait for a display's answer. A Timebox-Evo takes 30 ms.
 const ANSWER: Duration = Duration::from_secs(2);
@@ -457,7 +465,7 @@ pub async fn run(
     receiver: Option<(f64, f64)>,
 ) -> std::io::Result<()> {
     let screen = target.clone();
-    play(&mut rx, target, receiver, move |queue, up| drive(&screen, queue, up)).await
+    play(&mut rx, target, receiver, move |queue, given_up, up| drive(&screen, queue, given_up, up)).await
 }
 
 /// Decide what `screen` shows and for how long. It runs on its own thread and
@@ -466,7 +474,7 @@ async fn play(
     rx: &mut broadcast::Receiver<Arc<Message>>,
     target: DisplayTarget,
     receiver: Option<(f64, f64)>,
-    screen: impl FnOnce(mpsc::Receiver<Vec<TimedFrame>>, &dyn Fn(bool)) + Send + 'static,
+    screen: impl FnOnce(mpsc::Receiver<Vec<TimedFrame>>, &AtomicBool, &dyn Fn(bool)) + Send + 'static,
 ) -> std::io::Result<()> {
     let mut figures = Figures::new(receiver, Instant::now());
     let mut rotation = Rotation { show: target.show.clone(), next: 0, alert_last: false };
@@ -475,8 +483,10 @@ async fn play(
     // card is up (or could not be shown), so that a card's time starts then.
     let (cards, queue) = mpsc::channel::<Vec<TimedFrame>>();
     let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    let given_up = Arc::new(AtomicBool::new(false));
+    let stop = given_up.clone();
     std::thread::Builder::new().name("display".into()).spawn(move || {
-        screen(queue, &|ok| {
+        screen(queue, &stop, &|ok| {
             let _ = shown_tx.send(ok);
         });
     })?;
@@ -499,10 +509,11 @@ async fn play(
                 Err(broadcast::error::RecvError::Closed) => break,
             },
             up = shown.recv() => {
-                let (Some(up), Some((before, time))) = (up, busy.take()) else { break };
+                let (Some(up), Some((before, mut time))) = (up, busy.take()) else { break };
                 if !up {
                     // Nobody saw that card: the same turn again.
                     rotation = before;
+                    time = time.min(RETRY);
                 }
                 change = tokio::time::Instant::now() + time;
                 if std::mem::take(&mut urgent) {
@@ -527,7 +538,9 @@ async fn play(
     drop(cards);
     // The clock comes back unless the screen is stuck; then stopping matters
     // more than the clock.
-    let _ = tokio::time::timeout(Duration::from_secs(5), async { while shown.recv().await.is_some() {} }).await;
+    if tokio::time::timeout(Duration::from_secs(5), async { while shown.recv().await.is_some() {} }).await.is_err() {
+        given_up.store(true, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -540,8 +553,9 @@ fn start(frames: &[TimedFrame]) -> &TimedFrame {
 }
 
 /// Keep the screen connected and show what comes in, telling `up` after each
-/// card whether it is on the screen.
-fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, up: &dyn Fn(bool)) {
+/// card whether it is on the screen. Once `given_up`, a connection that only
+/// now comes about is closed unused: the display may have a new owner.
+fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_up: &AtomicBool, up: &dyn Fn(bool)) {
     let name = target.name();
     let mut screen: Option<OpenScreen> = None;
     let mut shown: Vec<TimedFrame> = Vec::new();
@@ -554,6 +568,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, up: &dy
                 continue;
             }
             match OpenScreen::open(target) {
+                Ok(_) if given_up.load(Ordering::Relaxed) => return,
                 Ok(s) => {
                     tracing::info!("display: showing on {name}");
                     screen = Some(s);
@@ -616,8 +631,11 @@ struct OpenScreen {
     answer: bool,
     /// It has answered a picture on this connection.
     heard: bool,
-    /// It never answered a picture: no use waiting for the next answer.
+    /// It did not answer the first picture in time: no use waiting for the
+    /// next answer.
     silent: bool,
+    /// When the oldest picture without an answer was sent.
+    unanswered: Option<Instant>,
 }
 
 impl OpenScreen {
@@ -626,7 +644,7 @@ impl OpenScreen {
             Screen::Terminal { .. } => (None, Conn::Terminal),
             Screen::Model(m, path) => (Some(*m), connect(path)?),
         };
-        let mut open = Self { model, link, answer: false, heard: false, silent: false };
+        let mut open = Self { model, link, answer: false, heard: false, silent: false, unanswered: None };
         if let (Some(m), Some(b)) = (model, target.brightness) {
             open.send(&m.protocol.brightness(b))?;
             // So that this answer is not taken for the first picture's.
@@ -642,10 +660,18 @@ impl OpenScreen {
             return Ok(());
         };
         self.check()?;
+        // A late answer counts, one from before the first picture does not.
+        if self.answer && self.unanswered.take().is_some() {
+            self.heard = true;
+        }
+        if self.heard && self.unanswered.is_some_and(|sent| sent.elapsed() > LOST) {
+            anyhow::bail!("no answer any more");
+        }
         self.answer = false;
         for m in model.protocol.show(frames)? {
             self.send(&m)?;
         }
+        self.unanswered.get_or_insert_with(Instant::now);
         // A link can take every byte and pass on none. The display answers
         // each picture it gets.
         if !self.silent {
@@ -653,7 +679,8 @@ impl OpenScreen {
         }
         if self.answer {
             self.heard = true;
-        } else if self.heard {
+            self.unanswered = None;
+        } else if self.heard && !self.silent {
             anyhow::bail!("no answer any more");
         } else {
             self.silent = true;
@@ -1206,7 +1233,7 @@ mod tests {
         let (tx, mut rx) = broadcast::channel(16);
         let target: DisplayTarget = "driver=timebox-evo,tcp=unused:1,show=messages,seconds=1".parse().unwrap();
         let (log_tx, log) = mpsc::channel();
-        play(&mut rx, target, None, move |queue, up| {
+        play(&mut rx, target, None, move |queue, _, up| {
             for (n, frames) in queue.into_iter().take(5).enumerate() {
                 let taken = Instant::now();
                 if n == 0 {
@@ -1273,6 +1300,48 @@ mod tests {
         assert!(open.heard);
         let _screen = answers.join().unwrap();
         assert!(open.show(&frames).is_err());
+    }
+
+    #[test]
+    fn a_display_that_answers_late_is_still_noticed_when_it_stops() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target: DisplayTarget = format!("driver=timebox-evo,tcp={}", server.local_addr().unwrap()).parse().unwrap();
+        let frames = target.frames(&Card::default());
+        let mut open = OpenScreen::open(&target).unwrap();
+        let (mut screen, _) = server.accept().unwrap();
+        open.show(&frames).unwrap();
+        assert!(open.silent && !open.heard);
+        screen.write_all(&[1, 6, 0]).unwrap(); // only now
+        std::thread::sleep(Duration::from_millis(50));
+        open.show(&frames).unwrap();
+        assert!(open.heard);
+        // The next answer may be late as well, but not this late.
+        open.show(&frames).unwrap();
+        open.unanswered = Instant::now().checked_sub(LOST + Duration::from_secs(1));
+        assert!(open.show(&frames).is_err());
+    }
+
+    /// A card that stays an hour does not make a display that was off wait
+    /// for an hour.
+    #[tokio::test]
+    async fn a_display_that_was_off_is_tried_again_soon() {
+        let (_tx, mut rx) = broadcast::channel(16);
+        let target: DisplayTarget = "driver=timebox-evo,tcp=unused:1,seconds=3600".parse().unwrap();
+        let played = play(&mut rx, target, None, |queue, _, up| queue.into_iter().take(2).for_each(|_| up(false)));
+        tokio::time::timeout(Duration::from_secs(20), played).await.expect("no second try").unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_comes_after_the_end_is_left_unused() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target: DisplayTarget = format!("driver=timebox-evo,tcp={}", server.local_addr().unwrap()).parse().unwrap();
+        let (cards, queue) = mpsc::channel();
+        cards.send(target.frames(&Card::default())).unwrap();
+        drop(cards);
+        drive(&target, queue, &AtomicBool::new(true), &|_| ());
+        let mut got = Vec::new();
+        server.accept().unwrap().0.read_to_end(&mut got).unwrap();
+        assert!(got.is_empty(), "{got:x?}");
     }
 
     #[test]

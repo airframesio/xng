@@ -72,15 +72,24 @@ pub fn run(cmd: DisplayCommand) -> anyhow::Result<()> {
 /// `--display` values for the paired displays.
 fn find() -> anyhow::Result<Vec<String>> {
     if cfg!(target_os = "macos") {
-        let out = std::process::Command::new("system_profiler").args(["-json", "SPBluetoothDataType"]).output()?;
-        return Ok(from_system_profiler(&serde_json::from_slice(&out.stdout)?));
+        let out = said("system_profiler", &["-json", "SPBluetoothDataType"])?;
+        return Ok(from_system_profiler(&serde_json::from_str(&out)?));
     }
     anyhow::ensure!(cfg!(target_os = "linux"), "finding displays works on Linux and macOS only");
-    let out = std::process::Command::new("bluetoothctl")
-        .arg("devices")
+    Ok(from_bluetoothctl(&said("bluetoothctl", &["devices"])?))
+}
+
+/// What a command that lists the paired devices prints.
+fn said(program: &str, args: &[&str]) -> anyhow::Result<String> {
+    let out = std::process::Command::new(program)
+        .args(args)
         .output()
-        .map_err(|e| anyhow::anyhow!("bluetoothctl (BlueZ) lists the paired devices, and did not run: {e}"))?;
-    Ok(from_bluetoothctl(&String::from_utf8_lossy(&out.stdout)))
+        .map_err(|e| anyhow::anyhow!("{program} lists the paired devices, and did not run: {e}"))?;
+    let text = |bytes| String::from_utf8_lossy(bytes).trim().to_owned();
+    // Some reasons, like "No default controller available", are on stdout.
+    let why = [text(&out.stderr), text(&out.stdout)].into_iter().find(|t| !t.is_empty());
+    anyhow::ensure!(out.status.success(), "{program} could not list the paired devices: {}", why.unwrap_or(out.status.to_string()));
+    Ok(text(&out.stdout))
 }
 
 fn model_of(name: &str) -> Option<&'static str> {
@@ -118,6 +127,16 @@ fn from_system_profiler(report: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_search_says_why() {
+        assert_eq!(said("sh", &["-c", "echo Device"]).unwrap(), "Device");
+        for script in ["echo no controller; exit 1", "echo no controller >&2; exit 1"] {
+            assert!(said("sh", &["-c", script]).unwrap_err().to_string().ends_with(": no controller"));
+        }
+        assert!(said("sh", &["-c", "exit 3"]).unwrap_err().to_string().contains('3'));
+    }
 
     #[test]
     fn finds_displays_by_name() {
