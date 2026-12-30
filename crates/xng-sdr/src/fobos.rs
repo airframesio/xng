@@ -164,12 +164,14 @@ fn library_candidates() -> Vec<PathBuf> {
 
 fn load_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
     #[cfg(windows)]
-    if path.is_absolute() {
+    if path.components().count() > 1 {
         use libloading::os::windows::{
             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
         };
         // fobos.dll needs the libusb-1.0.dll in its own folder.
         let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        // Windows takes the first flag only with a full path.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
         // SAFETY: as below.
         return unsafe { Library::load_with_flags(path, flags) }.map(Into::into);
     }
