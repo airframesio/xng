@@ -94,6 +94,20 @@ fn change(d: &Device, port: u16, method: &str, path: &str, body: &[u8]) -> (u16,
     ask(port, method, path, &format!("X-Airframes: 1\r\nAuthorization: {signed}\r\n"), body)
 }
 
+/// Nobody on the way can ask for something else in the app's name.
+#[test]
+fn the_query_is_signed_too() {
+    let d = Device::new(Arc::new(Board::default()), None);
+    let get = |signed: &str, query: &str| {
+        let nonce = d.nonce();
+        let authorization = xng_mini_core::auth::authorization(d.key(), "GET", signed, &nonce, b"");
+        let r = http::Request { via: xng_mini_core::api::Via::Network, method: "GET", path: "/api/v1/messages", query, authorization: &authorization, body: b"" };
+        http::handle(&d, &r).proof
+    };
+    assert!(!get("/api/v1/messages?since=5", "since=5").is_empty() && !get("/api/v1/messages", "").is_empty());
+    assert!(get("/api/v1/messages?since=5", "since=9").is_empty() && get("/api/v1/messages", "since=9").is_empty());
+}
+
 fn wait_for<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let end = Instant::now() + Duration::from_secs(20);
     loop {

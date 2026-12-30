@@ -39,7 +39,8 @@ fn fail(status: u16, error: impl Into<String>) -> Response {
 }
 
 pub fn handle(d: &Device, r: &Request) -> Response {
-    let signed = !r.authorization.is_empty() && d.signed(r.method, r.path, r.authorization, r.body);
+    let target = if r.query.is_empty() { r.path.to_string() } else { format!("{}?{}", r.path, r.query) };
+    let signed = !r.authorization.is_empty() && d.signed(r.method, &target, r.authorization, r.body);
     let mut response = decide(d, r, signed);
     if signed {
         response.proof = auth::proof(d.key(), r.authorization, response.status, &response.body);

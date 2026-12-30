@@ -329,8 +329,8 @@ Authorization: Airframes <nonce> <signature>
 
 The signature is the HMAC-SHA256, in lower-case hex, with the device password as
 the key, of the method, path, nonce and body, with a line feed after each of the
-first three. A nonce works once and for a minute. Take the
-password in capitals, with its dashes.
+first three. A path with `?` is signed with all that follows it. A nonce works once
+and for a minute. Take the password in capitals, with its dashes.
 
 An example to test against:
 
