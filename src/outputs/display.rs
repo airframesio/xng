@@ -34,7 +34,7 @@ const PACE: Duration = Duration::from_millis(40);
 const RESEND: Duration = Duration::from_secs(60);
 
 /// A display that is back within this time was not switched off: no logo.
-const INTERRUPTION: Duration = Duration::from_secs(60);
+const INTERRUPTION: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
 
 /// A display that could not be shown a card is tried again this soon, however
 /// long a card stays. The screen's own thread spaces out the connections.
@@ -594,8 +594,10 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
     let mut shown: Vec<TimedFrame> = Vec::new();
     let mut sent = Instant::now();
     let mut retry = (Instant::now(), Duration::from_secs(5));
-    // When it last worked. After a short interruption there is no logo.
-    let mut worked: Option<Instant> = None;
+    // Whether this connection has shown anything, and when one that had was
+    // lost. After a short interruption there is no logo.
+    let mut worked = false;
+    let mut lost: Option<Instant> = None;
     while let Ok(mut frames) = queue.recv() {
         if screen.is_none() {
             if Instant::now() < retry.0 {
@@ -610,11 +612,11 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                     left = None;
                     retry.1 = Duration::from_secs(5);
                     shown.clear();
-                    if !target.logo.is_zero() && worked.is_none_or(|at| at.elapsed() > INTERRUPTION) {
+                    if !target.logo.is_zero() && lost.is_none_or(|at| at.elapsed() > INTERRUPTION) {
                         let (w, h) = target.size();
                         // A failure comes up again with the card.
                         if let Some(Ok(silent)) = screen.as_mut().map(|s| s.show(&xng_display::logo(w, h)).map(|()| s.silent)) {
-                            worked = Some(Instant::now());
+                            worked = true;
                             if silent {
                                 tracing::warn!("display {name}: {NO_ANSWER}");
                             }
@@ -640,9 +642,9 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
             let same = shown == frames && sent.elapsed() < RESEND;
             let silent = s.silent;
             match if same { s.check() } else { s.show(&frames) } {
-                Ok(()) if same => worked = Some(Instant::now()),
+                Ok(()) if same => {}
                 Ok(()) => {
-                    worked = Some(Instant::now());
+                    worked = true;
                     shown = frames;
                     sent = Instant::now();
                     if s.silent && !silent {
@@ -653,6 +655,9 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                     tracing::warn!("display {name}: {e:#}; reconnecting");
                     left = screen.take().filter(|s| matches!(s.link, Conn::Http(_)));
                     retry.0 = Instant::now();
+                    if std::mem::take(&mut worked) {
+                        lost = Some(retry.0);
+                    }
                 }
             }
             up(screen.is_some());
@@ -1409,12 +1414,13 @@ mod tests {
     async fn the_logo_comes_first_and_not_again_after_a_short_interruption() {
         let sent = std::sync::atomic::AtomicUsize::new(0);
         let (addr, got) = pixoo(move |m| match m["Command"].as_str() {
-            // The first card fails once.
+            // The first card fails once, after a logo that was up for longer
+            // than what counts as a short interruption.
             Some("Draw/SendHttpGif") if sent.fetch_add(1, Ordering::Relaxed) == 1 => r#"{"error_code": 7}"#.into(),
             _ => r#"{"error_code": 0, "SelectIndex":1}"#.into(),
         });
         let (tx, rx) = broadcast::channel(16);
-        let target = format!("driver=pixoo-64,address={addr},show=messages,seconds=1,logo=1").parse().unwrap();
+        let target = format!("driver=pixoo-64,address={addr},show=messages,seconds=1,logo=3").parse().unwrap();
         let output = tokio::spawn(run(rx, target, None));
         tokio::time::sleep(Duration::from_millis(6500)).await;
         drop(tx);
