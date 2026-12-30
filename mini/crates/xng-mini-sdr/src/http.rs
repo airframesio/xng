@@ -5,9 +5,9 @@ use crate::device::Device;
 use crate::modes::MODES;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
-use std::net::{IpAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use xng_mini_core::api::Via;
 use xng_mini_core::{auth, http};
 
@@ -146,19 +146,31 @@ fn serve_one(d: &Device, mut s: TcpStream) -> std::io::Result<()> {
     s.set_write_timeout(limit)?;
     // Bounded: `parse` refuses what is longer than it takes.
     let (mut received, mut buf) = (Vec::new(), [0; 1024]);
+    let mut refused = false;
     let response = loop {
         match http::parse(&received) {
             Ok(None) => match s.read(&mut buf)? {
                 0 => return Ok(()),
                 n => received.extend_from_slice(&buf[..n]),
             },
-            Err(_) => break fail(400, "That request makes no sense."),
+            Err(_) => {
+                refused = true;
+                break fail(400, "That request makes no sense.");
+            }
             Ok(Some(r)) => break answer(d, s.local_addr()?.ip(), &r),
         }
     };
     s.write_all(http::head(response.status, "application/json", &response.proof, response.body.len()).as_bytes())?;
     s.write_all(response.body.as_bytes())?;
     s.flush()?;
+    if refused {
+        // Closing with some of the request unread resets the connection, and
+        // the answer can be lost with it: take the rest first, within reason.
+        s.shutdown(Shutdown::Write)?;
+        s.set_read_timeout(Some(Duration::from_millis(500)))?;
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && s.read(&mut buf).is_ok_and(|n| n > 0) {}
+    }
     restart_after(d, &response);
     Ok(())
 }
