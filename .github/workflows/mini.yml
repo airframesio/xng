@@ -113,6 +113,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      # The lock file has the versions of xng's own crates, which an xng release
+      # raises. Only those may differ: --locked holds for all the others.
+      - name: Take xng's current version
+        working-directory: mini
+        run: cargo update --workspace
       - name: Run tests
         working-directory: mini
         run: cargo test --locked
@@ -156,6 +161,9 @@ jobs:
           workspaces: mini
           shared-key: mini-${{ matrix.image.chip }}
           save-if: ${{ github.ref == 'refs/heads/master' }}
+      - name: Take xng's current version
+        working-directory: mini
+        run: cargo update --workspace
       - name: Install espflash
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/espflash.zip" \
@@ -194,6 +202,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rust-src
+      - name: Take xng's current version
+        working-directory: mini
+        run: cargo update --workspace
       - name: Install jq
         run: command -v jq || (apt-get update -q && apt-get install -qy jq)
       - name: Build the image

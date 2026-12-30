@@ -19,7 +19,7 @@ board into a receiver. Airwaves OS Mini has a settings page; xng-mini only decod
   does not work on a board makes way for the old one again.
 - **A status screen** on the LilyGo T-Display S3 Long.
 - **`xng extern --format mini`** reads what the boards send. It is on xng's master
-  branch and will be in the first xng release after 0.46.1.
+  branch and will be in the first xng release after 0.47.0.
 
 **This release is barely tested.** It has run on one board, a LilyGo T-Display S3
 Long, which received Wi-Fi and Bluetooth but had no drone in range. The other boards,

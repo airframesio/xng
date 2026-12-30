@@ -102,7 +102,7 @@ Then give xng the serial port (`/dev/ttyACM0` or `/dev/ttyUSB0` on Linux,
 (stty 115200 raw -echo; xng extern --format mini --http 0.0.0.0:8080) < /dev/ttyACM0
 ```
 
-`--format mini` is newer than xng 0.46.1.
+`--format mini` is newer than xng 0.47.0.
 
 ### Settings
 
