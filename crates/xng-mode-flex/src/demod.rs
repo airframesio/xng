@@ -833,6 +833,16 @@ fn recover_data_phases(disc: &[f32], hit: &SyncHit) -> Option<Vec<Vec<u32>>> {
     Some(deinterleave_phases(&syms, mode, best.2))
 }
 
+/// Channel samples to keep so that a frame cut off by the end of the buffer is
+/// whole in the next one: Sync 1, dotting and FIW at 1600 sym/s, Sync 2 and data
+/// at the mode's rate, and four sync symbols of slack for where the hunt's
+/// symbol grid falls.
+pub fn frame_samples(mode: FlexMode) -> usize {
+    let head = (64 + 16 + 32 + 4) as f64 * CHANNEL_RATE / BAUD_1600;
+    let data = mode.sym_rate as usize * 25 / 1000 + data_symbols(mode.sym_rate);
+    (head + data as f64 * CHANNEL_RATE / mode.sym_rate as f64) as usize
+}
+
 /// Recover all 4-level FLEX frames from a channel-rate IQ buffer using the
 /// two-clock model. Returns, per sync, the resolved mode, FIW, and the
 /// de-interleaved A/B/C/D phase word buffers — the decode layer then walks each

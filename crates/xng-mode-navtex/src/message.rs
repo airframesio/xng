@@ -89,14 +89,7 @@ pub fn parse(stream: &str) -> NavtexMessage {
     // alphanumeric and B3 B4 are digits (fldigi `detect_header`).
     let body_start = if let Some(hpos) = stream.find("ZCZC") {
         let after = &stream[hpos + 4..];
-        let chars: Vec<char> = after.chars().collect();
-        if chars.len() >= 6
-            && chars[0] == ' '
-            && chars[1].is_ascii_alphanumeric()
-            && chars[2].is_ascii_alphanumeric()
-            && chars[3].is_ascii_digit()
-            && chars[4].is_ascii_digit()
-        {
+        if let Some(chars) = header_chars(after) {
             msg.station = Some(chars[1]);
             msg.subject = Some(chars[2]);
             msg.subject_category = Some(subject_category(chars[2]).to_string());
@@ -125,6 +118,31 @@ pub fn parse(stream: &str) -> NavtexMessage {
 
     msg.text = normalize_text(body);
     msg
+}
+
+/// The space and `B1B2B3B4` that follow `ZCZC`, if `after` starts with a
+/// well-formed set and at least one more character.
+fn header_chars(after: &str) -> Option<[char; 5]> {
+    let mut it = after.chars();
+    let mut c = ['\0'; 5];
+    for slot in &mut c {
+        *slot = it.next()?;
+    }
+    it.next()?;
+    let ok = c[0] == ' '
+        && c[1].is_ascii_alphanumeric()
+        && c[2].is_ascii_alphanumeric()
+        && c[3].is_ascii_digit()
+        && c[4].is_ascii_digit();
+    ok.then_some(c)
+}
+
+/// Byte offsets of every `ZCZC` in `stream` that begins a well-formed header.
+pub(crate) fn headers(stream: &str) -> impl Iterator<Item = usize> + '_ {
+    stream
+        .match_indices("ZCZC")
+        .map(|(at, _)| at)
+        .filter(|at| header_chars(&stream[at + 4..]).is_some())
 }
 
 /// Byte length of the first `n` chars of `s` (header is ASCII, but be
