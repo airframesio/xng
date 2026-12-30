@@ -380,7 +380,7 @@ struct OutputOpts {
     /// Rotate live figures (messages, aircraft, nearest, vessels, drones,
     /// latest) over a screen, e.g. a Divoom Timebox-Evo:
     /// "driver=timebox-evo,address=11:22:33:44:55:66" on Linux, with
-    /// port=/dev/cu.NAME instead of address= on a Mac, or tcp=HOST:PORT.
+    /// or port= or tcp=HOST:PORT instead of address=.
     /// Also brightness=0-100, show=aircraft+latest, seconds=8. Repeatable;
     /// see `xng display` to list, find and try displays
     #[arg(long, value_name = "DISPLAY")]
@@ -848,6 +848,7 @@ fn init_logging(verbose: u8) {
 /// Parse the command line, set up logging and the decode pool, and run the
 /// chosen subcommand.
 fn main() -> anyhow::Result<()> {
+    outputs::display::relay_if_asked();
     let cli = Cli::parse();
     init_logging(cli.verbose);
     tracing::info!("xng v{}", env!("CARGO_PKG_VERSION"));

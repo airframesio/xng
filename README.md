@@ -975,7 +975,7 @@ xng display show --display driver=timebox-evo,address=11:22:33:44:55:66 "HELLO"
 xng listen --mode adsb ... --display driver=timebox-evo,address=11:22:33:44:55:66,show=aircraft+nearest,brightness=40
 ```
 
-On a Mac use `port=/dev/cu.NAME` instead of `address=`. In a station config it
+The address works on Linux and macOS. In a station config it
 is `display = "driver=timebox-evo,..."` under `[outputs]`. Settings, and how
 other programs can use the same displays: [DISPLAYS.md](docs/notes/DISPLAYS.md).
 

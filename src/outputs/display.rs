@@ -4,6 +4,9 @@
 //! apps; this file turns the message stream into cards and carries the
 //! bytes to the screen.
 
+#[cfg(target_os = "macos")]
+mod mac;
+
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -26,6 +29,16 @@ const PACE: Duration = Duration::from_millis(40);
 /// An unchanged card is sent again after this long, in case the connection
 /// died without a sign.
 const RESEND: Duration = Duration::from_secs(60);
+
+/// Longest wait for a display's answer. A Timebox-Evo takes 30 ms.
+const ANSWER: Duration = Duration::from_secs(2);
+
+/// Call first in `main`: on macOS, xng starts itself again to talk to a
+/// Bluetooth display. Returns when this is not such a start.
+pub fn relay_if_asked() {
+    #[cfg(target_os = "macos")]
+    mac::relay_if_asked();
+}
 
 /// One figure a display can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +71,7 @@ impl View {
 /// Where a display's bytes go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Path {
-    /// Bluetooth Classic, straight from this computer (Linux).
+    /// Bluetooth Classic, straight from this computer (Linux, macOS).
     Bluetooth { address: [u8; 6], channel: u8 },
     /// A serial port the system made for the paired display.
     Port(String),
@@ -215,6 +228,7 @@ impl DisplayTarget {
     pub fn show_once(&self, card: &Card) -> anyhow::Result<()> {
         let mut screen = OpenScreen::open(self)?;
         screen.show(&self.frames(card))?;
+        anyhow::ensure!(screen.heard || matches!(screen.link, Conn::Terminal), "{}", NO_ANSWER);
         // Closing at once can cut off what is still on its way.
         if !matches!(screen.link, Conn::Terminal) {
             std::thread::sleep(Duration::from_millis(500));
@@ -521,7 +535,7 @@ async fn play(
 /// reaches the left edge.
 fn start(frames: &[TimedFrame]) -> &TimedFrame {
     let height = xng_display::Canvas::size(&frames[0].frame).1;
-    let at_edge = |f: &&TimedFrame| (0..height).any(|y| f.frame.get(0, y) != Rgb::BLACK);
+    let at_edge = |f: &&TimedFrame| (0..height).any(|y| f.frame.get(0, y) == Rgb::WHITE);
     frames.iter().find(at_edge).unwrap_or(&frames[0])
 }
 
@@ -558,11 +572,15 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, up: &dy
             // An unchanged card is not sent again at once, but a screen that
             // went away must still be noticed.
             let same = shown == frames && sent.elapsed() < RESEND;
+            let silent = s.silent;
             match if same { s.check() } else { s.show(&frames) } {
                 Ok(()) if same => {}
                 Ok(()) => {
                     shown = frames;
                     sent = Instant::now();
+                    if s.silent && !silent {
+                        tracing::warn!("display {name}: {NO_ANSWER}");
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("display {name}: {e:#}; reconnecting");
@@ -585,9 +603,21 @@ enum Conn {
     Fd(unix::Fd),
 }
 
+const NO_ANSWER: &str = if cfg!(target_os = "macos") {
+    "the display took the picture but does not answer, so it may not show it; on a Mac use address= rather than port="
+} else {
+    "the display took the picture but does not answer, so it may not show it"
+};
+
 struct OpenScreen {
     model: Option<&'static Model>,
     link: Conn,
+    /// It has answered since the last look.
+    answer: bool,
+    /// It has answered a picture on this connection.
+    heard: bool,
+    /// It never answered a picture: no use waiting for the next answer.
+    silent: bool,
 }
 
 impl OpenScreen {
@@ -596,7 +626,7 @@ impl OpenScreen {
             Screen::Terminal { .. } => (None, Conn::Terminal),
             Screen::Model(m, path) => (Some(*m), connect(path)?),
         };
-        let mut open = Self { model, link };
+        let mut open = Self { model, link, answer: false, heard: false, silent: false };
         if let (Some(m), Some(b)) = (model, target.brightness) {
             open.send(&m.protocol.brightness(b))?;
         }
@@ -609,8 +639,24 @@ impl OpenScreen {
             std::io::stderr().write_all(terminal_picture(still).as_bytes())?;
             return Ok(());
         };
+        self.check()?;
+        self.answer = false;
         for m in model.protocol.show(frames)? {
             self.send(&m)?;
+        }
+        // A link can take every byte and pass on none. The display answers
+        // each picture it gets.
+        let sent = Instant::now();
+        while !self.answer && !self.silent && sent.elapsed() < ANSWER {
+            std::thread::sleep(Duration::from_millis(10));
+            self.check()?;
+        }
+        if self.answer {
+            self.heard = true;
+        } else if self.heard {
+            anyhow::bail!("no answer any more");
+        } else {
+            self.silent = true;
         }
         Ok(())
     }
@@ -637,8 +683,9 @@ impl OpenScreen {
         Ok(())
     }
 
-    /// Fails when the connection is gone. Drops the display's answers: one
-    /// that is never read from stops listening when its buffer is full.
+    /// Fails when the connection is gone. Notes that the display answered, and
+    /// drops what it said: one that is never read from stops listening when
+    /// its buffer is full.
     fn check(&mut self) -> anyhow::Result<()> {
         let closed = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         let mut buf = [0u8; 512];
@@ -649,7 +696,7 @@ impl OpenScreen {
                 let end = loop {
                     match s.read(&mut buf) {
                         Ok(0) => break Err(closed()),
-                        Ok(_) => {}
+                        Ok(_) => self.answer = true,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
                         Err(e) => break Err(e),
                     }
@@ -658,7 +705,7 @@ impl OpenScreen {
                 end?;
             }
             #[cfg(unix)]
-            Conn::Fd(f) => f.discard_input(&mut buf)?,
+            Conn::Fd(f) => self.answer |= f.discard_input(&mut buf)?,
         }
         Ok(())
     }
@@ -684,9 +731,11 @@ fn connect(path: &Path) -> anyhow::Result<Conn> {
         Path::Port(p) => Ok(Conn::Fd(unix::Fd::open_port(p)?)),
         #[cfg(target_os = "linux")]
         Path::Bluetooth { address, channel } => Ok(Conn::Fd(unix::Fd::connect_rfcomm(*address, *channel)?)),
+        #[cfg(target_os = "macos")]
+        Path::Bluetooth { address, channel } => Ok(Conn::Fd(mac::connect(*address, *channel)?)),
         #[allow(unreachable_patterns)]
         _ => anyhow::bail!(
-            "address= works on Linux only and port= not on Windows; on a Mac use port=/dev/cu.... (see `xng display find`), elsewhere tcp=host:port"
+            "address= works on Linux and macOS, port= not on Windows; elsewhere use tcp=host:port"
         ),
     }
 }
@@ -712,13 +761,73 @@ mod unix {
     use std::fs::File;
     use std::io::{Error, ErrorKind, Read, Result, Write};
     use std::os::fd::AsRawFd;
+    use std::os::fd::OwnedFd;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Child, Command};
     use std::time::{Duration, Instant};
 
-    /// A non-blocking serial port or socket.
-    pub struct Fd(File);
+    /// The first byte a relay sends, once it is connected. Anything else is
+    /// the reason why it is not.
+    pub const READY: u8 = 6;
+
+    /// A non-blocking serial port or socket, and the relay behind it.
+    pub struct Fd(File, #[allow(dead_code)] Option<Relay>);
+
+    /// A process that passes bytes on. It ends when its input does.
+    struct Relay(Child);
+
+    impl Drop for Relay {
+        fn drop(&mut self) {
+            for _ in 0..200 {
+                if !matches!(self.0.try_wait(), Ok(None)) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
 
     impl Fd {
+        /// Start `relay` with a socket as its input and output, and wait
+        /// until it is connected.
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        pub fn through(mut relay: Command) -> anyhow::Result<Self> {
+            let (ours, theirs) = UnixStream::pair()?;
+            ours.set_nonblocking(true)?;
+            relay.stdin(OwnedFd::from(theirs.try_clone()?)).stdout(OwnedFd::from(theirs));
+            // Ctrl-C is for xng, which then still says goodbye to the display.
+            let child = relay.process_group(0).spawn()?;
+            // It holds this process's copies of the relay's end.
+            drop(relay);
+            let mut link = Self(File::from(OwnedFd::from(ours)), Some(Relay(child)));
+            let deadline = Instant::now() + IO_TIMEOUT;
+            let mut said = Vec::new();
+            loop {
+                // One byte: what follows READY is the display's.
+                let mut byte = [0];
+                match link.0.read(&mut byte) {
+                    Ok(0) => break,
+                    Ok(_) if said.is_empty() && byte[0] == READY => return Ok(link),
+                    Ok(_) => said.extend(byte),
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        anyhow::ensure!(Instant::now() < deadline, "no connection: the display does not react");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+            anyhow::ensure!(
+                !said.is_empty(),
+                "no access to Bluetooth: allow it for the program xng runs in (your terminal, say) in System Settings, Privacy & Security, Bluetooth"
+            );
+            anyhow::bail!("{}", String::from_utf8_lossy(&said))
+        }
+
         /// Open a serial port and take it out of terminal mode, which would
         /// change and echo bytes.
         pub fn open_port(path: &str) -> anyhow::Result<Self> {
@@ -740,7 +849,7 @@ mod unix {
                     return Err(Error::last_os_error().into());
                 }
             }
-            Ok(Self(file))
+            Ok(Self(file, None))
         }
 
         /// Connect to a Bluetooth Classic serial port with the kernel's own
@@ -770,7 +879,7 @@ mod unix {
                         Error::last_os_error()
                     );
                 }
-                Self(File::from_raw_fd(fd))
+                Self(File::from_raw_fd(fd), None)
             };
             // The kernel keeps addresses last byte first.
             let mut reversed = address;
@@ -840,14 +949,15 @@ mod unix {
             Ok(())
         }
 
-        /// Read and drop whatever has arrived.
-        pub fn discard_input(&mut self, buf: &mut [u8]) -> Result<()> {
+        /// Read and drop whatever has arrived, and say if that was anything.
+        pub fn discard_input(&mut self, buf: &mut [u8]) -> Result<bool> {
+            let mut any = false;
             loop {
                 match self.0.read(buf) {
                     Ok(0) => return Err(ErrorKind::ConnectionReset.into()),
-                    Ok(_) => {}
+                    Ok(_) => any = true,
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(any),
                     Err(e) => return Err(e),
                 }
             }
@@ -1110,14 +1220,74 @@ mod tests {
 
     #[test]
     fn the_terminal_shows_a_scrolling_text_from_its_start() {
-        // Two pixels per step on the second one.
-        for size in ["16x16", "35x31"] {
+        // Two pixels per step on the second one; on the third the icon is at
+        // the edge as well.
+        for size in ["16x16", "35x31", "8x15"] {
             let target: DisplayTarget = format!("driver=terminal,size={size}").parse().unwrap();
             let frames = target.frames(&Card { value: "HELLO KEVIN AND MORE".into(), ..Default::default() });
             let white = |f: &TimedFrame, x| (0..xng_display::Canvas::size(&f.frame).1).any(|y| f.frame.get(x, y) == Rgb::WHITE);
             let n = frames.iter().position(|f| std::ptr::eq(f, start(&frames))).unwrap();
             assert!(white(&frames[n], 0) && !white(&frames[n - 1], 0), "{size}: {n}");
         }
+    }
+
+    #[test]
+    fn a_display_that_stops_answering_is_an_error_and_a_silent_one_is_known() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target: DisplayTarget = format!("driver=timebox-evo,tcp={}", server.local_addr().unwrap()).parse().unwrap();
+        let frames = target.frames(&Card::default());
+
+        let mut open = OpenScreen::open(&target).unwrap();
+        let (mut screen, _) = server.accept().unwrap();
+        screen.write_all(&[1, 6, 0]).unwrap(); // an old answer does not count
+        std::thread::sleep(Duration::from_millis(50));
+        open.show(&frames).unwrap();
+        assert!(open.silent && !open.heard);
+        let again = Instant::now();
+        open.show(&frames).unwrap();
+        assert!(again.elapsed() < ANSWER, "waited for a display known to be silent");
+        assert!(target.show_once(&Card::default()).is_err(), "nobody answered");
+
+        let mut open = OpenScreen::open(&target).unwrap();
+        drop(server.accept().unwrap()); // show_once's
+        let (mut screen, _) = server.accept().unwrap();
+        let answers = std::thread::spawn(move || {
+            screen.read(&mut [0; 4096]).unwrap();
+            screen.write_all(&[1, 6, 0]).unwrap();
+            screen // open, but silent from now on
+        });
+        open.show(&frames).unwrap();
+        assert!(open.heard);
+        let _screen = answers.join().unwrap();
+        assert!(open.show(&frames).is_err());
+    }
+
+    /// The macOS way, with a shell as the relay.
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_passes_bytes_says_why_not_and_ends_with_the_connection() {
+        let sh = |script: &str| {
+            let mut c = std::process::Command::new("sh");
+            c.args(["-c", script]);
+            unix::Fd::through(c)
+        };
+        let mut link = sh(r"printf '\006'; cat").unwrap();
+        link.write_all(b"hello").unwrap();
+        let start = Instant::now();
+        while !link.discard_input(&mut [0; 64]).unwrap() {
+            assert!(start.elapsed() < Duration::from_secs(5), "no echo");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let start = Instant::now();
+        drop(link);
+        assert!(start.elapsed() < Duration::from_secs(1), "cat was not told to end");
+
+        let mut link = sh(r"printf '\006'").unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(link.discard_input(&mut [0; 64]).is_err(), "the relay ended");
+        let reason = |script| sh(script).err().unwrap().to_string();
+        assert_eq!(reason("printf 'it is off'; exit 1"), "it is off");
+        assert!(reason("kill -9 $$").contains("Privacy"));
     }
 
     /// A pseudo-terminal stands in for the serial port of a paired display:
