@@ -836,7 +836,7 @@ mod unix {
             }
             anyhow::ensure!(
                 !said.is_empty(),
-                "no access to Bluetooth: allow it for the program xng runs in (your terminal, say) in System Settings, Privacy & Security, Bluetooth"
+                "macOS refused access to Bluetooth, which depends on the program that started xng: start it from Terminal, and allow Terminal under Privacy & Security, Bluetooth"
             );
             anyhow::bail!("{}", String::from_utf8_lossy(&said))
         }
