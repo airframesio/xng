@@ -226,7 +226,7 @@ jobs:
           # --target makes the tag when the run was started by hand; an
           # existing tag is used as it is.
           gh release create "$TAG" dist/* \
-            --title "xng-mini ${TAG#mini-v}" \
+            --title "xng-mini and Airwaves OS Mini ${TAG#mini-v}" \
             --notes-file notes.md \
             --target "$GITHUB_SHA" \
             --latest=false

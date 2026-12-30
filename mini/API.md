@@ -117,12 +117,15 @@ Received frames and `#` status lines appear between them.
 ### `system/info`
 
 ```json
-{"product": "Airframes Decoder", "device_id": "e4b0638ad404", "device_name": "Roof",
- "hostname": "airframes-8ad404", "board": "LilyGo T-Display S3 Long", "firmware": "0.1.0",
+{"product": "Airframes Decoder", "edition": "airwaves-os-mini", "product_name": "Airwaves OS Mini",
+ "device_id": "e4b0638ad404", "device_name": "Roof", "hostname": "airframes-8ad404", "board": "LilyGo T-Display S3 Long", "firmware": "0.1.0",
  "uptime_seconds": 4711, "output": "lines", "auth": "signature", "mode": "network",
  "radios": {"wifi": true, "wifi_5ghz": false, "bluetooth": true, "sx1262": true}}
 ```
 
+- `edition`: `airwaves-os-mini` for boards with a settings page, `xng-mini` for those
+  that only decode or pass on. Fixed for each image. Show `product_name` as it is.
+- `product` is the same for all of them.
 - `mode`: `listen`, `network` (it joins one) or `setup`.
 - `output`: `lines` (see [Reading what it receives](#reading-what-it-receives)).
 - `auth`: `signature`. Changes over a network must be signed.
@@ -141,20 +144,42 @@ A list of what this board's radios can receive:
 `group` is `aviation`, `marine` or `other`. `channels` is used when a job names
 none. `max_channels` is 0 when the radio finds its own way.
 
+Some modes have one more thing to set, in `options`:
+
+```json
+{"id": "meshtastic", "label": "Meshtastic", "radio": "sx1262",
+ "channels": [906875000], "max_channels": 1, "choices": [{"hz": 906875000, "label": "US"}, ...],
+ "options": [{"id": "preset", "label": "Preset", "default": "long-fast", "choices": [
+   {"value": "long-fast", "label": "LongFast", "channels": [{"hz": 906875000, "label": "US"}, ...]},
+   {"value": "short-fast", "label": "ShortFast", "channels": [{"hz": 918875000, "label": "US"}, ...]}]}]}
+```
+
+A choice with `channels` of its own has them in place of the mode's `choices`.
+
+| Mode | Radio | Option |
+|---|---|---|
+| `rid-wifi`, `wifi-drones` | Wi-Fi | `channel`: `hop` or a channel number, 5 GHz ones where the board has it |
+| `rid-bt`, `ble` | Bluetooth | |
+| `fanet`, `ads-l`, `ais`, `meshcore`, `aprs-lora`, `atcs` | SX1262 | |
+| `meshtastic` | SX1262 | `preset` |
+| `pocsag` | SX1262 | `speed`, in bit/s |
+
 ### `config`
 
 ```json
 {"name": "Roof",
- "jobs": [{"mode": "rid-wifi", "channels": []}, {"mode": "rid-bt", "channels": []},
-          {"mode": "meshtastic", "channels": [869525000]}],
+ "jobs": [{"mode": "rid-wifi", "channels": [], "options": {"channel": "hop"}},
+          {"mode": "rid-bt", "channels": []},
+          {"mode": "meshtastic", "channels": [869525000], "options": {"preset": "long-fast"}}],
  "wifi": {"join": true, "ssid": "home", "password_set": true, "stream": false}}
 ```
 
 - `name`: up to 40 characters. Empty: the board's model and the end of its ID.
 - `jobs`: at least one, at most one per radio; all run at once. Send the whole
-  list. A `channels` entry is in Hz, between 150 and 960 MHz for the SX1262.
-- `wifi.join`: join this network. Remote ID over Wi-Fi is then heard only on
-  that network's channel.
+  list. A `channels` entry is in Hz, between 150 and 960 MHz for the SX1262; it
+  need not be one of the choices. An option you leave out gets its default.
+- `wifi.join`: join this network. The Wi-Fi radio then hears drones only on
+  that network's channel, whatever its `channel` option says.
 - `wifi.password`: write only. 8 to 63 characters, or empty for an open network.
 - `wifi.stream`: offer the lines on TCP port 4164.
 

@@ -190,6 +190,7 @@ fn receives_gfsk_packets_of_a_fixed_length() {
         bit_rate: 100_000,
         deviation_hz: 50_000,
         filter: FskFilter::Khz234,
+        preamble: true,
         sync_word: &[0x99, 0x95, 0xA6],
         payload_len: 50,
     };
@@ -206,4 +207,22 @@ fn receives_gfsk_packets_of_a_fixed_length() {
         c.irq = IRQ_RX_DONE;
     }
     assert_eq!(r.poll(&mut [0; 255]), Ok(Some(Packet { len: 2, rssi_dbm: -90, snr_db: None })));
+}
+
+#[test]
+fn slow_gfsk_without_a_preamble() {
+    let (c, mut r) = radio(Chip::default());
+    let config = FskConfig {
+        frequency_hz: 161_975_000,
+        bit_rate: 512,
+        deviation_hz: 2_400,
+        filter: FskFilter::Khz19,
+        preamble: false,
+        sync_word: &[0x33, 0x33],
+        payload_len: 64,
+    };
+    r.listen(&Config::Fsk(config)).unwrap();
+    // 32 * 32 MHz / 512 bit/s = 2,000,000; 2.4 kHz * 2^25 / 32 MHz = 2516.
+    assert_eq!(sent(&c, op::SET_MODULATION), [0x8B, 0x1E, 0x84, 0x80, 9, 0x1D, 0, 0x09, 0xD4]);
+    assert_eq!(sent(&c, op::SET_PACKET_PARAMS), [0x8C, 0, 32, 0, 16, 0, 0, 64, 1, 0]);
 }

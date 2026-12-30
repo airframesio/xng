@@ -11,7 +11,7 @@ use esp_println::println;
 use serde_json::{json, Value};
 use xng_mini_core::api::{Api, Board, Start};
 use xng_mini_core::join::{self, Found, Join};
-use xng_mini_core::modes::{Mode, Radio};
+use xng_mini_core::modes::{Radio, Task};
 use xng_mini_core::Settings;
 
 /// Lines kept for the settings page and for whoever reads them over the
@@ -49,8 +49,6 @@ impl Log {
     }
 }
 
-type Job = Option<(&'static Mode, Option<u32>)>;
-
 pub struct State {
     /// Different after every start: the counters began again.
     boot: u32,
@@ -62,7 +60,7 @@ pub struct State {
     /// Per radio, by `Radio as usize`: why it is not listening.
     trouble: [RefCell<Option<String>>; 3],
     /// Per radio: what it should listen for.
-    jobs: Cell<[Job; 3]>,
+    jobs: Cell<[Option<Task>; 3]>,
     /// The address on a joined network.
     pub address: Cell<Option<[u8; 4]>>,
     pub join: Cell<Join>,
@@ -131,7 +129,7 @@ impl State {
         }
     }
 
-    pub fn job(&self, radio: Radio) -> Job {
+    pub fn job(&self, radio: Radio) -> Option<Task> {
         self.jobs.get()[radio as usize]
     }
 
@@ -168,7 +166,7 @@ impl State {
     /// go out.
     fn after(&self, restart: Option<Start>) {
         let api = self.api.borrow();
-        self.jobs.set([Radio::Wifi, Radio::Bluetooth, Radio::Sx1262].map(|r| api.settings().job(crate::board::RADIOS, r)));
+        self.jobs.set([Radio::Wifi, Radio::Bluetooth, Radio::Sx1262].map(|r| api.settings().task(crate::board::RADIOS, r)));
         if let Some(start) = restart {
             self.restart.set(Some((Instant::now() + embassy_time::Duration::from_millis(700), start)));
         }

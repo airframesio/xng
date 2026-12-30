@@ -1,9 +1,13 @@
-# xng-mini
+# xng-mini and Airwaves OS Mini
 
 Firmware that turns a small microcontroller board into a receiver. Most boards
 receive with their own radio, or with an SX1262, and send each frame to xng, which
 decodes it, shows it and feeds it on. An ESP32-P4 with an RTL-SDR decodes by
 itself.
+
+Images with a settings page, and perhaps a screen, are called **Airwaves OS Mini**.
+Those that only receive and decode are **xng-mini**. They are built from the same
+code and released together.
 
 It lives in the xng repository to share xng's parsers and decoders, but it is a
 separate product: its own Cargo workspace, version and [releases](#releasing), with
@@ -16,21 +20,37 @@ drivers are tested on a computer.
 
 ## Boards
 
+The first four are Airwaves OS Mini, the ESP32-P4 ones xng-mini.
+
 | Image | Board | Receives |
 |---|---|---|
-| `esp32-c5-devkitc-1` | ESP32-C5-DevKitC-1 | Remote ID on 2.4 and 5 GHz Wi-Fi and on Bluetooth |
-| `esp32-s3-devkitc-1` | ESP32-S3-DevKitC-1 | Remote ID on 2.4 GHz Wi-Fi and Bluetooth |
+| `esp32-c5-devkitc-1` | ESP32-C5-DevKitC-1 | Drones on 2.4 and 5 GHz Wi-Fi and on Bluetooth |
+| `esp32-s3-devkitc-1` | ESP32-S3-DevKitC-1 | Drones on 2.4 GHz Wi-Fi and Bluetooth |
 | `lilygo-t-display-s3-long` | LilyGo T-Display S3 Long | The same, and one SX1262 mode if a module is wired to it |
 | `heltec-wifi-lora-32-v3` | Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262) | The same, and one SX1262 mode |
 | `esp32-p4-function-ev` | ESP32-P4-Function-EV-Board + SX1262 module | One SX1262 mode |
 | `esp32-p4-rtl-sdr-rev1`, `-rev3` | ESP32-P4-Function-EV-Board + RTL-SDR on its USB port | See [below](#esp32-p4-with-an-rtl-sdr) |
 
-| Radio | Modes |
-|---|---|
-| Wi-Fi | Drone Remote ID: beacons, Wi-Fi Aware (NAN) and the French national beacon |
-| Bluetooth | Drone Remote ID: Bluetooth 4, and Bluetooth 5 with long range |
-| SX1262, one at a time | FANET, ADS-L (M-band), Meshtastic (LongFast), MeshCore |
+Each radio does one of these at a time:
 
+| Radio | Mode | |
+|---|---|---|
+| Wi-Fi | Drone Remote ID | Beacons, Wi-Fi Aware (NAN) and the French national beacon |
+| | Drones by ID or maker | Also drones without Remote ID whose network has a drone maker's name or address, such as Parrot, DJI or Yuneec |
+| Bluetooth | Drone Remote ID | Bluetooth 4, and Bluetooth 5 with long range |
+| | All Bluetooth LE devices | Every advertisement, Remote ID included |
+| SX1262 | FANET, ADS-L (M-band) | Paragliders, gliders and other light aircraft |
+| | AIS | Ships, on channel A or B |
+| | Meshtastic | Presets LongFast, MediumSlow, MediumFast, ShortSlow and ShortFast |
+| | MeshCore, APRS over LoRa | |
+| | POCSAG | Pagers at 512, 1200 or 2400 bit/s |
+| | ATCS | North American railroads. Frames of up to 24 blocks; longer ones are lost |
+
+- **An SX1262 module is made for one band.** Its filter and antenna are usually for
+  868 or 915 MHz: good for FANET, ADS-L, Meshtastic, MeshCore and ATCS. AIS (162 MHz)
+  and APRS and pagers (around 433 to 440 MHz, pagers also elsewhere) need a module
+  and antenna for those bands.
+- **The Wi-Fi radio goes round the channels drones use**, or stays on one you choose.
 - **All radios work at once.** Wi-Fi and Bluetooth share one antenna and take turns:
   with both on, Bluetooth gets about a fifth of the time. Turn one off to give the
   other all of it.
@@ -66,11 +86,11 @@ DIO1 is not used. The module's DIO2 must drive its RF switch. A crystal and a
 
 ## Use
 
-Flash an image from an [xng-mini release](https://github.com/airframesio/xng/releases?q=mini-v&expanded=true)
+Flash an image from a [release](https://github.com/airframesio/xng/releases?q=mini-v&expanded=true)
 with [espflash](https://github.com/esp-rs/espflash):
 
 ```bash
-espflash write-bin 0x0 xng-mini-0.1.0-esp32-c5-devkitc-1.bin
+espflash write-bin 0x0 airwaves-os-mini-0.1.0-esp32-c5-devkitc-1.bin
 ```
 
 Then give xng the serial port (`/dev/ttyACM0` or `/dev/ttyUSB0` on Linux,
@@ -98,7 +118,7 @@ network:
 
   ```text
   GET /api/v1/key
-  PUT /api/v1/config {"jobs":[{"mode":"rid-wifi"},{"mode":"rid-bt"},{"mode":"meshtastic","channels":[869525000]}]}
+  PUT /api/v1/config {"jobs":[{"mode":"rid-wifi"},{"mode":"rid-bt"},{"mode":"meshtastic","channels":[869525000],"options":{"preset":"long-fast"}}]}
   ```
 
 - **On your own network**, once it has joined it, at `http://airframes-xxxxxx.local/`.
@@ -110,7 +130,7 @@ On your network the board can also send its lines to xng:
 nc airframes-xxxxxx.local 4164 | xng extern --format mini --http 0.0.0.0:8080
 ```
 
-While it is joined, it hears Remote ID over Wi-Fi only on that network's channel, so
+While it is joined, its Wi-Fi radio hears drones only on that network's channel, so
 prefer USB where Wi-Fi drones matter. Flashing a newer image keeps the settings.
 
 [`API.md`](API.md) describes the interface for apps.
@@ -121,15 +141,21 @@ One line per frame, at 115200 baud, on the chip's own USB port if a host is
 connected there and on UART0 otherwise:
 
 ```text
-# xng-mini 0.1.0 Heltec WiFi LoRa 32 V3
+# Airwaves OS Mini 0.1.0 Heltec WiFi LoRa 32 V3
 wifi_beacon 208 mac=84:cc:a8:60:43:24 rssi=-71 freq=2437000000 f0190500...
 wifi_france mac=84:cc:a8:60:43:24 rssi=-70 freq=2437000000 0101...
 bt_long_range 5 mac=84:cc:a8:60:43:24 rssi=-66 f0190500...
 fanet rssi=-97 snr=7.5 freq=868200000 sf=7 bw=250000 4111ce03...
 ads_l rssi=-97 freq=868200000 0057ee00...
+ais rssi=-97 freq=161975000 04577fe2...
+pocsag rssi=-97 freq=439987500 baud=1200 4b5a3cc9...
+wifi_drone mac=84:cc:a8:60:43:24 rssi=-60 freq=2437000000 80000000...
+bt_adv mac=84:cc:a8:60:43:24 addr=random adv=legacy rssi=-66 020106...
 ```
 
-`meshtastic` and `meshcore` lines look like `fanet` ones. Lines that start with `#`
+`meshtastic`, `meshcore` and `aprs_lora` lines look like `fanet` ones, `atcs` like
+`ads_l`. A drone known only by its maker is sent every 5 seconds, an unchanged
+Bluetooth advertisement every 10. Lines that start with `#`
 are status, and those with `@` answer a request. An unchanged Remote ID frame is sent at most once a second, or a
 little more often when more than 64 different ones are around. The
 Remote ID lines are those of `xng extern --format odid`.
@@ -158,7 +184,7 @@ from an Airframes app or with [`API.md`](API.md). It can feed Airframes directly
 
 | Path | What |
 |---|---|
-| `crates/xng-mini-core` | Finding Remote ID, the serial lines, the settings and the management interface. No chip code |
+| `crates/xng-mini-core` | The modes, finding Remote ID, the serial lines, the settings and the management interface. No chip code |
 | `crates/xng-mini-screen` | What a board's own screen shows. Drawn with xng's `xng-display` |
 | `crates/xng-mini-sx1262` | Receive-only SX1262 driver over `embedded-hal` |
 | `firmware` | The program for boards that send lines, in Rust without an operating system; the boards are in `board.rs` |
@@ -201,7 +227,8 @@ cargo test --release -p xng-mini-sdr --test recordings --test memory -- --ignore
 
 ## Releasing
 
-xng-mini is released when it has something to release, whatever xng is doing.
+Both names share one version, and are released when there is something to release,
+whatever xng is doing.
 
 1. Set the version in `Cargo.toml` (`[workspace.package]`), run `cargo check`
    to update `Cargo.lock`, and write `releases/mini-vX.Y.Z.md`. Merge that.

@@ -9,20 +9,23 @@ cat <<EOF
 
 ## Images
 
+Images with a settings page are **Airwaves OS Mini**; those that only decode are
+**xng-mini**.
+
 | Image | For |
 |---|---|
-$(jq -r --arg v "${tag#mini-v}" '.[] | "| `xng-mini-\($v)-\(.image).bin` | \(.about) |"' images.json)
+$(jq -r --arg v "${tag#mini-v}" '.[] | "| `\(.product)-\($v)-\(.image).bin` | \(.about) |"' images.json)
 
 Each image holds the boot loader, partition table and firmware, and is written
 at address 0:
 
 \`\`\`bash
-espflash write-bin 0x0 xng-mini-${tag#mini-v}-<image>.bin
+espflash write-bin 0x0 <image>
 \`\`\`
 
 Then let xng read the board's serial port. Wiring, ports and the line format
 are in the [xng-mini README](https://github.com/airframesio/xng/blob/$tag/mini/README.md).
 
-xng-mini has its own version and schedule; for xng itself see the
+Both have their own version and schedule; for xng itself see the
 [latest xng release](https://github.com/airframesio/xng/releases/latest).
 EOF

@@ -2,14 +2,19 @@
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>xng-mini</title>
+<title>Airwaves OS Mini</title>
 <style>
-  :root { color-scheme: light dark; --ink: #14202b; --dim: #5a6b7b; --line: #d5dde4; --back: #f3f6f8; --card: #fff; --accent: #0a66b7; --on-accent: #fff; --bad: #b3261e; --good: #1d7a3c }
-  @media (prefers-color-scheme: dark) { :root { --ink: #e8eef3; --dim: #9aabba; --line: #30404e; --back: #0d151c; --card: #16212b; --accent: #6bb5f5; --on-accent: #08121a; --bad: #ff9a91; --good: #7ad397 } }
+  /* The look of Airwaves OS: amber on near-black. */
+  :root { color-scheme: light dark; --ink: #171b24; --dim: #5d6473; --line: #dcdee4; --back: #f5f4f1; --card: #fff; --accent: #a94f05; --on-accent: #fff; --bad: #b3261e; --good: #1d7a3c }
+  @media (prefers-color-scheme: dark) { :root { --ink: #ece5d6; --dim: #9aa0af; --line: #2d333f; --back: #070a10; --card: #11151d; --accent: #ffa14f; --on-accent: #1d0f02; --bad: #ff9a91; --good: #7ad397 } }
   * { box-sizing: border-box }
   [hidden] { display: none !important }
   body { margin: 0; background: var(--back); color: var(--ink); font: 16px/1.45 system-ui, sans-serif }
   main { max-width: 34rem; margin: 0 auto; padding: 1.25rem 1rem 6rem }
+  header { background: #070a10; color: #ece5d6; border-bottom: 1px solid #2d333f }
+  header div { max-width: 34rem; margin: 0 auto; padding: .9rem 1rem; display: flex; align-items: center; gap: .9rem }
+  header svg { flex: none; height: 2rem; fill: #ffa14f } header circle { fill: #ffc372 }
+  header b { font: 700 .95rem ui-monospace, Menlo, Consolas, monospace; letter-spacing: .22em; text-transform: uppercase } header i { font-style: normal; color: #ffc372 }
   h1 { font-size: 1.4rem; margin: 0; overflow-wrap: anywhere }
   h2 { font-size: 1rem; margin: 0 0 .75rem }
   section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-top: 1rem }
@@ -32,15 +37,16 @@
   pre { margin: .75rem 0 0; font-size: .75rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
   dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: inherit; max-width: 22rem; width: calc(100% - 2rem) } dialog::backdrop { background: #0008 }
 </style>
+<header><div><svg viewBox="0 0 28 10.6" aria-hidden="true"><path d="M3 0h2v2h-2zM1 2h2v2h-2zM0 3.3h1v4h-1zM1 6.7h2v2h-2zM3 8.6h2v2h-2zM9 0h2v2h-2zM7 2h2v2h-2zM6 3.3h1v4h-1zM7 6.7h2v2h-2zM9 8.6h2v2h-2zM17 0h2v2h-2zM19 2h2v2h-2zM21 3.3h1v4h-1zM19 6.7h2v2h-2zM17 8.6h2v2h-2zM23 0h2v2h-2zM25 2h2v2h-2zM27 3.3h1v4h-1zM25 6.7h2v2h-2zM23 8.6h2v2h-2z"/><circle cx="14" cy="5.5" r="1.1"/></svg><b>Airwaves <i>OS Mini</i></b></div></header>
 <main>
-  <h1 id="title">xng-mini</h1>
+  <h1 id="title">Airwaves OS Mini</h1>
   <p id="about">Loading…</p>
   <form id="form" hidden>
     <section id="radios"><h2>What to receive</h2></section>
     <section id="network" hidden>
       <h2>Your Wi-Fi network</h2>
       <label class="check"><input type="checkbox" id="join">Join it, to manage the board from your network</label>
-      <p id="joinnote">While joined, Remote ID over Wi-Fi is heard only on that network's channel. Bluetooth and the SX1262 are not affected.</p>
+      <p id="joinnote">While joined, the Wi-Fi radio hears drones only on that network's channel. Bluetooth and the SX1262 are not affected.</p>
       <div id="access">
         <label id="near" hidden>Network<select id="networks"></select></label>
         <label id="other">Name<input id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
@@ -133,29 +139,55 @@ function say(message, kind = "") { $("said").textContent = message; $("said").cl
 
 const RADIOS = { wifi: "Wi-Fi radio", bluetooth: "Bluetooth radio", sx1262: "SX1262 radio" };
 const option = (value, label) => new Option(label, value);
+const OTHER = "other";
 const mhz = hz => (hz / 1e6).toFixed(3).replace(/\.?0+$/, "") + " MHz";
 function drawRadios() {
   for (const [radio, title] of Object.entries(RADIOS)) {
     const mine = modes.filter(m => m.radio === radio);
     if (!mine.length) continue;
-    const pick = document.createElement("select"), where = document.createElement("select");
-    pick.id = radio; where.id = radio + "-hz";
-    pick.append(...mine.map(m => option(m.id, m.label)), option("", "Nothing"));
-    const label = document.createElement("label"), channel = document.createElement("label");
-    label.append(title, pick); channel.append("Region", where);
-    const job = config.jobs.find(j => mine.some(m => m.id === j.mode));
-    const channels = hz => {
-      const choices = mine.find(m => m.id === pick.value)?.choices || [];
-      channel.hidden = !choices.length;
-      where.replaceChildren(...choices.map(c => option(c.hz, `${c.label}, ${mhz(c.hz)}`)));
-      if (hz && !choices.some(c => c.hz === hz)) where.append(option(hz, mhz(hz)));
-      if (hz) where.value = hz;
+    const make = (id, title) => {
+      const label = document.createElement("label"), pick = document.createElement("select"), name = document.createElement("span");
+      pick.id = id; name.textContent = title; label.append(name, pick);
+      return { label, pick, name };
     };
-    pick.value = job ? job.mode : "";
-    channels(job?.channels[0]);
-    pick.onchange = () => channels();
-    $("radios").append(label, channel);
+    const mode = make(radio, title), setting = make(radio + "-option", ""), where = make(radio + "-hz", "Frequency");
+    const typed = document.createElement("label"), box = document.createElement("input");
+    box.id = radio + "-mhz"; box.type = "number"; box.min = 150; box.max = 960; box.step = "any"; typed.append("Frequency in MHz", box);
+    const ownFrequency = () => { typed.hidden = where.label.hidden || where.pick.value !== OTHER; box.required = !typed.hidden; };
+    mode.pick.append(...mine.map(m => option(m.id, m.label)), option("", "Nothing"));
+    const job = config.jobs.find(j => mine.some(m => m.id === j.mode));
+    const chosen = () => mine.find(m => m.id === mode.pick.value);
+    // A mode's option, such as a preset, can have frequencies of its own.
+    const drawWhere = hz => {
+      const m = chosen(), o = m?.options?.[0], before = where.pick.selectedOptions[0]?.dataset.label;
+      const choices = o?.choices.find(c => c.value === setting.pick.value)?.channels || m?.choices || [];
+      where.label.hidden = !choices.length;
+      where.pick.replaceChildren(...choices.map(c => { const x = option(c.hz, `${c.label}, ${mhz(c.hz)}`); x.dataset.label = c.label; return x; }));
+      if (choices.length) where.pick.append(option(OTHER, "Another frequency"));
+      const same = choices.find(c => c.label === before);
+      if (hz && !choices.some(c => c.hz === hz)) { where.pick.value = OTHER; box.value = hz / 1e6; }
+      else if (hz || same) where.pick.value = hz || same.hz;
+      ownFrequency();
+    };
+    const drawOption = value => {
+      const o = chosen()?.options?.[0];
+      setting.label.hidden = !o;
+      setting.name.textContent = o?.label || ""; setting.pick.dataset.id = o?.id || "";
+      setting.pick.replaceChildren(...(o?.choices || []).map(c => option(c.value, c.label)));
+      if (o) setting.pick.value = value || o.default;
+    };
+    mode.pick.value = job ? job.mode : "";
+    drawOption(Object.values(job?.options || {})[0]); drawWhere(job?.channels[0]);
+    mode.pick.onchange = () => { drawOption(); drawWhere(); };
+    setting.pick.onchange = () => drawWhere();
+    where.pick.onchange = ownFrequency;
+    $("radios").append(mode.label, setting.label, where.label, typed);
   }
+}
+/** What the form says a radio should do. */
+function jobOf(radio) {
+  const at = $(radio + "-hz").value, where = at === OTHER ? Math.round($(radio + "-mhz").value * 1e6) : +at, o = $(radio + "-option");
+  return { mode: $(radio).value, channels: where ? [where] : [], options: o.value ? { [o.dataset.id]: o.value } : {} };
 }
 // The board lists the networks it can hear; any other name can be typed.
 function drawNetworks({ networks }) {
@@ -195,7 +227,7 @@ async function joined() {
 }
 function draw() {
   document.title = $("title").textContent = info.device_name;
-  $("about").textContent = `${info.board}, xng-mini ${info.firmware}` + (setup() ? ". Setup mode: receiving pauses until you save or restart." : "");
+  $("about").textContent = `${info.board}, ${info.product_name} ${info.firmware}` + (setup() ? ". Setup mode: receiving pauses until you save or restart." : "");
   drawRadios();
   $("name").value = config.name; $("name").placeholder = info.device_name;
   if (config.wifi) {
@@ -215,7 +247,7 @@ $("form").onsubmit = async e => {
   e.preventDefault();
   $("save").disabled = true; say("Saving…");
   try {
-    const jobs = Object.keys(RADIOS).filter(r => $(r)?.value).map(r => ({ mode: $(r).value, channels: $(r + "-hz").value ? [+$(r + "-hz").value] : [] }));
+    const jobs = Object.keys(RADIOS).filter(r => $(r)?.value).map(jobOf);
     const change = { name: $("name").value.trim(), jobs };
     if (config.wifi) {
       change.wifi = { join: $("join").checked, stream: $("stream").checked };

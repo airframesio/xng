@@ -32,6 +32,16 @@ pub enum Start {
     Setup,
 }
 
+/// Its ID and name for people. With a settings page it is an Airwaves OS Mini,
+/// without one an xng-mini.
+pub const fn product(radios: Radios) -> (&'static str, &'static str) {
+    if radios.wifi {
+        ("airwaves-os-mini", "Airwaves OS Mini")
+    } else {
+        ("xng-mini", "xng-mini")
+    }
+}
+
 /// What the board is.
 pub struct Info {
     pub version: &'static str,
@@ -177,6 +187,8 @@ impl Api {
             "device_id": i.id,
             "device_name": self.name(),
             "hostname": i.hostname(),
+            "edition": product(i.radios).0,
+            "product_name": product(i.radios).1,
             "board": i.board,
             "firmware": i.version,
             "uptime_seconds": board.now_ms() / 1000,
@@ -197,7 +209,7 @@ impl Api {
         v["restart_needed"] = self.restart_needed.into();
         for (key, radio) in [("wifi", Radio::Wifi), ("bluetooth", Radio::Bluetooth), ("sx1262", Radio::Sx1262)] {
             if self.info.radios.have(radio) {
-                let job = self.settings.job(self.info.radios, radio);
+                let job = self.settings.task(self.info.radios, radio);
                 let error = board.trouble(radio).filter(|_| job.is_some());
                 let state = match (&job, &error) {
                     (None, _) => "off",
@@ -205,7 +217,7 @@ impl Api {
                     _ if radio != Radio::Sx1262 && self.info.mode == "setup" => "paused",
                     _ => "listening",
                 };
-                v["radios"][key] = json!({ "state": state, "mode": job.map(|(m, _)| m.id), "error": error });
+                v["radios"][key] = json!({ "state": state, "mode": job.map(|t| t.mode.id), "error": error });
             }
         }
         v
@@ -253,19 +265,34 @@ impl Api {
 }
 
 fn modes(radios: Radios) -> Value {
-    let one = |m: &crate::modes::Mode| {
-        let hz = |c: &crate::modes::Channel| c.config.frequency_hz();
-        json!({
+    use crate::modes::{Channel, Choice, Mode};
+    let hz = |c: &Channel| c.config.frequency_hz();
+    let list = |c: &[Channel]| c.iter().map(|c| json!({ "hz": hz(c), "label": c.label })).collect::<Vec<_>>();
+    let one = |m: &'static Mode| {
+        let channels = m.task().channels();
+        let mut v = json!({
             "id": m.id,
             "label": m.label,
             "group": m.group,
-            "channels": m.channels.first().map(hz).into_iter().collect::<Vec<_>>(),
-            "max_channels": m.channels.len().min(1),
+            "channels": channels.first().map(hz).into_iter().collect::<Vec<_>>(),
+            "max_channels": channels.len().min(1),
             "needs": null,
             "feeds_airframes": false,
             "radio": match m.radio { Radio::Wifi => "wifi", Radio::Bluetooth => "bluetooth", Radio::Sx1262 => "sx1262" },
-            "choices": m.channels.iter().map(|c| json!({ "hz": hz(c), "label": c.label })).collect::<Vec<_>>(),
-        })
+            "choices": list(channels),
+        });
+        if let Some(o) = m.option {
+            let choice = |c: &Choice| {
+                let mut v = json!({ "value": c.value, "label": c.label });
+                if !c.channels.is_empty() {
+                    v["channels"] = list(c.channels).into();
+                }
+                v
+            };
+            let mine = o.choices.iter().filter(|c| radios.wifi_5ghz || !c.needs_5ghz());
+            v["options"] = json!([{ "id": o.id, "label": o.label, "default": o.choices[0].value, "choices": mine.map(choice).collect::<Vec<_>>() }]);
+        }
+        v
     };
     radios.modes().map(one).collect()
 }
@@ -425,10 +452,19 @@ mod tests {
         let (mut a, mut f) = (api(), Fake::default());
         let i = ask(&mut a, &mut f, Via::Network, "GET", "/api/v1/system/info", "", "").body;
         assert_eq!((&i["product"], &i["hostname"], &i["device_name"]), (&json!("Airframes Decoder"), &json!("airframes-8ad404"), &json!("Test D404")));
+        assert_eq!((&i["edition"], &i["product_name"]), (&json!("airwaves-os-mini"), &json!("Airwaves OS Mini")));
+        assert_eq!(product(Radios { sx1262: true, ..Default::default() }).0, "xng-mini");
         let m = ask(&mut a, &mut f, Via::Network, "GET", "/api/v1/modes", "", "").body;
-        assert_eq!((m.as_array().unwrap().len(), &m[2]["id"], &m[2]["channels"]), (6, &json!("fanet"), &json!([868_200_000])));
+        let one = |id: &str| m.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
+        assert_eq!((&one("fanet")["channels"], one("fanet").get("options")), (&json!([868_200_000]), None));
+        let o = &one("pocsag")["options"][0];
+        assert_eq!((&o["id"], &o["default"], o["choices"].as_array().unwrap().len()), (&json!("speed"), &json!("1200"), 3));
+        assert_eq!((&o["choices"][1]["channels"][0]["hz"], &one("pocsag")["max_channels"]), (&json!(439_987_500), &json!(1)));
+        // This board has no 5 GHz.
+        let wifi = &one("rid-wifi")["options"][0]["choices"];
+        assert_eq!((wifi.as_array().unwrap().last().unwrap()), &json!({ "value": "11", "label": "11" }));
         let c = ask(&mut a, &mut f, Via::Network, "GET", "/api/v1/config", "", "").body;
-        assert_eq!(c["jobs"][0], json!({ "mode": "rid-wifi", "channels": [] }));
+        assert_eq!(c["jobs"][0], json!({ "mode": "rid-wifi", "channels": [], "options": { "channel": "hop" } }));
         a.handle_line(r#"PUT /api/v1/config {"jobs":[{"mode":"rid-bt"},{"mode":"fanet"}]}"#, &mut f);
         let s = ask(&mut a, &mut f, Via::Network, "GET", "/api/v1/status", "", "").body;
         assert_eq!(s["radios"]["wifi"], json!({ "state": "off", "mode": null, "error": null }));

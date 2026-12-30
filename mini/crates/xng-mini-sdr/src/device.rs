@@ -260,6 +260,8 @@ impl Device {
             "board": self.platform.board(),
             "firmware": self.platform.firmware(),
             "uptime_seconds": self.started.elapsed().as_secs(),
+            "edition": "xng-mini",
+            "product_name": "xng-mini",
             "output": "messages",
             "auth": "signature",
             "mode": "network",

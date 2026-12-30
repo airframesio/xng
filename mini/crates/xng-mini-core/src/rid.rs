@@ -23,6 +23,18 @@ pub enum Found {
     RemoteId(RemoteId),
     /// The French national beacon: its sender and fields.
     France([u8; 6], Vec<u8>),
+    /// A whole beacon or probe response without Remote ID, from an access
+    /// point that looks like a drone.
+    Maker([u8; 6], Vec<u8>),
+}
+
+/// A beacon whose network name or address belongs to a drone maker, by xng's
+/// own table; xng says which.
+pub fn maker(mpdu: &[u8]) -> Option<Found> {
+    let ies = xng_wifi::beacon_ies(mpdu)?;
+    let sender = xng_wifi::parse_mac(mpdu)?.addr3;
+    crate::drone_maker::identify(xng_wifi::ssid(ies).as_deref(), &sender)?;
+    Some(Found::Maker(sender, mpdu.into()))
 }
 
 /// Every Remote ID payload in an MPDU (from Frame Control, FCS checked
@@ -54,6 +66,7 @@ pub fn remote_id(mpdu: &[u8]) -> Vec<Found> {
     out.retain(|f| match f {
         Found::RemoteId(r) => xng_odid::parse_messages(&r.messages).is_ok(),
         Found::France(_, fields) => FrenchBeacon::decode(fields).is_some(),
+        Found::Maker(..) => true,
     });
     out
 }
@@ -103,6 +116,16 @@ pub(crate) mod tests {
         f
     }
 
+    /// A Parrot Mambo's access point.
+    pub fn mambo() -> Vec<u8> {
+        let mut f = header(8, [0xff; 6], SENDER);
+        f.extend([0; 12]);
+        f.extend([0, 12]);
+        f.extend(b"Mambo_675393");
+        f.extend([3, 1, 6]);
+        f
+    }
+
     /// Version, French ID, latitude 48.85837, longitude 2.29448, 100 m.
     pub fn french_fields() -> Vec<u8> {
         let mut f = vec![1, 1, 1, 2, 30];
@@ -117,6 +140,15 @@ pub(crate) mod tests {
         let fields = french_fields();
         assert_eq!(remote_id(&french_beacon(&fields)), [Found::France(SENDER, fields)]);
         assert!(remote_id(&french_beacon(&[1, 1, 1])).is_empty());
+    }
+
+    #[test]
+    fn finds_drones_by_their_network_name() {
+        assert_eq!(maker(&mambo()), Some(Found::Maker(SENDER, mambo())));
+        // "RID" is nobody's; neither is a frame of another kind.
+        assert_eq!(maker(&beacon(1, &[0; 25])), None);
+        assert_eq!(maker(&nan(1, &[0; 25])), None);
+        (0..mambo().len()).for_each(|n| drop(maker(&mambo()[..n])));
     }
 
     #[test]

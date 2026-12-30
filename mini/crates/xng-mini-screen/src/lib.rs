@@ -84,7 +84,7 @@ pub fn card(drones: &mut Drones, status: &Status, now_ms: u64) -> Card {
                 value,
                 title: match status.address {
                     Some([a, b, c, d]) => format!("http://{a}.{b}.{c}.{d}"),
-                    None => "xng-mini listening".into(),
+                    None => "Airwaves OS Mini".into(),
                 },
                 detail: heard.join("  "),
                 color: Rgb::GREEN,

@@ -76,7 +76,7 @@ async fn main(spawner: embassy_executor::Spawner) {
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
 
-    println!("# xng-mini {} {}", env!("CARGO_PKG_VERSION"), board::NAME);
+    println!("# {} {} {}", xng_mini_core::api::product(board::RADIOS).1, env!("CARGO_PKG_VERSION"), board::NAME);
 
     let flash = esp_hal::flash::Flash::new(p.FLASH, Default::default()).expect("flash");
     #[allow(unused_mut)]

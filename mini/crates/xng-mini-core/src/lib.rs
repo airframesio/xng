@@ -12,20 +12,26 @@ extern crate alloc;
 pub mod api;
 pub mod auth;
 mod bluetooth;
+/// xng's table of drone makers, the very file: its crate needs `std`.
+#[allow(dead_code)]
+#[path = "../../../../crates/xng-types/src/drone_maker.rs"]
+mod drone_maker;
 pub mod dns;
 mod hop;
 pub mod http;
 pub mod join;
 mod line;
 pub mod modes;
+mod packets;
 pub mod record;
 mod rid;
 mod settings;
 mod throttle;
 
-pub use bluetooth::{Bluetooth, scan_commands};
+pub use bluetooth::{Advert, Bluetooth, scan_commands};
 pub use hop::Hopper;
-pub use line::{FrenchLine, Hex, LoraLine, Mac, RidLine};
-pub use rid::{remote_id, Found, RemoteId};
+pub use line::{AdvertLine, FrenchLine, Hex, LoraLine, Mac, MakerLine, RidLine};
+pub use packets::{Taken, Unpacker};
+pub use rid::{maker, remote_id, Found, RemoteId};
 pub use settings::{Job, Radios, Settings, Wifi};
 pub use throttle::Throttle;

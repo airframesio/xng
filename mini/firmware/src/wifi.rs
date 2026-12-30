@@ -1,15 +1,23 @@
 //! Remote ID with the chip's own Wi-Fi radio: receive everything, hop over
 //! the channels drones use, keep the frames that carry Remote ID. On a joined
-//! network the radio stays on that network's channel.
+//! network the radio stays on that network's channel. Optionally also the
+//! beacons of drones that say who made them.
 
 use crate::state::State;
 use core::cell::RefCell;
+use core::sync::atomic::{AtomicBool, Ordering};
 use critical_section::Mutex;
 use embassy_time::{Duration, Instant};
 use esp_radio::wifi::{sniffer::Sniffer, SecondaryChannel, WifiController};
 use heapless::Deque;
-use xng_mini_core::modes::{Radio, RID_WIFI};
-use xng_mini_core::{remote_id, Found, FrenchLine, Hopper, RidLine, Throttle};
+use xng_mini_core::modes::{Radio, WIFI_DRONES};
+use xng_mini_core::{maker, remote_id, Found, FrenchLine, Hopper, MakerLine, RidLine, Throttle};
+
+/// How often a drone known by its maker is reported: a beacon is long and comes
+/// ten times a second.
+const MAKER_MS: u64 = 5_000;
+/// Look for them too.
+static MAKERS: AtomicBool = AtomicBool::new(false);
 
 struct Heard {
     found: Found,
@@ -44,7 +52,10 @@ impl Receiver {
     pub fn new(controller: &'static RefCell<WifiController<'static>>) -> Self {
         let mut sniffer = controller.borrow().sniffer();
         sniffer.set_receive_cb(|packet| {
-            let found = remote_id(packet.data);
+            let mut found = remote_id(packet.data);
+            if found.is_empty() && MAKERS.load(Ordering::Relaxed) {
+                found.extend(maker(packet.data));
+            }
             critical_section::with(|cs| {
                 let mut inbox = INBOX.borrow_ref_mut(cs);
                 inbox.frames = inbox.frames.wrapping_add(1);
@@ -69,7 +80,9 @@ impl Receiver {
     }
 
     pub fn poll(&mut self, state: &State, drones: &mut crate::Drones) {
-        let wanted = state.job(Radio::Wifi).is_some();
+        let job = state.job(Radio::Wifi);
+        let wanted = job.is_some();
+        MAKERS.store(job.is_some_and(|t| t.mode.id == WIFI_DRONES), Ordering::Relaxed);
         if wanted != self.listening {
             let trouble = self.sniffer.set_promiscuous_mode(wanted).err();
             self.listening = wanted;
@@ -79,8 +92,9 @@ impl Receiver {
         if wanted && now >= self.next_hop {
             self.next_hop = now + Duration::from_millis(Hopper::DWELL_MS.into());
             if let Ok(mut controller) = self.controller.try_borrow_mut() {
+                let channel = job.and_then(|t| t.wifi_channel()).unwrap_or_else(|| self.hopper.next_channel());
                 // Refused only for channels the country does not have.
-                let _ = controller.set_channel(self.hopper.next_channel(), SecondaryChannel::None);
+                let _ = controller.set_channel(channel, SecondaryChannel::None);
             }
         }
         let (frames, dropped) = critical_section::with(|cs| {
@@ -93,13 +107,13 @@ impl Receiver {
         // keep arriving meanwhile, and the SX1262 and the next hop must not
         // wait for a busy band to go quiet.
         while let Some(h) = critical_section::with(|cs| INBOX.borrow_ref_mut(cs).heard.pop_front()) {
-            if self.print(&h, state, drones, now.as_millis()) {
+            if job.is_some_and(|t| self.print(&h, t.mode.id, state, drones, now.as_millis())) {
                 return;
             }
         }
     }
 
-    fn print(&mut self, h: &Heard, state: &State, drones: &mut crate::Drones, now_ms: u64) -> bool {
+    fn print(&mut self, h: &Heard, mode: &'static str, state: &State, drones: &mut crate::Drones, now_ms: u64) -> bool {
         let &Heard { ref found, rssi_dbm, channel } = h;
         match found {
             Found::RemoteId(rid) => {
@@ -107,14 +121,21 @@ impl Receiver {
                 let key: [&[u8]; 3] = [&rid.sender, rid.transport.as_str().as_bytes(), &rid.messages];
                 let fresh = self.throttle.allow(&key, now_ms);
                 if fresh {
-                    state.emit(RID_WIFI, RidLine { rid, rssi_dbm, channel });
+                    state.emit(mode, RidLine { rid, rssi_dbm, channel });
                 }
                 fresh
             }
             Found::France(sender, fields) => {
                 let fresh = self.throttle.allow(&[sender, b"france", fields], now_ms);
                 if fresh {
-                    state.emit(RID_WIFI, FrenchLine { sender: *sender, fields, rssi_dbm, channel });
+                    state.emit(mode, FrenchLine { sender: *sender, fields, rssi_dbm, channel });
+                }
+                fresh
+            }
+            Found::Maker(sender, frame) => {
+                let fresh = self.throttle.allow_every(MAKER_MS, &[sender, b"maker"], now_ms);
+                if fresh {
+                    state.emit(mode, MakerLine { sender: *sender, frame, rssi_dbm, channel });
                 }
                 fresh
             }

@@ -107,6 +107,10 @@ pub struct FskConfig {
     /// To one side of the carrier.
     pub deviation_hz: u32,
     pub filter: FskFilter,
+    /// The transmission starts with alternating bits: wait for eight of them
+    /// before looking for the sync word. Fewer false starts, but nothing is
+    /// heard when the bits before the sync word are others.
+    pub preamble: bool,
     /// 1 to 8 bytes.
     pub sync_word: &'static [u8],
     /// Bytes to take after the sync word. The radio hears nothing else until
@@ -117,6 +121,7 @@ pub struct FskConfig {
 /// Receiver bandwidth for GFSK, both sides together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FskFilter {
+    Khz19 = 0x1D,
     Khz234 = 0x0A,
     Khz312 = 0x19,
 }
@@ -238,10 +243,10 @@ impl<SPI: SpiDevice, RST: OutputPin, BUSY: InputPin, D: DelayNs> Sx1262<SPI, RST
         let [_, d2, d1, d0] = steps(c.deviation_hz).to_be_bytes();
         // The pulse shape (Gaussian, BT 0.5) matters only to a transmitter.
         self.command(&[op::SET_MODULATION, r2, r1, r0, 0x09, c.filter as u8, d2, d1, d0])?;
-        // Preamble length (transmitters only); 8 bits of it are enough to
-        // start on; no address, fixed length, no CRC, no whitening.
+        // Preamble length (transmitters only) and how much of it to wait for
+        // (4: 8 bits); no address, fixed length, no CRC, no whitening.
         let sync_bits = c.sync_word.len() as u8 * 8;
-        self.command(&[op::SET_PACKET_PARAMS, 0, 32, 4, sync_bits, 0, 0, c.payload_len, 1, 0])?;
+        self.command(&[op::SET_PACKET_PARAMS, 0, 32, 4 * c.preamble as u8, sync_bits, 0, 0, c.payload_len, 1, 0])?;
         self.write_register(reg::FSK_SYNC_WORD, c.sync_word)
     }
 

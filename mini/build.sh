@@ -20,14 +20,14 @@ fi
 
 version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 rows=$(jq -r --arg want "$want" \
-  '.[] | select($want == "all" or .image == $want) | [.image, .chip, .target // "-", .features // "-", .flash, .idf // "-"] | @tsv' images.json)
+  '.[] | select($want == "all" or .image == $want) | [.image, .product, .chip, .target // "-", .features // "-", .flash, .idf // "-"] | @tsv' images.json)
 if [ -z "$rows" ]; then
   echo "no image called $want; run $0 to list them" >&2
   exit 1
 fi
 
 mkdir -p dist
-while IFS=$'\t' read -r image chip target features flash idf; do
+while IFS=$'\t' read -r image product chip target features flash idf; do
   if [ "$idf" != - ]; then
     echo "== $image"
     out="$PWD/target/idf/$image"
@@ -35,7 +35,7 @@ while IFS=$'\t' read -r image chip target features flash idf; do
     rm -f "$out/sdkconfig"
     idf.py -C firmware-p4 -B "$out" -DSDKCONFIG="$out/sdkconfig" -DSDKCONFIG_DEFAULTS="$idf" build </dev/null
     (cd "$out" && esptool.py --chip "$chip" merge_bin -o image.bin @flash_args)
-    mv "$out/image.bin" "dist/xng-mini-$version-$image.bin"
+    mv "$out/image.bin" "dist/$product-$version-$image.bin"
     continue
   fi
   toolchain=()
@@ -50,6 +50,6 @@ while IFS=$'\t' read -r image chip target features flash idf; do
   elf="${CARGO_TARGET_DIR:-target}/$target/release/xng-mini"
   # Boot loader, partition table and application in one file.
   espflash save-image --chip "$chip" --flash-size "$flash" --merge --skip-padding \
-    --partition-table partitions.csv "$elf" "dist/xng-mini-$version-$image.bin" </dev/null
+    --partition-table partitions.csv "$elf" "dist/$product-$version-$image.bin" </dev/null
 done <<<"$rows"
 ls -l dist

@@ -1,4 +1,5 @@
-//! Remote ID over Bluetooth 4 and 5, with the chip's own radio.
+//! Bluetooth LE advertisements, with the chip's own radio: those with Remote ID,
+//! or all.
 
 use crate::state::{State, bump};
 use alloc::format;
@@ -6,9 +7,11 @@ use embassy_time::{Duration, Instant};
 use esp_hal::peripherals::BT;
 use esp_println::println;
 use esp_radio::ble::{Config, controller::BleConnector};
-use xng_mini_core::modes::Radio;
-use xng_mini_core::{Bluetooth, RidLine, Throttle, scan_commands};
+use xng_mini_core::modes::{Radio, BLE};
+use xng_mini_core::{AdvertLine, Bluetooth, RidLine, Throttle, scan_commands};
 
+/// How often an advertisement without Remote ID goes out again.
+const REPEAT_MS: u64 = 10_000;
 const RETRY: Duration = Duration::from_secs(10);
 /// The controller answers a command within a few milliseconds.
 const PATIENCE: Duration = Duration::from_secs(1);
@@ -24,7 +27,7 @@ pub struct Receiver {
     shared: bool,
     step: Step,
     reports: Bluetooth,
-    throttle: Throttle<64>,
+    throttle: Throttle<128>,
 }
 
 enum Step {
@@ -50,7 +53,8 @@ impl Receiver {
     }
 
     pub fn poll(&mut self, state: &State, drones: &mut crate::Drones) {
-        let wanted = state.job(Radio::Bluetooth).is_some();
+        let job = state.job(Radio::Bluetooth);
+        let (wanted, all) = (job.is_some(), job.is_some_and(|t| t.mode.id == BLE));
         let shared = state.job(Radio::Wifi).is_some();
         if (wanted, shared) != (self.wanted, self.shared) {
             // The first command, a reset, ends a scan with other timing.
@@ -106,14 +110,20 @@ impl Receiver {
                     None => {}
                 }
             }
-            let (count, found) = self.reports.push(packet);
-            bump(&state.counters.adverts, count);
+            let adverts = self.reports.push(packet);
+            bump(&state.counters.adverts, adverts.len() as u32);
             let mut printed = false;
-            for (rid, rssi_dbm) in found.into_iter().filter(|_| wanted) {
-                drones.heard(&rid, rssi_dbm, now.as_millis());
-                let key: [&[u8]; 3] = [&rid.sender, rid.transport.as_str().as_bytes(), &rid.messages];
-                if self.throttle.allow(&key, now.as_millis()) {
-                    state.emit(xng_mini_core::modes::RID_BT, RidLine { rid: &rid, rssi_dbm, channel: 0 });
+            for (a, job) in adverts.iter().filter_map(|a| Some((a, job?))) {
+                let (rssi_dbm, now_ms) = (a.rssi_dbm, now.as_millis());
+                if let Some(rid) = a.remote_id() {
+                    drones.heard(&rid, rssi_dbm, now_ms);
+                    let key: [&[u8]; 3] = [&rid.sender, rid.transport.as_str().as_bytes(), &rid.messages];
+                    if self.throttle.allow(&key, now_ms) {
+                        state.emit(job.mode.id, RidLine { rid: &rid, rssi_dbm, channel: 0 });
+                        printed = true;
+                    }
+                } else if all && self.throttle.allow_every(REPEAT_MS, &[&a.sender, &a.data], now_ms) {
+                    state.emit(BLE, AdvertLine(a));
                     printed = true;
                 }
             }

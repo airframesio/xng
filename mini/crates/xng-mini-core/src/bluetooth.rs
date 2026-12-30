@@ -2,7 +2,7 @@
 
 use crate::RemoteId;
 use alloc::vec::Vec;
-use xng_mode_rid_bt::{find_remote_id, hci::HciDecoder};
+use xng_mode_rid_bt::{find_remote_id, hci::HciDecoder, Advertisement};
 use xng_odid::Transport;
 
 /// HCI commands that start a passive scan for Bluetooth 4 and 5
@@ -51,6 +51,29 @@ fn answer(packet: &[u8], command: &[u8]) -> Option<u8> {
     }
 }
 
+/// An advertisement of any device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Advert {
+    pub sender: [u8; 6],
+    /// The address is a random one, not the maker's.
+    pub random: bool,
+    /// Bluetooth 4's; the others are Bluetooth 5's extended ones.
+    pub legacy: bool,
+    pub rssi_dbm: i32,
+    pub data: Vec<u8>,
+}
+
+impl Advert {
+    /// The Remote ID in it.
+    pub fn remote_id(&self) -> Option<RemoteId> {
+        let rid = find_remote_id(&self.data).ok()??;
+        xng_odid::parse_messages(rid.payload).ok()?;
+        // The names xng's line format has: Bluetooth 5 is long range.
+        let transport = if self.legacy { Transport::BtLegacy } else { Transport::BtLongRange };
+        Some(RemoteId { transport, sender: self.sender, counter: rid.counter, messages: rid.payload.to_vec() })
+    }
+}
+
 #[derive(Default)]
 pub struct Bluetooth {
     reports: HciDecoder,
@@ -61,24 +84,19 @@ impl Bluetooth {
         answer(packet, command)
     }
 
-    /// Feed one HCI packet with its type byte. Returns how many
-    /// advertisements of any kind it completed, and the Remote ID in them
-    /// with its signal strength.
-    pub fn push(&mut self, packet: &[u8]) -> (u32, Vec<(RemoteId, i32)>) {
-        let heard = self.reports.push_h4(None, packet);
-        let count = heard.len() as u32;
-        let found = heard
-            .into_iter()
-            .filter_map(|a| {
-                let rid = find_remote_id(&a.adv_data).ok()??;
-                xng_odid::parse_messages(rid.payload).ok()?;
-                // The names xng's line format has: Bluetooth 5 is long range.
-                let transport = if a.legacy { Transport::BtLegacy } else { Transport::BtLongRange };
-                let found = RemoteId { transport, sender: a.sender?, counter: rid.counter, messages: rid.payload.to_vec() };
-                Some((found, a.rssi_dbm.map_or(-127, |r| r as i32)))
+    /// Feed one HCI packet with its type byte. Returns the advertisements it
+    /// completed.
+    pub fn push(&mut self, packet: &[u8]) -> Vec<Advert> {
+        let one = |a: Advertisement| {
+            Some(Advert {
+                sender: a.sender?,
+                random: a.sender_random,
+                legacy: a.legacy,
+                rssi_dbm: a.rssi_dbm.map_or(-127, |r| r as i32),
+                data: a.adv_data,
             })
-            .collect();
-        (count, found)
+        };
+        self.reports.push_h4(None, packet).into_iter().filter_map(one).collect()
     }
 }
 
@@ -103,16 +121,18 @@ mod tests {
         let pack = unhex(PACK);
         let one = &pack[3..28];
         let legacy = [&[0x1E, 0x16, 0xFA, 0xFF, 0x0D, 7], one].concat();
-        let (n, got) = b.push(&report(0x10, &legacy));
-        assert_eq!((n, got[0].1, got[0].0.transport, got[0].0.counter), (1, -80, Transport::BtLegacy, 7));
-        assert_eq!((&got[0].0.messages[..], got[0].0.sender), (one, SENDER));
+        let got = b.push(&report(0x10, &legacy));
+        let rid = got[0].remote_id().unwrap();
+        assert_eq!((got.len(), got[0].rssi_dbm, rid.transport, rid.counter), (1, -80, Transport::BtLegacy, 7));
+        assert_eq!((&rid.messages[..], rid.sender), (one, SENDER));
 
         let long = [&[pack.len() as u8 + 5, 0x16, 0xFA, 0xFF, 0x0D, 8], &pack[..]].concat();
-        assert_eq!(b.push(&report(0x20, &long[..100])).0, 0);
-        let (_, got) = b.push(&report(0, &long[100..]));
-        assert_eq!((got[0].0.transport, &got[0].0.messages), (Transport::BtLongRange, &pack));
+        assert_eq!(b.push(&report(0x20, &long[..100])).len(), 0);
+        let rid = b.push(&report(0, &long[100..]))[0].remote_id().unwrap();
+        assert_eq!((rid.transport, &rid.messages), (Transport::BtLongRange, &pack));
 
-        assert_eq!(b.push(&report(0x10, &[2, 1, 6])), (1, vec![]));
+        let other = b.push(&report(0x10, &[2, 1, 6]));
+        assert_eq!((other[0].remote_id(), &other[0].data[..], other[0].random), (None, &[2, 1, 6][..], true));
     }
 
     #[test]

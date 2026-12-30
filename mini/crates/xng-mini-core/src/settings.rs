@@ -1,7 +1,7 @@
 //! The settings a board keeps, and how a change to them is checked.
 
-use crate::modes::{self, Mode, Radio};
-use alloc::{format, string::{String, ToString}, vec::Vec};
+use crate::modes::{self, Mode, Radio, Task};
+use alloc::{collections::BTreeMap, format, string::{String, ToString}, vec::Vec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -36,6 +36,26 @@ pub struct Job {
     /// Hz. Empty: the mode's usual channel.
     #[serde(default)]
     pub channels: Vec<u32>,
+    /// By [`modes::Opt::id`]; one left out has its default.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub options: BTreeMap<String, String>,
+}
+
+impl Job {
+    /// Unknown modes and choices can come from another firmware version.
+    fn task(&self) -> Option<Task> {
+        let mode = modes::mode(&self.mode)?;
+        let chosen = mode.option.and_then(|o| self.options.get(o.id));
+        let choice = chosen.and_then(|v| mode.choices().iter().position(|c| c.value == v)).unwrap_or(0);
+        Some(Task { mode, choice, frequency_hz: self.channels.first().copied() })
+    }
+}
+
+impl From<Task> for Job {
+    fn from(t: Task) -> Self {
+        let option = t.mode.option.map(|o| (o.id.into(), o.choices[t.choice].value.into()));
+        Self { mode: t.mode.id.into(), channels: t.frequency_hz.into_iter().collect(), options: option.into_iter().collect() }
+    }
 }
 
 /// As stored in flash. New fields need a default, so that settings from an
@@ -66,27 +86,27 @@ pub struct Wifi {
 
 impl Settings {
     /// The chosen jobs, or one for each radio.
-    pub fn jobs(&self, radios: Radios) -> Vec<Job> {
-        self.jobs.clone().unwrap_or_else(|| {
-            let mut out: Vec<Job> = Vec::new();
-            for m in radios.modes() {
-                if !out.iter().any(|j| modes::mode(&j.mode).is_some_and(|n| n.radio == m.radio)) {
-                    out.push(Job { mode: m.id.into(), channels: Vec::new() });
-                }
+    pub fn tasks(&self, radios: Radios) -> Vec<Task> {
+        if let Some(jobs) = &self.jobs {
+            return jobs.iter().filter_map(Job::task).collect();
+        }
+        let mut out: Vec<Task> = Vec::new();
+        for m in radios.modes() {
+            if !out.iter().any(|t| t.mode.radio == m.radio) {
+                out.push(m.task());
             }
-            out
-        })
+        }
+        out
     }
 
     /// The job of one radio.
-    pub fn job(&self, radios: Radios, radio: Radio) -> Option<(&'static Mode, Option<u32>)> {
-        let mine = |j: &Job| modes::mode(&j.mode).filter(|m| m.radio == radio).map(|m| (m, j.channels.first().copied()));
-        self.jobs(radios).iter().find_map(mine)
+    pub fn task(&self, radios: Radios, radio: Radio) -> Option<Task> {
+        self.tasks(radios).into_iter().find(|t| t.mode.radio == radio)
     }
 
     /// What the interface shows. Secrets only as whether they are set.
     pub fn view(&self, radios: Radios) -> Value {
-        let mut v = json!({ "name": self.name, "jobs": self.jobs(radios) });
+        let mut v = json!({ "name": self.name, "jobs": self.tasks(radios).into_iter().map(Job::from).collect::<Vec<_>>() });
         if radios.wifi {
             v["wifi"] = json!({
                 "join": self.wifi.join,
@@ -124,6 +144,7 @@ fn jobs(v: &Value, radios: Radios) -> Result<Vec<Job>, String> {
         return Err("Choose at least one thing to receive.".into());
     }
     let mut taken: Vec<&Mode> = Vec::new();
+    let mut out = Vec::new();
     for j in &jobs {
         let mode = modes::mode(&j.mode)
             .filter(|m| radios.have(m.radio))
@@ -132,14 +153,23 @@ fn jobs(v: &Value, radios: Radios) -> Result<Vec<Job>, String> {
             return Err(format!("{} and {} need the same radio. Choose one.", other.label, mode.label));
         }
         taken.push(mode);
-        if j.channels.len() > mode.channels.len().min(1) {
-            return Err(format!("{} takes {}.", mode.label, if mode.channels.is_empty() { "no frequency" } else { "one frequency" }));
+        for (id, value) in &j.options {
+            let choices = mode.option.filter(|o| o.id == id).ok_or_else(|| format!("{} has no option {id}.", mode.label))?.choices;
+            if !choices.iter().any(|c| c.value == value && (radios.wifi_5ghz || !c.needs_5ghz())) {
+                return Err(format!("{value} is not a choice for {id}."));
+            }
+        }
+        let task = j.task().ok_or("Unknown mode.")?;
+        let most = task.channels().len().min(1);
+        if j.channels.len() > most {
+            return Err(format!("{} takes {}.", mode.label, if most == 0 { "no frequency" } else { "one frequency" }));
         }
         if j.channels.iter().any(|hz| !modes::TUNABLE_HZ.contains(hz)) {
             return Err("Frequencies go from 150 to 960 MHz.".into());
         }
+        out.push(task.into());
     }
-    Ok(jobs)
+    Ok(out)
 }
 
 impl Wifi {
@@ -201,8 +231,8 @@ mod tests {
         let jobs = json!([{ "mode": "meshcore", "channels": [869_618_000] }]);
         let t = patched(&s, json!({"name": " Roof ", "jobs": jobs, "wifi": {"ssid": "home", "password": "secret-one", "join": true}})).ok().unwrap();
         assert_eq!(t.name, "Roof");
-        assert_eq!(t.job(ALL, Radio::Sx1262).unwrap().1, Some(869_618_000));
-        assert!(t.job(ALL, Radio::Wifi).is_none());
+        assert_eq!(t.task(ALL, Radio::Sx1262).unwrap().frequency_hz, Some(869_618_000));
+        assert!(t.task(ALL, Radio::Wifi).is_none());
         let view = t.view(ALL);
         assert!(!view.to_string().contains("secret-one"));
         assert_eq!(view["wifi"]["password_set"], true);
@@ -216,8 +246,21 @@ mod tests {
     }
 
     #[test]
+    fn options_have_defaults_and_are_shown() {
+        let s = patched(&Settings::default(), json!({"jobs": [{"mode": "rid-wifi", "options": {"channel": "6"}}, {"mode": "pocsag"}]})).ok().unwrap();
+        assert_eq!(s.task(ALL, Radio::Wifi).unwrap().wifi_channel(), Some(6));
+        assert_eq!(s.view(ALL)["jobs"][1], json!({"mode": "pocsag", "channels": [], "options": {"speed": "1200"}}));
+        assert!(patched(&s, s.view(ALL)).ok().unwrap() == s);
+        let five = Radios { wifi_5ghz: true, ..ALL };
+        assert!(s.patched(&json!({"jobs": [{"mode": "rid-wifi", "options": {"channel": "149"}}]}), five).is_ok());
+        // Stored by another firmware version.
+        let odd: Settings = serde_json::from_str(r#"{"jobs":[{"mode":"gone"},{"mode":"pocsag","options":{"speed":"9"}}]}"#).ok().unwrap();
+        assert_eq!(odd.tasks(ALL), [modes::mode("pocsag").unwrap().task()]);
+    }
+
+    #[test]
     fn every_radio_works_until_somebody_chooses() {
-        let ids = |r: Radios| Settings::default().jobs(r).into_iter().map(|j| j.mode).collect::<Vec<_>>();
+        let ids = |r: Radios| Settings::default().tasks(r).into_iter().map(|t| t.mode.id).collect::<Vec<_>>();
         assert_eq!(ids(ALL), ["rid-wifi", "rid-bt", "fanet"]);
         assert_eq!(ids(Radios { sx1262: true, ..Default::default() }), ["fanet"]);
         assert!(Settings::default().view(Radios::default()).get("wifi").is_none());
@@ -238,6 +281,11 @@ mod tests {
             json!({"jobs": [{"mode": "fanet", "channels": [868_200_000, 868_400_000]}]}),
             json!({"jobs": [{"mode": "fanet", "channels": [2_400_000_000u32]}]}),
             json!({"jobs": [{"mode": "rid-wifi", "channels": [2_437_000_000u32]}]}),
+            json!({"jobs": [{"mode": "fanet", "options": {"preset": "long-fast"}}]}),
+            json!({"jobs": [{"mode": "pocsag", "options": {"speed": "300"}}]}),
+            json!({"jobs": [{"mode": "pocsag", "options": {"speed": 1200}}]}),
+            // Only a board with 5 GHz.
+            json!({"jobs": [{"mode": "rid-wifi", "options": {"channel": "149"}}]}),
             json!({"wifi": {"join": true}}),
             json!({"wifi": {"password": "short"}}),
         ] {
