@@ -25,6 +25,7 @@ display with Wi-Fi showed pictures from xng over the network.
 | `brightness` | 0 to 100; left alone when omitted |
 | `show` | `messages`, `aircraft`, `nearest`, `vessels`, `drones`, `latest`, joined by `+`; all by default |
 | `seconds` | how long each figure stays (8) |
+| `logo` | seconds the Airframes logo stays when the display comes online (5), up to 60; 0 for none |
 | `size` | for `terminal`, e.g. `64x32` (16x16) |
 
 A real display needs one of `address`, `port` and `tcp`; `terminal` takes none
@@ -33,6 +34,9 @@ computer first. `xng display find` prints the value to use for paired displays
 and for those on this network, and `xng display show` puts up a text. A figure with nothing to say is skipped.
 When xng ends, a Timebox-Evo goes back to its clock and a Pixoo 64 to
 the channel it was on.
+
+The Airframes logo comes up first when xng starts and when a display is back
+after more than a minute. A shorter interruption does not bring it back.
 
 A display that is off or out of range never holds up decoding: xng tries again
 after 5 seconds, then less and less often, up to every 5 minutes.

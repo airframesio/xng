@@ -382,7 +382,8 @@ struct OutputOpts {
     /// "driver=timebox-evo,address=11:22:33:44:55:66",
     /// or port= or tcp=HOST:PORT instead of address=. A Divoom Pixoo 64 is
     /// "driver=pixoo-64,address=192.168.1.50".
-    /// Also brightness=0-100, show=aircraft+latest, seconds=8. Repeatable;
+    /// Also brightness=0-100, show=aircraft+latest, seconds=8, and
+    /// logo=5: seconds the Airframes logo stays when it comes online. Repeatable;
     /// see `xng display` to list, find and try displays
     #[arg(long, value_name = "DISPLAY")]
     display: Vec<outputs::display::DisplayTarget>,
