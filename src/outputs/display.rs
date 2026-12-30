@@ -409,6 +409,7 @@ impl Figures {
 
 /// Takes turns between the views that have something to show, with an
 /// active emergency as every other card.
+#[derive(Clone)]
 struct Rotation {
     show: Vec<View>,
     next: usize,
@@ -444,8 +445,8 @@ pub async fn run(
     let mut figures = Figures::new(receiver, Instant::now());
     let mut rotation = Rotation { show: target.show.clone(), next: 0, alert_last: false };
     // The screen gets its own thread: Bluetooth can take seconds, and must
-    // not hold up decoding. One card waits at most; later ones are skipped
-    // while the screen is busy.
+    // not hold up decoding. One card waits at most; the rotation stands
+    // still while the screen is busy.
     let (cards, queue) = mpsc::sync_channel::<Vec<TimedFrame>>(1);
     let (done_tx, done) = tokio::sync::oneshot::channel::<()>();
     let screen = target.clone();
@@ -469,12 +470,20 @@ pub async fn run(
             _ = tokio::time::sleep_until(change) => {
                 let now = Instant::now();
                 figures.forget(now);
+                let before = rotation.clone();
                 let frames = target.frames(&rotation.card(&figures, now));
                 // Let a scrolling text finish.
                 let scroll = if frames.len() > 1 { frames.iter().map(|f| f.ms as u64).sum() } else { 0 };
                 change = tokio::time::Instant::now() + target.dwell.max(Duration::from_millis(scroll + 500));
-                if let Err(mpsc::TrySendError::Disconnected(_)) = cards.try_send(frames) {
-                    break;
+                match cards.try_send(frames) {
+                    Ok(()) => {}
+                    // The screen is busy: the same turn again, soon, so that
+                    // an emergency is not lost.
+                    Err(mpsc::TrySendError::Full(_)) => {
+                        rotation = before;
+                        change = tokio::time::Instant::now() + Duration::from_millis(250);
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => break,
                 }
             }
         }
