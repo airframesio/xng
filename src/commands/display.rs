@@ -72,8 +72,8 @@ pub fn run(cmd: DisplayCommand) -> anyhow::Result<()> {
 /// `--display` values for the paired displays.
 fn find() -> anyhow::Result<Vec<String>> {
     if cfg!(target_os = "macos") {
-        let names = std::fs::read_dir("/dev")?.filter_map(|e| e.ok()?.file_name().into_string().ok());
-        return Ok(from_ports(names));
+        let out = std::process::Command::new("system_profiler").args(["-json", "SPBluetoothDataType"]).output()?;
+        return Ok(from_system_profiler(&serde_json::from_slice(&out.stdout)?));
     }
     anyhow::ensure!(cfg!(target_os = "linux"), "finding displays works on Linux and macOS only");
     let out = std::process::Command::new("bluetoothctl")
@@ -93,18 +93,26 @@ fn from_bluetoothctl(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|l| {
             let (address, name) = l.trim().strip_prefix("Device ")?.split_once(' ')?;
-            Some(format!("--display driver={},address={address}   # {name}", model_of(name)?))
+            line(address, name)
         })
         .collect()
 }
 
-/// macOS makes `/dev/cu.<name>` for each paired serial device.
-fn from_ports(names: impl Iterator<Item = String>) -> Vec<String> {
-    let mut found: Vec<_> = names
-        .filter_map(|n| Some(format!("--display driver={},port=/dev/{n}", model_of(n.strip_prefix("cu.")?)?)))
-        .collect();
-    found.sort();
-    found
+fn line(address: &str, name: &str) -> Option<String> {
+    Some(format!("--display driver={},address={address}   # {name}", model_of(name)?))
+}
+
+/// The paired devices macOS lists, connected or not:
+/// `{"SPBluetoothDataType": [{"device_connected": [{NAME: {"device_address": ...}}]}]}`.
+fn from_system_profiler(report: &serde_json::Value) -> Vec<String> {
+    let controllers = report["SPBluetoothDataType"].as_array().into_iter().flatten();
+    let devices = controllers
+        .flat_map(|c| [&c["device_connected"], &c["device_not_connected"]])
+        .filter_map(|d| d.as_array())
+        .flatten()
+        .filter_map(|d| d.as_object())
+        .flatten();
+    devices.filter_map(|(name, d)| line(d["device_address"].as_str()?, name)).collect()
 }
 
 #[cfg(test)]
@@ -115,7 +123,12 @@ mod tests {
     fn finds_displays_by_name() {
         let listed = "Device 11:22:33:44:55:66 TimeBox-Evo-audio\nDevice 00:11:22:33:44:55 Keyboard\nNo default controller\n";
         assert_eq!(from_bluetoothctl(listed), ["--display driver=timebox-evo,address=11:22:33:44:55:66   # TimeBox-Evo-audio"]);
-        let ports = ["cu.TimeBox-Evo-audio", "tty.TimeBox-Evo-audio", "cu.Bluetooth-Incoming-Port"].map(String::from);
-        assert_eq!(from_ports(ports.into_iter()), ["--display driver=timebox-evo,port=/dev/cu.TimeBox-Evo-audio"]);
+        let report = serde_json::json!({"SPBluetoothDataType": [{
+            "controller_properties": {"controller_state": "attrib_on"},
+            "device_connected": [{"Keyboard": {"device_address": "00:11:22:33:44:55"}}, {"Nameless": {}}],
+            "device_not_connected": [{"TimeBox-Evo-audio": {"device_address": "11:22:33:44:55:66"}}],
+        }]});
+        assert_eq!(from_system_profiler(&report), from_bluetoothctl(listed));
+        assert!(from_system_profiler(&serde_json::Value::Null).is_empty());
     }
 }

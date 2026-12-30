@@ -4,8 +4,9 @@ A display is a screen xng puts content on. It may run its maker's own
 firmware, which we can talk to but not replace, like the Divoom Timebox-Evo.
 
 **State:** the messages for the Timebox-Evo match those of an independent
-encoder byte for byte, and the whole path was run against a stand-in for the
-display. It has not been run on a real Timebox-Evo yet.
+encoder byte for byte. A real Timebox-Evo showed pictures from xng on a Mac
+(`address=`), and answered stills, animations, brightness and the clock. The
+Linux Bluetooth connection has not been run with a real one yet.
 
 ## Settings
 
@@ -15,9 +16,9 @@ display. It has not been run on a real Timebox-Evo yet.
 | key | meaning |
 |---|---|
 | `driver` | `timebox-evo`, or `terminal` for a picture of the screen on stderr |
-| `address` | Bluetooth address, `11:22:33:44:55:66` (Linux) |
+| `address` | Bluetooth address, `11:22:33:44:55:66` (Linux, macOS) |
 | `channel` | RFCOMM channel, with `address` (default 1) |
-| `port` | the serial port the system made for the paired display (macOS `/dev/cu.*`, Linux `/dev/rfcomm0`) |
+| `port` | the serial port the system made for the paired display (Linux `/dev/rfcomm0`; on a Mac use `address`, see below) |
 | `tcp` | `host:port` of anything that passes bytes on to the display unchanged |
 | `brightness` | 0 to 100; left alone when omitted |
 | `show` | `messages`, `aircraft`, `nearest`, `vessels`, `drones`, `latest`, joined by `+`; all by default |
@@ -35,6 +36,18 @@ after 5 seconds, then less and less often, up to every 5 minutes.
 **Containers.** Linux only opens Bluetooth sockets in the host's network
 namespace, so a container needs host networking (`--network host`) for
 `address=`. Otherwise pass a serial port in and use `port=`, or use `tcp=`.
+
+**macOS.** `address=` uses Apple's IOBluetooth, which needs a program's main
+thread, so xng starts itself a second time as a relay and talks to that
+(`src/outputs/display/mac.rs`). macOS asks once whether the program xng runs
+in, such as Terminal or the XNG app, may use Bluetooth. A program that does not
+declare Bluetooth use itself cannot pass it on: macOS then ends the relay, and
+Privacy settings do not help. Start xng from Terminal instead. The serial port macOS
+makes for a paired display (`/dev/cu.*`) worked for the first connection to a
+real Timebox-Evo and not after: it takes every byte and the display gets none.
+
+**No answer.** The display answers every picture. When it never does, xng says
+so once and goes on. When it stops, xng connects again.
 
 ## The shared part: `crates/xng-display`
 
@@ -74,8 +87,9 @@ still pictures of 1 to 256 colours, an animation, brightness and the clock.
 
 Scrolling text is uploaded once as an animation the display plays by itself.
 xng waits 40 ms after each message, because the library's author reports that
-the display disconnects above about 30 messages a second. It also reads and
-drops the display's answers.
+the display disconnects above about 30 messages a second. A real one answers in
+about 30 ms with `01 <length> 04 <command> 55 ...`, an animation once at its
+end. xng looks only at whether an answer came.
 
 **Bluetooth LE.** The MIT package
 [divoom-protocol](https://pypi.org/project/divoom-protocol/) reports driving a
