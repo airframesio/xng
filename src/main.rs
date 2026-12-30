@@ -379,7 +379,7 @@ struct OutputOpts {
     zmq: Vec<String>,
     /// Rotate live figures (messages, aircraft, nearest, vessels, drones,
     /// latest) over a screen, e.g. a Divoom Timebox-Evo:
-    /// "driver=timebox-evo,address=11:22:33:44:55:66" on Linux, with
+    /// "driver=timebox-evo,address=11:22:33:44:55:66",
     /// or port= or tcp=HOST:PORT instead of address=.
     /// Also brightness=0-100, show=aircraft+latest, seconds=8. Repeatable;
     /// see `xng display` to list, find and try displays
