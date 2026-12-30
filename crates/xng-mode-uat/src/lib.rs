@@ -169,7 +169,9 @@ pub fn to_message(f: &UatFrame, frequency_hz: u64, source: Provenance) -> Messag
             kind: f.kind().to_string(),
             details: f.details(),
         },
-        raw: Some(f.wire_bytes.clone()),
+        // The frame as sent: with the received errors corrected, so two
+        // receivers of one frame agree and outputs can forward it.
+        raw: fec::encode_frame(&f.payload),
         source,
     }
 }

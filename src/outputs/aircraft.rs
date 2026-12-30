@@ -15,6 +15,10 @@ pub(crate) struct AircraftFix {
     pub icao: String,
     pub callsign: Option<String>,
     pub altitude_ft: Option<i32>,
+    /// `altitude_ft` is height from GNSS, for want of a pressure altitude.
+    pub altitude_is_geometric: bool,
+    /// The aircraft says it is on the ground (UAT).
+    pub on_ground: bool,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub speed_kt: Option<f64>,
@@ -23,6 +27,8 @@ pub(crate) struct AircraftFix {
     pub speed_is_airspeed: bool,
     pub track_deg: Option<f64>,
     pub vertical_rate_fpm: Option<i32>,
+    /// `vertical_rate_fpm` came from pressure altitude, not GNSS (UAT says which).
+    pub vertical_rate_baro: bool,
     pub squawk: Option<String>,
     /// Provenance class for synthesized 1090 frames (Beast): native ADS-B vs
     /// a TIS-B / ADS-R rebroadcast (from a UAT 978 address qualifier). Drives
@@ -60,6 +66,16 @@ fn ji(d: &Value, k: &str) -> Option<i32> {
 fn js(d: &Value, k: &str) -> Option<String> {
     d.get(k).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
+/// A UAT downlink's position. The decoder nests it (`position.lat`), as
+/// dump978's JSON does; flat `lat`/`lon` is accepted too.
+pub(crate) fn uat_position(details: &Value) -> Option<(f64, f64)> {
+    let p = details.get("position").unwrap_or(details);
+    jf(p, "lat").zip(jf(p, "lon"))
+}
+/// A UAT downlink's altitude in feet, geometric when it has one.
+pub(crate) fn uat_altitude(details: &Value) -> Option<&Value> {
+    ["geometric_altitude", "pressure_altitude", "altitude"].iter().find_map(|k| details.get(k))
+}
 /// Validate + canonicalize a 24-bit ICAO hex address.
 fn norm_icao(s: &str) -> Option<String> {
     let s = s.trim().to_uppercase();
@@ -86,12 +102,15 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
             icao: norm_icao(icao.as_deref()?)?,
             callsign: callsign.clone(),
             altitude_ft: *altitude_ft,
+            altitude_is_geometric: false,
+            on_ground: false,
             lat: *lat,
             lon: *lon,
             speed_kt: *speed_kt,
             speed_is_airspeed: speed_type.as_deref() == Some("AS"),
             track_deg: *track_deg,
             vertical_rate_fpm: *vertical_rate_fpm,
+            vertical_rate_baro: false,
             squawk: squawk.clone(),
             source: AircraftSource::Adsb,
         }),
@@ -99,13 +118,21 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
         MessageBody::Uat { kind, details } if kind == "adsb" => Some(AircraftFix {
             icao: norm_icao(details.get("address").and_then(Value::as_str)?)?,
             callsign: js(details, "callsign"),
-            altitude_ft: ji(details, "geometric_altitude").or_else(|| ji(details, "altitude")),
-            lat: jf(details, "lat"),
-            lon: jf(details, "lon"),
+            // SBS and Beast carry pressure altitude; the map prefers geometric.
+            altitude_ft: ["pressure_altitude", "altitude", "geometric_altitude"].iter().find_map(|k| ji(details, k)),
+            altitude_is_geometric: ji(details, "pressure_altitude").or(ji(details, "altitude")).is_none()
+                && ji(details, "geometric_altitude").is_some(),
+            on_ground: js(details, "airground_state").as_deref() == Some("ground"),
+            lat: uat_position(details).map(|p| p.0),
+            lon: uat_position(details).map(|p| p.1),
             speed_kt: jf(details, "ground_speed"),
             speed_is_airspeed: false,
             track_deg: jf(details, "true_track"),
-            vertical_rate_fpm: ji(details, "vertical_rate"),
+            vertical_rate_fpm: ["vertical_velocity_geometric", "vertical_velocity_barometric", "vertical_rate"]
+                .iter()
+                .find_map(|k| ji(details, k)),
+            vertical_rate_baro: ji(details, "vertical_velocity_geometric").is_none()
+                && ji(details, "vertical_velocity_barometric").is_some(),
             squawk: None,
             // UAT address qualifier (DO-282B 2.2.4.5.1.2) → 1090 re-encode
             // provenance. ICAO-addressed sources keep their class: adsb_icao →
@@ -138,12 +165,15 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
                 icao,
                 callsign: js(pos, "flight"),
                 altitude_ft: None,
+                altitude_is_geometric: false,
+                on_ground: false,
                 lat: jf(pos, "lat"),
                 lon: jf(pos, "lon"),
                 speed_kt: None,
                 speed_is_airspeed: false,
                 track_deg: None,
                 vertical_rate_fpm: None,
+                vertical_rate_baro: false,
                 // HFDL-7: dumphfdl's --freq-as-squawk convention — convey the
                 // HFDL channel frequency (kHz) in the Basestation/Beast squawk
                 // slot so SBS consumers see which channel carried the fix.
@@ -175,12 +205,15 @@ fn acars_fix(a: &xng_types::AcarsCore) -> Option<AircraftFix> {
         icao: String::new(),
         callsign: a.flight.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
         altitude_ft: None,
+        altitude_is_geometric: false,
+        on_ground: false,
         lat: None,
         lon: None,
         speed_kt: None,
         speed_is_airspeed: false,
         track_deg: None,
         vertical_rate_fpm: None,
+        vertical_rate_baro: false,
         squawk: None,
         source: AircraftSource::Acars,
     };

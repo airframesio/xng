@@ -247,9 +247,9 @@ local speech-to-text there: use `--whisper-url`). The binaries need
 `libsoapysdr` at runtime (plus `libairspy`/`libairspyhf` for native Airspy, `libhackrf` for native HackRF):
 
 ```bash
-sudo apt install ./xng-0.47.0-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
+sudo apt install ./xng-0.48.0-arm64.deb    # pulls runtime deps (armhf: -armhf.deb)
 # or
-tar xzf xng-v0.47.0-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.47.0-x86_64-unknown-linux-gnu/xng /usr/local/bin/
+tar xzf xng-v0.48.0-x86_64-unknown-linux-gnu.tar.gz && sudo cp xng-v0.48.0-x86_64-unknown-linux-gnu/xng /usr/local/bin/
 ```
 
 On Windows, unzip the `x86_64-pc-windows-msvc` release. To use a radio,
@@ -968,6 +968,9 @@ Every mode and every command shares the same output options:
 --metrics 0.0.0.0:9090                         # Prometheus (frames, CRC, levels, per-label ACARS, FEC-corrected)
 --sbs 0.0.0.0:30003                            # SBS/BaseStation TCP (Mode S + UAT/HFDL positions)
 --beast 0.0.0.0:30005                          # Beast binary TCP (Mode S + synthesized UAT/HFDL)
+--mode-s-only                                  # keep UAT/HFDL/ACARS positions off --sbs and --beast (to feed ADS-B networks)
+--uat-raw 0.0.0.0:30978                        # UAT frames as dump978-fa serves them (readsb uat_in, PiAware)
+--uat-json 0.0.0.0:30979                       # UAT aircraft as dump978-fa's JSON (rbfeeder)
 --beast-in pi.local:30005                      # remote Beast feed, dashboard display only (needs --http)
 --nmea-tcp 0.0.0.0:10110                       # NMEA AIVDM TCP server (AIS)
 --nmea-udp host:10110                          # NMEA AIVDM UDP push (AIS); repeat or comma separate to feed several networks

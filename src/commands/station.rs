@@ -113,6 +113,11 @@ pub struct OutputsToml {
     pub statsd_prefix: Option<String>,
     pub sbs: Option<String>,
     pub beast: Option<String>,
+    /// As `--mode-s-only`, `--uat-raw` and `--uat-json`.
+    #[serde(default)]
+    pub mode_s_only: bool,
+    pub uat_raw: Option<String>,
+    pub uat_json: Option<String>,
     /// As `--beast-in`.
     pub beast_in: Option<String>,
     pub nmea_tcp: Option<String>,
@@ -579,6 +584,9 @@ pub fn build(
         metrics: st.outputs.metrics.clone(),
         sbs: st.outputs.sbs.clone(),
         beast: st.outputs.beast.clone(),
+        uat_raw: st.outputs.uat_raw.clone(),
+        uat_json: st.outputs.uat_json.clone(),
+        mode_s_only: st.outputs.mode_s_only,
         nmea_tcp: st.outputs.nmea_tcp.clone(),
         // Trimmed and deduplicated by the output (`nmea_udp::targets`).
         nmea_udp: st.outputs.nmea_udp.clone(),
@@ -1106,6 +1114,13 @@ mod tests {
         assert!(unlisted_rate_hint(&members, None, 16, auto).is_none());
         let wider = [members[0].clone(), m(xng_types::Mode::Vdl2, &[145_000_000])];
         assert!(unlisted_rate_hint(&wider, Some(&all), 16, auto).is_none());
+    }
+
+    #[test]
+    fn parses_uat_outputs() {
+        let t: OutputsToml = toml::from_str("uat-raw = \"0.0.0.0:30978\"\nuat-json = \"0.0.0.0:30979\"\nmode-s-only = true").unwrap();
+        assert_eq!((t.uat_raw.as_deref(), t.uat_json.as_deref(), t.mode_s_only), (Some("0.0.0.0:30978"), Some("0.0.0.0:30979"), true));
+        assert!(!toml::from_str::<OutputsToml>("").unwrap().mode_s_only);
     }
 
     #[test]

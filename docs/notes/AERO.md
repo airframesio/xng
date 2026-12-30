@@ -93,7 +93,8 @@ carrier tracked by JAERO's tanh cross-product discriminator
 `tanh(I_d)·Q_d − tanh(Q)·I` through a 2nd-order loop filter, with a slow
 moving-average bias rotation. Coarse CFO: squaring OQPSK yields spectral
 lines at 2f0 ± symbol-rate; a two-tone matched search over the smoothed
-2^14 squared-signal spectrum locates 2f0, applied only while unlocked.
+2^14 squared-signal spectrum locates 2f0, always within
+±3.5 kHz of the channel, applied only while unlocked.
 Lock = low constellation MSE (< 0.5) **and** a stationary 4th-power
 statistic (a spinning constellation has deceptively low MSE). The IIR
 coefficients are designed at 48 kHz, so the OQPSK chains are always fed

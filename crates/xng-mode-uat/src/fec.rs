@@ -270,6 +270,40 @@ pub fn correct_uplink(frame: &[u8]) -> Result<(Vec<u8>, usize), ()> {
     Ok((data, total_errors))
 }
 
+/// The full transmitted frame (data and parity, uplinks interleaved) for a
+/// corrected payload of 18, 34 or 432 bytes; `None` for any other length.
+pub fn encode_frame(payload: &[u8]) -> Option<Vec<u8>> {
+    let with = |parity: Vec<u8>| [payload, &parity].concat();
+    match payload.len() {
+        DOWNLINK_SHORT_DATA => Some(with(encode_downlink_short(payload))),
+        DOWNLINK_LONG_DATA => Some(with(encode_downlink_long(payload))),
+        UPLINK_DATA_BYTES => {
+            let mut blocks = [[0u8; UPLINK_BLOCK]; UPLINK_BLOCKS_PER_FRAME];
+            for (block, data) in blocks.iter_mut().zip(payload.chunks(UPLINK_BLOCK_DATA)) {
+                block[..UPLINK_BLOCK_DATA].copy_from_slice(data);
+                block[UPLINK_BLOCK_DATA..].copy_from_slice(&encode_uplink_block(data));
+            }
+            Some(interleave_uplink(&blocks))
+        }
+        _ => None,
+    }
+}
+
+/// The payload of an already corrected frame, the inverse of
+/// [`encode_frame`]. Corrects nothing.
+pub fn strip_parity(frame: &[u8]) -> Option<Vec<u8>> {
+    match frame.len() {
+        DOWNLINK_SHORT_BLOCK => Some(frame[..DOWNLINK_SHORT_DATA].to_vec()),
+        DOWNLINK_LONG_BLOCK => Some(frame[..DOWNLINK_LONG_DATA].to_vec()),
+        UPLINK_FRAME_BYTES => Some(
+            (0..UPLINK_BLOCKS_PER_FRAME)
+                .flat_map(|b| (0..UPLINK_BLOCK_DATA).map(move |i| frame[i * UPLINK_BLOCKS_PER_FRAME + b]))
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
 /// Byte-interleave six RS(92,72) blocks (each `data || parity`) into a
 /// 552-byte uplink frame — the inverse of [`correct_uplink`]'s
 /// deinterleave. Used to build test frames from clean payloads.

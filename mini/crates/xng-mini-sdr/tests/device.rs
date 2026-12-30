@@ -94,6 +94,19 @@ fn change(d: &Device, port: u16, method: &str, path: &str, body: &[u8]) -> (u16,
     ask(port, method, path, &format!("X-Airframes: 1\r\nAuthorization: {signed}\r\n"), body)
 }
 
+/// The reason reaches whoever sent too much, though the rest is not read.
+#[test]
+fn a_refused_request_is_answered_whole() {
+    let d = Device::new(Arc::new(Board::default()), None);
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    std::thread::spawn(move || http::serve(d, l));
+    for _ in 0..300 {
+        let (status, v) = ask(port, "PUT", "/api/v1/config", "", &[b' '; 20_000]);
+        assert_eq!((status, v["error"].as_str()), (400, Some("That request makes no sense.")));
+    }
+}
+
 /// Nobody on the way can ask for something else in the app's name.
 #[test]
 fn the_query_is_signed_too() {
