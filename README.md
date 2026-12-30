@@ -966,16 +966,18 @@ Every mode and every command shares the same output options:
 receiver: messages in the last minute, aircraft, the nearest aircraft (with
 `--receiver-pos`), vessels, drones and the latest ACARS flight. A 7500, 7600 or
 7700 squawk or a drone in distress comes up at once and takes every other turn.
-The first supported screen is the Divoom Timebox-Evo, over Bluetooth Classic:
+Supported screens are the Divoom Timebox-Evo, over Bluetooth Classic, and the
+Divoom Pixoo 64, over Wi-Fi:
 
 ```bash
-xng display find                                          # paired displays, as --display values
+xng display find                                          # paired displays and those on this network, as --display values
 xng display show --display driver=terminal "HELLO"        # try it without one, in the terminal
 xng display show --display driver=timebox-evo,address=11:22:33:44:55:66 "HELLO"
+xng display show --display driver=pixoo-64,address=192.168.1.50 "HELLO"
 xng listen --mode adsb ... --display driver=timebox-evo,address=11:22:33:44:55:66,show=aircraft+nearest,brightness=40
 ```
 
-The address works on Linux and macOS. In a station config it
+A Bluetooth address works on Linux and macOS, a network address everywhere. In a station config it
 is `display = "driver=timebox-evo,..."` under `[outputs]`. Settings, and how
 other programs can use the same displays: [DISPLAYS.md](docs/notes/DISPLAYS.md).
 

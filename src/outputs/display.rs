@@ -1,5 +1,5 @@
 //! Display output: rotate live figures over a screen near the receiver
-//! (`--display`), such as a Divoom Timebox-Evo. What to show and how it is
+//! (`--display`), such as a Divoom Timebox-Evo or Pixoo 64. What to show and how it is
 //! drawn is in the `xng-display` crate, shared with the other Airframes
 //! apps; this file turns the message stream into cards and carries the
 //! bytes to the screen.
@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
-use xng_display::{Card, Icon, Link, Model, Rgb, TimedFrame};
+use xng_display::{pixoo, Card, Icon, Link, Model, Rgb, TimedFrame};
 use xng_types::{Message, MessageBody};
 
 /// A target counts as heard for this long after its last message.
@@ -24,6 +24,8 @@ const HEARD: Duration = Duration::from_secs(60);
 const VESSEL_HEARD: Duration = Duration::from_secs(600);
 /// Longest wait for a screen to take a message or a connection.
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest wait for a display on the network. A Pixoo 64 takes 0.1 s.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause after each message: a Timebox-Evo disconnects when it gets more
 /// than about 30 a second.
 const PACE: Duration = Duration::from_millis(40);
@@ -85,6 +87,8 @@ enum Path {
     Port(String),
     /// `host:port` of something that passes bytes on to the display.
     Tcp(String),
+    /// Host or `host:port` of a display on the network that speaks HTTP.
+    Http(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,7 +101,8 @@ enum Screen {
 /// A display and what to show on it, from `key=value,...`:
 ///
 /// - `driver`: a model from `xng display models`, or `terminal`
-/// - `address` (and `channel`), `port` or `tcp`: how to reach it
+/// - `address` (and `channel`), `port` or `tcp`: how to reach it; for one on
+///   the network, `address` is its IP address or name
 /// - `brightness`: 0 to 100
 /// - `show`: figures to rotate, joined by `+` (all by default)
 /// - `seconds`: how long each stays (8)
@@ -146,6 +151,14 @@ impl FromStr for DisplayTarget {
             let paths = [keys.remove("address"), keys.remove("port"), keys.remove("tcp")];
             let channel = keys.remove("channel");
             let path = match paths {
+                [Some(a), None, None] if model.link == Link::Network => {
+                    let host = a.rsplit_once(':').map_or(Some(a), |(h, p)| p.parse::<u16>().ok().map(|_| h));
+                    if !host.is_some_and(|h| !h.is_empty() && h.chars().all(|c| c.is_ascii_alphanumeric() || ".-_".contains(c))) {
+                        return Err(format!("display address {a:?}: an IP address or name, like 192.168.1.50"));
+                    }
+                    Path::Http(a.to_owned())
+                }
+                _ if model.link == Link::Network => return Err(format!("display {s:?}: give its address=, like 192.168.1.50")),
                 [Some(a), None, None] => {
                     let default = match model.link {
                         Link::BluetoothSerial { channel } => channel,
@@ -228,6 +241,7 @@ impl DisplayTarget {
             Screen::Model(m, Path::Bluetooth { address: a, .. }) => {
                 format!("{} {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", m.name, a[0], a[1], a[2], a[3], a[4], a[5])
             }
+            Screen::Model(m, Path::Http(a)) => format!("{} {a}", m.name),
             Screen::Model(m, Path::Port(p) | Path::Tcp(p)) => format!("{} on {p}", m.name),
         }
     }
@@ -558,6 +572,8 @@ fn start(frames: &[TimedFrame]) -> &TimedFrame {
 fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_up: &AtomicBool, up: &dyn Fn(bool)) {
     let name = target.name();
     let mut screen: Option<OpenScreen> = None;
+    // A display on the network that stopped answering, maybe with our picture.
+    let mut left: Option<OpenScreen> = None;
     let mut shown: Vec<TimedFrame> = Vec::new();
     let mut sent = Instant::now();
     let mut retry = (Instant::now(), Duration::from_secs(5));
@@ -572,6 +588,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                 Ok(s) => {
                     tracing::info!("display: showing on {name}");
                     screen = Some(s);
+                    left = None;
                     retry.1 = Duration::from_secs(5);
                     shown.clear();
                 }
@@ -599,14 +616,14 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                 }
                 Err(e) => {
                     tracing::warn!("display {name}: {e:#}; reconnecting");
-                    screen = None;
+                    left = screen.take().filter(|s| matches!(s.link, Conn::Http(_)));
                     retry.0 = Instant::now();
                 }
             }
             up(screen.is_some());
         }
     }
-    if let Some(mut s) = screen {
+    if let Some(mut s) = screen.or(left) {
         let _ = s.release();
     }
 }
@@ -614,6 +631,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
 enum Conn {
     Terminal,
     Tcp(TcpStream),
+    Http(Http),
     #[cfg(unix)]
     Fd(unix::Fd),
 }
@@ -706,7 +724,11 @@ impl OpenScreen {
     /// Hand the screen back to its own content.
     fn release(&mut self) -> anyhow::Result<()> {
         if let Some(m) = self.model {
-            self.send(&m.protocol.release())?;
+            let own = match &self.link {
+                Conn::Http(h) => pixoo::channel(h.channel),
+                _ => m.protocol.release(),
+            };
+            self.send(&own)?;
             std::thread::sleep(Duration::from_millis(200));
         }
         Ok(())
@@ -717,6 +739,11 @@ impl OpenScreen {
         match &mut self.link {
             Conn::Terminal => return Ok(()),
             Conn::Tcp(s) => s.write_all(message)?,
+            Conn::Http(h) => {
+                h.post(message)?;
+                self.answer = true;
+                return Ok(());
+            }
             #[cfg(unix)]
             Conn::Fd(f) => f.write_all(message)?,
         }
@@ -732,7 +759,8 @@ impl OpenScreen {
         let closed = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         let mut buf = [0u8; 512];
         match &mut self.link {
-            Conn::Terminal => return Ok(()),
+            // Over HTTP, each message brings its own answer.
+            Conn::Terminal | Conn::Http(_) => return Ok(()),
             Conn::Tcp(s) => {
                 s.set_nonblocking(true)?;
                 let end = loop {
@@ -753,6 +781,34 @@ impl OpenScreen {
     }
 }
 
+/// A display that takes JSON over HTTP (see [`pixoo`]).
+struct Http {
+    agent: ureq::Agent,
+    url: String,
+    /// What it showed before; it goes back to that.
+    channel: u8,
+}
+
+impl Http {
+    fn open(host: &str) -> anyhow::Result<Self> {
+        // A new connection each time: the display closes idle ones.
+        let agent = ureq::AgentBuilder::new().timeout_connect(HTTP_TIMEOUT).timeout(HTTP_TIMEOUT).max_idle_connections(0).build();
+        let mut http = Self { agent, url: format!("http://{host}/post"), channel: 0 };
+        let answer = http.post(pixoo::GET_CHANNEL.as_bytes())?;
+        // It keeps giving this channel while a picture covers it.
+        http.channel = answer["SelectIndex"].as_u64().filter(|c| *c <= 4).unwrap_or(0) as u8;
+        Ok(http)
+    }
+
+    fn post(&self, message: &[u8]) -> anyhow::Result<serde_json::Value> {
+        let answer = self.agent.post(&self.url).set("Content-Type", "application/json").send_bytes(message)?.into_string()?;
+        let answer: serde_json::Value =
+            serde_json::from_str(&answer).map_err(|_| anyhow::anyhow!("this is not a Divoom display"))?;
+        anyhow::ensure!(answer["error_code"] == 0, "the display refused: {}", answer["error_code"]);
+        Ok(answer)
+    }
+}
+
 fn connect(path: &Path) -> anyhow::Result<Conn> {
     match path {
         Path::Tcp(addr) => {
@@ -769,6 +825,7 @@ fn connect(path: &Path) -> anyhow::Result<Conn> {
             }
             Err(last)
         }
+        Path::Http(host) => Ok(Conn::Http(Http::open(host)?)),
         #[cfg(unix)]
         Path::Port(p) => Ok(Conn::Fd(unix::Fd::open_port(p)?)),
         #[cfg(target_os = "linux")]
@@ -1014,6 +1071,7 @@ mod unix {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::BufRead;
     use xng_types::{AcarsCore, AppInfo, DecodeQuality, Mode, Provenance, StationIdentity};
 
     fn message(mode: Mode, body: MessageBody) -> Message {
@@ -1062,6 +1120,8 @@ mod tests {
             "driver=timebox-evo,port=/dev/cu.TimeBox-Evo-audio",
             "driver=timebox-evo,tcp=pi.local:7000",
             "driver=timebox-evo,address=11-22-33-44-55-66,channel=2",
+            "driver=pixoo-64,address=192.168.1.50",
+            "driver=pixoo-64,address=pixoo.lan:8080,brightness=60",
             "driver=terminal",
             "driver=terminal,size=64x32",
         ] {
@@ -1072,6 +1132,11 @@ mod tests {
             "timebox-evo",
             "driver=pixoo-9000,address=11:22:33:44:55:66",
             "driver=timebox-evo",
+            "driver=pixoo-64",
+            "driver=pixoo-64,tcp=192.168.1.50:80",
+            "driver=pixoo-64,address=11:22:33:44:55:66",
+            "driver=pixoo-64,address=http://192.168.1.50/",
+            "driver=pixoo-64,address=192.168.1.50,channel=1",
             "driver=timebox-evo,address=11:22:33:44:55",
             "driver=timebox-evo,address=11:22:33:44:55:66:77",
             "driver=timebox-evo,address=11:22:33:44:55:+6",
@@ -1231,6 +1296,90 @@ mod tests {
         assert!(back, "no new connection");
         drop(tx);
         output.await.unwrap().unwrap();
+    }
+
+    /// A stand-in for a display on the network: its answer to each message.
+    fn pixoo(answer: impl Fn(&serde_json::Value) -> String + Send + 'static) -> (String, mpsc::Receiver<serde_json::Value>) {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in server.incoming() {
+                let mut s = std::io::BufReader::new(stream.unwrap());
+                let (mut line, mut length) = (String::new(), 0);
+                while s.read_line(&mut line).unwrap() > 2 {
+                    if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = n.trim().parse().unwrap();
+                    }
+                    line.clear();
+                }
+                let mut body = vec![0; length];
+                s.read_exact(&mut body).unwrap();
+                let body = serde_json::from_slice(&body).unwrap();
+                let text = answer(&body);
+                // As the real one answers.
+                let _ = write!(s.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{text}\r\n0\r\n\r\n", text.len());
+                if tx.send(body).is_err() {
+                    return;
+                }
+            }
+        });
+        (addr, rx)
+    }
+
+    #[tokio::test]
+    async fn a_display_on_the_network_gets_pictures_and_its_channel_back() {
+        let (addr, got) = pixoo(|m| match m["Command"].as_str() {
+            Some("Channel/GetIndex") => r#"{"error_code": 0, "SelectIndex":1}"#.into(),
+            _ => r#"{"error_code": 0}"#.into(),
+        });
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=pixoo-64,address={addr},brightness=30,show=messages").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        output.await.unwrap().unwrap();
+        let got: Vec<_> = got.try_iter().collect();
+        let commands: Vec<_> = got.iter().map(|m| m["Command"].as_str().unwrap()).collect();
+        assert_eq!(
+            commands,
+            ["Channel/GetIndex", "Channel/SetBrightness", "Draw/ResetHttpGifId", "Draw/SendHttpGif", "Channel/SetIndex"]
+        );
+        assert_eq!(got[1]["Brightness"], 30);
+        assert_eq!(got[3]["PicData"].as_str().unwrap().len(), 64 * 64 * 4);
+        assert_eq!(got[4]["SelectIndex"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_display_that_failed_gets_its_channel_back_too() {
+        let (addr, got) = pixoo(|m| match m["Command"].as_str() {
+            Some("Channel/GetIndex") => r#"{"error_code": 0, "SelectIndex":4}"#.into(),
+            Some("Draw/SendHttpGif") => r#"{"error_code": 7}"#.into(),
+            _ => r#"{"error_code": 0}"#.into(),
+        });
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=pixoo-64,address={addr},show=messages").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        output.await.unwrap().unwrap();
+        let last = got.try_iter().last().unwrap();
+        assert_eq!((&last["Command"], &last["SelectIndex"]), (&"Channel/SetIndex".into(), &4.into()));
+    }
+
+    #[test]
+    fn a_display_on_the_network_that_refuses_is_an_error() {
+        let (addr, _got) = pixoo(|m| match m["Command"].as_str() {
+            Some("Draw/SendHttpGif") => r#"{"error_code": 7}"#.into(),
+            _ => r#"{"error_code": 0}"#.into(),
+        });
+        let target: DisplayTarget = format!("driver=pixoo-64,address={addr}").parse().unwrap();
+        let e = target.show_once(&Card::default()).unwrap_err().to_string();
+        assert!(e.contains("refused: 7"), "{e}");
+        let (addr, _got) = pixoo(|_| "<html>a router</html>".into());
+        let target: DisplayTarget = format!("driver=pixoo-64,address={addr}").parse().unwrap();
+        let e = target.show_once(&Card::default()).unwrap_err().to_string();
+        assert!(e.contains("not a Divoom"), "{e}");
     }
 
     /// A screen that is slow with every card and refuses the third.
