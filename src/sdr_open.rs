@@ -1096,6 +1096,61 @@ pub fn probe_rate_caps(sdr: &str) -> crate::commands::scan::RateCaps {
     RateCaps::Unknown
 }
 
+/// A rate every Airspy Mini runs at but none lists. Its firmware keeps 10 MS/s
+/// (and 4.096) in a second table that it searches when asked for a rate, and
+/// leaves out of the list it reports.
+pub const AIRSPY_MINI_UNLISTED_RATE: u32 = 10_000_000;
+
+/// Whether `sdr` is an Airspy Mini, going by the rates it reported (`caps`):
+/// 6 and 3 MS/s, where an R2 lists 10 and 2.5. The rates look the same
+/// through the native backend and SoapyAirspy.
+fn is_airspy_mini(sdr: &str, caps: &crate::commands::scan::RateCaps) -> bool {
+    use crate::commands::scan::RateCaps;
+    let mut rates: Vec<f64> = match caps {
+        RateCaps::Discrete(r) => r.iter().map(|&x| f64::from(x)).collect(),
+        RateCaps::Ranges(r) if r.iter().all(|&(lo, hi, _)| lo == hi) => r.iter().map(|&(lo, ..)| lo).collect(),
+        _ => return false,
+    };
+    rates.sort_by(f64::total_cmp);
+    rates == [3e6, 6e6]
+        && crate::sdr_args::SdrArgs::parse(sdr).driver.is_some_and(|d| d.eq_ignore_ascii_case("airspy"))
+}
+
+/// `caps` plus the 10 MS/s an Airspy Mini has but doesn't list; `None` for any
+/// other radio. For a rate the user asks for: automatic rates come from the
+/// list alone, so a Mini keeps choosing 3 or 6 MS/s by itself.
+pub fn with_unlisted_rates(
+    sdr: &str,
+    caps: &crate::commands::scan::RateCaps,
+) -> Option<crate::commands::scan::RateCaps> {
+    is_airspy_mini(sdr, caps)
+        .then(|| crate::commands::scan::RateCaps::Discrete(vec![3_000_000, 6_000_000, AIRSPY_MINI_UNLISTED_RATE]))
+}
+
+#[cfg(test)]
+mod unlisted_rate_tests {
+    use super::with_unlisted_rates;
+    use crate::commands::scan::RateCaps;
+
+    #[test]
+    fn only_an_airspy_mini_gains_10_msps() {
+        let has_10 = |sdr: &str, caps: RateCaps| match with_unlisted_rates(sdr, &caps) {
+            Some(RateCaps::Discrete(r)) => r.contains(&10_000_000),
+            _ => false,
+        };
+        let mini = || RateCaps::Discrete(vec![6_000_000, 3_000_000]);
+        assert!(has_10("driver=airspy", mini()));
+        assert!(has_10("driver=airspy,serial=0123456789ABCDEF", mini()));
+        // SoapyAirspy reports each rate as a range of one.
+        assert!(has_10("driver=airspy", RateCaps::Ranges(vec![(6e6, 6e6, 0.0), (3e6, 3e6, 0.0)])));
+
+        assert!(!has_10("driver=airspy", RateCaps::Discrete(vec![10_000_000, 2_500_000])));
+        assert!(!has_10("driver=airspy", RateCaps::Unknown));
+        assert!(!has_10("driver=airspy", RateCaps::Ranges(vec![(3e6, 6e6, 0.0)])));
+        assert!(!has_10("driver=airspyhf", mini()));
+    }
+}
+
 #[cfg(all(test, feature = "soapy"))]
 mod tests {
     use super::{hackrf_bias, soapy_tuning};

@@ -7,12 +7,15 @@
 //! [`crate::IqSource::read`] through [`crate::pump::SamplePump`].
 //!
 //! Rates: the device advertises a discrete list (R2: 2.5/10 Msps, Mini:
-//! 3/6 Msps). libairspy forwards a rate that is not in the list to the
-//! firmware in kHz, but devices have been seen to refuse those. We attempt
-//! whatever was asked and report the advertised list if the device refuses.
+//! 3/6 Msps). libairspy (1.0.8 and later) forwards a rate that is not in the
+//! list to the firmware in kHz, and the firmware takes it only if it is in one
+//! of its two tables: the advertised one, or an alternative one it doesn't
+//! report. The Mini's alternative table holds 10 and 4.096 Msps
+//! (airspyone_firmware, common/airspy_mini_conf.c). We attempt whatever was
+//! asked and report the advertised list if the device refuses.
 //!
 //! `ppm` corrects the tuning for the radio's clock error, but not the sample
-//! rate, which in practice has to be one the device advertises: a channel
+//! rate, which has to be one the firmware has a setting for: a channel
 //! 5 MHz from the centre still reads 5 Hz off per ppm.
 
 pub(crate) mod conv;
@@ -341,9 +344,9 @@ impl AirspyIqSource {
 
         let rate = sample_rate.round() as u32;
         if unsafe { ffi::airspy_set_samplerate(dev, rate) } != ffi::AIRSPY_SUCCESS {
-            // Verified on a Mini running the final firmware (v1.0.0-rc10-6):
-            // off-list rates are refused even though libairspy forwards
-            // them, so the advertised list is the only safe guidance.
+            // The firmware refuses a rate in neither of its tables (seen on a
+            // Mini running v1.0.0-rc10-6). It can't be asked what the
+            // unadvertised one holds, so the advertised list is the guidance.
             let supported = supported_rates(dev);
             return Err(SdrError::Config(format!(
                 "device refused {rate} S/s; use one of its supported rates: {}",
