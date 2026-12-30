@@ -567,8 +567,8 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                 up(false);
                 continue;
             }
-            match OpenScreen::open(target) {
-                Ok(_) if given_up.load(Ordering::Relaxed) => return,
+            match OpenScreen::open_unless(given_up, target) {
+                _ if given_up.load(Ordering::Relaxed) => return,
                 Ok(s) => {
                     tracing::info!("display: showing on {name}");
                     screen = Some(s);
@@ -640,10 +640,16 @@ struct OpenScreen {
 
 impl OpenScreen {
     fn open(target: &DisplayTarget) -> anyhow::Result<Self> {
+        Self::open_unless(&AtomicBool::new(false), target)
+    }
+
+    /// Sends nothing when `given_up` by the time it is connected.
+    fn open_unless(given_up: &AtomicBool, target: &DisplayTarget) -> anyhow::Result<Self> {
         let (model, link) = match &target.screen {
             Screen::Terminal { .. } => (None, Conn::Terminal),
             Screen::Model(m, path) => (Some(*m), connect(path)?),
         };
+        anyhow::ensure!(!given_up.load(Ordering::Relaxed), "no longer needed");
         let mut open = Self { model, link, answer: false, heard: false, silent: false, unanswered: None };
         if let (Some(m), Some(b)) = (model, target.brightness) {
             open.send(&m.protocol.brightness(b))?;
@@ -1334,7 +1340,7 @@ mod tests {
     #[test]
     fn a_connection_that_comes_after_the_end_is_left_unused() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let target: DisplayTarget = format!("driver=timebox-evo,tcp={}", server.local_addr().unwrap()).parse().unwrap();
+        let target: DisplayTarget = format!("driver=timebox-evo,brightness=5,tcp={}", server.local_addr().unwrap()).parse().unwrap();
         let (cards, queue) = mpsc::channel();
         cards.send(target.frames(&Card::default())).unwrap();
         drop(cards);
