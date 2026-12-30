@@ -629,6 +629,8 @@ impl OpenScreen {
         let mut open = Self { model, link, answer: false, heard: false, silent: false };
         if let (Some(m), Some(b)) = (model, target.brightness) {
             open.send(&m.protocol.brightness(b))?;
+            // So that this answer is not taken for the first picture's.
+            let _ = open.wait_for_answer();
         }
         Ok(open)
     }
@@ -646,10 +648,8 @@ impl OpenScreen {
         }
         // A link can take every byte and pass on none. The display answers
         // each picture it gets.
-        let sent = Instant::now();
-        while !self.answer && !self.silent && sent.elapsed() < ANSWER {
-            std::thread::sleep(Duration::from_millis(10));
-            self.check()?;
+        if !self.silent {
+            self.wait_for_answer()?;
         }
         if self.answer {
             self.heard = true;
@@ -657,6 +657,15 @@ impl OpenScreen {
             anyhow::bail!("no answer any more");
         } else {
             self.silent = true;
+        }
+        Ok(())
+    }
+
+    fn wait_for_answer(&mut self) -> anyhow::Result<()> {
+        let sent = Instant::now();
+        while !self.answer && sent.elapsed() < ANSWER {
+            std::thread::sleep(Duration::from_millis(10));
+            self.check()?;
         }
         Ok(())
     }
@@ -772,6 +781,10 @@ mod unix {
     /// the reason why it is not.
     pub const READY: u8 = 6;
 
+    /// Longest wait for a relay to connect. The system gives up on a display
+    /// much sooner, but may first ask the user for permission.
+    const RELAY_TIMEOUT: Duration = Duration::from_secs(120);
+
     /// A non-blocking serial port or socket, and the relay behind it.
     pub struct Fd(File, #[allow(dead_code)] Option<Relay>);
 
@@ -804,7 +817,7 @@ mod unix {
             // It holds this process's copies of the relay's end.
             drop(relay);
             let mut link = Self(File::from(OwnedFd::from(ours)), Some(Relay(child)));
-            let deadline = Instant::now() + IO_TIMEOUT;
+            let deadline = Instant::now() + RELAY_TIMEOUT;
             let mut said = Vec::new();
             loop {
                 // One byte: what follows READY is the display's.
@@ -1260,6 +1273,24 @@ mod tests {
         assert!(open.heard);
         let _screen = answers.join().unwrap();
         assert!(open.show(&frames).is_err());
+    }
+
+    #[test]
+    fn a_late_answer_to_the_brightness_is_not_the_pictures() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let screen = std::thread::spawn(move || {
+            let (mut s, _) = server.accept().unwrap();
+            s.read(&mut [0; 4096]).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            s.write_all(&[1, 6, 0]).unwrap();
+            s
+        });
+        let target: DisplayTarget = format!("driver=timebox-evo,tcp={addr},brightness=5").parse().unwrap();
+        let mut open = OpenScreen::open(&target).unwrap();
+        let _screen = screen.join().unwrap();
+        open.show(&target.frames(&Card::default())).unwrap();
+        assert!(!open.heard);
     }
 
     /// The macOS way, with a shell as the relay.

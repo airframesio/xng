@@ -5,7 +5,9 @@ firmware, which we can talk to but not replace, like the Divoom Timebox-Evo.
 
 **State:** the messages for the Timebox-Evo match those of an independent
 encoder byte for byte, and the whole path was run against a stand-in for the
-display. It has not been run on a real Timebox-Evo yet.
+display. A real Timebox-Evo acknowledged pictures, animations, brightness and the
+clock through a Bluetooth bridge. The direct connections (`address=`) have not
+been run with one yet.
 
 ## Settings
 
