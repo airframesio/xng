@@ -80,11 +80,15 @@ impl Receiver {
                 self.refused = self.refused.wrapping_add(1);
             }
         }
+        // At most one line per call: a line can take 28 ms on a UART, frames
+        // keep arriving meanwhile, and the SX1262 and the next hop must not
+        // wait for a busy band to go quiet.
         while let Some(h) = critical_section::with(|cs| INBOX.borrow_ref_mut(cs).heard.pop_front()) {
             let key: [&[u8]; 3] = [&h.rid.sender, h.rid.transport.as_str().as_bytes(), &h.rid.messages];
             if self.throttle.allow(&key, now.as_millis()) {
                 println!("{}", RidLine { rid: &h.rid, rssi_dbm: h.rssi_dbm, channel: h.channel });
                 self.printed = self.printed.wrapping_add(1);
+                return;
             }
         }
     }
