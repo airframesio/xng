@@ -1229,6 +1229,34 @@ async fn await_welcome(incoming: &mut Incoming) -> Reply {
     }
 }
 
+/// How long after QUIC last failed the default transport tries it again
+/// before TLS over TCP.
+const QUIC_RETRY: Duration = Duration::from_secs(30 * 60);
+
+/// Whether the next connect uses QUIC. The default transport goes to TLS
+/// over TCP after two QUIC failures in a row, but not for good: a short
+/// outage fails QUIC just as a network that blocks UDP does, so a connect
+/// [`QUIC_RETRY`] after the last failure tries QUIC once more.
+fn dial_quic(transport: &str, failures: u32, since_failure: Duration, input_ended: bool) -> bool {
+    match transport {
+        "tcp" => false,
+        "quic" => true,
+        _ => !input_ended && (failures < 2 || since_failure >= QUIC_RETRY),
+    }
+}
+
+/// Why a connection whose reader ended is gone, as precisely as QUIC knows
+/// it (timed out, reset by a restarted gateway, closed with a reason).
+fn lost_reason(link: &Link) -> String {
+    match link {
+        Link::Quic { conn, .. } => match conn.close_reason() {
+            Some(e) => format!("connection lost: {e}"),
+            None => "connection lost".into(),
+        },
+        Link::Tcp { .. } => "connection lost".into(),
+    }
+}
+
 async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>) {
     let dialer = match Dialer::new(&s) {
         Ok(d) => d,
@@ -1254,15 +1282,17 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
     };
     let mut backoff = Duration::from_secs(1);
     let mut quic_failures = 0u32;
+    let mut last_quic_failure = Instant::now();
     let mut reconnects = 0u64;
     let mut last_disconnect = String::new();
     loop {
         shared.link.lock().unwrap().last_disconnect = last_disconnect.clone();
-        let use_quic = match s.transport.as_str() {
-            "tcp" => false,
-            "quic" => true,
-            _ => quic_failures < 2 && !shared.input_ended.load(Ordering::Relaxed),
-        };
+        let use_quic = dial_quic(
+            &s.transport,
+            quic_failures,
+            last_quic_failure.elapsed(),
+            shared.input_ended.load(Ordering::Relaxed),
+        );
         let dialed = if use_quic && s.transport == "auto" {
             tokio::select! {
                 r = dial(&dialer, true) => r,
@@ -1277,6 +1307,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
             Err(e) => {
                 if use_quic {
                     quic_failures += 1;
+                    last_quic_failure = Instant::now();
                 }
                 tracing::warn!(
                     "airframes quic: connect to {} ({}) failed: {e:#}; retrying in {backoff:?}",
@@ -1324,6 +1355,7 @@ async fn run(s: QuicSettings, mut rx: mpsc::Receiver<Item>, shared: Arc<Shared>)
             Reply::Failed(why) => {
                 if use_quic {
                     quic_failures += 1;
+                    last_quic_failure = Instant::now();
                 }
                 link.close();
                 last_disconnect = why.into();
@@ -1576,7 +1608,7 @@ async fn session(
                 shared.forget(&key, &feed);
             }
             fr = incoming.recv() => {
-                let Some((t, p)) = fr else { return "connection lost".into() };
+                let Some((t, p)) = fr else { return lost_reason(link) };
                 last_rx = Instant::now();
                 match t {
                     PING => { let _ = link.ctrl().try_send(frame(PONG, &pong(&p, now_us()))); }
@@ -1862,6 +1894,19 @@ mod tests {
             assert!(gateway_eligible_with(Mode::Hfdl, on));
             assert!(gateway_eligible_with(Mode::Ble, on));
         }
+    }
+
+    #[test]
+    fn tcp_fallback_is_not_for_good() {
+        let (soon, later) = (Duration::from_secs(60), QUIC_RETRY);
+        assert!(dial_quic("auto", 0, soon, false));
+        assert!(dial_quic("auto", 1, soon, false));
+        assert!(!dial_quic("auto", 2, soon, false), "two failures: TLS over TCP");
+        assert!(dial_quic("auto", 2, later, false), "QUIC gets another try");
+        assert!(!dial_quic("auto", 3, soon, false), "which failed: TCP again for a while");
+        assert!(!dial_quic("auto", 0, later, true), "the input ended: straight to TCP");
+        assert!(dial_quic("quic", 9, soon, true));
+        assert!(!dial_quic("tcp", 0, later, false));
     }
 
     fn test_spec() -> FeedSpec {
