@@ -179,6 +179,7 @@ async fn main(spawner: embassy_executor::Spawner) {
     #[cfg(feature = "wifi")]
     let mut trying = next == boot::Next::Try && mode == "network";
     #[cfg(feature = "wifi")]
+    // With which settings: others may be for no network, or one not yet tried.
     let mut last_joined = None;
     let mut next_confirm = TRIAL_SECONDS;
     let mut next_status = Instant::now() + STATUS_PERIOD;
@@ -210,7 +211,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         state.check_update();
         #[cfg(feature = "wifi")]
         if state.join.get() == Join::Joined {
-            last_joined = Some(Instant::now());
+            last_joined = Some((Instant::now(), state.settings_number.get()));
         }
         if state.on_trial() {
             let up = Instant::now().as_secs();
@@ -231,7 +232,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         }
         if let Some(to) = state.restart_due() {
             #[cfg(feature = "wifi")]
-            if state.updated() && last_joined.is_some_and(|at| at.elapsed() < REJOIN) {
+            if state.updated() && last_joined.is_some_and(|(at, settings)| at.elapsed() < REJOIN && settings == state.settings_number.get()) {
                 boot::restart(boot::Next::Updated);
             }
             // Set up over the air: whoever did it cannot see whether the
