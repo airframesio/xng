@@ -2780,7 +2780,7 @@ dependencies = [
 
 [[package]]
 name = "xng-acars"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "base64",
  "crc",
@@ -2793,11 +2793,11 @@ dependencies = [
 
 [[package]]
 name = "xng-display"
-version = "0.47.0"
+version = "0.48.0"
 
 [[package]]
 name = "xng-dsp"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "crc",
  "num-complex",
@@ -2927,7 +2927,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-acars"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-adsb"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -2950,7 +2950,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-aero"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -2965,7 +2965,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-ais"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-aprs"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -2988,7 +2988,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-atcs"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dsc"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3012,7 +3012,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-eot"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3024,7 +3024,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-flex"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-hfdl"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3049,7 +3049,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-navtex"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3061,7 +3061,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-pocsag"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3073,21 +3073,21 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-rid-bt"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "xng-mode-rid-nan"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "xng-mode-rid-wifi"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "serde",
  "xng-wifi",
@@ -3095,7 +3095,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-sarsat"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-sonde"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-stdc"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-uat"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3146,7 +3146,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-vdes"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-vdl2"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -3170,7 +3170,7 @@ dependencies = [
 
 [[package]]
 name = "xng-odid"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3178,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "xng-types"
-version = "0.47.0"
+version = "0.48.0"
 dependencies = [
  "chrono",
  "serde",
@@ -3188,7 +3188,7 @@ dependencies = [
 
 [[package]]
 name = "xng-wifi"
-version = "0.47.0"
+version = "0.48.0"
 
 [[package]]
 name = "xtensa-lx"
