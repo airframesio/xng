@@ -88,6 +88,7 @@ xng/
 │   ├── xng-sdr            # SoapySDR + native Airspy (libairspy/libairspyhf),
 │   │                      #   HackRF (libhackrf), LimeSDR (LimeSuite), Fobos SDR (libfobos)
 │   │                      #   capture, device enumeration, IQ replay, rate negotiation
+│   ├── xng-display        # displays: cards drawn at any size, display protocols (no_std)
 │   ├── xng-acars          # application layer: ARINC 618/620/622, ADS-C, CPDLC, MIAM
 │   └── xng-mode-*         # one decode core per mode (18: acars, vdl2, hfdl,
 │                          #   aero, ais, adsb, stdc, iridium, uat, sarsat, dsc,
@@ -129,7 +130,8 @@ serves five carriers.
 
 Every mode and command shares one output set: pretty console, JSON/JSONL,
 acarsdec-compatible UDP, Airframes feeding, Prometheus `/metrics`,
-SBS/Beast (Mode S), NMEA AIVDM (AIS), MQTT and ZMQ. Airframes feeding
+SBS/Beast (Mode S), NMEA AIVDM (AIS), MQTT, ZMQ and live figures on a
+display ([DISPLAYS.md](notes/DISPLAYS.md)). Airframes feeding
 goes over one QUIC connection to the feed gateway (ALPN
 `airframes-feed/1`, TLS over TCP when UDP is blocked; `src/outputs/airframes_quic.rs`,
 protocol in aggregation-server `gateway/docs/PROTOCOL.md`), one stream per

@@ -1,0 +1,85 @@
+# Displays (`--display`)
+
+A display is a screen xng puts content on. It may run its maker's own
+firmware, which we can talk to but not replace, like the Divoom Timebox-Evo.
+
+**State:** the messages for the Timebox-Evo match those of an independent
+encoder byte for byte, and the whole path was run against a stand-in for the
+display. It has not been run on a real Timebox-Evo yet.
+
+## Settings
+
+`--display key=value,...`, repeatable; `display = "..."` or a list under
+`[outputs]` in a station config; "Pixel display" in the desktop app.
+
+| key | meaning |
+|---|---|
+| `driver` | `timebox-evo`, or `terminal` for a picture of the screen on stderr |
+| `address` | Bluetooth address, `11:22:33:44:55:66` (Linux) |
+| `channel` | RFCOMM channel, with `address` (default 1) |
+| `port` | the serial port the system made for the paired display (macOS `/dev/cu.*`, Linux `/dev/rfcomm0`) |
+| `tcp` | `host:port` of anything that passes bytes on to the display unchanged |
+| `brightness` | 0 to 100; left alone when omitted |
+| `show` | `messages`, `aircraft`, `nearest`, `vessels`, `drones`, `latest`, joined by `+`; all by default |
+| `seconds` | how long each figure stays (8) |
+| `size` | for `terminal`, e.g. `64x32` (16x16) |
+
+One of `address`, `port` and `tcp` is needed. Pair the display with the
+computer first; `xng display find` then prints the value to use, and
+`xng display show` puts up a text. A figure with nothing to say is skipped.
+When xng ends, the display goes back to its clock.
+
+A display that is off or out of range never holds up decoding: xng tries again
+after 5 seconds, then less and less often, up to every 5 minutes.
+
+**Containers.** Linux only opens Bluetooth sockets in the host's network
+namespace, so a container needs host networking (`--network host`) for
+`address=`. Otherwise pass a serial port in and use `port=`, or use `tcp=`.
+
+## The shared part: `crates/xng-display`
+
+The crate is for every program that has something to show: xng, xng-mini
+firmware, Airwaves OS and the Airwaves apps. It is `no_std`, has no required
+dependencies and does no I/O.
+
+1. **What to show** is a `Card`: icon, value, title, detail, colour. It says
+   nothing about the screen. With the `serde` feature it is plain JSON, so one
+   program can hand cards to another:
+   `{"icon":"aircraft","value":"42","title":"Aircraft","color":[60,160,255]}`
+2. **Drawing** fits the card to any size: icon and value on 16x16, scrolling
+   when the text is too wide; title and detail as well from 40x32 up. `draw`
+   only fills rectangles on a `Canvas`, so firmware can pass them straight to
+   its panel without memory for a whole picture. `frames` makes whole pictures.
+3. **Sending** to a screen with its own firmware: `Protocol` turns pictures
+   into messages. The caller has the connection.
+
+`MODELS` lists the displays. A new one is an entry there and, if it speaks
+something new, a `Protocol`.
+
+| sender | how it reaches a Timebox-Evo |
+|---|---|
+| xng | built in: `src/outputs/display.rs` |
+| xng desktop app | built in, through xng |
+| Airwaves OS | through the xng it runs, with the container note above |
+| Airwaves apps | the crate, with the phone's or computer's Bluetooth serial connection. iOS only lets apps open Bluetooth Classic accessories in Apple's MFi programme, so an iPhone would need the Bluetooth LE route below |
+| xng-mini | not over Bluetooth Classic: the ESP32-S3 and C5 only have Bluetooth LE. See below |
+
+## Timebox-Evo
+
+16x16 colour, Bluetooth Classic serial port. The protocol is described in
+`crates/xng-display/src/divoom.rs`, worked out from
+[node-divoom-timebox-evo](https://github.com/RomRider/node-divoom-timebox-evo)
+(MIT). `tests/divoom-vectors.txt` holds messages that library produced for
+still pictures of 1 to 256 colours, an animation, brightness and the clock.
+
+Scrolling text is uploaded once as an animation the display plays by itself.
+xng waits 40 ms after each message, because the library's author reports that
+the display disconnects above about 30 messages a second. It also reads and
+drops the display's answers.
+
+**Bluetooth LE.** The MIT package
+[divoom-protocol](https://pypi.org/project/divoom-protocol/) reports driving a
+"TimeBox-Evo-audio" over Bluetooth LE, with different framing, a start-up
+sequence of about 30 commands and small differences in the picture header.
+That would let an ESP32-S3 relay cards to one. It is not implemented here and
+needs a real display to check.

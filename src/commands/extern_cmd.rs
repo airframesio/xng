@@ -606,6 +606,7 @@ mod tests {
             mqtt: None,
             mqtt_topic: "xng".into(),
             zmq: vec![],
+            display: vec![],
             airframes: None,
             own_ship_mmsi: None,
             sonde: Default::default(),

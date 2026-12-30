@@ -85,6 +85,8 @@ pub struct OutputConfig {
     /// PUB socket attaches to every endpoint (fan-out). Each binds by default
     /// (`tcp://…`/`ipc://…`); prefix `connect:` to connect instead.
     pub zmq: Vec<String>,
+    /// Screens that show live figures (`--display`).
+    pub display: Vec<crate::outputs::display::DisplayTarget>,
     /// Per-mode Airframes feed router (the feed gateway uplink, with the
     /// per-port native-format push as its fallback).
     pub airframes: Option<crate::outputs::airframes::AirframesRouter>,
@@ -1958,12 +1960,16 @@ pub(crate) fn spawn_named_outputs(
             Ok(())
         })));
     }
-    // Sonde tracker (dashboard flights, history) and SondeHub/APRS uploads.
-    let sonde_session = sessions.iter().any(|s| s["mode"] == "sonde");
     let receiver = sessions.iter().find_map(|s| {
         let p = s.get("receiver_pos")?.as_array()?;
         Some((p.first()?.as_f64()?, p.get(1)?.as_f64()?))
     });
+    for target in outputs.display.clone() {
+        let rx = bus.subscribe();
+        output_tasks.push(("display", tokio::spawn(crate::outputs::display::run(rx, target, receiver))));
+    }
+    // Sonde tracker (dashboard flights, history) and SondeHub/APRS uploads.
+    let sonde_session = sessions.iter().any(|s| s["mode"] == "sonde");
     let mut tasks = Vec::new();
     crate::outputs::sonde::spawn(bus, &outputs.sonde, sonde_session, receiver, &mut tasks);
     output_tasks.extend(tasks.drain(..).map(|t| ("sonde", t)));
@@ -3551,6 +3557,7 @@ mod tests {
                 mqtt: None,
                 mqtt_topic: "xng".into(),
                 zmq: vec![],
+                display: vec![],
                 airframes: None,
                 own_ship_mmsi: None,
                 airband: Default::default(),

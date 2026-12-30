@@ -13,6 +13,7 @@ http = "0.0.0.0:8080"          # live web dashboard (map + messages)
                                # out to every listed endpoint. Each binds by
                                # default; prefix connect: to connect instead,
                                # e.g. ["tcp://0.0.0.0:5555", "connect:tcp://collector:5555"]
+# display = "driver=timebox-evo,address=11:22:33:44:55:66,brightness=40"  # live figures on a pixel display (docs/notes/DISPLAYS.md)
 # sbs = "0.0.0.0:30003"        # Mode S BaseStation TCP
 # beast = "0.0.0.0:30005"      # Mode S Beast TCP (mlat-client compatible)
 # beast-in = "pi.local:30005"  # remote Beast feed, dashboard display only (needs http)

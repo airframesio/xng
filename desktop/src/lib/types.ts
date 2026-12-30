@@ -75,6 +75,7 @@ export interface SessionRequest {
     mqtt: string | null;
     mqttTopic: string | null;
     zmq: string[];
+    display: string | null;
     ownShipMmsi: number | null;
   };
 }

@@ -17,6 +17,7 @@ pub mod beast_in;
 pub mod atc_feed;
 pub mod console;
 pub mod dbinfo;
+pub mod display;
 pub mod dumphfdl_json;
 pub mod dumpvdl2_json;
 pub mod gsmtap;
