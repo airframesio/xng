@@ -143,7 +143,7 @@ impl State {
         let reply = self.api.borrow_mut().handle(r, &mut Hardware(self));
         self.after(reply.restart);
         self.updating.set(self.api.borrow_mut().updating(&Hardware(self)));
-        self.try_network(r.method, reply.status);
+        self.try_network(r.method, r.path, reply.status);
         reply
     }
 
@@ -152,15 +152,20 @@ impl State {
         let (text, restart) = answer?;
         self.after(restart);
         #[cfg(feature = "wifi")]
-        self.try_network(line.trim_start().split(' ').next().unwrap_or(""), if text.starts_with("@ 200 ") { 200 } else { 0 });
+        {
+            let mut words = line.split_whitespace();
+            let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+            self.try_network(method, path, if text.starts_with("@ 200 ") { 200 } else { 0 });
+        }
         Some(text)
     }
 
     /// In setup mode new settings are tried at once, while the setup network
     /// stays: whoever sent them learns if the password is right.
     #[cfg(feature = "wifi")]
-    fn try_network(&self, method: &str, status: u16) {
-        if self.setup && method == "PUT" && status == 200 {
+    fn try_network(&self, method: &str, path: &str, status: u16) {
+        // The blocks of an update are sent with PUT too.
+        if self.setup && method == "PUT" && path == "/api/v1/config" && status == 200 {
             let join = self.api.borrow().settings().wifi.join;
             bump(&self.settings_number, 1);
             self.address.set(None);

@@ -60,7 +60,7 @@
     <section>
       <h2>Board</h2>
       <label>Name<input id="name" maxlength="40"></label>
-      <label id="logorow" hidden>Seconds to show the logo at startup<input id="logo" type="number" min="0" max="60" step="1" required></label>
+      <label id="logorow" hidden>Seconds to show the logo at startup<input id="logo" type="number" min="0" max="60" step="1"></label>
       <label class="check" id="bluerow" hidden><input type="checkbox" id="blue">Let the Airframes apps connect over Bluetooth</label>
       <div id="keyrow"><label>Device password<input id="key" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></label>
       <p>Needed to change anything from here. The board shows it in setup mode, and gives it out over USB.</p></div>
@@ -146,7 +146,7 @@ async function call(method, path, body) {
   const answer = await r.json();
   if (r.status === 409 && raw && "received" in answer) return answer;
   if (r.status === 401) throw Error("The device password is not right.");
-  if (!r.ok) throw Error(answer.error || "That did not work.");
+  if (!r.ok) throw Object.assign(Error(answer.error || "That did not work."), { refused: true });
   return answer;
 }
 function say(message, kind = "") { $("said").textContent = message; $("said").className = kind; }
@@ -250,7 +250,7 @@ function draw() {
     $("password").placeholder = config.wifi.password_set ? "Unchanged" : "";
     $("access").hidden = !setup(); $("accessnote").hidden = setup();
   }
-  if (config.screen) { $("logorow").hidden = false; $("logo").value = config.screen.logo_seconds; }
+  if (config.screen) { $("logorow").hidden = false; $("logo").required = true; $("logo").value = config.screen.logo_seconds; }
   if (config.bluetooth) { $("bluerow").hidden = false; $("blue").checked = config.bluetooth.connect; }
   $("keyrow").hidden = setup();
   $("setup").hidden = setup(); $("reset").hidden = !setup();
@@ -340,6 +340,7 @@ $("install").onclick = async () => {
       let answer;
       try { answer = await call("PUT", `update/${id}/${at}`, data.subarray(at, at + block)); lost = 0; }
       catch (e) {
+        if (e.refused) throw e;
         // The last answer can get lost as the board restarts.
         if (at + block >= data.length) break;
         if (++lost > 5) throw e;
@@ -361,6 +362,7 @@ $("install").onclick = async () => {
       if (s?.update?.state === "idle") {
         $("about").textContent = `${info.board}, ${info.product_name} ${info.firmware}`;
         if (s.update.rolled_back) throw Error(`Version ${version} did not work on this board, so ${info.firmware} is back.`);
+        if (info.firmware !== version) throw Error("The last part of the update did not arrive. Try again.");
         break;
       }
       if (i > 120) throw Error("The board has not come back. Restart it by its power, then reload this page.");

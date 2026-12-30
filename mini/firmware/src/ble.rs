@@ -2,7 +2,7 @@
 //! all of them, and the interface for an app that connects.
 
 use crate::state::{State, bump};
-use alloc::{boxed::Box, format, string::ToString};
+use alloc::{boxed::Box, format, string::{String, ToString}};
 use embassy_executor::Spawner;
 use embassy_time::Instant;
 use esp_hal::peripherals::BT;
@@ -22,13 +22,15 @@ pub struct Receiver {
     spawner: Spawner,
     link: &'static Link,
     listening: bool,
+    /// It did not start.
+    failed: Option<String>,
     throttle: Throttle<128>,
 }
 
 impl Receiver {
     pub fn new(device: BT<'static>, spawner: Spawner) -> Self {
         let link = Box::leak(Box::default());
-        Self { device: Some(device), spawner, link, listening: false, throttle: Default::default() }
+        Self { device: Some(device), spawner, link, listening: false, failed: None, throttle: Default::default() }
     }
 
     pub fn poll(&mut self, state: &'static State, drones: &mut crate::Drones) {
@@ -42,20 +44,23 @@ impl Receiver {
             Some(_) => Scan::Full,
         });
         if let Some(device) = self.device.take_if(|_| connectable || job.is_some()) {
-            match BleConnector::new(device, Config::default()) {
+            self.failed = match BleConnector::new(device, Config::default()) {
                 Ok(c) => match run(c, self.link, state) {
-                    Ok(task) => self.spawner.spawn(task),
-                    Err(_) => println!("# bluetooth: no room for its task"),
+                    Ok(task) => {
+                        self.spawner.spawn(task);
+                        None
+                    }
+                    Err(_) => Some("no room for its task".into()),
                 },
-                Err(e) => println!("# bluetooth: {:?}", e),
-            }
+                Err(e) => Some(format!("{e:?}")),
+            };
         }
         let listening = self.link.listening();
         if listening && !self.listening {
             println!("# bluetooth listening");
         }
         self.listening = listening;
-        state.set_trouble(Radio::Bluetooth, self.link.trouble().filter(|_| job.is_some()).map(|t| format!("Bluetooth failed: {t}")));
+        state.set_trouble(Radio::Bluetooth, self.failed.clone().or_else(|| self.link.trouble()).filter(|_| job.is_some()).map(|t| format!("Bluetooth failed: {t}")));
 
         // At most one line per call, as for Wi-Fi.
         while let (Some(job), Some(a)) = (job, self.link.take()) {
