@@ -99,6 +99,13 @@ impl Radio {
         self.trouble.borrow().clone()
     }
 
+    fn failed(&self, mut error: String) {
+        if let Some((command, status)) = self.refused.take() {
+            error += &format!(" (command {command:#06x}, status {status:#04x})");
+        }
+        *self.trouble.borrow_mut() = Some(error);
+    }
+
     fn push(&self, packet: &[u8]) {
         let (reports, waiting) = &mut *self.heard.borrow_mut();
         for advert in reports.push(packet) {
@@ -131,12 +138,9 @@ pub async fn run<T: Link>(transport: T, radio: &Radio, name: &str, answer: impl 
     loop {
         // Its first step is a reset, which ends whatever went on.
         radio.refused.set(None);
-        let mut error = session(&transport, radio, name, &server, &answer).await;
+        let error = session(&transport, radio, name, &server, &answer).await;
         radio.scanning.set(Scan::Off);
-        if let Some((command, status)) = radio.refused.get() {
-            error += &format!(" (command {command:#06x}, status {status:#04x})");
-        }
-        *radio.trouble.borrow_mut() = Some(error);
+        radio.failed(error);
         Timer::after(RETRY).await;
     }
 }
@@ -154,7 +158,9 @@ async fn session<T: Link>(transport: &T, radio: &Radio, name: &str, server: &Ser
                 Timer::after(LOOK).await;
             }
             if let Err(e) = serve(&mut peripheral, radio, name, server, answer).await {
-                break format!("{e:?}");
+                // The receiver goes on without it.
+                radio.failed(format!("{e:?}"));
+                Timer::after(RETRY).await;
             }
         }
     };
@@ -213,6 +219,7 @@ async fn serve<T: Link>(
     // kind of command or the other, and the scan needs these.
     let sets = [AdvertisementSet { params, data: Advertisement::ConnectableScannableUndirected { adv_data: &data[..n], scan_data: &more[..m] }, address: None }];
     let advertiser = peripheral.advertise_ext(&sets, &mut AdvertisementSet::handles(&sets)).await?;
+    *radio.trouble.borrow_mut() = None;
     let hidden = async {
         while radio.connectable.get() {
             Timer::after(LOOK).await;

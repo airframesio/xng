@@ -4,9 +4,10 @@
 
 use crate::Radio;
 use core::convert::Infallible;
+use core::marker::PhantomData;
 use bt_hci_transport::{PacketKind, PacketToController, PacketToHost, ReadHciError, Transport};
-use embedded_io::{ErrorType, Read};
-use embedded_io_async::Read as AsyncRead;
+use embedded_io::{ErrorType, Read, Write};
+use embedded_io_async::{Read as AsyncRead, Write as AsyncWrite};
 
 /// The longest packet with its type: what bt-hci has room for, too.
 const LONGEST: usize = 259;
@@ -48,6 +49,27 @@ impl<'d> PacketToHost<'d> for Raw<'d> {
     }
 }
 
+/// A packet to send, encoded. bt-hci 0.10.1 does it right only when not async:
+/// its async way gives a list of bytes a length that is one too large, and the
+/// controller refuses the advertisement's data (0x12).
+struct Written<'a, P>(&'a [u8], PhantomData<P>);
+
+impl<P: PacketToController> PacketToController for Written<'_, P> {
+    const KIND: PacketKind = P::KIND;
+
+    fn size(&self) -> usize {
+        self.0.len()
+    }
+
+    fn write_hci<W: Write>(&self, mut writer: W) -> Result<(), W::Error> {
+        writer.write_all(self.0)
+    }
+
+    async fn write_hci_async<W: AsyncWrite>(&self, mut writer: W) -> Result<(), W::Error> {
+        writer.write_all(self.0).await
+    }
+}
+
 pub struct Tap<'a, T> {
     transport: &'a T,
     radio: &'a Radio,
@@ -86,6 +108,10 @@ impl<T: Transport<Error: From<ReadHciError<Infallible>>>> Transport for Tap<'_, 
     }
 
     async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Self::Error> {
-        self.transport.write(tx).await
+        let mut bytes = [0; LONGEST];
+        let mut space = &mut bytes[..];
+        tx.write_hci(&mut space).map_err(|_| ReadHciError::<Infallible>::BufferTooSmall)?;
+        let n = LONGEST - space.len();
+        self.transport.write(&Written::<P>(&bytes[..n], PhantomData)).await
     }
 }

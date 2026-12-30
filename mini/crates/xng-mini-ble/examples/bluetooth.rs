@@ -69,7 +69,8 @@ impl Transport for Tcp {
     async fn write<P: PacketToController>(&self, tx: &P) -> Result<(), Lost> {
         let mut packet = [0; 300];
         let mut space = &mut packet[..];
-        WithIndicator::new(tx).write_hci(&mut space).map_err(|_| Lost)?;
+        // The way esp-radio does it.
+        WithIndicator::new(tx).write_hci_async(&mut space).await.map_err(|_| Lost)?;
         let n = 300 - space.len();
         (&self.0).write_all(&packet[..n]).map_err(|_| Lost)
     }

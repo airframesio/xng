@@ -89,10 +89,21 @@ class Board:
         return status, last
 
 
+class Strict(Controller):
+    """The simulated radio of the board, which checks lengths as a real one does."""
+
+    def on_packet(self, packet):
+        # LE Set Extended Advertising Data, LE Set Extended Scan Response Data.
+        if packet[:3] in (b"\x01\x37\x20", b"\x01\x38\x20"):
+            assert packet[7] == len(packet) - 8, f"wrong length: {packet.hex()}"
+            self.checked = True
+        super().on_packet(packet)
+
+
 async def main():
     link = LocalLink()
     async with await open_transport("tcp-server:127.0.0.1:9000") as port:
-        radio = Controller("board", host_source=port.source, host_sink=port.sink, link=link, public_address="F0:F1:F2:F3:F4:F5")
+        radio = Strict("board", host_source=port.source, host_sink=port.sink, link=link, public_address="F0:F1:F2:F3:F4:F5")
         # The link looks up data by this one, whichever a radio advertises with.
         radio.random_address = radio.public_address
         program = await asyncio.create_subprocess_exec(PROGRAM, "127.0.0.1:9000", stdout=asyncio.subprocess.PIPE)
@@ -134,6 +145,7 @@ async def use(link, said, radio):
     # The simulated radio does not pass on scan responses.
     name = AdvertisingData.from_bytes(bytes(radio.advertising_sets[0].scan_response_data)).get(AdvertisingData.Type.COMPLETE_LOCAL_NAME)
     assert name == "airframes-8ad404", name
+    assert radio.checked
     print("found", name)
 
     board = await Board().connect(phone, address)
