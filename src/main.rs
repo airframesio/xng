@@ -962,15 +962,16 @@ fn main() -> anyhow::Result<()> {
             let fmt: commands::extern_cmd::ExternFormat =
                 format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
             let (mut outputs, station_ident) = output.build()?;
-            let mut router = output.airframes_router(
-                &station_ident,
-                &[
-                    xng_types::Mode::AcarsPoa,
-                    xng_types::Mode::Vdl2,
-                    xng_types::Mode::Hfdl,
-                    xng_types::Mode::Ais,
-                ],
-            )?;
+            let mut modes = vec![
+                xng_types::Mode::AcarsPoa,
+                xng_types::Mode::Vdl2,
+                xng_types::Mode::Hfdl,
+                xng_types::Mode::Ais,
+            ];
+            if fmt == commands::extern_cmd::ExternFormat::Mini {
+                modes.push(xng_types::Mode::Fanet);
+            }
+            let mut router = output.airframes_router(&station_ident, &modes)?;
             // Two extern runs (different decoders) under one station id
             // must not share a gateway session.
             if let Some(q) = &mut router.quic {
