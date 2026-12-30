@@ -11,5 +11,6 @@ receiver for xng.
 - **`xng extern --format mini`** reads the board's serial output. It is on
   xng's master branch and will be in the first xng release after 0.46.1.
 
-**This release has not been run on real boards.** The ESP32-S3 images were
-started in an emulator, which has no radio. Reports are welcome.
+**This release is barely tested.** It has run on one board, a LilyGo T-Display
+S3 Long, which received Wi-Fi but had no drone in range. The other boards and
+the SX1262 have not been tried. Reports are welcome.

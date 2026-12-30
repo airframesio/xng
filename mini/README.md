@@ -8,9 +8,10 @@ It lives in the xng repository to share xng's parsers, but it is a separate
 product: its own Cargo workspace, version and [releases](#releasing), with a
 different set of features and devices.
 
-**Status: early.** Nothing here has run on a real board yet. The images build,
-the decoding, serial format and SX1262 driver are tested on the host, and the
-ESP32-S3 images start in Espressif's emulator, which has no radios.
+**Status: early.** On a LilyGo T-Display S3 Long the firmware runs and its
+Wi-Fi receives, but no drone has been in range yet. No other board and no
+SX1262 has been tried. The decoding, serial format and SX1262 driver are tested
+on the host.
 
 ## Boards
 
