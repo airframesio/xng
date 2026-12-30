@@ -178,7 +178,7 @@ jobs:
           PKG=xng-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir -p dist/${PKG}
           cp target/release/xng README.md LICENSE-MIT LICENSE-APACHE target/libfobos/* dist/${PKG}/
-          sh packaging/check-libfobos.sh dist/${PKG}/xng libfobos.0.dylib
+          sh packaging/check-libfobos.sh dist/${PKG}/xng "/dist/${PKG}/libfobos.0.dylib"
           tar -C dist -czf dist/${PKG}.tar.gz ${PKG}
           rm -r dist/${PKG}
       - uses: actions/upload-artifact@v4

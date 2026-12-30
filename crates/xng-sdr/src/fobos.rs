@@ -338,13 +338,14 @@ fn check(what: &str, ret: c_int) -> Result<(), SdrError> {
 ///
 /// Without a Fobos SDR on the USB bus this does not touch libfobos. One
 /// that is there but cannot be used (no library, or firmware libfobos does
-/// not speak to) is reported in the log, once, and not listed.
+/// not speak to) is reported in the log, once each, and not listed.
 pub fn enumerate() -> Result<Vec<String>, SdrError> {
-    static REPORTED: std::sync::Once = std::sync::Once::new();
+    static FIRMWARE: std::sync::Once = std::sync::Once::new();
+    static LIBRARY: std::sync::Once = std::sync::Once::new();
     let on_bus = on_usb();
     if let Some(bus) = &on_bus {
         if bus.other_firmware > 0 {
-            REPORTED.call_once(|| {
+            FIRMWARE.call_once(|| {
                 tracing::warn!(
                     "a Fobos SDR is connected with firmware libfobos cannot use (RigExpert's \"agile\" firmware has \
                      a library of its own). Load the regular firmware to use it here"
@@ -359,7 +360,7 @@ pub fn enumerate() -> Result<Vec<String>, SdrError> {
         Ok(()) => list_devices().map(|l| l.serials),
         Err(e) => {
             if on_bus.is_some() {
-                REPORTED.call_once(|| tracing::warn!("a Fobos SDR is connected, but {e}"));
+                LIBRARY.call_once(|| tracing::warn!("a Fobos SDR is connected, but {e}"));
             }
             Ok(Vec::new())
         }

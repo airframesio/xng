@@ -591,7 +591,7 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr; fobos is always built in; add backend=soapy to override).
+        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr; fobos is on by default; add backend=soapy to override).
         /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
         /// are native too when built with --features bladerf/pluto/usrp.
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
@@ -842,7 +842,7 @@ fn init_logging(verbose: u8) {
     // Colour only for a terminal: a program that launches xng and reads its
     // stderr (HFDL Observer) gets plain lines to log and match on.
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::env::var_os("NO_COLOR").is_none();
-    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).log_internal_errors(false).init();
 }
 
 /// Parse the command line, set up logging and the decode pool, and run the

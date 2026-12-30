@@ -2126,14 +2126,14 @@ async fn shutdown_signal() {
 pub(crate) fn spawn_interrupt_handler(stop: Arc<AtomicBool>, what: &'static str) {
     tokio::spawn(async move {
         shutdown_signal().await;
-        // Before the log line: in `xng ... 2>&1 | tee log`, Ctrl-C ends tee
-        // too, and logging to the closed pipe panics this task.
+        // Nothing before this may fail: in `xng ... 2>&1 | tee log`, Ctrl-C
+        // ends tee too, and the log has nowhere to go.
         stop.store(true, Ordering::Relaxed);
         tracing::info!("interrupt received, stopping {what} (signal again to force quit)");
         // A session reading IQ from a quiet pipe is blocked in that read.
         xng_sdr::file::stop_stdin();
         shutdown_signal().await;
-        eprintln!("forced quit");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"forced quit\n");
         std::process::exit(130);
     });
 }
