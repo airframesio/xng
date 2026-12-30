@@ -82,10 +82,16 @@ impl Store {
         self.slots.rolled_back()
     }
 
-    /// The running firmware works.
-    pub fn confirm(&mut self) {
+    /// The running firmware works. Whether that is stored: until it is, the
+    /// next start goes back.
+    pub fn confirm(&mut self) -> bool {
+        let before = self.slots.clone();
         let writes = self.slots.confirm();
-        self.note(writes);
+        let stored = self.note(writes);
+        if !stored {
+            self.slots = before;
+        }
+        stored
     }
 
     fn note(&mut self, writes: Writes) -> bool {

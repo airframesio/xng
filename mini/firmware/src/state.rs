@@ -200,9 +200,9 @@ impl State {
         self.store.borrow().on_trial()
     }
 
-    /// The new firmware works, so it stays.
-    pub fn confirm(&self) {
-        self.store.borrow_mut().confirm();
+    /// The new firmware works, so it stays, if that can be stored.
+    pub fn confirm(&self) -> bool {
+        self.store.borrow_mut().confirm()
     }
 
     pub fn restart_due(&self) -> Option<Start> {

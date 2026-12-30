@@ -82,6 +82,10 @@ const TRY_SECONDS: u64 = 120;
 const TRIAL_SECONDS: u64 = 20;
 /// Otherwise the one before comes back after this long.
 const TRIAL_LIMIT_SECONDS: u64 = 180;
+/// On the network this shortly before the restart, so the new firmware has to get
+/// back on it. Not longer: an update over Bluetooth may be for want of a network.
+#[cfg(feature = "wifi")]
+const REJOIN: Duration = Duration::from_secs(300);
 
 #[esp_hal::main]
 async fn main(spawner: embassy_executor::Spawner) {
@@ -174,6 +178,9 @@ async fn main(spawner: embassy_executor::Spawner) {
 
     #[cfg(feature = "wifi")]
     let mut trying = next == boot::Next::Try && mode == "network";
+    #[cfg(feature = "wifi")]
+    let mut last_joined = None;
+    let mut next_confirm = TRIAL_SECONDS;
     let mut next_status = Instant::now() + STATUS_PERIOD;
     loop {
         console.poll(state);
@@ -201,24 +208,30 @@ async fn main(spawner: embassy_executor::Spawner) {
             }
         });
         state.check_update();
+        #[cfg(feature = "wifi")]
+        if state.join.get() == Join::Joined {
+            last_joined = Some(Instant::now());
+        }
         if state.on_trial() {
             let up = Instant::now().as_secs();
             #[cfg(feature = "wifi")]
             let works = next != boot::Next::Updated || state.join.get() == Join::Joined;
             #[cfg(not(feature = "wifi"))]
             let works = true;
-            if works && up >= TRIAL_SECONDS {
-                state.confirm();
-                watchdog.disable();
-                println!("# the new firmware works");
+            if works && up >= next_confirm && up < TRIAL_LIMIT_SECONDS {
+                next_confirm = up + TRIAL_SECONDS;
+                if state.confirm() {
+                    watchdog.disable();
+                    println!("# the new firmware works");
+                }
             } else if up >= TRIAL_LIMIT_SECONDS {
-                println!("# the new firmware does not reach the network");
+                println!("# the new firmware does not reach the network, or cannot be kept");
                 boot::restart(boot::Next::Normal);
             }
         }
         if let Some(to) = state.restart_due() {
             #[cfg(feature = "wifi")]
-            if state.updated() && state.join.get() == Join::Joined {
+            if state.updated() && last_joined.is_some_and(|at| at.elapsed() < REJOIN) {
                 boot::restart(boot::Next::Updated);
             }
             // Set up over the air: whoever did it cannot see whether the

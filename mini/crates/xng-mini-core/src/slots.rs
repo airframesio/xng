@@ -73,6 +73,7 @@ fn crc(sequence: u32) -> u32 {
 /// Entries to write, in this order, each into its sector.
 pub type Writes = Vec<(usize, Entry)>;
 
+#[derive(Clone)]
 pub struct Slots {
     running: usize,
     entries: [Option<Entry>; 2],

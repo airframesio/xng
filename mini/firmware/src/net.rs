@@ -9,7 +9,7 @@ use edge_dhcp::server::{Server, ServerOptions};
 use embassy_executor::Spawner;
 use embassy_net::tcp::TcpSocket;
 use embassy_net::udp::{PacketMetadata, UdpSocket};
-use embassy_net::{Config, DhcpConfig, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
+use embassy_net::{Config, DhcpConfig, IpAddress, Ipv4Address, Ipv4Cidr, Runner, Stack, StackResources, StaticConfigV4};
 use embassy_time::{with_timeout, Duration, Instant, Timer};
 use esp_println::println;
 use esp_radio::wifi::ap::AccessPointConfig;
@@ -438,7 +438,11 @@ async fn answer(socket: &mut TcpSocket<'_>, received: &mut [u8], state: &State, 
         }
     };
     let Ok(Some(r)) = request else { return };
-    let ip = if via == Via::Setup { SETUP_IP } else { state.address.get().unwrap_or_default() };
+    // The address it came to, which is ours even before `announce` has seen it.
+    let ip = match socket.local_endpoint().map(|e| e.addr) {
+        Some(IpAddress::Ipv4(ip)) => ip.octets(),
+        _ => SETUP_IP,
+    };
     let host = state.api.borrow().info.hostname();
     if !own_host(r.host, ip, &host) {
         return match via {
