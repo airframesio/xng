@@ -10,7 +10,7 @@
 //! The formats follow dump978's `uat_message.cc` and `socket_output.cc`.
 
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use xng_mode_uat::{fec, UatDownlink};
@@ -78,22 +78,40 @@ pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String, format: Fo
     serve(rx, TcpListener::bind(&addr).await?, format).await
 }
 
-async fn serve(rx: broadcast::Receiver<Arc<Message>>, listener: TcpListener, format: Format) -> std::io::Result<()> {
+async fn serve(mut rx: broadcast::Receiver<Arc<Message>>, listener: TcpListener, format: Format) -> std::io::Result<()> {
     let name = match format {
         Format::Raw => "UAT raw",
         Format::Json => "UAT JSON",
     };
     tracing::info!("{name} output on {}", listener.local_addr()?);
+    let mut clients = tokio::task::JoinSet::new();
     loop {
-        let (mut sock, peer) = listener.accept().await?;
+        let (mut sock, peer) = tokio::select! {
+            client = listener.accept() => client?,
+            // Messages here only tell when decoding has ended.
+            msg = rx.recv() => match msg {
+                Err(broadcast::error::RecvError::Closed) => break,
+                _ => continue,
+            },
+        };
+        while clients.try_join_next().is_some() {}
         tracing::info!("{name} client connected: {peer}");
         let mut rx = rx.resubscribe();
-        tokio::spawn(async move {
+        clients.spawn(async move {
             if format == Format::Raw && sock.write_all(header().as_bytes()).await.is_err() {
                 return;
             }
+            let mut unread = [0u8; 256];
             loop {
-                let line = match rx.recv().await {
+                let received = tokio::select! {
+                    msg = rx.recv() => msg,
+                    // Clients send nothing; this notices one that has left.
+                    n = sock.read(&mut unread) => match n {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => continue,
+                    },
+                };
+                let line = match received {
                     Ok(msg) => match format {
                         Format::Raw => format_raw(&msg),
                         Format::Json => format_json(&msg),
@@ -109,6 +127,12 @@ async fn serve(rx: broadcast::Receiver<Arc<Message>>, listener: TcpListener, for
             }
         });
     }
+    // Let connected clients have what is left, but don't wait on a stuck one.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while clients.join_next().await.is_some() {}
+    })
+    .await;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -196,6 +220,27 @@ mod tests {
         tx.send(Arc::new(msg(&unhex("00a66ef135445d525a0c0519119021204800"), 0))).unwrap();
         let next = lines.next_line().await.unwrap().unwrap();
         assert!(next.starts_with("-00a66ef135445d525a0c0519119021204800;"), "{next}");
-        server.abort();
+
+        // A client that leaves is let go without waiting for the next frame.
+        let gone = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let wait = |n: usize| {
+            let tx = tx.clone();
+            async move {
+                while tx.receiver_count() != n {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, wait(3)).await.unwrap();
+        drop(gone);
+        tokio::time::timeout(limit, wait(2)).await.unwrap();
+
+        // The end of decoding ends the server, after the last frame is out.
+        tx.send(Arc::new(msg(&unhex("00a66ef135445d525a0c0519119021204800"), 0))).unwrap();
+        drop(tx);
+        assert!(lines.next_line().await.unwrap().unwrap().starts_with("-00a66e"));
+        assert!(lines.next_line().await.unwrap().is_none());
+        tokio::time::timeout(limit, server).await.unwrap().unwrap().unwrap();
     }
 }

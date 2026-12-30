@@ -86,13 +86,15 @@ pub fn format_beast(msg: &Message) -> Vec<Vec<u8>> {
             return xng_mode_adsb::synth::synth_frames(
                 src,
                 icao,
-                fix.lat,
-                fix.lon,
-                fix.altitude_ft,
+                // These are airborne frames with pressure altitude: nothing
+                // else may be written into them.
+                fix.lat.filter(|_| !fix.on_ground),
+                fix.lon.filter(|_| !fix.on_ground),
+                fix.altitude_ft.filter(|_| !fix.altitude_is_geometric),
                 fix.callsign.as_deref(),
                 // Only a true ground speed synthesizes a TC19 ground-velocity
                 // frame; an airspeed-only fix has no ground vector to encode.
-                if fix.speed_is_airspeed { None } else { fix.speed_kt },
+                if fix.speed_is_airspeed || fix.on_ground { None } else { fix.speed_kt },
                 fix.track_deg,
                 fix.vertical_rate_fpm,
                 fix.vertical_rate_baro,
@@ -262,6 +264,35 @@ mod tests {
         }
         let fix = aircraft_fix(&msg).unwrap();
         assert_eq!((fix.vertical_rate_fpm, fix.vertical_rate_baro), (Some(-640), true));
+
+        // The altitude in the position frames (ME bits 8-19).
+        let altitude = |m: &Message| {
+            let f = &format_beast(m)[0];
+            let mut es = Vec::new(); // un-double the 0x1a escapes
+            let mut bytes = f[2..].iter();
+            while let Some(b) = bytes.next() {
+                if *b == 0x1a {
+                    bytes.next();
+                }
+                es.push(*b);
+            }
+            let me = &es[7 + 4..];
+            (u16::from(me[1]) << 4) | u16::from(me[2] >> 4)
+        };
+        let with = |k: &str, v: serde_json::Value| {
+            let mut m = msg.clone();
+            if let MessageBody::Uat { details, .. } = &mut m.body {
+                details[k] = v;
+            }
+            m
+        };
+        // Geometric height alone isn't sent as pressure altitude.
+        assert_eq!(altitude(&msg), 0);
+        let both = with("pressure_altitude", 9200.into());
+        assert_eq!(aircraft_fix(&both).unwrap().altitude_ft, Some(9200));
+        assert_ne!(altitude(&both), 0);
+        // On the ground: only the callsign, since the others say "airborne".
+        assert_eq!(format_beast(&with("airground_state", "ground".into())).len(), 1);
     }
 
     // `--mode-s-only`: a UAT position is converted for the map's sake, and

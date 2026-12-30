@@ -15,6 +15,10 @@ pub(crate) struct AircraftFix {
     pub icao: String,
     pub callsign: Option<String>,
     pub altitude_ft: Option<i32>,
+    /// `altitude_ft` is height from GNSS, for want of a pressure altitude.
+    pub altitude_is_geometric: bool,
+    /// The aircraft says it is on the ground (UAT).
+    pub on_ground: bool,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub speed_kt: Option<f64>,
@@ -98,6 +102,8 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
             icao: norm_icao(icao.as_deref()?)?,
             callsign: callsign.clone(),
             altitude_ft: *altitude_ft,
+            altitude_is_geometric: false,
+            on_ground: false,
             lat: *lat,
             lon: *lon,
             speed_kt: *speed_kt,
@@ -112,7 +118,11 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
         MessageBody::Uat { kind, details } if kind == "adsb" => Some(AircraftFix {
             icao: norm_icao(details.get("address").and_then(Value::as_str)?)?,
             callsign: js(details, "callsign"),
-            altitude_ft: uat_altitude(details).and_then(|v| v.as_i64()).map(|v| v as i32),
+            // SBS and Beast carry pressure altitude; the map prefers geometric.
+            altitude_ft: ["pressure_altitude", "altitude", "geometric_altitude"].iter().find_map(|k| ji(details, k)),
+            altitude_is_geometric: ji(details, "pressure_altitude").or(ji(details, "altitude")).is_none()
+                && ji(details, "geometric_altitude").is_some(),
+            on_ground: js(details, "airground_state").as_deref() == Some("ground"),
             lat: uat_position(details).map(|p| p.0),
             lon: uat_position(details).map(|p| p.1),
             speed_kt: jf(details, "ground_speed"),
@@ -155,6 +165,8 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
                 icao,
                 callsign: js(pos, "flight"),
                 altitude_ft: None,
+                altitude_is_geometric: false,
+                on_ground: false,
                 lat: jf(pos, "lat"),
                 lon: jf(pos, "lon"),
                 speed_kt: None,
@@ -193,6 +205,8 @@ fn acars_fix(a: &xng_types::AcarsCore) -> Option<AircraftFix> {
         icao: String::new(),
         callsign: a.flight.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(String::from),
         altitude_ft: None,
+        altitude_is_geometric: false,
+        on_ground: false,
         lat: None,
         lon: None,
         speed_kt: None,
