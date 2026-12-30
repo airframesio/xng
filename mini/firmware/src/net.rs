@@ -405,7 +405,9 @@ const CONNECTIONS: usize = 3;
 
 #[embassy_executor::task(pool_size = CONNECTIONS)]
 async fn web(stack: Stack<'static>, state: &'static State, via: Via) {
-    let (mut rx, mut tx) = (vec![0; 1536], vec![0; 2048]);
+    // A whole request fits, so its sender never waits for room: word that there
+    // is room again is sent only once, and may get lost.
+    let (mut rx, mut tx) = (vec![0; http::MAX_REQUEST], vec![0; 2048]);
     let mut received = vec![0; http::MAX_REQUEST];
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
