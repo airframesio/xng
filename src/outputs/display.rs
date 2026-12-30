@@ -33,6 +33,9 @@ const PACE: Duration = Duration::from_millis(40);
 /// died without a sign.
 const RESEND: Duration = Duration::from_secs(60);
 
+/// A display that is back within this time was not switched off: no logo.
+const INTERRUPTION: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 60 });
+
 /// A display that could not be shown a card is tried again this soon, however
 /// long a card stays. The screen's own thread spaces out the connections.
 const RETRY: Duration = Duration::from_secs(5);
@@ -106,6 +109,8 @@ enum Screen {
 /// - `brightness`: 0 to 100
 /// - `show`: figures to rotate, joined by `+` (all by default)
 /// - `seconds`: how long each stays (8)
+/// - `logo`: seconds the Airframes logo stays when it comes online (5), 0 for
+///   none
 /// - `size`: `WxH`, for `terminal` (16x16)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DisplayTarget {
@@ -113,6 +118,7 @@ pub struct DisplayTarget {
     brightness: Option<u8>,
     show: Vec<View>,
     dwell: Duration,
+    logo: Duration,
 }
 
 fn parse_address(s: &str) -> Option<[u8; 6]> {
@@ -213,10 +219,17 @@ impl FromStr for DisplayTarget {
             .filter(|s| (1..=3600).contains(s))
             .map(Duration::from_secs)
             .ok_or_else(|| format!("display seconds {seconds:?}: 1 to 3600"))?;
+        let logo = keys.remove("logo").unwrap_or("5");
+        let logo = logo
+            .parse()
+            .ok()
+            .filter(|s| *s <= 60)
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("display logo {logo:?}: seconds, 0 (none) to 60"))?;
         if let Some(k) = keys.keys().min() {
             return Err(format!("display {s:?}: {k:?} is not a setting of {driver}"));
         }
-        Ok(Self { screen, brightness, show, dwell })
+        Ok(Self { screen, brightness, show, dwell, logo })
     }
 }
 
@@ -227,11 +240,15 @@ pub fn targets(specs: &[String]) -> anyhow::Result<Vec<DisplayTarget>> {
 }
 
 impl DisplayTarget {
-    fn frames(&self, card: &Card) -> Vec<TimedFrame> {
-        let (w, h) = match &self.screen {
+    fn size(&self) -> (u16, u16) {
+        match &self.screen {
             Screen::Model(m, _) => (m.width, m.height),
             Screen::Terminal { width, height } => (*width, *height),
-        };
+        }
+    }
+
+    fn frames(&self, card: &Card) -> Vec<TimedFrame> {
+        let (w, h) = self.size();
         xng_display::frames(card, w, h)
     }
 
@@ -577,7 +594,11 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
     let mut shown: Vec<TimedFrame> = Vec::new();
     let mut sent = Instant::now();
     let mut retry = (Instant::now(), Duration::from_secs(5));
-    for frames in queue {
+    // Whether this connection has shown anything, and when one that had was
+    // lost. After a short interruption there is no logo.
+    let mut worked = false;
+    let mut lost: Option<Instant> = None;
+    while let Ok(mut frames) = queue.recv() {
         if screen.is_none() {
             if Instant::now() < retry.0 {
                 up(false);
@@ -591,6 +612,21 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                     left = None;
                     retry.1 = Duration::from_secs(5);
                     shown.clear();
+                    if !target.logo.is_zero() && lost.is_none_or(|at| at.elapsed() > INTERRUPTION) {
+                        let (w, h) = target.size();
+                        // A failure comes up again with the card.
+                        if let Some(Ok(silent)) = screen.as_mut().map(|s| s.show(&xng_display::logo(w, h)).map(|()| s.silent)) {
+                            worked = true;
+                            if silent {
+                                tracing::warn!("display {name}: {NO_ANSWER}");
+                            }
+                            match queue.recv_timeout(target.logo) {
+                                Ok(newer) => frames = newer,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            }
+                        }
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("display {name}: {e:#}; trying again in {}s", retry.1.as_secs());
@@ -608,6 +644,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
             match if same { s.check() } else { s.show(&frames) } {
                 Ok(()) if same => {}
                 Ok(()) => {
+                    worked = true;
                     shown = frames;
                     sent = Instant::now();
                     if s.silent && !silent {
@@ -618,6 +655,9 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                     tracing::warn!("display {name}: {e:#}; reconnecting");
                     left = screen.take().filter(|s| matches!(s.link, Conn::Http(_)));
                     retry.0 = Instant::now();
+                    if std::mem::take(&mut worked) {
+                        lost = Some(retry.0);
+                    }
                 }
             }
             up(screen.is_some());
@@ -1113,6 +1153,8 @@ mod tests {
         let t: DisplayTarget = "driver=timebox-evo, address=11:22:33:aa:BB:cc, brightness=40, show=aircraft+latest, seconds=5".parse().unwrap();
         assert_eq!(t.show, [View::Aircraft, View::Latest]);
         assert_eq!((t.brightness, t.dwell), (Some(40), Duration::from_secs(5)));
+        assert_eq!(t.logo, Duration::from_secs(5));
+        assert_eq!("driver=terminal,logo=0".parse::<DisplayTarget>().unwrap().logo, Duration::ZERO);
         assert_eq!(t.name(), "Divoom Timebox-Evo 11:22:33:AA:BB:CC");
         let Screen::Model(_, Path::Bluetooth { address, channel: 1 }) = t.screen else { panic!("{t:?}") };
         assert_eq!(address, [0x11, 0x22, 0x33, 0xaa, 0xbb, 0xcc]);
@@ -1147,6 +1189,7 @@ mod tests {
             "driver=timebox-evo,tcp=h:1,brightness=101",
             "driver=timebox-evo,tcp=h:1,show=weather",
             "driver=timebox-evo,tcp=h:1,seconds=0",
+            "driver=timebox-evo,tcp=h:1,logo=61",
             "driver=timebox-evo,tcp=h:1,size=16x16",
             "driver=timebox-evo,tcp=h:1,tcp=h:2",
             "driver=terminal,size=0x9",
@@ -1252,7 +1295,7 @@ mod tests {
             all
         });
         let (tx, rx) = broadcast::channel(16);
-        let target = format!("driver=timebox-evo,tcp={addr},brightness=30,seconds=1").parse().unwrap();
+        let target = format!("driver=timebox-evo,tcp={addr},brightness=30,seconds=1,logo=0").parse().unwrap();
         let output = tokio::spawn(run(rx, target, None));
         for _ in 0..12 {
             let _ = tx.send(Arc::new(aircraft("A00001", Some("N1"), None, None)));
@@ -1290,7 +1333,7 @@ mod tests {
         });
         // No messages at all: the count stays at 0.
         let (tx, rx) = broadcast::channel(16);
-        let target = format!("driver=timebox-evo,tcp={addr},show=messages,seconds=1").parse().unwrap();
+        let target = format!("driver=timebox-evo,tcp={addr},show=messages,seconds=1,logo=0").parse().unwrap();
         let output = tokio::spawn(run(rx, target, None));
         let back = tokio::task::spawn_blocking(move || screen.join().unwrap()).await.unwrap();
         assert!(back, "no new connection");
@@ -1334,7 +1377,7 @@ mod tests {
             _ => r#"{"error_code": 0}"#.into(),
         });
         let (tx, rx) = broadcast::channel(16);
-        let target = format!("driver=pixoo-64,address={addr},brightness=30,show=messages").parse().unwrap();
+        let target = format!("driver=pixoo-64,address={addr},brightness=30,show=messages,logo=0").parse().unwrap();
         let output = tokio::spawn(run(rx, target, None));
         tokio::time::sleep(Duration::from_millis(1500)).await;
         drop(tx);
@@ -1358,13 +1401,48 @@ mod tests {
             _ => r#"{"error_code": 0}"#.into(),
         });
         let (tx, rx) = broadcast::channel(16);
-        let target = format!("driver=pixoo-64,address={addr},show=messages").parse().unwrap();
+        let target = format!("driver=pixoo-64,address={addr},show=messages,logo=0").parse().unwrap();
         let output = tokio::spawn(run(rx, target, None));
         tokio::time::sleep(Duration::from_millis(1500)).await;
         drop(tx);
         output.await.unwrap().unwrap();
         let last = got.try_iter().last().unwrap();
         assert_eq!((&last["Command"], &last["SelectIndex"]), (&"Channel/SetIndex".into(), &4.into()));
+    }
+
+    #[tokio::test]
+    async fn the_logo_comes_first_and_not_again_after_a_short_interruption() {
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        let (addr, got) = pixoo(move |m| match m["Command"].as_str() {
+            // The first card fails once, after a logo that was up for longer
+            // than what counts as a short interruption.
+            Some("Draw/SendHttpGif") if sent.fetch_add(1, Ordering::Relaxed) == 1 => r#"{"error_code": 7}"#.into(),
+            _ => r#"{"error_code": 0, "SelectIndex":1}"#.into(),
+        });
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=pixoo-64,address={addr},show=messages,seconds=1,logo=3").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        tokio::time::sleep(Duration::from_millis(6500)).await;
+        drop(tx);
+        output.await.unwrap().unwrap();
+        let logo: serde_json::Value = serde_json::from_slice(&pixoo::show(&xng_display::logo(64, 64)).unwrap()[1]).unwrap();
+        let pictures: Vec<bool> = got.try_iter().filter(|m| m["Command"] == "Draw/SendHttpGif").map(|m| m == logo).collect();
+        assert!(pictures.len() >= 3, "{pictures:?}");
+        assert!(pictures[0] && !pictures[1..].contains(&true), "{pictures:?}");
+    }
+
+    #[tokio::test]
+    async fn ending_during_the_logo_does_not_wait_for_it() {
+        let (addr, got) = pixoo(|_| r#"{"error_code": 0, "SelectIndex":1}"#.into());
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=pixoo-64,address={addr},logo=60").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        let end = Instant::now();
+        output.await.unwrap().unwrap();
+        assert!(end.elapsed() < Duration::from_secs(2));
+        assert_eq!(got.try_iter().last().unwrap()["Command"], "Channel/SetIndex");
     }
 
     #[test]

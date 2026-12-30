@@ -994,8 +994,9 @@ xng listen --mode adsb ... --display driver=timebox-evo,address=11:22:33:44:55:6
 ```
 
 A Bluetooth address works on Linux and macOS, a network address everywhere. In a station config it
-is `display = "driver=timebox-evo,..."` under `[outputs]`. Settings, and how
-other programs can use the same displays: [DISPLAYS.md](docs/notes/DISPLAYS.md).
+is `display = "driver=timebox-evo,..."` under `[outputs]`. The Airframes
+logo is up for the first 5 seconds; `logo=` sets another time, 0 for none.
+Settings, and how other programs can use the same displays: [DISPLAYS.md](docs/notes/DISPLAYS.md).
 
 `--beast-in` is taken by `decode`, `listen`, `extern`, `wifi` and `ble-sniff`,
 and by station files as `beast-in` under `[outputs]`; `tui`, `scan` and `survey`

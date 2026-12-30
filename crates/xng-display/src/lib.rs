@@ -13,6 +13,8 @@
 //!    into the messages that screen understands. Sending them is up to the
 //!    caller: nothing here does I/O, so it runs on a chip as well as a PC.
 //!
+//! A screen that comes online starts with the Airframes [`logo`].
+//!
 //! [`MODELS`] lists the known displays.
 #![no_std]
 extern crate alloc;
@@ -21,11 +23,13 @@ mod card;
 pub mod divoom;
 mod font;
 mod frame;
+mod logo;
 mod model;
 pub mod pixoo;
 
 pub use card::{draw, frames, steps, Card, Icon, SCROLL_MS};
 pub use frame::{Canvas, Frame, Rgb, TimedFrame};
+pub use logo::{draw_logo, logo};
 pub use model::{model, Link, Model, Protocol, MODELS};
 
 /// Why a picture could not be turned into messages for a display.
