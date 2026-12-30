@@ -142,6 +142,10 @@ jobs:
         with:
           buildtargets: ${{ matrix.image.chip }}
           version: ${{ env.XTENSA_RUST }}
+        env:
+          # Without it espup's calls to the GitHub API share the runner's rate
+          # limit and fail at random. The token can only read.
+          GITHUB_TOKEN: ${{ github.token }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: mini
