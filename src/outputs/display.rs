@@ -442,18 +442,34 @@ pub async fn run(
     target: DisplayTarget,
     receiver: Option<(f64, f64)>,
 ) -> std::io::Result<()> {
+    let screen = target.clone();
+    play(&mut rx, target, receiver, move |queue, up| drive(&screen, queue, up)).await
+}
+
+/// Decide what `screen` shows and for how long. It runs on its own thread and
+/// reports after each card whether that card is up.
+async fn play(
+    rx: &mut broadcast::Receiver<Arc<Message>>,
+    target: DisplayTarget,
+    receiver: Option<(f64, f64)>,
+    screen: impl FnOnce(mpsc::Receiver<Vec<TimedFrame>>, &dyn Fn(bool)) + Send + 'static,
+) -> std::io::Result<()> {
     let mut figures = Figures::new(receiver, Instant::now());
     let mut rotation = Rotation { show: target.show.clone(), next: 0, alert_last: false };
     // The screen gets its own thread: Bluetooth can take seconds, and must
-    // not hold up decoding. One card waits at most; the rotation stands
-    // still while the screen is busy.
-    let (cards, queue) = mpsc::sync_channel::<Vec<TimedFrame>>(1);
-    let (done_tx, done) = tokio::sync::oneshot::channel::<()>();
-    let screen = target.clone();
+    // not hold up decoding. It has one card at a time, and says when that
+    // card is up (or could not be shown), so that a card's time starts then.
+    let (cards, queue) = mpsc::channel::<Vec<TimedFrame>>();
+    let (shown_tx, mut shown) = tokio::sync::mpsc::unbounded_channel::<bool>();
     std::thread::Builder::new().name("display".into()).spawn(move || {
-        drive(&screen, queue);
-        let _ = done_tx.send(());
+        screen(queue, &|ok| {
+            let _ = shown_tx.send(ok);
+        });
     })?;
+    // The card the screen has now: the rotation before it, and its time.
+    let mut busy: Option<(Rotation, Duration)> = None;
+    // An emergency that began while the screen was busy.
+    let mut urgent = false;
     let mut change = tokio::time::Instant::now() + Duration::from_secs(1);
     loop {
         tokio::select! {
@@ -462,39 +478,56 @@ pub async fn run(
                     if figures.add(&msg, Instant::now()) {
                         rotation.alert_last = false;
                         change = tokio::time::Instant::now();
+                        urgent = busy.is_some();
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("display output lagged, dropped {n} messages"),
                 Err(broadcast::error::RecvError::Closed) => break,
             },
-            _ = tokio::time::sleep_until(change) => {
+            up = shown.recv() => {
+                let (Some(up), Some((before, time))) = (up, busy.take()) else { break };
+                if !up {
+                    // Nobody saw that card: the same turn again.
+                    rotation = before;
+                }
+                change = tokio::time::Instant::now() + time;
+                if std::mem::take(&mut urgent) {
+                    rotation.alert_last = false;
+                    change = tokio::time::Instant::now();
+                }
+            }
+            _ = tokio::time::sleep_until(change), if busy.is_none() => {
                 let now = Instant::now();
                 figures.forget(now);
                 let before = rotation.clone();
                 let frames = target.frames(&rotation.card(&figures, now));
                 // Let a scrolling text finish.
                 let scroll = if frames.len() > 1 { frames.iter().map(|f| f.ms as u64).sum() } else { 0 };
-                change = tokio::time::Instant::now() + target.dwell.max(Duration::from_millis(scroll + 500));
-                match cards.try_send(frames) {
-                    Ok(()) => {}
-                    // The screen is busy: the same turn again, soon, so that
-                    // an emergency is not lost.
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        rotation = before;
-                        change = tokio::time::Instant::now() + Duration::from_millis(250);
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => break,
+                busy = Some((before, target.dwell.max(Duration::from_millis(scroll + 500))));
+                if cards.send(frames).is_err() {
+                    break;
                 }
             }
         }
     }
     drop(cards);
-    let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    // The clock comes back unless the screen is stuck; then stopping matters
+    // more than the clock.
+    let _ = tokio::time::timeout(Duration::from_secs(5), async { while shown.recv().await.is_some() {} }).await;
     Ok(())
 }
 
-/// Keep the screen connected and show what comes in.
-fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
+/// The picture for a screen without motion: of a scrolling text, the moment it
+/// reaches the left edge.
+fn start(frames: &[TimedFrame]) -> &TimedFrame {
+    let height = xng_display::Canvas::size(&frames[0].frame).1;
+    let at_edge = |f: &&TimedFrame| (0..height).any(|y| f.frame.get(0, y) != Rgb::BLACK);
+    frames.iter().find(at_edge).unwrap_or(&frames[0])
+}
+
+/// Keep the screen connected and show what comes in, telling `up` after each
+/// card whether it is on the screen.
+fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, up: &dyn Fn(bool)) {
     let name = target.name();
     let mut screen: Option<OpenScreen> = None;
     let mut shown: Vec<TimedFrame> = Vec::new();
@@ -503,6 +536,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
     for frames in queue {
         if screen.is_none() {
             if Instant::now() < retry.0 {
+                up(false);
                 continue;
             }
             match OpenScreen::open(target) {
@@ -515,6 +549,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
                 Err(e) => {
                     tracing::warn!("display {name}: {e:#}; trying again in {}s", retry.1.as_secs());
                     retry = (Instant::now() + retry.1, (retry.1 * 2).min(Duration::from_secs(300)));
+                    up(false);
                     continue;
                 }
             }
@@ -535,6 +570,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
                     retry.0 = Instant::now();
                 }
             }
+            up(screen.is_some());
         }
     }
     if let Some(mut s) = screen {
@@ -569,9 +605,7 @@ impl OpenScreen {
 
     fn show(&mut self, frames: &[TimedFrame]) -> anyhow::Result<()> {
         let Some(model) = self.model else {
-            // For a scrolling text, the moment it starts at the left edge.
-            let width = xng_display::Canvas::size(&frames[0].frame).0 as usize;
-            let still = &frames[(width - 1).min(frames.len() - 1)].frame;
+            let still = &start(frames).frame;
             std::io::stderr().write_all(terminal_picture(still).as_bytes())?;
             return Ok(());
         };
@@ -1041,6 +1075,49 @@ mod tests {
         assert!(back, "no new connection");
         drop(tx);
         output.await.unwrap().unwrap();
+    }
+
+    /// A screen that is slow with every card and refuses the third.
+    #[tokio::test]
+    async fn a_slow_screen_loses_no_emergency_and_every_card_keeps_its_time() {
+        let (tx, mut rx) = broadcast::channel(16);
+        let target: DisplayTarget = "driver=timebox-evo,tcp=unused:1,show=messages,seconds=1".parse().unwrap();
+        let (log_tx, log) = mpsc::channel();
+        play(&mut rx, target, None, move |queue, up| {
+            for (n, frames) in queue.into_iter().take(5).enumerate() {
+                let taken = Instant::now();
+                if n == 0 {
+                    // The emergency begins while the first card is sent.
+                    tx.send(Arc::new(aircraft("A00001", None, None, Some("7700")))).unwrap();
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                let red = frames[0].frame.pixels().contains(&Rgb::RED);
+                log_tx.send((taken, Instant::now(), red)).unwrap();
+                up(n != 2);
+            }
+        })
+        .await
+        .unwrap();
+        let log: Vec<_> = log.into_iter().collect();
+        let red: Vec<_> = log.iter().map(|c| c.2).collect();
+        // The refused third card, a count, comes again before the next alert.
+        assert_eq!(red, [false, true, false, false, true], "{red:?}");
+        assert!(log[1].0 - log[0].1 < Duration::from_millis(500), "the emergency waited");
+        for pair in log[1..].windows(2) {
+            assert!(pair[1].0 - pair[0].1 >= Duration::from_secs(1), "a card was cut short");
+        }
+    }
+
+    #[test]
+    fn the_terminal_shows_a_scrolling_text_from_its_start() {
+        // Two pixels per step on the second one.
+        for size in ["16x16", "35x31"] {
+            let target: DisplayTarget = format!("driver=terminal,size={size}").parse().unwrap();
+            let frames = target.frames(&Card { value: "HELLO KEVIN AND MORE".into(), ..Default::default() });
+            let white = |f: &TimedFrame, x| (0..xng_display::Canvas::size(&f.frame).1).any(|y| f.frame.get(x, y) == Rgb::WHITE);
+            let n = frames.iter().position(|f| std::ptr::eq(f, start(&frames))).unwrap();
+            assert!(white(&frames[n], 0) && !white(&frames[n - 1], 0), "{size}: {n}");
+        }
     }
 
     /// A pseudo-terminal stands in for the serial port of a paired display:

@@ -54,6 +54,18 @@ fn four_characters_fit_and_five_scroll() {
 }
 
 #[test]
+fn enlarged_text_leaves_completely_too() {
+    // Two pixels per step, on odd and even widths.
+    for w in 32..39 {
+        for value in ["SPEEDBIRD", "SPEEDBIRD 1"] {
+            let all = frames(&card(value), w, 31);
+            let last = &all[all.len() - 1].frame;
+            assert!(!last.pixels().contains(&Rgb::WHITE), "{value} on {w}");
+        }
+    }
+}
+
+#[test]
 fn the_longest_card_fits_a_timebox_evo() {
     let m = model("Timebox-Evo").unwrap();
     // Longer than a card shows, with characters the font lacks.

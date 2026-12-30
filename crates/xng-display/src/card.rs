@@ -108,7 +108,7 @@ pub fn steps(card: &Card, width: u16, height: u16) -> u16 {
                 1
             } else {
                 // In from the right edge until the last letter has left.
-                ((width as i32 + text) / unit) as u16
+                ((width as i32 + text + unit - 1) / unit) as u16
             }
         }
     }
