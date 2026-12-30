@@ -17,9 +17,14 @@ from those projects:
   (LNA/mixer/VGA 0..15, linearity/sensitivity 0..21), tuner range
   24 MHz..1.75 GHz, the `get_samplerates(buffer, 0) -> count` convention.
 - airspy.c (`airspy_set_samplerate`): values not in the advertised list are
-  forwarded to the firmware in kHz — arbitrary rates work on firmware
-  >= 1.0.7, so the backend attempts the requested rate and only reports the
-  advertised list when the device refuses.
+  forwarded to the firmware in kHz (doubled first for IQ sample types), so
+  the backend attempts the requested rate and only reports the advertised
+  list when the device refuses.
+- airspyone_firmware (`usb_vendor_request_set_samplerate`,
+  `common/airspy_mini_conf.c`): a forwarded rate is accepted only if it is in
+  the advertised table or in an alternative one the device doesn't report,
+  which on the Mini holds 10 and 4.096 MS/s. Read for these facts; no code is
+  taken from it.
 - airspyhf.h: transfer struct layout (samples are calibrated float32 IQ),
   AGC/attenuator (0..48 dB, 6 dB steps)/preamp (+6 dB) controls.
   `airspyhf_set_bias_tee` is deliberately not bound: it appeared in 1.8 and

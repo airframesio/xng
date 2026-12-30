@@ -813,6 +813,13 @@ pub fn build(
             centers.windows(2).all(|w| w[0] == w[1]),
             "{label}: sessions sharing a radio must use the same center"
         );
+        // What the radio runs at beyond the rates it lists (an Airspy Mini's
+        // 10 MS/s) is there for the asking, not picked automatically.
+        let unlisted = crate::sdr_open::with_unlisted_rates(&sdr, &caps);
+        let caps = match (&unlisted, explicit_rate) {
+            (Some(all), Some(_)) => all.clone(),
+            _ => caps,
+        };
         let cap = explicit_rate
             .or_else(|| crate::shared_capture::max_rate(&caps, rtl))
             .unwrap_or_else(|| {
@@ -820,8 +827,10 @@ pub fn build(
             });
         let budget = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4) * 4;
         let fixed = crate::shared_capture::Fixed { rate: explicit_rate, center: centers.first().copied() };
-        let shared = crate::shared_capture::plan(&members, &caps, cap, budget, fixed)
-            .map_err(|e| anyhow::anyhow!("{label}: {e}"))?;
+        let shared = crate::shared_capture::plan(&members, &caps, cap, budget, fixed).map_err(|e| {
+            let hint = unlisted_rate_hint(&members, unlisted.as_ref(), budget, fixed).unwrap_or_default();
+            anyhow::anyhow!("{label}: {e}{hint}")
+        })?;
         tracing::info!(
             "{label}: one capture at {:.0} S/s centered {:.3} MHz",
             shared.sample_rate,
@@ -1023,6 +1032,24 @@ pub fn airframes_router(f: &StationFile) -> AirframesRouter {
 }
 
 
+/// What to add to the error when sessions don't fit the rates a radio lists but
+/// would at one it doesn't (`unlisted`, see [`crate::sdr_open::with_unlisted_rates`]).
+fn unlisted_rate_hint(
+    members: &[crate::shared_capture::Member],
+    unlisted: Option<&crate::commands::scan::RateCaps>,
+    budget: usize,
+    fixed: crate::shared_capture::Fixed,
+) -> Option<String> {
+    let caps = unlisted?;
+    let rate = f64::from(crate::sdr_open::AIRSPY_MINI_UNLISTED_RATE);
+    if fixed.rate == Some(rate) {
+        return None;
+    }
+    let fixed = crate::shared_capture::Fixed { rate: Some(rate), ..fixed };
+    crate::shared_capture::plan(members, caps, rate, budget, fixed).ok()?;
+    Some(format!("; they fit at 10 MS/s, which an Airspy Mini runs at when asked: set sample-rate = {rate:.0}"))
+}
+
 /// One gain for a radio that sessions share. A gain the device string sets
 /// (Airspy `sensitivity=` and the like) is the radio's whatever the sessions'
 /// `gain` says, and they all name that string; otherwise the `gain`s that are
@@ -1045,6 +1072,37 @@ fn shared_gain(label: &str, sdr: &str, gains: &[Option<f64>]) -> anyhow::Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ACARS and VDL2 from 131.550 to 137.000 MHz on one Airspy Mini: too wide
+    /// for the 6 MS/s it lists, fine at the 10 MS/s it doesn't.
+    #[test]
+    fn an_airspy_mini_shares_a_wide_capture_at_10_msps_when_asked() {
+        use crate::commands::scan::RateCaps;
+        use crate::shared_capture::{max_rate, plan, Fixed, Member};
+        let m = |mode, channels: &[u64]| Member { mode, channels: channels.to_vec(), auto: false };
+        let members = [
+            m(xng_types::Mode::AcarsPoa, &[131_550_000, 131_725_000]),
+            m(xng_types::Mode::Vdl2, &[136_975_000, 137_000_000]),
+        ];
+        let listed = RateCaps::Discrete(vec![6_000_000, 3_000_000]);
+        let all = crate::sdr_open::with_unlisted_rates("driver=airspy", &listed).expect("a Mini");
+
+        let asked = Fixed { rate: Some(10e6), center: Some(134_000_000) };
+        let p = plan(&members, &all, 10e6, 16, asked).unwrap();
+        assert_eq!((p.sample_rate, p.center_hz), (10e6, 134_000_000));
+        // Any other rate it doesn't have is still refused.
+        assert!(plan(&members, &all, 8e6, 16, Fixed { rate: Some(8e6), ..asked }).is_err());
+
+        // Not asked: the listed rates don't hold it, and the error says what does.
+        let auto = Fixed::default();
+        assert!(plan(&members, &listed, max_rate(&listed, false).unwrap(), 16, auto).is_err());
+        let hint = unlisted_rate_hint(&members, Some(&all), 16, auto).expect("fits at 10 MS/s");
+        assert!(hint.contains("sample-rate = 10000000"), "{hint}");
+        // No hint for another radio, or when 10 MS/s wouldn't help either.
+        assert!(unlisted_rate_hint(&members, None, 16, auto).is_none());
+        let wider = [members[0].clone(), m(xng_types::Mode::Vdl2, &[145_000_000])];
+        assert!(unlisted_rate_hint(&wider, Some(&all), 16, auto).is_none());
+    }
 
     #[test]
     fn parses_beast_in() {
