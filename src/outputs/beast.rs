@@ -105,7 +105,7 @@ pub fn format_beast(msg: &Message) -> Vec<Vec<u8>> {
 }
 
 /// Serve Beast frames on `addr` (e.g. `0.0.0.0:30005`).
-pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io::Result<()> {
+pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String, mode_s_only: bool) -> std::io::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!("Beast output on {addr}");
     loop {
@@ -115,6 +115,9 @@ pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
+                    // Positions converted from other modes stay off a
+                    // feed that is forwarded as received 1090 MHz traffic.
+                    Ok(msg) if mode_s_only && msg.mode != Mode::Adsb => continue,
                     Ok(msg) => {
                         let mut dead = false;
                         for frame in format_beast(&msg) {
@@ -255,6 +258,58 @@ mod tests {
         for f in &frames {
             assert_eq!(f[0], 0x1a);
             assert_eq!(f[1], b'3', "long (DF17) frame");
+        }
+    }
+
+    // `--mode-s-only`: a UAT position is converted for the map's sake, and
+    // must not reach a feeder as if it had been received on 1090 MHz.
+    #[tokio::test]
+    async fn mode_s_only_keeps_converted_positions_off() {
+        use tokio::io::AsyncReadExt;
+        let source = || Provenance { station: StationIdentity::new("T"), app: AppInfo::xng(), sdr: None, channel: None };
+        let uat = Message {
+            mode: Mode::Uat,
+            timestamp: chrono::Utc::now(),
+            frequency_hz: 978_000_000,
+            signal: SignalQuality::default(),
+            decode: DecodeQuality { crc_ok: true, fec_corrected: None, errors: None },
+            body: MessageBody::Uat {
+                kind: "adsb".into(),
+                details: serde_json::json!({"address": "a1b2c3", "geometric_altitude": 9500, "lat": 37.6, "lon": -122.3}),
+            },
+            raw: None,
+            source: source(),
+        };
+        let mode_s = Message {
+            mode: Mode::Adsb,
+            body: MessageBody::ModeS {
+                df: 11, icao: Some("ABCDEF".into()), callsign: None, altitude_ft: None, squawk: None, lat: None,
+                lon: None, speed_kt: None, speed_type: None, track_deg: None, vertical_rate_fpm: None, comm_b: None,
+                adsb_status: None,
+            },
+            raw: Some(vec![0x5D, 1, 2, 3, 4, 5, 6]),
+            ..uat.clone()
+        };
+        assert!(!format_beast(&uat).is_empty());
+        for (only, first) in [(true, b'2'), (false, b'3')] {
+            let (tx, rx) = broadcast::channel(8);
+            let addr = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+            let server = tokio::spawn(run(rx, addr.clone(), only));
+            let mut sock = loop {
+                match tokio::net::TcpStream::connect(&addr).await {
+                    Ok(s) => break s,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(5)).await,
+                }
+            };
+            while tx.receiver_count() < 2 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            tx.send(Arc::new(uat.clone())).unwrap();
+            tx.send(Arc::new(mode_s.clone())).unwrap();
+            let mut head = [0u8; 2];
+            sock.read_exact(&mut head).await.unwrap();
+            assert_eq!(head, [0x1a, first], "mode-s-only {only}");
+            server.abort();
         }
     }
 

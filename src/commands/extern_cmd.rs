@@ -200,6 +200,8 @@ pub(crate) fn spawn_outputs(bus: &MessageBus, outputs: &OutputConfig, station: &
     let rest = OutputConfig {
         sbs: None,
         beast: None,
+        uat_raw: None,
+        uat_json: None,
         nmea_tcp: None,
         sonde: Default::default(),
         airband: Default::default(),
@@ -595,6 +597,9 @@ mod tests {
             metrics: None,
             sbs: None,
             beast: None,
+            uat_raw: None,
+            uat_json: None,
+            mode_s_only: false,
             nmea_tcp: None,
             nmea_udp: Vec::new(),
             nmea_tag_blocks: false,

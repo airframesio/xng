@@ -330,6 +330,19 @@ struct OutputOpts {
     /// (e.g. 0.0.0.0:30005)
     #[arg(long)]
     beast: Option<String>,
+    /// Keep positions from other modes (UAT, HFDL, ACARS) off --sbs and
+    /// --beast, so they carry only received Mode S. For a station that
+    /// feeds ADS-B networks from one of them
+    #[arg(long)]
+    mode_s_only: bool,
+    /// Serve UAT 978 MHz frames over TCP as dump978-fa does (e.g.
+    /// 0.0.0.0:30978), for readsb, PiAware and skyaware978
+    #[arg(long)]
+    uat_raw: Option<String>,
+    /// Serve decoded UAT aircraft messages as dump978-fa's JSON (e.g.
+    /// 0.0.0.0:30979), for rbfeeder
+    #[arg(long)]
+    uat_json: Option<String>,
     /// Show a remote Beast feed (HOST:PORT) on the web dashboard only; needs --http. Never forwarded to any output
     #[arg(long, value_parser = outputs::beast_in::check_addr)]
     beast_in: Option<String>,
@@ -536,6 +549,9 @@ impl OutputOpts {
                 metrics: self.metrics.clone(),
                 sbs: self.sbs.clone(),
                 beast: self.beast.clone(),
+                uat_raw: self.uat_raw.clone(),
+                uat_json: self.uat_json.clone(),
+                mode_s_only: self.mode_s_only,
                 nmea_tcp: self.nmea_tcp.clone(),
                 nmea_udp: self.nmea_udp.clone(),
                 nmea_tag_blocks: self.nmea_tag_blocks,
@@ -1109,6 +1125,9 @@ fn main() -> anyhow::Result<()> {
                         metrics: None,
                         sbs: None,
                         beast: None,
+                        uat_raw: None,
+                        uat_json: None,
+                        mode_s_only: false,
                         nmea_tcp: None,
                         nmea_udp: Vec::new(),
                         nmea_tag_blocks: false,

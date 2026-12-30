@@ -56,6 +56,26 @@ Constants: `UAT_FREQUENCY_HZ` = 978 000 000 (single channel);
 covers the h≈0.6 ±312.5 kHz CPFSK deviation). `UatMessage` boxes both variants
 so the enum stays small.
 
+`Message::raw` is the frame as it was sent (`fec::encode_frame` over the
+corrected payload), not as it was sliced: a frame only soft decision could
+save would not decode again from the sliced octets, and two receivers of one
+frame agree on it. `fec::strip_parity` gives the payload back.
+
+## Outputs in dump978's formats (`src/outputs/uat.rs`)
+
+`--uat-raw` (dump978's port 30978) and `--uat-json` (30979) serve what
+dump978-fa serves, so a feeder built for dump978 takes UAT from xng: readsb
+(`uat_in`) and PiAware's faup978 read the raw port, AirNav's rbfeeder the JSON.
+Raw carries downlinks and uplinks, JSON downlinks only, as in dump978. Run
+over the 51 frames in `tests/data/uat_frames.txt`, modulated and decoded
+again, the raw port returned all 51 payloads, faup978 accepted the stream, and
+readsb listed the same aircraft and address types as from dump978's own
+lines. rbfeeder itself has not been tried.
+
+`--sbs` and `--beast` also carry UAT aircraft, converted to 1090 MHz form for
+maps. A station that feeds ADS-B networks from `--beast` should set
+`--mode-s-only`, which keeps those (and HFDL and ACARS positions) off both.
+
 ## Front-end / demod (`demod.rs`)
 
 UAT is binary continuous-phase FSK at 1.041667 Mbit/s, h ≥ 0.6 (deviation

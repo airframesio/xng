@@ -60,6 +60,16 @@ fn ji(d: &Value, k: &str) -> Option<i32> {
 fn js(d: &Value, k: &str) -> Option<String> {
     d.get(k).and_then(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
+/// A UAT downlink's position. The decoder nests it (`position.lat`), as
+/// dump978's JSON does; flat `lat`/`lon` is accepted too.
+pub(crate) fn uat_position(details: &Value) -> Option<(f64, f64)> {
+    let p = details.get("position").unwrap_or(details);
+    jf(p, "lat").zip(jf(p, "lon"))
+}
+/// A UAT downlink's altitude in feet, geometric when it has one.
+pub(crate) fn uat_altitude(details: &Value) -> Option<&Value> {
+    ["geometric_altitude", "pressure_altitude", "altitude"].iter().find_map(|k| details.get(k))
+}
 /// Validate + canonicalize a 24-bit ICAO hex address.
 fn norm_icao(s: &str) -> Option<String> {
     let s = s.trim().to_uppercase();
@@ -99,13 +109,15 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
         MessageBody::Uat { kind, details } if kind == "adsb" => Some(AircraftFix {
             icao: norm_icao(details.get("address").and_then(Value::as_str)?)?,
             callsign: js(details, "callsign"),
-            altitude_ft: ji(details, "geometric_altitude").or_else(|| ji(details, "altitude")),
-            lat: jf(details, "lat"),
-            lon: jf(details, "lon"),
+            altitude_ft: uat_altitude(details).and_then(|v| v.as_i64()).map(|v| v as i32),
+            lat: uat_position(details).map(|p| p.0),
+            lon: uat_position(details).map(|p| p.1),
             speed_kt: jf(details, "ground_speed"),
             speed_is_airspeed: false,
             track_deg: jf(details, "true_track"),
-            vertical_rate_fpm: ji(details, "vertical_rate"),
+            vertical_rate_fpm: ["vertical_velocity_geometric", "vertical_velocity_barometric", "vertical_rate"]
+                .iter()
+                .find_map(|k| ji(details, k)),
             squawk: None,
             // UAT address qualifier (DO-282B 2.2.4.5.1.2) → 1090 re-encode
             // provenance. ICAO-addressed sources keep their class: adsb_icao →

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use xng_types::Message;
+use xng_types::{Message, Mode};
 
 use super::aircraft::aircraft_fix;
 
@@ -50,7 +50,7 @@ pub fn format_sbs(msg: &Message) -> Option<String> {
 }
 
 /// Serve SBS lines on `addr` (e.g. `0.0.0.0:30003`).
-pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io::Result<()> {
+pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String, mode_s_only: bool) -> std::io::Result<()> {
     let listener = TcpListener::bind(&addr).await?;
     tracing::info!("SBS (BaseStation) output on {addr}");
     loop {
@@ -60,6 +60,9 @@ pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io
         tokio::spawn(async move {
             loop {
                 match rx.recv().await {
+                    // Positions converted from other modes stay off a
+                    // feed that is forwarded as received 1090 MHz traffic.
+                    Ok(msg) if mode_s_only && msg.mode != Mode::Adsb => continue,
                     Ok(msg) => {
                         if let Some(line) = format_sbs(&msg) {
                             if sock.write_all(format!("{line}\r\n").as_bytes()).await.is_err() {
@@ -78,7 +81,7 @@ pub async fn run(rx: broadcast::Receiver<Arc<Message>>, addr: String) -> std::io
 #[cfg(test)]
 mod tests {
     use super::*;
-    use xng_types::{DecodeQuality, MessageBody, Mode, Provenance, SignalQuality, StationIdentity};
+    use xng_types::{DecodeQuality, MessageBody, Provenance, SignalQuality, StationIdentity};
 
     #[test]
     fn position_message_renders_msg3() {

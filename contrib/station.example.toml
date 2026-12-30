@@ -16,6 +16,9 @@ http = "0.0.0.0:8080"          # live web dashboard (map + messages)
 # display = "driver=timebox-evo,address=11:22:33:44:55:66,brightness=40"  # live figures on a pixel display (docs/notes/DISPLAYS.md)
 # sbs = "0.0.0.0:30003"        # Mode S BaseStation TCP
 # beast = "0.0.0.0:30005"      # Mode S Beast TCP (mlat-client compatible)
+# mode-s-only = true           # keep UAT/HFDL/ACARS positions off sbs and beast (for feeding ADS-B networks)
+# uat-raw = "0.0.0.0:30978"    # UAT 978 MHz as dump978-fa serves it (readsb, PiAware)
+# uat-json = "0.0.0.0:30979"   # UAT aircraft as dump978-fa's JSON (rbfeeder)
 # beast-in = "pi.local:30005"  # remote Beast feed, dashboard display only (needs http)
 # nmea-tcp = "0.0.0.0:10110"   # AIS NMEA TCP
 # nmea-udp = ["5.9.207.224:10412", "data.aishub.net:2345"]   # AIS NMEA over UDP, one copy per network (or a single "host:port")
