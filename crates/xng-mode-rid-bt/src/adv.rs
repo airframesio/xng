@@ -2,6 +2,7 @@
 //! (a link-layer sniffer capture, a host HCI trace, an SDR demodulator) is
 //! reduced to this before the Remote ID layer looks at it.
 
+use alloc::{format, string::String, vec::Vec};
 use serde::Serialize;
 
 /// The physical layer an advertisement was received on.

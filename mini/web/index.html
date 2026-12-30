@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>xng-mini</title>
+<style>
+  :root { color-scheme: light dark; --ink: #14202b; --dim: #5a6b7b; --line: #d5dde4; --back: #f3f6f8; --card: #fff; --accent: #0a66b7; --on-accent: #fff; --bad: #b3261e; --good: #1d7a3c }
+  @media (prefers-color-scheme: dark) { :root { --ink: #e8eef3; --dim: #9aabba; --line: #30404e; --back: #0d151c; --card: #16212b; --accent: #6bb5f5; --on-accent: #08121a; --bad: #ff9a91; --good: #7ad397 } }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { margin: 0; background: var(--back); color: var(--ink); font: 16px/1.45 system-ui, sans-serif }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.25rem 1rem 6rem }
+  h1 { font-size: 1.4rem; margin: 0; overflow-wrap: anywhere }
+  h2 { font-size: 1rem; margin: 0 0 .75rem }
+  section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-top: 1rem }
+  label { display: block; margin-top: .9rem; font-weight: 600; font-size: .9rem }
+  h2 + label { margin-top: 0 }
+  input:not([type=checkbox]), select { display: block; width: 100%; margin-top: .3rem; padding: .6rem; font: inherit; color: inherit; background: var(--back); border: 1px solid var(--line); border-radius: 8px }
+  label.check { display: flex; gap: .6rem; align-items: center; font-weight: 400; font-size: 1rem }
+  input[type=checkbox] { width: 1.2rem; height: 1.2rem; flex: none; accent-color: var(--accent) }
+  p { margin: .4rem 0 0; color: var(--dim); font-size: .9rem }
+  button { font: inherit; font-weight: 600; padding: .65rem 1.1rem; min-height: 44px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: inherit; cursor: pointer }
+  button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent) }
+  button:disabled { opacity: .5; cursor: default }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 2px }
+  .row { display: flex; flex-wrap: wrap; gap: .6rem; margin-top: .75rem }
+  .bar { position: fixed; inset: auto 0 0; background: var(--card); border-top: 1px solid var(--line); padding: .7rem 1rem calc(.7rem + env(safe-area-inset-bottom)) }
+  .bar div { max-width: 32rem; margin: 0 auto; display: flex; gap: .8rem; align-items: center }
+  .bar output { flex: 1; font-size: .9rem }
+  .bad { color: var(--bad) } .good { color: var(--good) }
+  dl { display: grid; grid-template-columns: 1fr 1fr; gap: .3rem 1rem; margin: 0 } dt { color: var(--dim) } dd { margin: 0; text-align: right; overflow-wrap: anywhere }
+  pre { margin: .75rem 0 0; font-size: .75rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
+  dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: inherit; max-width: 22rem; width: calc(100% - 2rem) } dialog::backdrop { background: #0008 }
+</style>
+<main>
+  <h1 id="title">xng-mini</h1>
+  <p id="about">Loading…</p>
+  <form id="form" hidden>
+    <section id="radios"><h2>What to receive</h2></section>
+    <section id="network" hidden>
+      <h2>Your Wi-Fi network</h2>
+      <label class="check"><input type="checkbox" id="join">Join it, to manage the board from your network</label>
+      <p id="joinnote">While joined, Remote ID over Wi-Fi is heard only on that network's channel. Bluetooth and the SX1262 are not affected.</p>
+      <div id="access">
+        <label>Name<input id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label>Password<input id="password" type="password" maxlength="63" autocomplete="new-password"></label>
+        <label class="check"><input type="checkbox" id="show">Show the password</label>
+      </div>
+      <p id="accessnote" hidden>To change the network's name or password, connect over USB or use setup mode.</p>
+      <label class="check"><input type="checkbox" id="stream">Offer what is received on TCP port 4164</label>
+    </section>
+    <section>
+      <h2>Board</h2>
+      <label>Name<input id="name" maxlength="40"></label>
+      <div id="keyrow"><label>Device password<input id="key" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></label>
+      <p>Needed to change anything from here. The board shows it in setup mode, and gives it out over USB.</p></div>
+    </section>
+    <div class="bar"><div><output id="said" aria-live="polite"></output><button class="main" id="save">Save</button></div></div>
+  </form>
+  <section id="now" hidden>
+    <h2>Now</h2>
+    <dl id="facts"></dl>
+    <pre id="lines" tabindex="0" aria-label="Latest lines received"></pre>
+    <div class="row"><button id="restart">Restart</button><button id="setup" hidden>Setup mode</button><button id="reset" hidden>Erase settings</button></div>
+  </section>
+</main>
+<dialog id="ask"><p id="question"></p><form method="dialog" class="row"><button value="yes" class="main">Yes</button><button value="no">Cancel</button></form></dialog>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const text = new TextEncoder();
+// A page without https has no crypto.subtle, so SHA-256 and HMAC are here.
+function sha256(bytes) {
+  const rotr = (x, n) => x >>> n | x << 32 - n, frac = x => (x - Math.floor(x)) * 2 ** 32 | 0;
+  const k = [], h = [];
+  for (let n = 2; k.length < 64; n++) {
+    let prime = true;
+    for (let i = 2; i * i <= n; i++) if (n % i === 0) { prime = false; break; }
+    if (prime) { if (h.length < 8) h.push(frac(Math.sqrt(n))); k.push(frac(Math.cbrt(n))); }
+  }
+  const size = (bytes.length + 9 + 63 >> 6) << 6, m = new Uint8Array(size), v = new DataView(m.buffer);
+  m.set(bytes); m[bytes.length] = 0x80; v.setUint32(size - 4, bytes.length * 8);
+  for (let at = 0; at < size; at += 64) {
+    const w = Array.from({ length: 16 }, (_, i) => v.getInt32(at + 4 * i));
+    for (let i = 16; i < 64; i++) {
+      const a = w[i - 15], b = w[i - 2];
+      w[i] = w[i - 16] + (rotr(a, 7) ^ rotr(a, 18) ^ a >>> 3) + w[i - 7] + (rotr(b, 17) ^ rotr(b, 19) ^ b >>> 10) | 0;
+    }
+    let [a, b, c, d, e, f, g, z] = h;
+    for (let i = 0; i < 64; i++) {
+      const t = z + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + (e & f ^ ~e & g) + k[i] + w[i] | 0;
+      const u = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + (a & b ^ a & c ^ b & c) | 0;
+      z = g; g = f; f = e; e = d + t | 0; d = c; c = b; b = a; a = t + u | 0;
+    }
+    [a, b, c, d, e, f, g, z].forEach((x, i) => h[i] = h[i] + x | 0);
+  }
+  const out = new Uint8Array(32);
+  h.forEach((x, i) => new DataView(out.buffer).setInt32(4 * i, x));
+  return out;
+}
+function hmac(key, message) {
+  let k = text.encode(key);
+  if (k.length > 64) k = sha256(k);
+  const pad = x => Uint8Array.from({ length: 64 }, (_, i) => (k[i] || 0) ^ x);
+  const join = (a, b) => { const c = new Uint8Array(a.length + b.length); c.set(a); c.set(b, a.length); return c; };
+  return [...sha256(join(pad(0x5c), sha256(join(pad(0x36), text.encode(message)))))].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+let info, modes, config;
+const setup = () => info.mode === "setup";
+
+async function call(method, path, body) {
+  const url = "/api/v1/" + path, sent = body === undefined ? "" : JSON.stringify(body), headers = {};
+  if (method !== "GET") {
+    headers["X-Airframes"] = "1";
+    if (!setup()) {
+      const key = $("key").value.trim().toUpperCase();
+      if (!key) { $("key").focus(); throw Error("Enter the device password first."); }
+      const { nonce } = await call("GET", "nonce");
+      headers.Authorization = `Airframes ${nonce} ${hmac(key, `${method}\n${url}\n${nonce}\n${sent}`)}`;
+    }
+  }
+  let r;
+  try { r = await fetch(url, { method, headers, body: sent || undefined, signal: AbortSignal.timeout(8000) }); }
+  catch { throw Error("The board does not answer."); }
+  const answer = await r.json();
+  if (r.status === 401) throw Error("The device password is not right.");
+  if (!r.ok) throw Error(answer.error || "That did not work.");
+  return answer;
+}
+function say(message, kind = "") { $("said").textContent = message; $("said").className = kind; }
+
+const RADIOS = { wifi: "Wi-Fi radio", bluetooth: "Bluetooth radio", sx1262: "SX1262 radio" };
+const option = (value, label) => new Option(label, value);
+const mhz = hz => (hz / 1e6).toFixed(3).replace(/\.?0+$/, "") + " MHz";
+function drawRadios() {
+  for (const [radio, title] of Object.entries(RADIOS)) {
+    const mine = modes.filter(m => m.radio === radio);
+    if (!mine.length) continue;
+    const pick = document.createElement("select"), where = document.createElement("select");
+    pick.id = radio; where.id = radio + "-hz";
+    pick.append(...mine.map(m => option(m.id, m.label)), option("", "Nothing"));
+    const label = document.createElement("label"), channel = document.createElement("label");
+    label.append(title, pick); channel.append("Region", where);
+    const job = config.jobs.find(j => mine.some(m => m.id === j.mode));
+    const channels = hz => {
+      const choices = mine.find(m => m.id === pick.value)?.choices || [];
+      channel.hidden = !choices.length;
+      where.replaceChildren(...choices.map(c => option(c.hz, `${c.label}, ${mhz(c.hz)}`)));
+      if (hz && !choices.some(c => c.hz === hz)) where.append(option(hz, mhz(hz)));
+      if (hz) where.value = hz;
+    };
+    pick.value = job ? job.mode : "";
+    channels(job?.channels[0]);
+    pick.onchange = () => channels();
+    $("radios").append(label, channel);
+  }
+}
+function draw() {
+  document.title = $("title").textContent = info.device_name;
+  $("about").textContent = `${info.board}, xng-mini ${info.firmware}` + (setup() ? ". Setup mode: receiving pauses until you save or restart." : "");
+  drawRadios();
+  $("name").value = config.name; $("name").placeholder = info.device_name;
+  if (config.wifi) {
+    $("network").hidden = false;
+    $("join").checked = config.wifi.join; $("ssid").value = config.wifi.ssid; $("stream").checked = config.wifi.stream;
+    $("password").placeholder = config.wifi.password_set ? "Unchanged" : "";
+    $("access").hidden = !setup(); $("accessnote").hidden = setup();
+  }
+  $("keyrow").hidden = setup();
+  $("setup").hidden = setup(); $("reset").hidden = !setup();
+  $("save").textContent = setup() ? "Save and start" : "Save";
+  $("form").hidden = $("now").hidden = false;
+}
+
+$("show").onchange = e => $("password").type = e.target.checked ? "text" : "password";
+$("form").onsubmit = async e => {
+  e.preventDefault();
+  $("save").disabled = true; say("Saving…");
+  try {
+    const jobs = Object.keys(RADIOS).filter(r => $(r)?.value).map(r => ({ mode: $(r).value, channels: $(r + "-hz").value ? [+$(r + "-hz").value] : [] }));
+    const change = { name: $("name").value.trim(), jobs };
+    if (config.wifi) {
+      change.wifi = { join: $("join").checked, stream: $("stream").checked };
+      if (setup()) {
+        change.wifi.ssid = $("ssid").value;
+        // Another network's password is of no use for this one.
+        if ($("password").value || $("ssid").value !== config.wifi.ssid) change.wifi.password = $("password").value;
+      }
+    }
+    config = await call("PUT", "config", change);
+    info = await call("GET", "system/info");
+    document.title = $("title").textContent = info.device_name;
+    if (setup()) {
+      await call("POST", "system/reboot");
+      say("Saved. The board is starting; you can close this page.", "good");
+      clearInterval(timer);
+      return;
+    }
+    const s = await refresh();
+    say(s.restart_needed ? "Saved. The Wi-Fi settings take effect after a restart." : "Saved.", "good");
+  } catch (e) { say(e.message, "bad"); }
+  $("save").disabled = false;
+};
+const ask = question => new Promise(done => {
+  $("question").textContent = question;
+  $("ask").returnValue = "no";
+  $("ask").onclose = () => done($("ask").returnValue === "yes");
+  $("ask").showModal();
+});
+const act = (id, question, path, body, after) => $(id).onclick = async () => {
+  if (!await ask(question)) return;
+  try { await call("POST", path, body); say(after, "good"); } catch (e) { say(e.message, "bad"); }
+};
+act("restart", "Restart the board?", "system/reboot", undefined, "The board is restarting.");
+act("setup", "Start setup mode? The board leaves this network and opens its own.", "system/reboot", { mode: "setup" }, "Join the board's own Wi-Fi network to go on.");
+act("reset", "Erase all settings, the Wi-Fi password and the device password?", "system/reset", undefined, "Erased. The board is restarting.");
+
+async function refresh() {
+  const [s, lines] = [await call("GET", "status"), await call("GET", "lines")];
+  const facts = [["Messages", s.messages.total]];
+  for (const [r, title] of Object.entries(RADIOS)) {
+    const x = s.radios[r];
+    if (x) facts.push([title, x.error || { off: "Off", listening: "Listening", paused: "Paused during setup" }[x.state] || x.state]);
+  }
+  if ("wifi_frames" in s && info.radios.wifi && !setup()) facts.push(["Wi-Fi frames of any kind", s.wifi_frames], ["Bluetooth signals of any kind", s.bluetooth_adverts]);
+  $("facts").replaceChildren(...facts.flatMap(([a, b]) => { const t = document.createElement("dt"), d = document.createElement("dd"); t.textContent = a; d.textContent = b; return [t, d]; }));
+  $("lines").textContent = lines.length ? lines.map(l => l.line).reverse().join("\n") : "Nothing received yet.";
+  return s;
+}
+let timer;
+(async () => {
+  try {
+    info = await call("GET", "system/info"); modes = await call("GET", "modes"); config = await call("GET", "config");
+    draw(); await refresh();
+    timer = setInterval(() => document.hidden || refresh().catch(() => {}), 4000);
+  } catch (e) { $("about").textContent = e.message; $("about").className = "bad"; }
+})();
+</script>
+</html>

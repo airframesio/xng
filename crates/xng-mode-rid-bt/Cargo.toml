@@ -7,14 +7,29 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["std"]
+# The receivers and the xng messages. Without it the crate is `no_std` (with
+# `alloc`): finding Remote ID in what a Bluetooth controller reports, as
+# xng-mini uses it.
+std = [
+    "serde/std",
+    "dep:serde_json",
+    "dep:chrono",
+    "dep:xng-types",
+    "dep:xng-odid",
+    "dep:xng-mode-bluetooth",
+    "dep:num-complex",
+]
+
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-xng-types = { workspace = true }
-xng-odid = { workspace = true }
-xng-mode-bluetooth = { workspace = true }
-num-complex = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { workspace = true, optional = true }
+chrono = { workspace = true, optional = true }
+xng-types = { workspace = true, optional = true }
+xng-odid = { workspace = true, optional = true }
+xng-mode-bluetooth = { workspace = true, optional = true }
+num-complex = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

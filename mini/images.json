@@ -5,7 +5,7 @@
     "target": "riscv32imac-unknown-none-elf",
     "features": "board-esp32-c5-devkitc-1",
     "flash": "4mb",
-    "about": "ESP32-C5-DevKitC-1: Remote ID on 2.4 and 5 GHz Wi-Fi"
+    "about": "ESP32-C5-DevKitC-1: Remote ID on 2.4 and 5 GHz Wi-Fi and on Bluetooth"
   },
   {
     "image": "esp32-s3-devkitc-1",
@@ -13,54 +13,30 @@
     "target": "xtensa-esp32s3-none-elf",
     "features": "board-esp32-s3-devkitc-1",
     "flash": "8mb",
-    "about": "ESP32-S3-DevKitC-1: Remote ID on 2.4 GHz Wi-Fi"
+    "about": "ESP32-S3-DevKitC-1: Remote ID on 2.4 GHz Wi-Fi and Bluetooth"
   },
   {
-    "image": "lilygo-t-display-s3-long-fanet-eu",
+    "image": "lilygo-t-display-s3-long",
     "chip": "esp32s3",
     "target": "xtensa-esp32s3-none-elf",
     "features": "board-lilygo-t-display-s3-long",
     "flash": "16mb",
-    "about": "LilyGo T-Display S3 Long: Remote ID on 2.4 GHz Wi-Fi, and FANET on 868.2 MHz with an SX1262 module"
+    "about": "LilyGo T-Display S3 Long: Remote ID on 2.4 GHz Wi-Fi and Bluetooth; FANET, ADS-L, Meshtastic or MeshCore with an SX1262 module"
   },
   {
-    "image": "lilygo-t-display-s3-long-fanet-us",
-    "chip": "esp32s3",
-    "target": "xtensa-esp32s3-none-elf",
-    "features": "board-lilygo-t-display-s3-long,fanet-us",
-    "flash": "16mb",
-    "about": "LilyGo T-Display S3 Long: Remote ID on 2.4 GHz Wi-Fi, and FANET on 920.8 MHz with an SX1262 module"
-  },
-  {
-    "image": "heltec-wifi-lora-32-v3-fanet-eu",
+    "image": "heltec-wifi-lora-32-v3",
     "chip": "esp32s3",
     "target": "xtensa-esp32s3-none-elf",
     "features": "board-heltec-wifi-lora-32-v3",
     "flash": "8mb",
-    "about": "Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262): Remote ID on 2.4 GHz Wi-Fi, FANET on 868.2 MHz"
+    "about": "Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262): Remote ID on 2.4 GHz Wi-Fi and Bluetooth; FANET, ADS-L, Meshtastic or MeshCore"
   },
   {
-    "image": "heltec-wifi-lora-32-v3-fanet-us",
-    "chip": "esp32s3",
-    "target": "xtensa-esp32s3-none-elf",
-    "features": "board-heltec-wifi-lora-32-v3,fanet-us",
-    "flash": "8mb",
-    "about": "Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262): Remote ID on 2.4 GHz Wi-Fi, FANET on 920.8 MHz"
-  },
-  {
-    "image": "esp32-p4-function-ev-fanet-eu",
+    "image": "esp32-p4-function-ev",
     "chip": "esp32p4",
     "target": "riscv32imafc-unknown-none-elf",
     "features": "board-esp32-p4-function-ev",
     "flash": "16mb",
-    "about": "ESP32-P4-Function-EV-Board (chip v3.x) with an SX1262 module: FANET on 868.2 MHz"
-  },
-  {
-    "image": "esp32-p4-function-ev-fanet-us",
-    "chip": "esp32p4",
-    "target": "riscv32imafc-unknown-none-elf",
-    "features": "board-esp32-p4-function-ev,fanet-us",
-    "flash": "16mb",
-    "about": "ESP32-P4-Function-EV-Board (chip v3.x) with an SX1262 module: FANET on 920.8 MHz"
+    "about": "ESP32-P4-Function-EV-Board (chip v3.x) with an SX1262 module: FANET, ADS-L, Meshtastic or MeshCore"
   }
 ]

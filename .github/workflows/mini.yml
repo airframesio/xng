@@ -28,6 +28,7 @@ on:
       - "crates/xng-wifi/**"
       - "crates/xng-mode-rid-wifi/**"
       - "crates/xng-mode-rid-nan/**"
+      - "crates/xng-mode-rid-bt/**"
       - "Cargo.toml"
   pull_request:
     branches: [ "master" ]
@@ -40,6 +41,7 @@ on:
       - "crates/xng-wifi/**"
       - "crates/xng-mode-rid-wifi/**"
       - "crates/xng-mode-rid-nan/**"
+      - "crates/xng-mode-rid-bt/**"
       - "Cargo.toml"
   workflow_dispatch:
     inputs:

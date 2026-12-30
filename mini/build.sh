@@ -39,6 +39,6 @@ while IFS=$'\t' read -r image chip target features flash; do
   elf="${CARGO_TARGET_DIR:-target}/$target/release/xng-mini"
   # Boot loader, partition table and application in one file.
   espflash save-image --chip "$chip" --flash-size "$flash" --merge --skip-padding \
-    "$elf" "dist/xng-mini-$version-$image.bin" </dev/null
+    --partition-table partitions.csv "$elf" "dist/xng-mini-$version-$image.bin" </dev/null
 done <<<"$rows"
 ls -l dist

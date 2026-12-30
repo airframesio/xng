@@ -1,19 +1,18 @@
 //! Remote ID with the chip's own Wi-Fi radio: receive everything, hop over
-//! the channels drones use, keep the frames that carry Remote ID.
+//! the channels drones use, keep the frames that carry Remote ID. On a joined
+//! network the radio stays on that network's channel.
 
+use crate::state::State;
 use core::cell::RefCell;
 use critical_section::Mutex;
 use embassy_time::{Duration, Instant};
-use esp_hal::peripherals::WIFI;
-use esp_println::println;
-use esp_radio::wifi::{sniffer::Sniffer, ControllerConfig, CountryInfo, SecondaryChannel, WifiController};
+use esp_radio::wifi::{sniffer::Sniffer, SecondaryChannel, WifiController};
 use heapless::Deque;
-use xng_mini_core::{remote_id, Hopper, RemoteId, RidLine, Throttle};
-
-const HAS_5GHZ: bool = cfg!(feature = "esp32c5");
+use xng_mini_core::modes::{Radio, RID_WIFI};
+use xng_mini_core::{remote_id, Found, FrenchLine, Hopper, RidLine, Throttle};
 
 struct Heard {
-    rid: RemoteId,
+    found: Found,
     rssi_dbm: i32,
     channel: u8,
 }
@@ -28,98 +27,106 @@ struct Inbox {
 static INBOX: Mutex<RefCell<Inbox>> = Mutex::new(RefCell::new(Inbox { heard: Deque::new(), frames: 0, dropped: 0 }));
 
 pub struct Receiver {
-    controller: WifiController<'static>,
-    _sniffer: Sniffer,
+    /// Shared with the task that joins a network, which holds on to it while
+    /// it is connecting or connected.
+    controller: &'static RefCell<WifiController<'static>>,
+    sniffer: Sniffer,
+    listening: bool,
     hopper: Hopper,
     next_hop: Instant,
     throttle: Throttle<64>,
-    printed: u32,
-    /// Channels the driver refused, counted.
-    refused: u32,
-    #[cfg(feature = "axs15231b")]
-    drones: xng_mini_screen::Drones,
-    /// When the last card was made, and the frame count then.
+    /// When the screen last asked, and the frame count then.
     #[cfg(feature = "axs15231b")]
     counted: (Instant, u32),
 }
 
 impl Receiver {
-    pub fn new(wifi: WIFI<'static>) -> Self {
-        // The country only decides which channels the driver will tune. The
-        // default allows none of the 5 GHz ones; every channel of the plan is
-        // open in the US. Nothing is ever transmitted.
-        let config = ControllerConfig::default().with_country_info(CountryInfo::from(*b"US"));
-        let controller = WifiController::new(wifi, config).expect("Wi-Fi start");
-        let mut sniffer = controller.sniffer();
+    pub fn new(controller: &'static RefCell<WifiController<'static>>) -> Self {
+        let mut sniffer = controller.borrow().sniffer();
         sniffer.set_receive_cb(|packet| {
             let found = remote_id(packet.data);
             critical_section::with(|cs| {
                 let mut inbox = INBOX.borrow_ref_mut(cs);
                 inbox.frames = inbox.frames.wrapping_add(1);
-                for rid in found {
-                    let heard = Heard { rid, rssi_dbm: packet.rx_cntl.rssi, channel: packet.rx_cntl.channel as u8 };
+                for found in found {
+                    let heard = Heard { found, rssi_dbm: packet.rx_cntl.rssi, channel: packet.rx_cntl.channel as u8 };
                     if inbox.heard.push_back(heard).is_err() {
                         inbox.dropped = inbox.dropped.wrapping_add(1);
                     }
                 }
             });
         });
-        sniffer.set_promiscuous_mode(true).expect("promiscuous mode");
         Self {
             controller,
-            _sniffer: sniffer,
-            hopper: Hopper::new(HAS_5GHZ),
+            sniffer,
+            listening: false,
+            hopper: Hopper::new(crate::board::RADIOS.wifi_5ghz),
             next_hop: Instant::now(),
             throttle: Throttle::default(),
-            printed: 0,
-            refused: 0,
-            #[cfg(feature = "axs15231b")]
-            drones: Default::default(),
             #[cfg(feature = "axs15231b")]
             counted: (Instant::now(), 0),
         }
     }
 
-    pub fn poll(&mut self) {
+    pub fn poll(&mut self, state: &State, drones: &mut crate::Drones) {
+        let wanted = state.job(Radio::Wifi).is_some();
+        if wanted != self.listening {
+            let trouble = self.sniffer.set_promiscuous_mode(wanted).err();
+            self.listening = wanted;
+            state.set_trouble(Radio::Wifi, trouble.map(|e| alloc::format!("Wi-Fi does not listen: {e:?}")));
+        }
         let now = Instant::now();
-        if now >= self.next_hop {
+        if wanted && now >= self.next_hop {
             self.next_hop = now + Duration::from_millis(Hopper::DWELL_MS.into());
-            let channel = self.hopper.next_channel();
-            if self.controller.set_channel(channel, SecondaryChannel::None).is_err() {
-                self.refused = self.refused.wrapping_add(1);
+            if let Ok(mut controller) = self.controller.try_borrow_mut() {
+                // Refused only for channels the country does not have.
+                let _ = controller.set_channel(self.hopper.next_channel(), SecondaryChannel::None);
             }
         }
+        let (frames, dropped) = critical_section::with(|cs| {
+            let inbox = INBOX.borrow_ref(cs);
+            (inbox.frames, inbox.dropped)
+        });
+        state.counters.wifi_frames.set(frames);
+        state.counters.wifi_dropped.set(dropped);
         // At most one line per call: a line can take 28 ms on a UART, frames
         // keep arriving meanwhile, and the SX1262 and the next hop must not
         // wait for a busy band to go quiet.
         while let Some(h) = critical_section::with(|cs| INBOX.borrow_ref_mut(cs).heard.pop_front()) {
-            #[cfg(feature = "axs15231b")]
-            self.drones.heard(&h.rid, h.rssi_dbm, now.as_millis());
-            let key: [&[u8]; 3] = [&h.rid.sender, h.rid.transport.as_str().as_bytes(), &h.rid.messages];
-            if self.throttle.allow(&key, now.as_millis()) {
-                println!("{}", RidLine { rid: &h.rid, rssi_dbm: h.rssi_dbm, channel: h.channel });
-                self.printed = self.printed.wrapping_add(1);
+            if self.print(&h, state, drones, now.as_millis()) {
                 return;
             }
         }
     }
 
-    /// The card for the screen.
-    #[cfg(feature = "axs15231b")]
-    pub fn card(&mut self, fanet_packets: Option<u32>) -> xng_display::Card {
-        let now = Instant::now();
-        let frames = critical_section::with(|cs| INBOX.borrow_ref(cs).frames);
-        let (since, before) = core::mem::replace(&mut self.counted, (now, frames));
-        let ms = (now - since).as_millis().max(1);
-        let wifi_per_second = (frames.wrapping_sub(before) as u64 * 1000 / ms) as u32;
-        xng_mini_screen::card(&mut self.drones, &xng_mini_screen::Status { wifi_per_second, fanet_packets }, now.as_millis())
+    fn print(&mut self, h: &Heard, state: &State, drones: &mut crate::Drones, now_ms: u64) -> bool {
+        let &Heard { ref found, rssi_dbm, channel } = h;
+        match found {
+            Found::RemoteId(rid) => {
+                drones.heard(rid, rssi_dbm, now_ms);
+                let key: [&[u8]; 3] = [&rid.sender, rid.transport.as_str().as_bytes(), &rid.messages];
+                let fresh = self.throttle.allow(&key, now_ms);
+                if fresh {
+                    state.emit(RID_WIFI, RidLine { rid, rssi_dbm, channel });
+                }
+                fresh
+            }
+            Found::France(sender, fields) => {
+                let fresh = self.throttle.allow(&[sender, b"france", fields], now_ms);
+                if fresh {
+                    state.emit(RID_WIFI, FrenchLine { sender: *sender, fields, rssi_dbm, channel });
+                }
+                fresh
+            }
+        }
     }
 
-    pub fn status(&self) {
-        let (frames, dropped) = critical_section::with(|cs| {
-            let inbox = INBOX.borrow_ref(cs);
-            (inbox.frames, inbox.dropped)
-        });
-        println!("# wifi frames={} remote_id={} dropped={} refused_hops={}", frames, self.printed, dropped, self.refused);
+    /// Frames per second since the last call; `None` while not listening.
+    #[cfg(feature = "axs15231b")]
+    pub fn rate(&mut self, state: &State) -> Option<u32> {
+        let (now, frames) = (Instant::now(), state.counters.wifi_frames.get());
+        let (since, before) = core::mem::replace(&mut self.counted, (now, frames));
+        let ms = (now - since).as_millis().max(1);
+        self.listening.then(|| (frames.wrapping_sub(before) as u64 * 1000 / ms) as u32)
     }
 }

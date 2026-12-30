@@ -3,6 +3,7 @@
 use alloc::vec::Vec;
 use xng_mode_rid_nan as nan;
 use xng_mode_rid_wifi::beacon::{self, Payload};
+use xng_mode_rid_wifi::france::FrenchBeacon;
 use xng_odid::Transport;
 
 /// The Open Drone ID bytes of one received frame.
@@ -16,34 +17,44 @@ pub struct RemoteId {
     pub messages: Vec<u8>,
 }
 
-/// Every Open Drone ID payload in an MPDU (from Frame Control, FCS checked
+/// What a Wi-Fi frame can carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    RemoteId(RemoteId),
+    /// The French national beacon: its sender and fields.
+    France([u8; 6], Vec<u8>),
+}
+
+/// Every Remote ID payload in an MPDU (from Frame Control, FCS checked
 /// and removed): beacon and probe response elements, and Wi-Fi NAN. Payloads
 /// that xng could not decode are left out. Allocates only when a frame
 /// carries something to look at, so it can run on all received traffic.
-///
-/// The French national beacon is not forwarded: `xng extern` has no line
-/// format for it.
-pub fn remote_id(mpdu: &[u8]) -> Vec<RemoteId> {
-    let mut out: Vec<RemoteId> = beacon::extract_mpdu(mpdu)
+pub fn remote_id(mpdu: &[u8]) -> Vec<Found> {
+    let mut out: Vec<Found> = beacon::extract_mpdu(mpdu)
         .into_iter()
-        .filter_map(|b| match b.payload {
+        .map(|b| match b.payload {
             Payload::Odid { counter, messages } => {
-                Some(RemoteId { transport: Transport::WifiBeacon, sender: b.sender, counter, messages })
+                Found::RemoteId(RemoteId { transport: Transport::WifiBeacon, sender: b.sender, counter, messages })
             }
-            Payload::France(_) => None,
+            Payload::France(fields) => Found::France(b.sender, fields),
         })
         .collect();
     if xng_wifi::mgmt_body(mpdu).is_some_and(nan::is_nan_sdf_body) {
         if let Ok((hdr, frame)) = nan::parse_mpdu(mpdu) {
-            out.extend(frame.remote_id().map(|r| RemoteId {
-                transport: Transport::WifiNan,
-                sender: hdr.addr2,
-                counter: r.message_counter,
-                messages: r.odid.to_vec(),
+            out.extend(frame.remote_id().map(|r| {
+                Found::RemoteId(RemoteId {
+                    transport: Transport::WifiNan,
+                    sender: hdr.addr2,
+                    counter: r.message_counter,
+                    messages: r.odid.to_vec(),
+                })
             }));
         }
     }
-    out.retain(|r| xng_odid::parse_messages(&r.messages).is_ok());
+    out.retain(|f| match f {
+        Found::RemoteId(r) => xng_odid::parse_messages(&r.messages).is_ok(),
+        Found::France(_, fields) => FrenchBeacon::decode(fields).is_some(),
+    });
     out
 }
 
@@ -84,11 +95,35 @@ pub(crate) mod tests {
         f
     }
 
+    pub fn french_beacon(fields: &[u8]) -> Vec<u8> {
+        let mut f = header(8, [0xff; 6], SENDER);
+        f.extend([0; 12]);
+        f.extend([221, 4 + fields.len() as u8, 0x6A, 0x5C, 0x35, 0x01]);
+        f.extend(fields);
+        f
+    }
+
+    /// Version, French ID, latitude 48.85837, longitude 2.29448, 100 m.
+    pub fn french_fields() -> Vec<u8> {
+        let mut f = vec![1, 1, 1, 2, 30];
+        f.extend(b"ABC123000000000000000000000042");
+        f.extend(unhex("0404004a8d5d050400038048"));
+        f.extend([6, 2, 0, 100]);
+        f
+    }
+
+    #[test]
+    fn finds_the_french_beacon() {
+        let fields = french_fields();
+        assert_eq!(remote_id(&french_beacon(&fields)), [Found::France(SENDER, fields)]);
+        assert!(remote_id(&french_beacon(&[1, 1, 1])).is_empty());
+    }
+
     #[test]
     fn finds_beacon_and_nan_payloads() {
         let pack = unhex(PACK);
         for (mpdu, transport) in [(beacon(208, &pack), Transport::WifiBeacon), (nan(208, &pack), Transport::WifiNan)] {
-            assert_eq!(remote_id(&mpdu), [RemoteId { transport, sender: SENDER, counter: 208, messages: pack.clone() }]);
+            assert_eq!(remote_id(&mpdu), [Found::RemoteId(RemoteId { transport, sender: SENDER, counter: 208, messages: pack.clone() })]);
         }
     }
 

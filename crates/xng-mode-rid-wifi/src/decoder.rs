@@ -427,6 +427,29 @@ impl RidWifiDecoder {
         Some(msg)
     }
 
+    /// The French beacon's fields from a receiver that has already taken the
+    /// frame apart.
+    pub fn french_fields(
+        &mut self,
+        sender: [u8; 6],
+        fields: &[u8],
+        timestamp: DateTime<Utc>,
+        frequency_hz: u64,
+        rssi_dbm: Option<f32>,
+        source: &Provenance,
+    ) -> Option<Message> {
+        let beacon = RidBeacon {
+            sender,
+            bssid: sender,
+            ssid: None,
+            ds_channel: None,
+            probe_response: false,
+            payload: Payload::France(fields.to_vec()),
+        };
+        let link = LinkInfo { frame: "beacon", rssi_unit: Some("dBm"), ..Default::default() };
+        self.handle_france(&beacon, fields, timestamp, frequency_hz, rssi_dbm, &link, Some(fields.to_vec()), source)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_france(
         &mut self,

@@ -1,27 +1,49 @@
-//! xng-mini: receives drone Remote ID (Wi-Fi beacon and NAN) with the chip's
-//! own radio, and FANET with an SX1262, and prints one line per frame for
-//! `xng extern --format mini`. See `mini/README.md`.
+//! xng-mini: receives drone Remote ID with the chip's own Wi-Fi and Bluetooth
+//! radio, and FANET, ADS-L, Meshtastic or MeshCore with an SX1262, and prints
+//! one line per frame for `xng extern --format mini`. See `mini/README.md`;
+//! how it is set up and managed is in `mini/API.md`.
 //!
-//! The boards differ only in `board.rs`; `wifi.rs` and `lora.rs` are compiled
-//! in for boards that have those radios.
+//! The boards differ only in `board.rs`; the modules for the radios are
+//! compiled in for boards that have them.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+#[cfg(feature = "wifi")]
+mod ble;
 mod board;
+mod console;
 #[cfg(feature = "sx1262")]
 mod lora;
+#[cfg(feature = "wifi")]
+mod net;
 #[cfg(feature = "axs15231b")]
 mod screen;
+mod state;
+mod store;
 #[cfg(feature = "wifi")]
 mod wifi;
 
+use alloc::boxed::Box;
 use embassy_time::{Duration, Instant, Timer};
 use esp_backtrace as _;
 use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
+use state::State;
+use xng_mini_core::api::{Api, Info, Start};
+
+#[cfg(feature = "axs15231b")]
+use xng_mini_screen::Drones;
+/// Without a screen nobody asks which drones are around.
+#[cfg(all(feature = "wifi", not(feature = "axs15231b")))]
+#[derive(Default)]
+pub struct Drones;
+#[cfg(all(feature = "wifi", not(feature = "axs15231b")))]
+impl Drones {
+    fn heard(&mut self, _: &xng_mini_core::RemoteId, _: i32, _: u64) {}
+}
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
@@ -29,40 +51,191 @@ esp_bootloader_esp_idf::esp_app_desc!();
 /// the shortest FANET packet takes longer than this on the air.
 const POLL: Duration = Duration::from_millis(5);
 const STATUS_PERIOD: Duration = Duration::from_secs(60);
+/// Setup ends by itself when nobody uses it, so a bumped button does not
+/// silence a receiver.
+#[cfg(feature = "wifi")]
+const SETUP_IDLE: Duration = Duration::from_secs(600);
+/// How long to hold the button to start or leave setup.
+#[cfg(feature = "wifi")]
+const HOLD: Duration = Duration::from_secs(3);
 
 #[esp_hal::main]
-async fn main(_spawner: embassy_executor::Spawner) {
+async fn main(spawner: embassy_executor::Spawner) {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(esp_hal::clock::CpuClock::max()));
-    esp_alloc::heap_allocator!(size: 128 * 1024);
+    esp_alloc::heap_allocator!(size: MEMORY);
+    // Memory the boot loader is done with.
+    #[cfg(feature = "wifi")]
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
 
     println!("# xng-mini {} {}", env!("CARGO_PKG_VERSION"), board::NAME);
 
+    let flash = esp_hal::flash::Flash::new(p.FLASH, Default::default()).expect("flash");
+    #[allow(unused_mut)]
+    let (mut store, mut settings) = store::Store::open(flash);
     #[cfg(feature = "wifi")]
-    let mut wifi = wifi::Receiver::new(p.WIFI);
+    if settings.key.is_empty() {
+        let mut random = [0; 12];
+        let source = esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
+        esp_hal::rng::Trng::try_new().expect("its source is on").read(&mut random);
+        drop(source);
+        settings.key = xng_mini_core::api::new_key(random);
+        store.save(&settings);
+    }
+    let start = boot::take();
+    let mode = match start {
+        Start::Setup => "setup",
+        Start::Normal if board::RADIOS.wifi && settings.wifi.join => "network",
+        Start::Normal => "listen",
+    };
+    let id = esp_hal::efuse::base_mac_address().as_bytes().iter().map(|b| alloc::format!("{b:02x}")).collect();
+    let info = Info { version: env!("CARGO_PKG_VERSION"), board: board::NAME, id, radios: board::RADIOS, mode };
+    let state: &'static State = Box::leak(Box::new(State::new(Api::new(info, settings), store)));
+
+    let mut console = board::console!(p);
+    #[cfg(feature = "wifi")]
+    let mut button = Button { pin: board::button!(p), since: None };
+    #[cfg(feature = "wifi")]
+    let controller = {
+        use esp_radio::wifi::{ControllerConfig, CountryInfo, WifiController};
+        // The country decides which channels the driver will tune. The default
+        // allows none of the 5 GHz ones; every channel of the hop plan is open
+        // in the US. Listening transmits nothing; a joined network's own
+        // country wins over this one.
+        let config = ControllerConfig::default().with_country_info(CountryInfo::from(*b"US"));
+        let controller = WifiController::new(p.WIFI, config).expect("Wi-Fi start");
+        &*Box::leak(Box::new(core::cell::RefCell::new(controller)))
+    };
+    #[cfg(feature = "wifi")]
+    {
+        let opened = match mode {
+            "setup" => net::open_setup(spawner, state, controller),
+            "network" => net::join(spawner, state, controller),
+            _ => Ok(()),
+        };
+        if let Err(e) = opened {
+            println!("# network: {}", e);
+        }
+    }
+    #[cfg(not(feature = "wifi"))]
+    let _ = spawner;
+    // During setup the radio serves the setup network, so it does not listen.
+    #[cfg(feature = "wifi")]
+    let mut chip = (start == Start::Normal).then(|| (wifi::Receiver::new(controller), ble::Receiver::new(p.BT)));
+    #[cfg(feature = "wifi")]
+    let mut drones = Drones::default();
     #[cfg(feature = "sx1262")]
     let mut lora = lora::Receiver::new(board::sx1262!(p));
-
     #[cfg(feature = "axs15231b")]
     let mut screen = screen::Screen::new(board::screen!(p));
 
     let mut next_status = Instant::now() + STATUS_PERIOD;
     loop {
+        console.poll(state);
         #[cfg(feature = "wifi")]
-        wifi.poll();
+        if let Some((wifi, ble)) = &mut chip {
+            wifi.poll(state, &mut drones);
+            ble.poll(state, &mut drones);
+        }
         #[cfg(feature = "sx1262")]
-        lora.poll();
+        lora.poll(state);
         #[cfg(feature = "axs15231b")]
-        screen.poll(|| wifi.card(lora.packets()));
+        screen.poll(|| match &mut chip {
+            Some((wifi, _)) => {
+                let status = xng_mini_screen::Status {
+                    wifi_per_second: wifi.rate(state),
+                    packets: lora.packets(state),
+                    address: state.address.get(),
+                };
+                xng_mini_screen::card(&mut drones, &status, Instant::now().as_millis())
+            }
+            None => {
+                let api = state.api.borrow();
+                xng_mini_screen::setup_card(&api.info.hostname(), &api.settings().key)
+            }
+        });
+        if let Some(start) = state.restart_due() {
+            boot::restart(start);
+        }
+        #[cfg(feature = "wifi")]
+        {
+            let other = if start == Start::Setup { Start::Normal } else { Start::Setup };
+            if button.held() {
+                boot::restart(other);
+            }
+            if start == Start::Setup && state.used.get().elapsed() > SETUP_IDLE {
+                println!("# setup: nobody came, listening again");
+                boot::restart(Start::Normal);
+            }
+        }
         if Instant::now() >= next_status {
             next_status += STATUS_PERIOD;
-            println!("# up {} s", Instant::now().as_secs());
-            #[cfg(feature = "wifi")]
-            wifi.status();
-            #[cfg(feature = "sx1262")]
-            lora.status();
+            if let Some(status) = state.answer_line("GET /api/v1/status") {
+                println!("# up {} s {}", Instant::now().as_secs(), status.trim_start_matches("@ 200 "));
+            }
         }
         Timer::after(POLL).await;
+    }
+}
+
+/// The Wi-Fi driver, Bluetooth and the network take most of it.
+const MEMORY: usize = if cfg!(feature = "wifi") { 144 * 1024 } else { 64 * 1024 };
+
+#[cfg(feature = "wifi")]
+struct Button {
+    pin: esp_hal::gpio::Input<'static>,
+    since: Option<Instant>,
+}
+
+#[cfg(feature = "wifi")]
+impl Button {
+    /// It has been down for [`HOLD`]. Not when it was down from the start: a
+    /// stuck button must not restart the board over and over.
+    fn held(&mut self) -> bool {
+        if self.pin.is_high() {
+            self.since = Some(Instant::MAX);
+        } else if self.since == Some(Instant::MAX) {
+            self.since = Some(Instant::now());
+        }
+        self.since.is_some_and(|t| t != Instant::MAX && t.elapsed() >= HOLD)
+    }
+}
+
+/// What to do after a restart, kept in memory that survives one. After a
+/// loss of power the board listens.
+mod boot {
+    use super::Start;
+
+    #[cfg(feature = "wifi")]
+    const SETUP: u32 = 0x5E70_9A11;
+    #[cfg(feature = "wifi")]
+    #[esp_hal::ram(unstable(rtc_fast, persistent))]
+    static mut NEXT: u32 = 0;
+
+    /// Good for one start.
+    pub fn take() -> Start {
+        #[cfg(feature = "wifi")]
+        {
+            // SAFETY: only here and in `restart`, both on the main task.
+            // Volatile: the compiler does not know that it outlives us.
+            let next = unsafe { (&raw const NEXT).read_volatile() };
+            unsafe { (&raw mut NEXT).write_volatile(0) };
+            if next == SETUP {
+                return Start::Setup;
+            }
+        }
+        Start::Normal
+    }
+
+    pub fn restart(start: Start) -> ! {
+        #[cfg(feature = "wifi")]
+        // SAFETY: as in `take`.
+        unsafe {
+            (&raw mut NEXT).write_volatile(if start == Start::Setup { SETUP } else { 0 })
+        };
+        #[cfg(not(feature = "wifi"))]
+        let _ = start;
+        esp_hal::system::software_reset()
     }
 }
 
@@ -71,5 +244,5 @@ async fn main(_spawner: embassy_executor::Spawner) {
 #[unsafe(no_mangle)]
 extern "Rust" fn custom_halt() -> ! {
     esp_hal::delay::Delay::new().delay_millis(1000);
-    esp_hal::system::software_reset()
+    boot::restart(Start::Normal)
 }

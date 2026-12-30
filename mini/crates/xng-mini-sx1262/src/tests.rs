@@ -103,7 +103,7 @@ fn sent(c: &RefCell<Chip>, opcode: u8) -> Vec<u8> {
 #[test]
 fn listens_for_fanet_in_europe_and_the_americas() {
     let (c, mut r) = radio(Chip::default());
-    r.listen(&LoraConfig::FANET_EU).unwrap();
+    r.listen(&Config::Lora(LoraConfig::FANET_EU)).unwrap();
     // 868.2 MHz * 2^25 / 32 MHz = 0x36433333.
     assert_eq!(sent(&c, op::SET_FREQUENCY), [0x86, 0x36, 0x43, 0x33, 0x33]);
     assert_eq!(sent(&c, op::CALIBRATE_IMAGE), [0x98, 0xD7, 0xDB]);
@@ -114,7 +114,7 @@ fn listens_for_fanet_in_europe_and_the_americas() {
     assert_eq!(c.borrow().regs[&0x0736] & 4, 4);
     assert_eq!(c.borrow().log.last().unwrap(), &[0x82, 0xFF, 0xFF, 0xFF]);
 
-    r.listen(&LoraConfig::FANET_US).unwrap();
+    r.listen(&Config::Lora(LoraConfig::FANET_US)).unwrap();
     assert_eq!(sent(&c, op::SET_FREQUENCY), [0x86, 0x39, 0x8C, 0xCC, 0xCC]);
     assert_eq!(sent(&c, op::CALIBRATE_IMAGE), [0x98, 0xE1, 0xE9]);
     assert_eq!(sent(&c, op::SET_MODULATION), [0x8B, 7, 6, 1, 0]);
@@ -123,7 +123,7 @@ fn listens_for_fanet_in_europe_and_the_americas() {
 #[test]
 fn falls_back_to_a_crystal() {
     let (c, mut r) = radio(Chip { crystal: true, ..Default::default() });
-    r.listen(&LoraConfig::FANET_EU).unwrap();
+    r.listen(&Config::Lora(LoraConfig::FANET_EU)).unwrap();
     let tcxo = c.borrow().log.iter().filter(|w| w[0] == op::SET_DIO3_TCXO).count();
     let calibrations = c.borrow().log.iter().filter(|w| w[0] == op::CALIBRATE).count();
     assert_eq!((tcxo, calibrations), (1, 2));
@@ -132,7 +132,7 @@ fn falls_back_to_a_crystal() {
 #[test]
 fn reads_a_packet_once() {
     let (c, mut r) = radio(Chip::default());
-    r.listen(&LoraConfig::FANET_EU).unwrap();
+    r.listen(&Config::Lora(LoraConfig::FANET_EU)).unwrap();
     let mut buf = [0; 255];
     assert_eq!(r.poll(&mut buf), Ok(None));
     {
@@ -142,7 +142,7 @@ fn reads_a_packet_once() {
         c.regs.insert(reg::LORA_HEADER_CRC, 1 << 4);
         c.irq = IRQ_RX_DONE;
     }
-    assert_eq!(r.poll(&mut buf), Ok(Some(Packet { len: 4, rssi_dbm: -97, snr_db: 7.5 })));
+    assert_eq!(r.poll(&mut buf), Ok(Some(Packet { len: 4, rssi_dbm: -97, snr_db: Some(7.5) })));
     assert_eq!(buf[..4], [0x41, 0x11, 0xCE, 0x03]);
     assert_eq!(r.poll(&mut buf), Ok(None));
     assert_eq!(r.bad_packets, 0);
@@ -164,7 +164,46 @@ fn drops_bad_packets_and_packets_without_a_crc() {
 #[test]
 fn says_what_is_wrong_with_the_wiring() {
     let (_, mut r) = radio(Chip { absent: true, ..Default::default() });
-    assert_eq!(r.listen(&LoraConfig::FANET_EU), Err(Error::NotFound));
+    assert_eq!(r.listen(&Config::Lora(LoraConfig::FANET_EU)), Err(Error::NotFound));
     let (_, mut r) = radio(Chip { busy: true, ..Default::default() });
-    assert_eq!(r.listen(&LoraConfig::FANET_EU), Err(Error::Busy));
+    assert_eq!(r.listen(&Config::Lora(LoraConfig::FANET_EU)), Err(Error::Busy));
+}
+
+#[test]
+fn slow_channels_use_the_low_data_rate_setting() {
+    let (c, mut r) = radio(Chip::default());
+    // (spreading factor, bandwidth, its code, setting): 8.2 ms, 16.4 ms and
+    // 4.1 ms per symbol.
+    for (sf, bandwidth, code, on) in
+        [(11, Bandwidth::Khz250, 5, 0), (11, Bandwidth::Khz125, 4, 1), (12, Bandwidth::Khz125, 4, 1), (8, Bandwidth::Khz62, 3, 0)]
+    {
+        r.listen(&Config::Lora(LoraConfig { spreading_factor: sf, bandwidth, ..LoraConfig::FANET_US })).unwrap();
+        assert_eq!(sent(&c, op::SET_MODULATION), [0x8B, sf, code, 1, on]);
+    }
+}
+
+#[test]
+fn receives_gfsk_packets_of_a_fixed_length() {
+    let (c, mut r) = radio(Chip::default());
+    let config = FskConfig {
+        frequency_hz: 868_200_000,
+        bit_rate: 100_000,
+        deviation_hz: 50_000,
+        filter: FskFilter::Khz234,
+        sync_word: &[0x99, 0x95, 0xA6],
+        payload_len: 50,
+    };
+    r.listen(&Config::Fsk(config)).unwrap();
+    assert_eq!(sent(&c, op::SET_PACKET_TYPE), [0x8A, 0]);
+    // 32 * 32 MHz / 100 kbit/s = 10240; 50 kHz * 2^25 / 32 MHz = 52428.
+    assert_eq!(sent(&c, op::SET_MODULATION), [0x8B, 0, 0x28, 0, 9, 0x0A, 0, 0xCC, 0xCC]);
+    assert_eq!(sent(&c, op::SET_PACKET_PARAMS), [0x8C, 0, 32, 4, 24, 0, 0, 50, 1, 0]);
+    assert_eq!([0x06C0, 0x06C1, 0x06C2].map(|a| c.borrow().regs[&a]), [0x99, 0x95, 0xA6]);
+    {
+        let mut c = c.borrow_mut();
+        c.fifo = vec![1, 2];
+        c.status = [0, 180, 200];
+        c.irq = IRQ_RX_DONE;
+    }
+    assert_eq!(r.poll(&mut [0; 255]), Ok(Some(Packet { len: 2, rssi_dbm: -90, snr_db: None })));
 }

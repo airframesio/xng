@@ -21,6 +21,44 @@ pub const NAME: &str = if cfg!(feature = "board-esp32-c5-devkitc-1") {
     "ESP32-P4-Function-EV-Board"
 };
 
+/// Which radios it has.
+pub const RADIOS: xng_mini_core::Radios = xng_mini_core::Radios {
+    wifi: cfg!(feature = "wifi"),
+    wifi_5ghz: cfg!(feature = "esp32c5"),
+    bluetooth: cfg!(feature = "wifi"),
+    sx1262: cfg!(feature = "sx1262"),
+};
+
+/// Where commands arrive: the chip's own USB port, and the UART the boot
+/// loader talks on, which a USB bridge may be wired to.
+macro_rules! console {
+    ($p:ident) => {{
+        #[cfg(feature = "esp32c5")]
+        let (dm, dp, rx) = ($p.GPIO13, $p.GPIO14, $p.GPIO12);
+        #[cfg(feature = "esp32s3")]
+        let (dm, dp, rx) = ($p.GPIO19, $p.GPIO20, $p.GPIO44);
+        #[cfg(feature = "esp32p4")]
+        let (dm, dp, rx) = ($p.GPIO24, $p.GPIO25, $p.GPIO38);
+        crate::console::Console::new($p.USB_DEVICE, dp, dm, $p.UART0, rx)
+    }};
+}
+pub(crate) use console;
+
+/// The BOOT button, low while pressed.
+#[cfg(feature = "wifi")]
+macro_rules! button {
+    ($p:ident) => {{
+        use esp_hal::gpio::{Input, InputConfig, Pull};
+        #[cfg(feature = "esp32c5")]
+        let pin = $p.GPIO28;
+        #[cfg(feature = "esp32s3")]
+        let pin = $p.GPIO0;
+        Input::new(pin, InputConfig::default().with_pull(Pull::Up))
+    }};
+}
+#[cfg(feature = "wifi")]
+pub(crate) use button;
+
 #[cfg(feature = "sx1262")]
 mod wiring {
     use embedded_hal_bus::spi::ExclusiveDevice;

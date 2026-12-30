@@ -1,6 +1,6 @@
 [package]
 name = "xng-mini"
-description = "xng-mini firmware: receives drone Remote ID and FANET on a microcontroller and sends it to xng over USB serial"
+description = "xng-mini firmware: receives drone Remote ID, FANET, ADS-L and LoRa meshes on a microcontroller and sends it to xng"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,12 +18,8 @@ board-lilygo-t-display-s3-long = ["esp32s3", "wifi", "sx1262", "axs15231b"]
 board-heltec-wifi-lora-32-v3 = ["esp32s3", "wifi", "sx1262"]
 board-esp32-p4-function-ev = ["esp32p4", "sx1262"]
 
-# Listen for FANET on the 920.8 MHz channel of the Americas and Oceania
-# instead of Europe's 868.2 MHz.
-fanet-us = []
-
-# Radios.
-wifi = ["dep:esp-radio"]
+# Radios. `wifi` is the chip's own radio: Wi-Fi, Bluetooth and the network.
+wifi = ["dep:esp-radio", "dep:embassy-net", "dep:edge-dhcp"]
 sx1262 = ["dep:xng-mini-sx1262", "dep:embedded-hal-bus"]
 
 # Screens. They show what the Wi-Fi radio hears, so they need `wifi`.
@@ -42,14 +38,17 @@ xng-display = { path = "../../crates/xng-display", optional = true }
 critical-section = "1"
 embassy-executor = "0.10"
 embassy-time = "0.5"
+embassy-net = { version = "0.9.1", features = ["tcp", "udp", "dhcpv4", "dhcpv4-hostname", "multicast", "medium-ethernet", "proto-ipv4"], optional = true }
+edge-dhcp = { version = "0.8.1", default-features = false, optional = true }
 embedded-hal-bus = { version = "0.3", optional = true }
 heapless = "0.9"
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 
 # esp-radio is still a release candidate, so these are pinned to the set that
 # is known to work together; Cargo.lock pins the rest.
 esp-hal = { version = "=1.3.0", features = ["unstable"] }
 esp-rtos = { version = "=0.5.0", features = ["embassy", "esp-radio", "esp-alloc"] }
-esp-radio = { version = "=1.0.0-rc.0", features = ["wifi", "sniffer", "unstable"], optional = true }
+esp-radio = { version = "=1.0.0-rc.0", features = ["wifi", "sniffer", "ble", "coex", "unstable"], optional = true }
 esp-alloc = "=0.12.0"
 esp-bootloader-esp-idf = "=0.7.0"
 esp-backtrace = { version = "=0.21.0", default-features = false, features = ["panic-handler", "println", "custom-halt"] }

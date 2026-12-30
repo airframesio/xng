@@ -53,9 +53,13 @@ impl Drones {
 #[derive(Default)]
 pub struct Status {
     /// Wi-Fi frames of any kind in the last second: shows that it receives.
-    pub wifi_per_second: u32,
-    /// FANET packets since the start; `None` without a working SX1262.
-    pub fanet_packets: Option<u32>,
+    /// `None` when Wi-Fi is not listened to.
+    pub wifi_per_second: Option<u32>,
+    /// What the SX1262 listens for, and packets since the start; `None`
+    /// without a working one.
+    pub packets: Option<(&'static str, u32)>,
+    /// The board's address on a joined network.
+    pub address: Option<[u8; 4]>,
 }
 
 /// The card to show now.
@@ -71,16 +75,33 @@ pub fn card(drones: &mut Drones, status: &Status, now_ms: u64) -> Card {
             detail: format!("latest {} dBm", d.rssi_dbm),
             color: Rgb::AMBER,
         },
-        None => Card {
-            icon: Icon::Signal,
-            value,
-            title: "xng-mini listening".into(),
-            detail: match status.fanet_packets {
-                Some(n) => format!("Wi-Fi {}/s  FANET {n}", status.wifi_per_second),
-                None => format!("Wi-Fi {} frames/s", status.wifi_per_second),
-            },
-            color: Rgb::GREEN,
-        },
+        None => {
+            let wifi = status.wifi_per_second.map(|n| format!("Wi-Fi {n}/s"));
+            let packets = status.packets.map(|(what, n)| format!("{what} {n}"));
+            let heard: Vec<String> = [wifi, packets].into_iter().flatten().collect();
+            Card {
+                icon: Icon::Signal,
+                value,
+                title: match status.address {
+                    Some([a, b, c, d]) => format!("http://{a}.{b}.{c}.{d}"),
+                    None => "xng-mini listening".into(),
+                },
+                detail: heard.join("  "),
+                color: Rgb::GREEN,
+            }
+        }
+    }
+}
+
+/// The card during setup: the network to join and its password, large, since
+/// it has to be typed.
+pub fn setup_card(network: &str, password: &str) -> Card {
+    Card {
+        icon: Icon::Signal,
+        value: password.into(),
+        title: format!("Wi-Fi {network}"),
+        detail: "password above, then http://192.168.4.1".into(),
+        color: Rgb::AMBER,
     }
 }
 
@@ -177,9 +198,9 @@ mod tests {
     #[test]
     fn counts_drones_by_sender_and_forgets_them() {
         let mut d = Drones::default();
-        let status = Status { wifi_per_second: 260, fanet_packets: None };
+        let status = Status { wifi_per_second: Some(260), ..Default::default() };
         let c = card(&mut d, &status, 0);
-        assert_eq!((c.value.as_str(), c.detail.as_str()), ("0 drones", "Wi-Fi 260 frames/s"));
+        assert_eq!((c.value.as_str(), c.detail.as_str()), ("0 drones", "Wi-Fi 260/s"));
         d.heard(&rid(1, basic_id("AAA")), -80, 1_000);
         // A frame without the ID keeps it.
         d.heard(&rid(1, vec![0x32; 25]), -70, 2_000);
@@ -191,5 +212,18 @@ mod tests {
         assert_eq!(card(&mut d, &status, 63_000).icon, Icon::Signal);
         (0..100).for_each(|i| d.heard(&rid(i, Vec::new()), -60, 63_000));
         assert_eq!(card(&mut d, &status, 63_000).value, "32 drones");
+    }
+
+    /// The password is no use when it is cut short.
+    #[test]
+    fn the_setup_password_fits() {
+        let c = setup_card("airframes-8ad404", "ABCD-EFGH-JKMN");
+        let mut whole = Frame::new(PANEL.1, PANEL.0);
+        draw(&c, 0, &mut whole);
+        // 14 characters of 4 font pixels, 11 pixels each.
+        assert_eq!(xng_display::steps(&c, PANEL.1, PANEL.0), 1);
+        let white = |x: u16| (0..PANEL.0).any(|y| whole.get(x, y) == Rgb::WHITE);
+        let columns: Vec<u16> = (0..PANEL.1).filter(|x| white(*x)).collect();
+        assert!(columns.len() > 300 && columns[0] > 0 && *columns.last().unwrap() < PANEL.1 - 1);
     }
 }

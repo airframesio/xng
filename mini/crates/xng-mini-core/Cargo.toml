@@ -1,6 +1,6 @@
 [package]
 name = "xng-mini-core"
-description = "The chip-independent part of xng-mini: finds Remote ID in received frames with xng's own parsers, plans channel hops and writes the lines xng reads"
+description = "The chip-independent part of xng-mini: received frames to the lines xng reads, the settings, and the management interface over USB and Wi-Fi"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,3 +14,9 @@ xng-odid = { path = "../../../crates/xng-odid", default-features = false }
 xng-wifi = { path = "../../../crates/xng-wifi", default-features = false }
 xng-mode-rid-wifi = { path = "../../../crates/xng-mode-rid-wifi", default-features = false }
 xng-mode-rid-nan = { path = "../../../crates/xng-mode-rid-nan", default-features = false }
+xng-mode-rid-bt = { path = "../../../crates/xng-mode-rid-bt", default-features = false }
+xng-mini-sx1262.workspace = true
+hmac = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }

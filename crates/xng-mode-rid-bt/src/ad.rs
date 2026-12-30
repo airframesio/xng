@@ -34,7 +34,7 @@ pub struct AdStructure<'a> {
 /// that runs past the end.
 pub fn ad_structures(adv_data: &[u8]) -> impl Iterator<Item = AdStructure<'_>> {
     let mut rest = adv_data;
-    std::iter::from_fn(move || {
+    core::iter::from_fn(move || {
         let (&len, tail) = rest.split_first()?;
         let len = len as usize;
         if len == 0 || len > tail.len() {

@@ -353,51 +353,84 @@ impl FanetDrones {
     }
 }
 
-/// FANET packets from a LoRa radio that demodulates by itself (an SX1262 on
-/// an xng-mini board), decoded as if xng had received them.
-#[derive(Default)]
-pub struct FanetPackets {
-    drones: FanetDrones,
+/// How a LoRa radio that demodulates by itself (an SX1262 on an xng-mini
+/// board) received a packet whose payload CRC it has checked.
+#[derive(Debug, Clone, Copy)]
+pub struct RadioPacket {
+    /// Meshtastic, MeshCore or FANET.
+    pub mode: Mode,
+    pub sf: u8,
+    pub bw_hz: f64,
+    pub snr_db: f32,
 }
 
-impl FanetPackets {
-    /// Decode one packet whose payload CRC the radio has checked. `None` when
-    /// it is not a FANET frame.
-    pub fn decode(&mut self, payload: Vec<u8>, carrier_hz: f64, snr_db: f32) -> Option<MeshFrame> {
-        let preset = fanet_preset_for(carrier_hz);
-        let mut d = fanet::decode(&payload)?;
-        let drone = self.drones.drone(&d.kind, &d.details);
-        // The parameters the radio was set to and its SNR; it does not report
-        // the rest of what xng's own demodulator adds here.
-        if let Some(obj) = d.details.as_object_mut() {
+/// Decodes such packets as if xng had received them.
+pub struct RadioPackets {
+    fanet: FanetDrones,
+    mt_channels: Vec<meshtastic::Channel>,
+    mc_channels: Vec<meshcore::Channel>,
+}
+
+impl RadioPackets {
+    /// `cfg` supplies the keys of private channels.
+    pub fn new(cfg: &LoraConfig) -> Self {
+        let (mt_channels, mc_channels) = mesh_channels(cfg);
+        Self { fanet: Default::default(), mt_channels, mc_channels }
+    }
+
+    /// `None` when the packet is not one of its mode.
+    pub fn decode(&mut self, how: RadioPacket, payload: Vec<u8>) -> Option<MeshFrame> {
+        let (sync_word, (kind, mut details)) = match how.mode {
+            Mode::Fanet => (fanet::SYNC_WORD, fanet::decode(&payload).map(|d| (d.kind, d.details))?),
+            Mode::Meshtastic => {
+                (meshtastic::SYNC_WORD, meshtastic::decode(&payload, &self.mt_channels).map(|d| (d.kind, d.details))?)
+            }
+            Mode::MeshCore => {
+                (meshcore::SYNC_WORD, meshcore::decode(&payload, &self.mc_channels).map(|d| (d.kind, d.details))?)
+            }
+            _ => return None,
+        };
+        let drone = if how.mode == Mode::Fanet { self.fanet.drone(&kind, &details) } else { None };
+        // What the radio was set to and its SNR; it does not report the rest
+        // of what xng's own demodulator adds here.
+        if let Some(obj) = details.as_object_mut() {
             obj.insert(
                 "lora".into(),
-                serde_json::json!({
-                    "sf": fanet::SF,
-                    "bw_khz": preset.bw_hz / 1000.0,
-                    "snr_db": (snr_db as f64 * 10.0).round() / 10.0,
+                json!({
+                    "sf": how.sf,
+                    "bw_khz": how.bw_hz / 1000.0,
+                    "snr_db": (how.snr_db as f64 * 10.0).round() / 10.0,
                 }),
             );
         }
         Some(MeshFrame {
             lora: demod::LoraFrame {
-                sf: fanet::SF,
-                bw_hz: preset.bw_hz,
+                sf: how.sf,
+                bw_hz: how.bw_hz,
                 cr: 0,
                 ldro: false,
-                sync_word: fanet::SYNC_WORD,
+                sync_word,
                 payload,
                 crc_ok: Some(true),
-                snr_db,
+                snr_db: how.snr_db,
                 cfo_hz: 0.0,
                 corrected_bits: 0,
             },
-            mode: Mode::Fanet,
-            kind: d.kind,
-            details: d.details,
+            mode: how.mode,
+            kind,
+            details,
             drone,
         })
     }
+}
+
+/// The channels to try to decrypt with: the public ones and the configured.
+fn mesh_channels(cfg: &LoraConfig) -> (Vec<meshtastic::Channel>, Vec<meshcore::Channel>) {
+    let mut mt = meshtastic::default_channels();
+    mt.extend(cfg.meshtastic_channels.iter().filter_map(|(n, k)| meshtastic::Channel::new(n, k)));
+    let mut mc = vec![meshcore::Channel::public()];
+    mc.extend(cfg.meshcore_channels.iter().cloned());
+    (mt, mc)
 }
 
 impl LoraChannelDecoder {
@@ -446,14 +479,7 @@ impl LoraChannelDecoder {
                 }))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut mt_channels = meshtastic::default_channels();
-        mt_channels.extend(
-            cfg.meshtastic_channels
-                .iter()
-                .filter_map(|(n, k)| meshtastic::Channel::new(n, k)),
-        );
-        let mut mc_channels = vec![meshcore::Channel::public()];
-        mc_channels.extend(cfg.meshcore_channels.iter().cloned());
+        let (mt_channels, mc_channels) = mesh_channels(cfg);
         Ok(Self {
             ddc,
             demods,

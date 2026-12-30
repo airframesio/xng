@@ -1,6 +1,7 @@
 //! The part of xng-mini that knows nothing about chips: received frames in,
-//! lines for `xng extern --format mini` out. It builds for the host, so it is
-//! tested there.
+//! lines for `xng extern --format mini` out; and the settings with the
+//! interface that changes them (`mini/API.md`). It builds for the host, so it
+//! is tested there.
 //!
 //! The Remote ID parsers are xng's own crates in their `no_std` form.
 
@@ -8,12 +9,21 @@
 
 extern crate alloc;
 
+pub mod api;
+mod bluetooth;
+pub mod dns;
 mod hop;
+pub mod http;
 mod line;
+pub mod modes;
+pub mod record;
 mod rid;
+mod settings;
 mod throttle;
 
+pub use bluetooth::{Bluetooth, SCAN_COMMANDS};
 pub use hop::Hopper;
-pub use line::{FanetLine, Hex, Mac, RidLine};
-pub use rid::{remote_id, RemoteId};
+pub use line::{FrenchLine, Hex, LoraLine, Mac, RidLine};
+pub use rid::{remote_id, Found, RemoteId};
+pub use settings::{Job, Radios, Settings, Wifi};
 pub use throttle::Throttle;

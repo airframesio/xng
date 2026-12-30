@@ -1,0 +1,187 @@
+# The management interface
+
+How apps, the settings page and people set up and manage an Airframes decoder
+board. It is the same over USB serial, on the board's own setup network and on
+a network it has joined.
+
+`crates/xng-mini-core/src/api.rs` implements it, and
+`cargo run -p xng-mini-core --example board` runs it on your computer, without
+a board, for work on an app. `web/index.html` is the board's own page and a
+complete client.
+
+## Who may do what
+
+| Reached over | Read | Change | Wi-Fi name and password, reset | Read the device password |
+|---|---|---|---|---|
+| USB serial | yes | yes | yes | yes |
+| Setup network | yes | yes | yes | no |
+| Joined network | yes | [signed](#signing-a-change) | no | no |
+
+The **device password** looks like `ABCD-EFGH-JKMN`. The board makes it up at its
+first start, and again after a reset. It opens the setup network and signs changes
+on a joined network. The **Wi-Fi password** can be set but never read:
+`password_set` says whether there is one.
+
+Reading on a joined network is open to everyone on that network, including the
+names of the board and of the Wi-Fi network and what it receives.
+
+## Setting up a board
+
+**Over USB** (a desktop app). Open the serial port at 115200 baud, send
+`GET /api/v1/key` and keep the answer, then send the settings and a restart.
+
+**Over Wi-Fi** (a phone, or no app at all). Hold the BOOT button for 3 seconds.
+The board restarts and opens the network `airframes-xxxxxx`, whose password is the
+device password. A board with a screen shows both; otherwise read the password
+over USB. Phones then open the page by themselves; the address is
+`http://192.168.4.1/`. The Wi-Fi and Bluetooth radios do not receive meanwhile.
+Setup ends with a restart, with the button again, or after 10 minutes without
+a request. A loss of power ends it too.
+
+**Finding it afterwards.** Once it has joined a network, the board announces
+the multicast DNS service `_http._tcp` on port 80 with these TXT records:
+
+| Record | |
+|---|---|
+| `product=Airframes Decoder` | tells it from other web servers |
+| `id=e4b0638ad404` | its permanent ID, as `device_id` |
+| `board=LilyGo T-Display S3 Long` | what it is |
+
+It also answers to `airframes-xxxxxx.local`, where `xxxxxx` is the end of its ID.
+
+## Requests
+
+Bodies and answers are JSON. An error has the fitting status and
+`{"error": "..."}`, worded for the person making the change. Ignore fields you
+do not know.
+
+**HTTP.** Everything but `GET` needs the header `X-Airframes: 1`, which a web
+page elsewhere cannot send. Use the board's address or its `.local` name:
+other `Host` names are refused. One request per connection, 4096 bytes at most.
+
+**USB serial.** One line per request, one line back, which starts with `@`:
+
+```text
+GET /api/v1/key
+@ 200 {"key":"ABCD-EFGH-JKMN"}
+PUT /api/v1/config {"name":"Roof"}
+@ 200 {"jobs":[...],"name":"Roof","wifi":{...}}
+```
+
+Received frames and `#` status lines appear between them.
+
+| Request | |
+|---|---|
+| `GET /api/v1/system/info` | What the board is |
+| `GET /api/v1/status` | What it is doing |
+| `GET /api/v1/modes` | What it can receive |
+| `GET /api/v1/config` | The settings |
+| `PUT /api/v1/config` | Change the settings you send; answers with all of them |
+| `GET /api/v1/lines` | The latest lines received, the oldest first |
+| `POST /api/v1/system/reboot` | Restart. `{"mode":"setup"}`: into setup mode |
+| `POST /api/v1/system/reset` | Erase all settings and passwords, and restart |
+| `GET /api/v1/nonce` | For the next signature |
+| `GET /api/v1/key` | The device password. USB only |
+
+### `system/info`
+
+```json
+{"product": "Airframes Decoder", "device_id": "e4b0638ad404", "device_name": "Roof",
+ "hostname": "airframes-8ad404", "board": "LilyGo T-Display S3 Long", "firmware": "0.1.0",
+ "uptime_seconds": 4711, "output": "lines", "auth": "signature", "mode": "network",
+ "radios": {"wifi": true, "wifi_5ghz": false, "bluetooth": true, "sx1262": true}}
+```
+
+- `mode`: `listen`, `network` (it joins one) or `setup`.
+- `output`: `lines` (see [Reading what it receives](#reading-what-it-receives)).
+- `auth`: `signature`. Changes over a network must be signed.
+
+### `modes`
+
+A list of what this board's radios can receive:
+
+```json
+{"id": "fanet", "label": "FANET", "group": "aviation", "radio": "sx1262",
+ "channels": [868200000], "max_channels": 1,
+ "choices": [{"hz": 868200000, "label": "Europe"}, {"hz": 920800000, "label": "Americas and Oceania"}],
+ "needs": null, "feeds_airframes": false}
+```
+
+`group` is `aviation`, `marine` or `other`. `channels` is used when a job names
+none. `max_channels` is 0 when the radio finds its own way.
+
+### `config`
+
+```json
+{"name": "Roof",
+ "jobs": [{"mode": "rid-wifi", "channels": []}, {"mode": "rid-bt", "channels": []},
+          {"mode": "meshtastic", "channels": [869525000]}],
+ "wifi": {"join": true, "ssid": "home", "password_set": true, "stream": false}}
+```
+
+- `name`: up to 40 characters. Empty: the board's model and the end of its ID.
+- `jobs`: at least one, at most one per radio; all run at once. Send the whole
+  list. A `channels` entry is in Hz, between 150 and 960 MHz for the SX1262.
+- `wifi.join`: join this network. Remote ID over Wi-Fi is then heard only on
+  that network's channel.
+- `wifi.password`: write only. 8 to 63 characters, or empty for an open network.
+- `wifi.stream`: offer the lines on TCP port 4164.
+
+Send only what changes; inside `wifi` too. A change is taken whole or not at
+all. `jobs` and `name` take effect at once, `wifi` after a restart, which
+`restart_needed` in `status` asks for.
+
+### `status`
+
+```json
+{"boot": 2882343476, "restart_needed": false, "address": "192.168.1.20",
+ "messages": {"total": 12, "by_mode": {"rid-wifi": 12}},
+ "radios": {"wifi": {"state": "listening", "mode": "rid-wifi", "error": null},
+            "sx1262": {"state": "error", "mode": "fanet", "error": "No answer from the SX1262. Is it connected?"}},
+ "wifi_frames": 15409, "wifi_dropped": 0, "bluetooth_adverts": 830,
+ "sx1262_packets": 0, "sx1262_bad_packets": 0, "memory_free": 60000}
+```
+
+- `boot` differs after every start: the counters began again.
+- `state`: `listening`, `off`, `paused` (during setup) or `error`.
+- `wifi_frames` and `bluetooth_adverts` count traffic of any kind, which shows
+  that the radio receives.
+
+## Signing a change
+
+On a joined network, get a nonce and send with the request:
+
+```text
+Authorization: Airframes <nonce> <signature>
+```
+
+The signature is the HMAC-SHA256, in lower-case hex, with the device password as
+the key, of the method, path, nonce and body, with a line feed after each of the
+first three. A nonce works once and for a minute. Take the
+password in capitals, with its dashes.
+
+An example to test against:
+
+| | |
+|---|---|
+| Key | `ABCD-EFGH-JKMN` |
+| Method, path | `PUT`, `/api/v1/config` |
+| Nonce | `000102030405060708090a0b0c0d0e0f` |
+| Body | `{"name":"Roof"}` |
+| Signature | `b516901ae1ecc9496ee6b83bfc1263cd5516982d1980b39e625dcd3e11d9b64c` |
+
+`401` means the signature is wrong or the nonce is used up. The request is not
+encrypted. That is why the Wi-Fi password cannot be changed this way.
+
+## Reading what it receives
+
+The board sends raw frames as text lines, the same on every path; the README
+lists them. xng decodes them:
+
+```bash
+nc airframes-8ad404.local 4164 | xng extern --format mini   # with wifi.stream on
+```
+
+`lines` in the interface has the latest 24, as
+`{"seq": 12, "mode": "fanet", "line": "fanet rssi=-97 ..."}`; `seq` counts from
+the start of the board.
