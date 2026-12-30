@@ -22,12 +22,14 @@ name = "xng-desktop"
 path = "src/main.rs"
 
 [features]
-default = ["soapy"]
+default = ["soapy", "fobos"]
 # Same SDR backends as the CLI.
 soapy = ["xng/soapy"]
 airspy = ["xng/airspy"]
 airspyhf = ["xng/airspyhf"]
 rtlsdr = ["xng/rtlsdr"]
+# Loads libfobos at run time; the installers carry it (see desktop.yml).
+fobos = ["xng/fobos"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

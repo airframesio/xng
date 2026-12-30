@@ -60,5 +60,4 @@ fn main() {
     link("CARGO_FEATURE_PLUTO", "libiio", "iio");
     link_alone("CARGO_FEATURE_USRP", "uhd", "uhd");
     link("CARGO_FEATURE_RTLSDR", "librtlsdr", "rtlsdr");
-    link("CARGO_FEATURE_FOBOS", "libfobos", "fobos");
 }

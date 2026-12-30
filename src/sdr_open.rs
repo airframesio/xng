@@ -84,6 +84,12 @@ pub fn open_sdr_for(
         Some("fobos") if !args.force_soapy => {
             #[cfg(feature = "fobos")]
             {
+                // Without libfobos, a SoapyFobosSDR module may still open it.
+                #[cfg(feature = "soapy")]
+                if let Err(e) = xng_sdr::fobos::require() {
+                    tracing::warn!("{e}. Trying SoapySDR instead");
+                    return open_soapy(&args, sample_rate, center_hz, gain, mode);
+                }
                 return open_fobos(&args, sample_rate, center_hz, gain);
             }
         }
@@ -265,7 +271,7 @@ fn open_fobos(
     };
     tracing::info!(
         "fobos (native, libfobos {}): serial {}, hw {}, fw {}; {front}{}{}",
-        xng_sdr::fobos::lib_version(),
+        xng_sdr::fobos::lib_version()?,
         info.serial,
         info.hw_revision,
         info.fw_version,
@@ -1256,7 +1262,7 @@ mod airspy_tests {
 
 #[cfg(all(test, feature = "fobos"))]
 mod fobos_tests {
-    use super::{fobos_clock, fobos_gain, fobos_input, open_sdr, probe_rate_caps};
+    use super::{fobos_clock, fobos_gain, fobos_input, open_fobos, probe_rate_caps};
     use crate::sdr_args::SdrArgs;
 
     fn g(sdr: &str, gain: Option<f64>) -> String {
@@ -1301,7 +1307,7 @@ mod fobos_tests {
         // plan's 768 kS/s.
         let caps = probe_rate_caps("driver=fobos,antenna=HF1");
         assert_eq!(crate::commands::scan::choose_rate(&caps, xng_types::Mode::Hfdl, 768_000.0), 1_000_000.0);
-        let err = |sdr: &str, rate: f64, hz: u64| open_sdr(sdr, rate, hz, None).err().unwrap().to_string();
+        let err = |sdr: &str, rate: f64, hz: u64| open_fobos(&SdrArgs::parse(sdr), rate, hz, None).err().unwrap().to_string();
         assert!(err("driver=fobos,antenna=HF1", 8e6, 8_927_000).contains("on an HF input"));
         assert!(err("driver=fobos,antenna=HF1", 1e6, 131_550_000).contains("up to 25 MHz"));
         assert!(err("driver=fobos,antenna=HF9", 1e6, 8_927_000).contains("RF, HF1 and HF2"));
@@ -1334,13 +1340,14 @@ mod fobos_tests {
             }
             _ => panic!("the native backend lists its rates"),
         }
-        let err = |sdr: &str, rate: f64, hz: u64| open_sdr(sdr, rate, hz, None).err().unwrap().to_string();
+        let err = |sdr: &str, rate: f64, hz: u64| open_fobos(&SdrArgs::parse(sdr), rate, hz, None).err().unwrap().to_string();
         assert!(err("driver=fobos,bias=1", 8e6, 131_550_000).contains("no bias tee"));
         assert!(err("driver=fobos", 2.4e6, 131_550_000).contains("its rates there are 8, 10"));
         assert!(err("driver=fobos", 8e6, 8_927_000).contains("antenna=HF1"));
         // An upconverter brings HF inside the tuner's range: the open gets
-        // as far as looking for the radio (skipped when one is attached).
-        if xng_sdr::fobos::enumerate().unwrap().is_empty() {
+        // as far as looking for the radio (skipped when one is attached, or
+        // without libfobos).
+        if xng_sdr::fobos::require().is_ok() && xng_sdr::fobos::enumerate().unwrap().is_empty() {
             let e = err("driver=fobos,offset=120M", 8e6, 8_927_000);
             assert!(e.contains("no Fobos SDR could be opened"), "{e}");
         }

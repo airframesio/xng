@@ -38,8 +38,9 @@ pluto = []
 usrp = []
 # Native RTL-SDR capture via librtlsdr (no SoapyRTLSDR needed).
 rtlsdr = []
-# Native RigExpert Fobos SDR capture via libfobos (no SoapyFobosSDR needed).
-fobos = []
+# Native RigExpert Fobos SDR capture via libfobos (no SoapyFobosSDR needed),
+# loaded at run time: nothing to install for the build.
+fobos = ["dep:libloading", "dep:nusb", "dep:tracing"]
 
 [dependencies]
 num-complex.workspace = true

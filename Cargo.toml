@@ -104,7 +104,7 @@ repository.workspace = true
 authors.workspace = true
 
 [features]
-default = ["soapy", "opus", "rx888"]
+default = ["soapy", "opus", "rx888", "fobos"]
 # Opus encoding (libopus, built from source when no system library is found)
 # for the Airframes ATC feeder, Icecast and Ogg/Opus airband recordings.
 opus = ["dep:opus"]
@@ -148,8 +148,8 @@ pluto = ["xng-sdr/pluto"]
 usrp = ["xng-sdr/usrp"]
 # Native RTL-SDR support (librtlsdr) — no SoapyRTLSDR module needed.
 rtlsdr = ["xng-sdr/rtlsdr"]
-# Native RigExpert Fobos SDR support (libfobos, built from source: no
-# distribution packages it yet).
+# Native RigExpert Fobos SDR support. libfobos is loaded at run time (the
+# release packages carry it), so it is on by default.
 fobos = ["xng-sdr/fobos"]
 
 [dependencies]

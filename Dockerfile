@@ -136,11 +136,22 @@ RUN set -e; \
     cp src/COPYING src/AUTHORS /out/doc/; \
     grep -q 'Blog V4L' /out/lib/librtlsdr.so.0
 
+# libfobos (LGPL-2.1), which xng loads at run time for a RigExpert Fobos SDR,
+# built for the image's architecture at the commit the script pins.
+FROM debian:bookworm-slim AS libfobos
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git gcc libc6-dev cmake make pkg-config libusb-1.0-0-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY packaging/build-libfobos.sh packaging/
+COPY packaging/libfobos/ packaging/libfobos/
+RUN packaging/build-libfobos.sh /out
+
 FROM debian:bookworm-slim
 
 # curl fetches SDRplay's API on devices that accept its license.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libsoapysdr0.8 libairspyhf1 soapysdr-module-all ca-certificates curl \
+    libsoapysdr0.8 libairspyhf1 libusb-1.0-0 soapysdr-module-all ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /usr/local/bin/xng /usr/local/bin/xng
@@ -154,12 +165,16 @@ COPY --from=librtlsdr /out/lib/ /opt/librtlsdr/lib/
 COPY --from=librtlsdr /out/doc/ /usr/share/doc/librtlsdr-2.0.3/
 RUN echo /opt/librtlsdr/lib > /etc/ld.so.conf.d/00-librtlsdr.conf && ldconfig && \
     ldd /usr/lib/*/SoapySDR/modules0.8/librtlsdrSupport.so | grep -F '/opt/librtlsdr/lib/librtlsdr.so.0'
+COPY --from=libfobos /out/libfobos.so.0 /usr/local/lib/xng/libfobos.so.0
+COPY --from=libfobos /out/LICENSE-libfobos.txt /usr/share/doc/xng/
+COPY packaging/check-libfobos.sh /tmp/
 # Off SoapySDR's search path until the entrypoint finds the SDRplay API.
 COPY --from=soapy-sdrplay /out/libsdrPlaySupport.so /usr/local/lib/xng/soapy-sdrplay/
 COPY packaging/docker/entrypoint.sh /usr/local/bin/xng-entrypoint
 COPY packaging/docker/xng-sdrplay-api /usr/local/bin/xng-sdrplay-api
 # The binary starts on this architecture with the libraries installed above.
-RUN xng --version
+RUN xng --version && \
+    sh /tmp/check-libfobos.sh xng /usr/local/lib/xng/libfobos.so.0 && rm /tmp/check-libfobos.sh
 
 # Downloaded speech-to-text models live here; the volume keeps them across
 # container restarts (or mount your own: -v xng-models:/var/cache/xng).
