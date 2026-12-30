@@ -202,8 +202,8 @@ jobs:
           case "${{ runner.os }}" in
             Linux)
               dpkg-deb -c deb/*.deb | tee contents
-              grep -q ' ./usr/lib/xng-desktop/libfobos.so.0$' contents
-              grep -q ' ./usr/lib/udev/rules.d/70-xng-desktop-fobos-sdr.rules$' contents ;;
+              grep -q ' \(\./\)\?usr/lib/xng-desktop/libfobos.so.0$' contents
+              grep -q ' \(\./\)\?usr/lib/udev/rules.d/70-xng-desktop-fobos-sdr.rules$' contents ;;
             macOS) codesign -v macos/XNG.app/Contents/Frameworks/libfobos.0.dylib ;;
             Windows)
               7z l nsis/*.exe | tee contents
