@@ -32,6 +32,9 @@ pub struct Screen {
     /// Next row to send; `None` between pictures.
     row: Option<u16>,
     next: Instant,
+    /// The last picture did not all arrive, so it is sent again.
+    torn: bool,
+    /// An error was reported; the next ones are not.
     failed: bool,
 }
 
@@ -48,6 +51,7 @@ impl Screen {
             shown: None,
             row: None,
             next: Instant::now(),
+            torn: false,
             failed: false,
         };
         // Display off, sleep in, sleep out, display on. The panel keeps the
@@ -67,10 +71,11 @@ impl Screen {
             }
             self.next = Instant::now() + REFRESH;
             let card = card();
-            if self.shown.as_ref() == Some(&card) {
+            if self.shown.as_ref() == Some(&card) && !self.torn {
                 return;
             }
             self.shown = Some(card);
+            self.torn = false;
             self.command(0x2A, &span(PANEL.0));
             self.command(0x2B, &span(PANEL.1));
         }
@@ -107,9 +112,12 @@ impl Screen {
     }
 
     fn check(&mut self, sent: Result<(), esp_hal::spi::Error>) {
-        if let (Err(e), false) = (sent, self.failed) {
-            self.failed = true;
-            println!("# screen error: {:?}", e);
+        if let Err(e) = sent {
+            self.torn = true;
+            if !self.failed {
+                self.failed = true;
+                println!("# screen error: {:?}", e);
+            }
         }
     }
 }
