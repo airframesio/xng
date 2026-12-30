@@ -1762,7 +1762,7 @@ fn update(d: &mut Dash, m: &Message) {
                 .map(|s| s.trim().to_uppercase())
                 .filter(|s| !s.is_empty());
             let mut c = serde_json::Map::new();
-            if let Some(a) = details.get("geometric_altitude").or_else(|| details.get("altitude")) {
+            if let Some(a) = super::aircraft::uat_altitude(details) {
                 c.insert("alt".into(), a.clone());
             }
             if let Some(v) = details.get("ground_speed") {
@@ -1771,13 +1771,7 @@ fn update(d: &mut Dash, m: &Message) {
             if let Some(v) = details.get("true_track") {
                 c.insert("trk".into(), v.clone());
             }
-            let pos = match (
-                details.get("lat").and_then(Value::as_f64),
-                details.get("lon").and_then(Value::as_f64),
-            ) {
-                (Some(la), Some(lo)) => Some((la, lo)),
-                _ => None,
-            };
+            let pos = super::aircraft::uat_position(details);
             if let Some((la, lo)) = pos {
                 c.insert("lat".into(), json!(la));
                 c.insert("lon".into(), json!(lo));

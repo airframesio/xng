@@ -60,6 +60,12 @@ pub struct OutputConfig {
     pub sbs: Option<String>,
     /// Beast binary TCP server address (Mode S, dump1090 port-30005 style).
     pub beast: Option<String>,
+    /// UAT raw and JSON TCP server addresses (dump978-fa's ports 30978, 30979).
+    pub uat_raw: Option<String>,
+    pub uat_json: Option<String>,
+    /// Keep converted positions (UAT, HFDL, ACARS) off the SBS and Beast
+    /// outputs, so both carry only received Mode S.
+    pub mode_s_only: bool,
     /// NMEA (AIVDM) TCP server address.
     pub nmea_tcp: Option<String>,
     /// NMEA (AIVDM) UDP push targets (host:port). Each gets every sentence,
@@ -2003,11 +2009,17 @@ pub(crate) fn spawn_servers(
     let mut tasks = Vec::new();
     if let Some(addr) = outputs.sbs.clone() {
         let rx = bus.subscribe();
-        tasks.push(tokio::spawn(crate::outputs::sbs::run(rx, addr)));
+        tasks.push(tokio::spawn(crate::outputs::sbs::run(rx, addr, outputs.mode_s_only)));
     }
     if let Some(addr) = outputs.beast.clone() {
         let rx = bus.subscribe();
-        tasks.push(tokio::spawn(crate::outputs::beast::run(rx, addr)));
+        tasks.push(tokio::spawn(crate::outputs::beast::run(rx, addr, outputs.mode_s_only)));
+    }
+    use crate::outputs::uat;
+    for (addr, format) in [(&outputs.uat_raw, uat::Format::Raw), (&outputs.uat_json, uat::Format::Json)] {
+        if let Some(addr) = addr.clone() {
+            tasks.push(tokio::spawn(uat::run(bus.subscribe(), addr, format)));
+        }
     }
     if let Some(addr) = outputs.nmea_tcp.clone() {
         let rx = bus.subscribe();
@@ -3564,6 +3576,9 @@ mod tests {
                 metrics: None,
                 sbs: None,
                 beast: None,
+                uat_raw: None,
+                uat_json: None,
+                mode_s_only: false,
                 beast_in: None,
                 nmea_tcp: None,
                 nmea_udp: Vec::new(),
