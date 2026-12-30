@@ -26,17 +26,28 @@ pub struct Response {
     pub body: String,
     /// Restart once the answer is out.
     pub restart: bool,
+    /// A header for the answer to a signed request, or empty.
+    pub proof: String,
 }
 
 fn ok(v: Value) -> Response {
-    Response { status: 200, body: v.to_string(), restart: false }
+    Response { status: 200, body: v.to_string(), restart: false, proof: String::new() }
 }
 
 fn fail(status: u16, error: impl Into<String>) -> Response {
-    Response { status, body: json!({ "error": error.into() }).to_string(), restart: false }
+    Response { status, body: json!({ "error": error.into() }).to_string(), restart: false, proof: String::new() }
 }
 
 pub fn handle(d: &Device, r: &Request) -> Response {
+    let signed = !r.authorization.is_empty() && d.signed(r.method, r.path, r.authorization, r.body);
+    let mut response = decide(d, r, signed);
+    if signed {
+        response.proof = auth::proof(d.key(), r.authorization, response.status, &response.body);
+    }
+    response
+}
+
+fn decide(d: &Device, r: &Request, signed: bool) -> Response {
     let path = r.path.trim_end_matches('/');
     let param = |k: &str| r.query.split('&').filter_map(|p| p.split_once('=')).find(|(n, _)| *n == k).and_then(|(_, v)| v.parse::<u64>().ok());
     match (r.method, path) {
@@ -55,7 +66,7 @@ pub fn handle(d: &Device, r: &Request) -> Response {
         }
         ("GET", "/api/v1/messages") => {
             let body = d.messages(param("since").unwrap_or(0), param("limit").unwrap_or(50).min(200) as usize);
-            return Response { status: 200, body, restart: false };
+            return Response { status: 200, body, restart: false, proof: String::new() };
         }
         ("GET", "/api/v1/nonce") => return ok(json!({ "nonce": d.nonce() })),
         ("GET", "/api/v1/key") if r.via == Via::Usb => return ok(json!({ "key": d.key() })),
@@ -63,7 +74,7 @@ pub fn handle(d: &Device, r: &Request) -> Response {
         ("PUT", "/api/v1/config") | ("POST", "/api/v1/system/reboot" | "/api/v1/system/reset") => {}
         _ => return fail(404, "Nothing here."),
     }
-    if r.via == Via::Network && !d.signed(r.method, r.path, r.authorization, r.body) {
+    if r.via == Via::Network && !signed {
         return fail(401, "Changes need the device password.");
     }
     match path {
@@ -144,7 +155,7 @@ fn serve_one(d: &Device, mut s: TcpStream) -> std::io::Result<()> {
             Ok(Some(r)) => break answer(d, s.local_addr()?.ip(), &r),
         }
     };
-    s.write_all(http::head(response.status, "application/json", "", response.body.len()).as_bytes())?;
+    s.write_all(http::head(response.status, "application/json", &response.proof, response.body.len()).as_bytes())?;
     s.write_all(response.body.as_bytes())?;
     s.flush()?;
     restart_after(d, &response);

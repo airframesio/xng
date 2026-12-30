@@ -60,7 +60,7 @@ class Board:
         if sign:
             nonce = (await self.ask("GET", "nonce"))[1]["nonce"]
             message = f"{method}\n/api/v1/{path}\n{nonce}\n".encode() + body
-            head += f"Authorization: Airframes {nonce} {hmac.new(KEY.encode(), message, hashlib.sha256).hexdigest()}\r\n"
+            head += f"Authorization: Airframes {nonce} {(signature := hmac.new(KEY.encode(), message, hashlib.sha256).hexdigest())}\r\n"
         data = head.encode() + b"\r\n" + body
         self.received = b""
         for i in range(0, len(data), 244):
@@ -69,7 +69,11 @@ class Board:
             while True:
                 head, end, answer = self.received.partition(b"\r\n\r\n")
                 if end and len(answer) >= int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0]):
-                    return int(head.split()[1]), json.loads(answer)
+                    status = int(head.split()[1])
+                    if sign and status != 401:
+                        proof = hmac.new(KEY.encode(), f"answer\n{signature}\n{status}\n".encode() + answer, hashlib.sha256).hexdigest()
+                        assert f"X-Airframes-Signature: {proof}\r\n".encode() in head + b"\r\n", head
+                    return status, json.loads(answer)
                 self.news.clear()
                 await self.news.wait()
 

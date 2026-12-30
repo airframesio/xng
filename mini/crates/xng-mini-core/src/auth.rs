@@ -46,6 +46,16 @@ pub fn authorization(key: &str, method: &str, path: &str, nonce: &str, body: &[u
     format!("Airframes {nonce} {}", Hex(&signature))
 }
 
+/// The header that shows an answer to a signed request to be the board's own:
+/// only who knows the device password can make it. `authorization` is the
+/// request's, already found right.
+pub fn proof(key: &str, authorization: &str, status: u16, body: &str) -> String {
+    let request = authorization.rsplit(' ').next().unwrap_or("");
+    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any length");
+    mac.update(format!("answer\n{request}\n{status}\n{body}").as_bytes());
+    format!("X-Airframes-Signature: {}\r\n", Hex(&mac.finalize().into_bytes()))
+}
+
 fn signer(key: &str, method: &str, path: &str, nonce: &str, body: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any length");
     for part in [method, path, nonce] {
@@ -93,7 +103,11 @@ mod tests {
     fn the_documented_signature() {
         let header = authorization("ABCD-EFGH-JKMN", "PUT", "/api/v1/config", "000102030405060708090a0b0c0d0e0f", br#"{"name":"Roof"}"#);
         let signature = header.rsplit(' ').next().unwrap();
-        assert!(include_str!("../../../API.md").contains(signature), "{signature}");
+        let proof = proof("ABCD-EFGH-JKMN", &header, 200, r#"{"name":"Roof"}"#);
+        let proof = proof.trim_end().rsplit(' ').next().unwrap();
+        for hex in [signature, proof] {
+            assert!(include_str!("../../../API.md").contains(hex), "{hex}");
+        }
     }
 
     #[test]

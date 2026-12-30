@@ -86,7 +86,7 @@ async fn main(_spawner: embassy_executor::Spawner) {
     let board = RefCell::new(simulated::Simulated::new(None));
     let bluetooth = run(Tcp(stream), &radio, "airframes-8ad404", |r| {
         let reply = board.borrow_mut().answer(Via::Bluetooth, r.method, r.path, r.authorization, r.body);
-        (reply.status, reply.body.to_string())
+        (reply.status, reply.proof, reply.body.to_string())
     });
     let hear = async {
         loop {

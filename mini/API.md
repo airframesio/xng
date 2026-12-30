@@ -342,6 +342,14 @@ An example to test against:
 | Body | `{"name":"Roof"}` |
 | Signature | `b516901ae1ecc9496ee6b83bfc1263cd5516982d1980b39e625dcd3e11d9b64c` |
 
+The answer to a signed request is signed too, so that nothing else on the network can
+pose as the board: `X-Airframes-Signature` is the HMAC-SHA256 with the same key of
+`answer`, the request's signature, the status and the body as sent, with a line feed
+after each of the first three. `GET` requests may be signed for this. A `401` and the
+answer to a request without a signature have none, and neither has older firmware.
+For the request above, answered with `200` and the body `{"name":"Roof"}`, it is
+`a5d102a81a7ba7f9c8ce860e3230a0ce1e02865e822c13b2b8ec429c85756a87`.
+
 `401` means the signature is wrong or the nonce is used up. The request is not
 encrypted. That is why the Wi-Fi password cannot be changed this way.
 

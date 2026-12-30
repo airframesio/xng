@@ -120,8 +120,8 @@ struct BoardService {
 }
 
 /// Run Bluetooth for good; only once. `name` is what the board advertises, at most 29
-/// bytes; `answer` gives a request its status and JSON.
-pub async fn run<T: Link>(transport: T, radio: &Radio, name: &str, answer: impl Fn(&http::Request) -> (u16, String)) -> ! {
+/// bytes; `answer` gives a request its status, more headers and JSON.
+pub async fn run<T: Link>(transport: T, radio: &Radio, name: &str, answer: impl Fn(&http::Request) -> (u16, String, String)) -> ! {
     let config = GapConfig::Peripheral(PeripheralConfig { name, appearance: &appearance::UNKNOWN });
     // Once: its values live in statics.
     let server = Server::new_with_config(config).expect("the table has room");
@@ -134,7 +134,7 @@ pub async fn run<T: Link>(transport: T, radio: &Radio, name: &str, answer: impl 
     }
 }
 
-async fn session<T: Link>(transport: &T, radio: &Radio, name: &str, server: &Server<'_>, answer: &impl Fn(&http::Request) -> (u16, String)) -> String {
+async fn session<T: Link>(transport: &T, radio: &Radio, name: &str, server: &Server<'_>, answer: &impl Fn(&http::Request) -> (u16, String, String)) -> String {
     // Channels: signalling and attributes.
     let mut resources: HostResources<DefaultPacketPool, 1, 2> = HostResources::new();
     let controller: ExternalController<_, 4> = ExternalController::new(Tap::new(transport, radio));
@@ -192,7 +192,7 @@ async fn serve<T: Link>(
     radio: &Radio,
     name: &str,
     server: &Server<'_>,
-    answer: &impl Fn(&http::Request) -> (u16, String),
+    answer: &impl Fn(&http::Request) -> (u16, String, String),
 ) -> Result<(), BleHostError<T::Error>> {
     let (mut data, mut more) = ([0; 31], [0; 31]);
     let Uuid::Uuid128(service) = SERVICE else { unreachable!() };
@@ -230,13 +230,13 @@ async fn serve<T: Link>(
         if let Ok(reply) = event.accept() {
             reply.send().await;
         }
-        let (status, body) = match http::parse(&received) {
+        let (status, extra, body) = match http::parse(&received) {
             Ok(None) => continue,
             Ok(Some(r)) => answer(&r),
-            Err(_) => (400, r#"{"error":"Bad request."}"#.into()),
+            Err(_) => (400, String::new(), r#"{"error":"Bad request."}"#.into()),
         };
         received = Vec::new();
-        let mut out = http::head(status, "application/json", "", body.len()).into_bytes();
+        let mut out = http::head(status, "application/json", &extra, body.len()).into_bytes();
         out.extend(body.as_bytes());
         let piece = PIECE.min(connection.raw().att_mtu() as usize - 3);
         for piece in out.chunks(piece) {

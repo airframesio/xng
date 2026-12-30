@@ -86,7 +86,7 @@ async fn run(controller: BleConnector<'static>, link: &'static Link, state: &'st
     let name = state.api.borrow().info.hostname();
     xng_mini_ble::run(controller, link, &name, |r| {
         let reply = state.answer(&Request { via: Via::Bluetooth, method: r.method, path: r.path, authorization: r.authorization, body: r.body });
-        (reply.status, reply.body.to_string())
+        (reply.status, reply.proof, reply.body.to_string())
     })
     .await
 }

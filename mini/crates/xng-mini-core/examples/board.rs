@@ -41,15 +41,15 @@ fn main() {
             }
         }
         let Ok(Some(r)) = http::parse(&received) else { continue };
-        let (status, kind, body) = if !own_host(r.host, [127, 0, 0, 1], "airframes-8ad404") || r.method != "GET" && !r.trusted {
-            (403, "application/json", json!({ "error": "Not from this board's page." }).to_string())
+        let (status, kind, proof, body) = if !own_host(r.host, [127, 0, 0, 1], "airframes-8ad404") || r.method != "GET" && !r.trusted {
+            (403, "application/json", String::new(), json!({ "error": "Not from this board's page." }).to_string())
         } else if r.method == "GET" && r.path == "/" {
-            (200, "text/html; charset=utf-8", PAGE.into())
+            (200, "text/html; charset=utf-8", String::new(), PAGE.into())
         } else {
             let reply = board.answer(via, r.method, r.path, r.authorization, r.body);
-            (reply.status, "application/json", reply.body.to_string())
+            (reply.status, "application/json", reply.proof, reply.body.to_string())
         };
-        let _ = stream.write_all(http::head(status, kind, "", body.len()).as_bytes());
+        let _ = stream.write_all(http::head(status, kind, &proof, body.len()).as_bytes());
         let _ = stream.write_all(body.as_bytes());
     }
 }

@@ -455,7 +455,7 @@ async fn answer(socket: &mut TcpSocket<'_>, received: &mut [u8], state: &State, 
     }
     let reply = state.answer(&Request { via, method: r.method, path: r.path, authorization: r.authorization, body: r.body });
     let body = format!("{}", reply.body);
-    send(socket, reply.status, JSON, "", body.as_bytes()).await
+    send(socket, reply.status, JSON, &reply.proof, body.as_bytes()).await
 }
 
 const JSON: &str = "application/json";

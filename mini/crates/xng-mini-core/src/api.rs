@@ -5,7 +5,7 @@
 use crate::auth::{unhex, Nonces};
 use crate::update::{Problem, Update, BLOCK};
 use crate::{modes::Radio, Radios, Settings};
-use alloc::{format, string::String, vec::Vec};
+use alloc::{format, string::{String, ToString}, vec::Vec};
 use serde_json::{json, Value};
 
 /// How an app recognizes the board, on the network and in its answers.
@@ -114,10 +114,12 @@ pub struct Reply {
     pub body: Value,
     /// Restart once the reply is out.
     pub restart: Option<Start>,
+    /// A header for the answer to a signed request, or empty.
+    pub proof: String,
 }
 
 fn reply(status: u16, body: Value) -> Reply {
-    Reply { status, body, restart: None }
+    Reply { status, body, restart: None, proof: String::new() }
 }
 
 fn error(status: u16, message: impl Into<String>) -> Reply {
@@ -167,11 +169,22 @@ impl Api {
     }
 
     pub fn handle(&mut self, r: &Request, board: &mut impl Board) -> Reply {
+        // A reset takes the password away.
+        let key = self.settings.key.clone();
+        let signed = !r.authorization.is_empty() && self.nonces.signed(&key, r.method, r.path, r.authorization, r.body, board.now_ms());
+        let mut reply = self.decide(r, signed, board);
+        if signed {
+            reply.proof = crate::auth::proof(&key, r.authorization, reply.status, &reply.body.to_string());
+        }
+        reply
+    }
+
+    fn decide(&mut self, r: &Request, signed: bool, board: &mut impl Board) -> Reply {
         let Some(path) = r.path.strip_prefix("/api/v1/") else { return error(404, "Nothing here.") };
         let radios = self.info.radios;
         // It says less over Bluetooth: walls do not keep that in.
         let free = matches!((r.method, path), ("GET", "system/info" | "nonce"));
-        if r.via == Via::Bluetooth && !free && !path.starts_with("update/") && !self.signed(r, board) {
+        if r.via == Via::Bluetooth && !free && !path.starts_with("update/") && !signed {
             return error(401, "This needs the device password.");
         }
         // Reading is open, as on Airframes' other devices. Changes are not:
@@ -193,7 +206,7 @@ impl Api {
             ("PUT", "config") | ("POST", "system/reboot" | "system/reset" | "update") => {}
             _ => return error(404, "Nothing here."),
         }
-        if r.via == Via::Network && !self.signed(r, board) {
+        if r.via == Via::Network && !signed {
             return error(401, "Changes need the device password.");
         }
         match path {
@@ -206,10 +219,6 @@ impl Api {
                 self.store(Settings::default(), board, Some(Start::Normal))
             }
         }
-    }
-
-    fn signed(&mut self, r: &Request, board: &impl Board) -> bool {
-        self.nonces.signed(&self.settings.key, r.method, r.path, r.authorization, r.body, board.now_ms())
     }
 
     /// Updates are for boards out of a cable's reach; with one, flash.
@@ -518,7 +527,14 @@ mod tests {
             assert_eq!((r.status, r.restart), (401, None), "{m} {p}");
         }
         let good = sign(&mut a, &mut f, key, "PUT", path, body);
-        assert_eq!(ask(&mut a, &mut f, n, "PUT", path, &good, body).status, 200);
+        let r = ask(&mut a, &mut f, n, "PUT", path, &good, body);
+        assert_eq!((r.status, &r.proof), (200, &crate::auth::proof(key, &good, 200, &r.body.to_string())));
+        // Reading can be signed too, to be sure of the answer.
+        let status = "/api/v1/status";
+        let read = sign(&mut a, &mut f, key, "GET", status, "");
+        assert!(!ask(&mut a, &mut f, n, "GET", status, &read, "").proof.is_empty());
+        let r = ask(&mut a, &mut f, n, "GET", status, &read, "");
+        assert_eq!((r.status, r.proof.as_str()), (200, ""), "a used nonce");
         // Not twice, not for another body, method, path or key, not late.
         assert_eq!(ask(&mut a, &mut f, n, "PUT", path, &good, body).status, 401);
         for (k, m, p, b) in [(key, "PUT", path, "{}"), (key, "POST", path, body), (key, "PUT", "/api/v1/x", body), ("other", "PUT", path, body)] {
