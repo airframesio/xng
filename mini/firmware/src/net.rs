@@ -182,11 +182,11 @@ async fn search(state: &State, controller: &mut WifiController<'static>) {
     // search once missed the strongest network.
     let long = esp_hal::time::Duration::from_millis(120);
     let config = ScanConfig::default().with_scan_type(ScanTypeConfig::Active { min: long, max: long });
-    let mut found = Vec::new();
+    let mut found = None;
     // One pass still misses some.
     for _ in 0..2 {
         match with_timeout(Duration::from_secs(12), controller.scan_async(&config)).await {
-            Ok(Ok(heard)) => found.extend(heard.iter().map(|a| Found {
+            Ok(Ok(heard)) => found.get_or_insert_with(Vec::new).extend(heard.iter().map(|a| Found {
                 ssid: a.ssid.as_str().into(),
                 rssi_dbm: a.signal_strength,
                 channel: a.channel,
@@ -205,7 +205,8 @@ async fn search(state: &State, controller: &mut WifiController<'static>) {
             Err(_) => println!("# the search for networks did not end"),
         }
     }
-    if !found.is_empty() {
+    // The old list stays only when no search worked.
+    if let Some(found) = found {
         *state.networks.borrow_mut() = networks(found);
     }
     state.scanned.set(Some(Instant::now()));
