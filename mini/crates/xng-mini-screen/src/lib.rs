@@ -6,6 +6,8 @@
 
 extern crate alloc;
 
+mod logo;
+
 use alloc::{format, string::String, vec::Vec};
 use xng_display::{Canvas, Card, Icon, Rgb};
 use xng_mini_core::RemoteId;
@@ -93,22 +95,25 @@ pub fn card(drones: &mut Drones, status: &Status, now_ms: u64) -> Card {
     }
 }
 
-/// What the screen shows: a card, and a QR code beside it during setup.
+/// What the screen shows.
 #[derive(Clone, PartialEq)]
-pub struct Picture {
-    pub card: Card,
-    qr: Option<Qr>,
+pub enum Picture {
+    /// For a few seconds after the start.
+    Logo,
+    Card(Card),
+    /// During setup: a card with a QR code beside it, when there is one.
+    Setup(Card, Option<Qr>),
 }
 
 impl From<Card> for Picture {
     fn from(card: Card) -> Self {
-        Self { card, qr: None }
+        Self::Card(card)
     }
 }
 
 /// The dark modules of a QR code, row by row.
 #[derive(Clone, PartialEq)]
-struct Qr {
+pub struct Qr {
     size: i32,
     dark: Vec<bool>,
 }
@@ -151,14 +156,15 @@ impl Picture {
             color: Rgb::AMBER,
         };
         // Neither holds a character that has to be escaped here.
-        Self { card, qr: Qr::new(&format!("WIFI:T:WPA;S:{network};P:{password};;")) }
+        Self::Setup(card, Qr::new(&format!("WIFI:T:WPA;S:{network};P:{password};;")))
     }
 
     pub fn draw(&self, canvas: &mut impl Canvas) {
-        match &self.qr {
-            None => xng_display::draw(&self.card, 0, canvas),
-            Some(qr) => {
-                xng_display::draw(&self.card, 0, &mut Beside(canvas));
+        match self {
+            Self::Logo => logo::draw(canvas),
+            Self::Card(card) | Self::Setup(card, None) => xng_display::draw(card, 0, canvas),
+            Self::Setup(card, Some(qr)) => {
+                xng_display::draw(card, 0, &mut Beside(canvas));
                 qr.draw(canvas);
             }
         }
@@ -293,10 +299,10 @@ mod tests {
     #[test]
     fn setup_shows_the_password_and_a_code() {
         let p = Picture::setup("airframes-8ad404", "ABCD-EFGH-JKMN");
-        assert_eq!(xng_display::steps(&p.card, PANEL.1 - PANEL.0, PANEL.0), 1);
+        let Picture::Setup(card, Some(qr)) = &p else { panic!("no code") };
+        assert_eq!(xng_display::steps(card, PANEL.1 - PANEL.0, PANEL.0), 1);
         let mut whole = Frame::new(PANEL.1, PANEL.0);
         p.draw(&mut whole);
-        let qr = p.qr.unwrap();
         assert_eq!(qr.size, 29);
         let (left, top) = (460 + 17, 17);
         for (i, dark) in qr.dark.iter().enumerate() {
@@ -304,10 +310,28 @@ mod tests {
             let want = if *dark { Rgb::BLACK } else { Rgb::WHITE };
             assert_eq!(whole.get(left + x * 5 + 2, top + y * 5 + 2), want);
         }
-        if let Ok(path) = std::env::var("PICTURE") {
-            let mut ppm = b"P6 640 180 255\n".to_vec();
-            (0..180).for_each(|y| (0..640).for_each(|x| { let Rgb(r, g, b) = whole.get(x, y); ppm.extend([r, g, b]) }));
-            std::fs::write(path, ppm).unwrap();
+        save(&whole, "setup");
+    }
+
+    /// Look at the pictures: `PICTURES=/tmp cargo test -p xng-mini-screen`.
+    fn save(picture: &Frame, name: &str) {
+        let Ok(folder) = std::env::var("PICTURES") else { return };
+        let (w, h) = picture.size();
+        let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
+        picture.pixels().iter().for_each(|Rgb(r, g, b)| ppm.extend([r, g, b]));
+        std::fs::write(format!("{folder}/{name}.ppm"), ppm).unwrap();
+    }
+
+    #[test]
+    fn the_name_stands_beside_the_logo_where_there_is_room() {
+        for (w, h, name) in [(640, 180, true), (320, 240, false), (240, 320, false), (128, 64, false)] {
+            let mut whole = Frame::new(w, h);
+            Picture::Logo.draw(&mut whole);
+            save(&whole, &format!("logo-{w}x{h}"));
+            let drawn: Vec<u16> = (0..w).filter(|x| (0..h).any(|y| whole.get(*x, y) != Rgb::BLACK)).collect();
+            let (left, right) = (drawn[0], w - 1 - drawn[drawn.len() - 1]);
+            assert!(left.abs_diff(right) <= 2, "centered on {w}x{h}: {left} {right}");
+            assert_eq!(drawn.len() as u16 > h, name, "{w}x{h}");
         }
     }
 }

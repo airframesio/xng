@@ -5,13 +5,14 @@ use alloc::{collections::BTreeMap, format, string::{String, ToString}, vec::Vec}
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Which radios a board has.
+/// Which radios a board has, and whether it has a screen.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Radios {
     pub wifi: bool,
     pub wifi_5ghz: bool,
     pub bluetooth: bool,
     pub sx1262: bool,
+    pub screen: bool,
 }
 
 impl Radios {
@@ -68,6 +69,8 @@ pub struct Settings {
     /// At most one for each radio. `None` until somebody chooses.
     pub jobs: Option<Vec<Job>>,
     pub wifi: Wifi,
+    pub bluetooth: Connect,
+    pub screen: Screen,
     /// The board's own password: opens its setup network and signs changes.
     pub key: String,
 }
@@ -82,6 +85,33 @@ pub struct Wifi {
     pub password: String,
     /// Offer the received lines on TCP port [`crate::api::LINES_PORT`].
     pub stream: bool,
+}
+
+/// Whether apps may connect over Bluetooth. The board then says where it is,
+/// about twice a second.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Connect {
+    pub connect: bool,
+}
+
+impl Default for Connect {
+    fn default() -> Self {
+        Self { connect: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Screen {
+    /// How long the logo stays after a start; 0 for no logo.
+    pub logo_seconds: u8,
+}
+
+impl Default for Screen {
+    fn default() -> Self {
+        Self { logo_seconds: 5 }
+    }
 }
 
 impl Settings {
@@ -115,6 +145,12 @@ impl Settings {
                 "stream": self.wifi.stream,
             });
         }
+        if radios.bluetooth {
+            v["bluetooth"] = json!(self.bluetooth);
+        }
+        if radios.screen {
+            v["screen"] = json!(self.screen);
+        }
         v
     }
 
@@ -130,6 +166,27 @@ impl Settings {
                     s.name = name.trim().into();
                 }
                 "jobs" => s.jobs = Some(jobs(v, radios)?),
+                "bluetooth" if radios.bluetooth => {
+                    let v = v.as_object().ok_or("Bluetooth settings are a JSON object.")?;
+                    for (key, v) in v {
+                        match key.as_str() {
+                            "connect" => s.bluetooth.connect = v.as_bool().ok_or("connect is true or false.")?,
+                            _ => return Err(format!("Unknown setting bluetooth.{key}.")),
+                        }
+                    }
+                }
+                "screen" if radios.screen => {
+                    let v = v.as_object().ok_or("Screen settings are a JSON object.")?;
+                    for (key, v) in v {
+                        match key.as_str() {
+                            "logo_seconds" => {
+                                let seconds = v.as_u64().filter(|n| *n <= 60).ok_or("The logo stays for 0 to 60 seconds.")?;
+                                s.screen.logo_seconds = seconds as u8;
+                            }
+                            _ => return Err(format!("Unknown setting screen.{key}.")),
+                        }
+                    }
+                }
                 "wifi" if radios.wifi => s.wifi = self.wifi.patched(v)?,
                 _ => return Err(format!("Unknown setting {key}.")),
             }
@@ -219,10 +276,36 @@ fn text(v: &Value, max: usize) -> Option<String> {
 mod tests {
     use super::*;
 
-    const ALL: Radios = Radios { wifi: true, wifi_5ghz: false, bluetooth: true, sx1262: true };
+    const ALL: Radios = Radios { wifi: true, wifi_5ghz: false, bluetooth: true, sx1262: true, screen: true };
 
     fn patched(s: &Settings, v: Value) -> Result<Settings, String> {
         s.patched(&v, ALL)
+    }
+
+    #[test]
+    fn the_logo_stays_for_as_long_as_asked() {
+        let s: Settings = serde_json::from_str(r#"{"name":"Roof"}"#).unwrap();
+        assert_eq!(s.view(ALL)["screen"], json!({ "logo_seconds": 5 }));
+        for n in [0, 60] {
+            let s = patched(&s, json!({ "screen": { "logo_seconds": n } })).unwrap();
+            assert_eq!(s.view(ALL)["screen"]["logo_seconds"], n);
+        }
+        for bad in [json!(61), json!(-1), json!(2.5), json!("5")] {
+            assert!(patched(&s, json!({ "screen": { "logo_seconds": bad } })).is_err());
+        }
+        let blind = Radios { screen: false, ..ALL };
+        assert!(s.view(blind).get("screen").is_none() && s.patched(&json!({ "screen": {} }), blind).is_err());
+    }
+
+    #[test]
+    fn bluetooth_can_be_closed() {
+        // Also for settings from before there was a choice.
+        let s: Settings = serde_json::from_str(r#"{"name":"Roof"}"#).unwrap();
+        assert!(s.bluetooth.connect);
+        let s = patched(&s, json!({ "bluetooth": { "connect": false } })).unwrap();
+        assert_eq!(s.view(ALL)["bluetooth"], json!({ "connect": false }));
+        assert!(patched(&s, json!({ "bluetooth": { "connect": 1 } })).is_err() && patched(&s, json!({ "bluetooth": { "x": true } })).is_err());
+        assert!(s.patched(&json!({ "bluetooth": {} }), Radios { sx1262: true, ..Default::default() }).is_err());
     }
 
     #[test]

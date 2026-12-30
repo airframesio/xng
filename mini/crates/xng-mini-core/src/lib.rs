@@ -26,9 +26,11 @@ mod packets;
 pub mod record;
 mod rid;
 mod settings;
+pub mod slots;
 mod throttle;
+pub mod update;
 
-pub use bluetooth::{Advert, Bluetooth, scan_commands};
+pub use bluetooth::{Advert, Bluetooth};
 pub use hop::Hopper;
 pub use line::{AdvertLine, FrenchLine, Hex, LoraLine, Mac, MakerLine, RidLine};
 pub use packets::{Taken, Unpacker};

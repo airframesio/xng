@@ -1,10 +1,10 @@
 //! Just enough HTTP/1.1 for the settings page and the interface behind it:
-//! one request per connection, small bodies, no chunks.
+//! small bodies, no chunks.
 
 use alloc::{format, string::String};
 
-/// Longest request taken, head and body.
-pub const MAX_REQUEST: usize = 4096;
+/// Longest request taken, head and body: a block of new firmware fits.
+pub const MAX_REQUEST: usize = crate::update::BLOCK + 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request<'a> {
@@ -82,6 +82,7 @@ pub fn head(status: u16, content_type: &str, extra: &str, length: usize) -> Stri
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
         422 => "Unprocessable Content",
         405 => "Method Not Allowed",
         _ => "Internal Server Error",

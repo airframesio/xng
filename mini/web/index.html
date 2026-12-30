@@ -13,8 +13,8 @@
   main { max-width: 34rem; margin: 0 auto; padding: 1.25rem 1rem 6rem }
   header { background: #070a10; color: #ece5d6; border-bottom: 1px solid #2d333f }
   header div { max-width: 34rem; margin: 0 auto; padding: .9rem 1rem; display: flex; align-items: center; gap: .9rem }
-  header svg { flex: none; height: 2rem; fill: #ffa14f } header circle { fill: #ffc372 }
-  header b { font: 700 .95rem ui-monospace, Menlo, Consolas, monospace; letter-spacing: .22em; text-transform: uppercase } header i { font-style: normal; color: #ffc372 }
+  header img { flex: none }
+  header b { font-size: 1.15rem; font-weight: 600 } header i { font-style: normal; font-weight: 400; color: #9aa0af }
   h1 { font-size: 1.4rem; margin: 0; overflow-wrap: anywhere }
   h2 { font-size: 1rem; margin: 0 0 .75rem }
   section { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 1rem; margin-top: 1rem }
@@ -32,12 +32,13 @@
   .bar { position: fixed; inset: auto 0 0; background: var(--card); border-top: 1px solid var(--line); padding: .7rem 1rem calc(.7rem + env(safe-area-inset-bottom)) }
   .bar div { max-width: 32rem; margin: 0 auto; display: flex; gap: .8rem; align-items: center }
   .bar output { flex: 1; font-size: .9rem }
+  progress { display: block; width: 100%; height: .6rem; margin-top: .75rem; accent-color: var(--accent) }
   .bad { color: var(--bad) } .good { color: var(--good) }
   dl { display: grid; grid-template-columns: 1fr 1fr; gap: .3rem 1rem; margin: 0 } dt { color: var(--dim) } dd { margin: 0; text-align: right; overflow-wrap: anywhere }
   pre { margin: .75rem 0 0; font-size: .75rem; max-height: 14rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere }
   dialog { border: 1px solid var(--line); border-radius: 12px; background: var(--card); color: inherit; max-width: 22rem; width: calc(100% - 2rem) } dialog::backdrop { background: #0008 }
 </style>
-<header><div><svg viewBox="0 0 28 10.6" aria-hidden="true"><path d="M3 0h2v2h-2zM1 2h2v2h-2zM0 3.3h1v4h-1zM1 6.7h2v2h-2zM3 8.6h2v2h-2zM9 0h2v2h-2zM7 2h2v2h-2zM6 3.3h1v4h-1zM7 6.7h2v2h-2zM9 8.6h2v2h-2zM17 0h2v2h-2zM19 2h2v2h-2zM21 3.3h1v4h-1zM19 6.7h2v2h-2zM17 8.6h2v2h-2zM23 0h2v2h-2zM25 2h2v2h-2zM27 3.3h1v4h-1zM25 6.7h2v2h-2zM23 8.6h2v2h-2z"/><circle cx="14" cy="5.5" r="1.1"/></svg><b>Airwaves <i>OS Mini</i></b></div></header>
+<header><div><img alt="" width="40" height="40" src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAFAAAABQCAMAAAC5zwKfAAABgFBMVEXfW+rlpur6XaGaY+fjKtn93qH7n3Gcmd/8lpbm29x4Xdr823Rra2uysrKNjY3oHbf7qDw5OTn7HnT7S1774DzMzMzR0dHJyck3NzelpaX+/v4AAAD6Nm76R2r6eFz6V2n6Z2RxWdT7h1eTSeq0OvbKM/PvKq/3LJDlK876l1D6pkvWK+z72Df7t0amQvNlYssnJyf56PH6K3UZGRn7c2P7xUJ+fn4AAACGUeP19fX7yjz6MolpaWlYV8f12PbbLdfn5+c0NDRbW1v7aFiVlZXp6emEUt12dnaoqKjj4+O1tbXHx8f7WVv+yc/z8/Pb29vZ2dna1fT7KV38lqr72k3956zr6+v///8aGhqkpKTYMdbGxsb8Z4T8p4/1wvH+9c0kJCRHR0e2trbDw8P7lG39qLP7uDn9trb91rT+2NFGRkZWVlZ2StpnZ2dqamq7K/eqqqq4uLi5uOjT09P3HYz7Nl38iIn5htDspfb9t8pJSUmXOe6YmNywiO/XWfzFhPiXNfKGAAAAgHRSTlP////////////0//80EUf//0P///8FUKI3gP4B//////////////////////////8R//8S//8GJ//U//8J////zQwI/wq2/1UsaYaY//+vk7X//////4wBNHv/bP////8wNnU4////////Skn/KFb/BTz/d////////w///////w8H/YMAAAYHSURBVHjapdkJW9NKFAbgKS2rC+7em0kXoFK4bGlTUkoL3VBallJEy64ogqAIuOGuf/1OJpPkTDKBFg8+PEial+/MZGmmCHvU6rUZ8r2wW6lX0xKrdLVe2f1Ofn1tddVrP+TB3SXfyhXbsitdrZTJxrurTYCrJFz2XlXyrGpFw1hbbRQkXLmels6vepm+sAHwtIBn6lIDVZ/BBe1i8BTjitRgVQQhHaCWxbtpqeFK72KteB6oNRHPCpn1BjWcrUpNVlXDmheYxeW01HSly9xAIui9ly5Vu1BEjXidBwetra0HnV7b74FxRPb4eXiHHW2Dg4P/3bhxY3/kylPxa97bIrLyXRO+9KCtV+f0GhkZ2d8fF5NlS2RgUSsK52O7V/cscGR8cvLJc9HMZLNFDtTwQ8HL4q96DXDQAscJKQr50Dx4DLCIP3p5TnByfHhYJH7ERRvUtLKo31ehXlNkIA04LBbZMCIjoGgAtw2PB6k3PCwYx7RaNMGssOFW5lkiBJ8Im84aoFZ8JxrAkAAcMcHhVsEu77KaAeIlwdaOECeaPZugqOklTEGtIAp4GArZItczA68IdrpKruCInNhLwhkGogC8I444g5GmFATeYinpiOiYlTvCiC8UDZ3iTcGWtlDIEZGC+/uT40/08piWTXyKiqKT7jULaIpmz1eeskaft4o8cgIWERZMSdziYMS2pxdfa6+SSRF0vF1yib1tnY1cvDcJ6O74EHqG+OqgsbvBQ4xU92l8VkomOTDUZm6a/orQ798I+aY97lg76LrokIlEYM+hbTa0PjRk1e+vQvE6cg9hshQhBUIyzxcIDA09MGvoBInITeQ6TfYWIkYZYjLUYTSLAmY4RkZPkLvxOnLOSTxiF0mZZOP3LDAQCHDeg2j0JPrMNSvIOSdnC5yYLB3SfAOkeDBKy+ecFeQ8R6BHxJIxgEgHBwRg1Nm1E4zwVUrG9d9+CQzYIudFR+PngnsLDvA1HcABVjm3F/1zHhiPhMkXDGi8qN8bHHU0jZwjGCZlgQuLtOFuC8y5PGdEHkyG7dK9MzrD/aRMMAe9UaPinuBhmKtIOG403G+RudyGDTLvh88T3LvNgQsrdEb6+22RgBvMY1zf6I9fHAgP7LMgn5AGbIkBkYC5oRPL66Pl5w5seOpFOO82PWS+fMr0A3Ejh3zPEOT6+ibAIObhxSHOecEtOiOxTCwGM27oR4k/aml6AXAJvRSDwXBwxWhYBy0x0E1n4M8P6PWBI/ElmnWDQaP0hL5EhoK2SNP4+7zA62gtDcCgieklb31bkTMZJhpkN72o+vwT0INjuIZwzf7fVpArWU7IsgVSsYX+4Uf+RxD0czcpDAZxhUuoi7IuxmIWSS+ov44ekZowC4IvCfgC3J7cnC5a4CcacPmoh5Rtdvm4G30B3pjDIlC2wBgdfX+PXV16QnsI87iAsngd9PxZ4MkJM+AXOiM9XE0ccR0XScIdcOCIPDmRMMgMjTLGgz1dy/b+OyQh/o7nBRFlHiRi5hMdq/YpXjwCl4Z5giGswGmRtmSXR8FE5pZxyDgDwivDC4KRN+0FGHHa7VFQTrTQhn9OjfHkNAyo0KcARf0HvrORZYcnUy9D91wmHicuw4CqAZKIc1AMfnaKsnzLyCd1UZCRYz1j0JvTAxqPZkoqD299W59dEVvYoz3ziEj+TbXDu0k+pVjPego+5u/O4cePYcMt39iGdhucmhr7wO00i22Q/DjH366/tQTlx3qR4bM4MoRdU6zG2nmONWw9gCupmvNd2KJvpaOjY2+Rf6ux/KH958/2D52ONyBSzWjYAlV1LS/9ReV3VJVfxFDw278B32LVucyi4NnLe2xC+IWgvxCBB5eqLi1Cj1tMI+N4iZnJv4Uev9yn4LVas15th/McC5IqTs01582lrPkVLpmqauq4ibbzsylVvWBRV2kiJImnXLzsTELenG+Em7/pbNdrYZyEfHMhOf9GEM9r6Z5ceVNr6+c8cefX1winNvHhglrAJOZ6TfThQm2dhMMFtalPK/SUZI9U6nj9ft6a9nz+/r/HqRTbKK7/AasDRqxSYV4IAAAAAElFTkSuQmCC"><b>Airwaves <i>OS Mini</i></b></div></header>
 <main>
   <h1 id="title">Airwaves OS Mini</h1>
   <p id="about">Loading…</p>
@@ -59,11 +60,21 @@
     <section>
       <h2>Board</h2>
       <label>Name<input id="name" maxlength="40"></label>
+      <label id="logorow" hidden>Seconds to show the logo at startup<input id="logo" type="number" min="0" max="60" step="1" required></label>
+      <label class="check" id="bluerow" hidden><input type="checkbox" id="blue">Let the Airframes apps connect over Bluetooth</label>
       <div id="keyrow"><label>Device password<input id="key" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX"></label>
       <p>Needed to change anything from here. The board shows it in setup mode, and gives it out over USB.</p></div>
     </section>
     <div class="bar"><div><output id="said" aria-live="polite"></output><button class="main" id="save">Save</button></div></div>
   </form>
+  <section id="update" hidden>
+    <h2>Update</h2>
+    <label>Firmware file<input type="file" id="file" accept=".bin"></label>
+    <p id="filenote"></p>
+    <progress id="progress" max="1" value="0" aria-label="Update" hidden></progress>
+    <div class="row"><button id="install" disabled>Install</button></div>
+    <p id="updated" role="status"></p>
+  </section>
   <section id="now" hidden>
     <h2>Now</h2>
     <dl id="facts"></dl>
@@ -117,10 +128,12 @@ let info, modes, config;
 const setup = () => info.mode === "setup";
 
 async function call(method, path, body) {
-  const url = "/api/v1/" + path, sent = body === undefined ? "" : JSON.stringify(body), headers = {};
+  const raw = body instanceof Uint8Array;
+  const url = "/api/v1/" + path, sent = raw ? body : body === undefined ? "" : JSON.stringify(body), headers = {};
   if (method !== "GET") {
     headers["X-Airframes"] = "1";
-    if (!setup()) {
+    // The parts of an update are not signed: its hash was.
+    if (!setup() && !raw) {
       const key = $("key").value.trim().toUpperCase();
       if (!key) { $("key").focus(); throw Error("Enter the device password first."); }
       const { nonce } = await call("GET", "nonce");
@@ -128,9 +141,10 @@ async function call(method, path, body) {
     }
   }
   let r;
-  try { r = await fetch(url, { method, headers, body: sent || undefined, signal: AbortSignal.timeout(8000) }); }
+  try { r = await fetch(url, { method, headers, body: sent.length ? sent : undefined, signal: AbortSignal.timeout(8000) }); }
   catch { throw Error("The board does not answer."); }
   const answer = await r.json();
+  if (r.status === 409 && raw && "received" in answer) return answer;
   if (r.status === 401) throw Error("The device password is not right.");
   if (!r.ok) throw Error(answer.error || "That did not work.");
   return answer;
@@ -236,10 +250,12 @@ function draw() {
     $("password").placeholder = config.wifi.password_set ? "Unchanged" : "";
     $("access").hidden = !setup(); $("accessnote").hidden = setup();
   }
+  if (config.screen) { $("logorow").hidden = false; $("logo").value = config.screen.logo_seconds; }
+  if (config.bluetooth) { $("bluerow").hidden = false; $("blue").checked = config.bluetooth.connect; }
   $("keyrow").hidden = setup();
   $("setup").hidden = setup(); $("reset").hidden = !setup();
   $("save").textContent = setup() ? "Save and start" : "Save";
-  $("form").hidden = $("now").hidden = false;
+  $("form").hidden = $("now").hidden = $("update").hidden = false;
 }
 
 $("show").onchange = e => $("password").type = e.target.checked ? "text" : "password";
@@ -249,6 +265,8 @@ $("form").onsubmit = async e => {
   try {
     const jobs = Object.keys(RADIOS).filter(r => $(r)?.value).map(jobOf);
     const change = { name: $("name").value.trim(), jobs };
+    if (config.screen) change.screen = { logo_seconds: +$("logo").value };
+    if (config.bluetooth) change.bluetooth = { connect: $("blue").checked };
     if (config.wifi) {
       change.wifi = { join: $("join").checked, stream: $("stream").checked };
       if (setup()) {
@@ -290,6 +308,70 @@ const act = (id, question, path, body, after) => $(id).onclick = async () => {
 act("restart", "Restart the board?", "system/reboot", undefined, "The board is restarting.");
 act("setup", "Start setup mode? The board leaves this network and opens its own.", "system/reboot", { mode: "setup" }, "Join the board's own Wi-Fi network to go on.");
 act("reset", "Erase all settings, the Wi-Fi password and the device password?", "system/reset", undefined, "Erased. The board is restarting.");
+
+/** The update in a firmware file: all of it, or what follows the boot loader. */
+function firmware(file) {
+  const word = (at, n) => new TextDecoder().decode(file.subarray(at, at + n)).replace(/\0.*$/s, "");
+  for (const at of [0, 65536]) {
+    if (file.length < at + 288 || new DataView(file.buffer).getUint32(at + 32, true) !== 0xabcd5432) continue;
+    return { data: file.subarray(at), version: word(at + 48, 32), image: word(at + 80, 32) };
+  }
+}
+let update;
+$("file").onchange = async e => {
+  const [file] = e.target.files;
+  update = file && firmware(new Uint8Array(await file.arrayBuffer()));
+  const mine = update?.image === info.image;
+  $("filenote").textContent = !file ? "" : !update ? "This is not a firmware file for these boards." : mine ? `Version ${update.version}. The board has ${info.firmware}.` : `This file is for another board (${update.image}).`;
+  $("filenote").className = file && !mine ? "bad" : "";
+  $("install").disabled = !mine; $("updated").textContent = "";
+};
+$("install").onclick = async () => {
+  const { data, version } = update, tell = (message, kind = "") => { $("updated").textContent = message; $("updated").className = kind; };
+  const leave = e => e.preventDefault();
+  $("install").disabled = $("file").disabled = $("save").disabled = true;
+  $("progress").hidden = false; $("progress").value = 0;
+  addEventListener("beforeunload", leave);
+  try {
+    tell("Sending the update…");
+    const sha256sum = [...sha256(data)].map(b => b.toString(16).padStart(2, "0")).join("");
+    const { id, block } = await call("POST", "update", { image: info.image, size: data.length, sha256: sha256sum });
+    for (let at = 0, lost = 0; at < data.length;) {
+      let answer;
+      try { answer = await call("PUT", `update/${id}/${at}`, data.subarray(at, at + block)); lost = 0; }
+      catch (e) {
+        // The last answer can get lost as the board restarts.
+        if (at + block >= data.length) break;
+        if (++lost > 5) throw e;
+        await pause(1000);
+        continue;
+      }
+      at = answer.received; $("progress").value = at / data.length;
+    }
+    if (setup()) {
+      tell(`Version ${version} is installed. The board is starting with it; you can close this page.`, "good");
+      clearInterval(timer);
+      return;
+    }
+    tell("The board is starting with the new version and checks that it works. This can take three minutes.");
+    for (let i = 0; ; i++) {
+      await pause(2000);
+      let s;
+      try { s = await call("GET", "status"); info = await call("GET", "system/info"); } catch { s = null; }
+      if (s?.update?.state === "idle") {
+        $("about").textContent = `${info.board}, ${info.product_name} ${info.firmware}`;
+        if (s.update.rolled_back) throw Error(`Version ${version} did not work on this board, so ${info.firmware} is back.`);
+        break;
+      }
+      if (i > 120) throw Error("The board has not come back. Restart it by its power, then reload this page.");
+    }
+    tell(`The board now runs version ${info.firmware}.`, "good");
+  } catch (e) { tell(e.message, "bad"); }
+  finally {
+    removeEventListener("beforeunload", leave);
+    $("progress").hidden = true; $("install").disabled = $("file").disabled = $("save").disabled = false;
+  }
+};
 
 async function refresh() {
   const [s, lines] = [await call("GET", "status"), await call("GET", "lines")];

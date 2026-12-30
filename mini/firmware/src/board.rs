@@ -21,12 +21,26 @@ pub const NAME: &str = if cfg!(feature = "board-esp32-c5-devkitc-1") {
     "ESP32-P4-Function-EV-Board"
 };
 
-/// Which radios it has.
+/// Its image in `mini/images.json`, which is how it knows an update for it.
+pub const IMAGE: &str = if cfg!(feature = "board-esp32-c5-devkitc-1") {
+    "esp32-c5-devkitc-1"
+} else if cfg!(feature = "board-esp32-s3-devkitc-1") {
+    "esp32-s3-devkitc-1"
+} else if cfg!(feature = "board-lilygo-t-display-s3-long") {
+    "lilygo-t-display-s3-long"
+} else if cfg!(feature = "board-heltec-wifi-lora-32-v3") {
+    "heltec-wifi-lora-32-v3"
+} else {
+    "esp32-p4-function-ev"
+};
+
+/// What it has.
 pub const RADIOS: xng_mini_core::Radios = xng_mini_core::Radios {
     wifi: cfg!(feature = "wifi"),
     wifi_5ghz: cfg!(feature = "esp32c5"),
     bluetooth: cfg!(feature = "wifi"),
     sx1262: cfg!(feature = "sx1262"),
+    screen: cfg!(feature = "axs15231b"),
 };
 
 /// Where commands arrive: the chip's own USB port, and the UART the boot

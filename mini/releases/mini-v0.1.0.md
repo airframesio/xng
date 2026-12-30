@@ -15,6 +15,8 @@ board into a receiver. Airwaves OS Mini has a settings page; xng-mini only decod
 - **Settings** over USB, or on a page that the board serves on its own Wi-Fi network
   or yours. Every board has its own password for changes. Pick your Wi-Fi network
   from a list; the board says at once whether it could join.
+- **Updates over Wi-Fi and Bluetooth**, from the settings page or an app. A version that
+  does not work on a board makes way for the old one again.
 - **A status screen** on the LilyGo T-Display S3 Long.
 - **`xng extern --format mini`** reads what the boards send. It is on xng's master
   branch and will be in the first xng release after 0.46.1.

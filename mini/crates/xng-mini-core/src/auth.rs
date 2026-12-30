@@ -56,7 +56,7 @@ fn signer(key: &str, method: &str, path: &str, nonce: &str, body: &[u8]) -> Hmac
     mac
 }
 
-fn unhex(s: &str) -> Option<Vec<u8>> {
+pub(crate) fn unhex(s: &str) -> Option<Vec<u8>> {
     if !s.is_ascii() || s.len() % 2 != 0 {
         return None;
     }

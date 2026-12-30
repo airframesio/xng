@@ -116,6 +116,13 @@ jobs:
       - name: Run tests
         working-directory: mini
         run: cargo test --locked
+      - name: Update a simulated board over Bluetooth
+        working-directory: mini
+        run: |
+          python3 -m venv "$RUNNER_TEMP/bumble"
+          "$RUNNER_TEMP/bumble/bin/pip" install -q bumble==0.0.236
+          cargo build --locked -p xng-mini-ble --example bluetooth
+          "$RUNNER_TEMP/bumble/bin/python" tests/bluetooth.py
 
   build:
     name: ${{ matrix.image.image }}
@@ -215,8 +222,11 @@ jobs:
           pattern: xng-mini-*
           path: dist
           merge-multiple: true
-      - name: Checksums
-        run: cd dist && sha256sum -- *.bin > SHA256SUMS && cat SHA256SUMS
+      - name: Checksums, and the list that apps read
+        run: |
+          mini/release-index.sh dist > images.json
+          mv images.json dist/
+          cd dist && sha256sum -- *.bin images.json > SHA256SUMS && cat SHA256SUMS
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}

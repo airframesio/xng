@@ -1,8 +1,9 @@
-//! The management interface, the same over USB serial and Wi-Fi. It follows
+//! The management interface, the same over USB serial, Wi-Fi and Bluetooth. It follows
 //! the one Airframes' app uses for its other decoder boards. The contract is
 //! `mini/API.md`; a change there and here goes together.
 
-use crate::auth::Nonces;
+use crate::auth::{unhex, Nonces};
+use crate::update::{Problem, Update, BLOCK};
 use crate::{modes::Radio, Radios, Settings};
 use alloc::{format, string::String, vec::Vec};
 use serde_json::{json, Value};
@@ -21,6 +22,17 @@ pub enum Via {
     Setup,
     /// A joined network: anyone on it. Requests must be signed.
     Network,
+    /// Anyone nearby. Everything that says more than which board it is must
+    /// be signed.
+    Bluetooth,
+}
+
+impl Via {
+    /// Others could listen in or pretend, so changes need a signature and
+    /// secrets stay out.
+    fn open(self) -> bool {
+        matches!(self, Self::Network | Self::Bluetooth)
+    }
 }
 
 /// What the board does after a restart.
@@ -46,6 +58,8 @@ pub const fn product(radios: Radios) -> (&'static str, &'static str) {
 pub struct Info {
     pub version: &'static str,
     pub board: &'static str,
+    /// Its firmware image in `mini/images.json`.
+    pub image: &'static str,
     /// The chip's address, as 12 hex digits.
     pub id: String,
     pub radios: Radios,
@@ -75,6 +89,14 @@ pub trait Board {
     fn random(&mut self, out: &mut [u8]);
     /// Keep the settings. False: they could not be written.
     fn save(&mut self, settings: &Settings) -> bool;
+    /// Write a block of new firmware beside the running one.
+    fn write_firmware(&mut self, offset: u32, block: &[u8]) -> bool;
+    /// Start the new firmware at the next start.
+    fn use_firmware(&mut self) -> bool;
+    /// The running firmware is new and has yet to show that it works.
+    fn on_trial(&self) -> bool;
+    /// The last new firmware did not work, and this is the one from before.
+    fn rolled_back(&self) -> bool;
 }
 
 pub struct Request<'a> {
@@ -109,11 +131,14 @@ pub struct Api {
     /// takes effect at once.
     restart_needed: bool,
     nonces: Nonces,
+    update: Option<Update>,
+    /// The new firmware is in place and starts in a moment.
+    updated: bool,
 }
 
 impl Api {
     pub fn new(info: Info, settings: Settings) -> Self {
-        Self { info, settings, restart_needed: false, nonces: Nonces::default() }
+        Self { info, settings, restart_needed: false, nonces: Nonces::default(), update: None, updated: false }
     }
 
     pub fn settings(&self) -> &Settings {
@@ -144,6 +169,11 @@ impl Api {
     pub fn handle(&mut self, r: &Request, board: &mut impl Board) -> Reply {
         let Some(path) = r.path.strip_prefix("/api/v1/") else { return error(404, "Nothing here.") };
         let radios = self.info.radios;
+        // It says less over Bluetooth: walls do not keep that in.
+        let free = matches!((r.method, path), ("GET", "system/info" | "nonce"));
+        if r.via == Via::Bluetooth && !free && !path.starts_with("update/") && !self.signed(r, board) {
+            return error(401, "This needs the device password.");
+        }
         // Reading is open, as on Airframes' other devices. Changes are not:
         // the board knows a Wi-Fi password and sits where people cannot see it.
         match (r.method, path) {
@@ -154,29 +184,103 @@ impl Api {
             ("GET", "lines") => return reply(200, board.lines()),
             ("GET", "nonce") => return reply(200, self.nonce(board)),
             // Not for everyone on a network: the names tell where the board is.
-            ("GET", "wifi/networks") if radios.wifi && r.via != Via::Network => return reply(200, board.networks()),
+            ("GET", "wifi/networks") if radios.wifi && !r.via.open() => return reply(200, board.networks()),
             ("GET", "wifi/networks") if radios.wifi => return error(403, "The networks are listed over USB or in setup mode only."),
             // In setup mode they joined with it.
-            ("GET", "key") if r.via != Via::Network => return reply(200, json!({ "key": self.settings.key })),
+            ("GET", "key") if !r.via.open() => return reply(200, json!({ "key": self.settings.key })),
             ("GET", "key") => return error(403, "The device password is given out over USB or in setup mode only."),
-            ("PUT", "config") | ("POST", "system/reboot" | "system/reset") => {}
+            ("PUT", _) if path.starts_with("update/") => return self.block(r, &path[7..], board),
+            ("PUT", "config") | ("POST", "system/reboot" | "system/reset" | "update") => {}
             _ => return error(404, "Nothing here."),
         }
-        let signed = |nonces: &mut Nonces| {
-            nonces.signed(&self.settings.key, r.method, r.path, r.authorization, r.body, board.now_ms())
-        };
-        if r.via == Via::Network && !signed(&mut self.nonces) {
+        if r.via == Via::Network && !self.signed(r, board) {
             return error(401, "Changes need the device password.");
         }
         match path {
             "config" => self.change(r, board),
             "system/reboot" => self.reboot(r),
-            _ if r.via == Via::Network => error(403, "Reset the board over USB or in setup mode."),
+            "update" => self.begin_update(r, board),
+            _ if r.via.open() => error(403, "Reset the board over USB or in setup mode."),
             _ => {
                 // The board makes itself a new password when it starts.
                 self.store(Settings::default(), board, Some(Start::Normal))
             }
         }
+    }
+
+    fn signed(&mut self, r: &Request, board: &impl Board) -> bool {
+        self.nonces.signed(&self.settings.key, r.method, r.path, r.authorization, r.body, board.now_ms())
+    }
+
+    /// Updates are for boards out of a cable's reach; with one, flash.
+    fn begin_update(&mut self, r: &Request, board: &mut impl Board) -> Reply {
+        if r.via == Via::Usb {
+            return error(400, "Over USB, flash the board instead.");
+        }
+        if self.updated || board.on_trial() {
+            return error(409, "The last update is not finished. Try again in a few minutes.");
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(r.body) else { return error(400, "Send JSON.") };
+        if v["image"].as_str() != Some(self.info.image) {
+            return error(409, format!("This board needs the image {}.", self.info.image));
+        }
+        let size = v["size"].as_u64().and_then(|n| n.try_into().ok());
+        let sha256 = v["sha256"].as_str().and_then(unhex).and_then(|h| h.try_into().ok());
+        let (Some(size), Some(sha256)) = (size, sha256) else {
+            return error(422, "An update needs its size and sha256.");
+        };
+        let mut id = [0; 8];
+        board.random(&mut id);
+        // One that was under way ends: whoever began this one may do so.
+        self.update = Update::new(id, size, sha256, board.now_ms());
+        match &self.update {
+            Some(u) => reply(200, json!({ "id": u.id, "block": BLOCK, "received": 0 })),
+            None => error(422, "This does not fit the board's memory."),
+        }
+    }
+
+    /// `at`: `<id>/<offset>`. Not signed: the signed beginning has the hash of
+    /// it all, and the ID keeps others from getting in between.
+    fn block(&mut self, r: &Request, at: &str, board: &mut impl Board) -> Reply {
+        self.expire_update(board);
+        let place = at.split_once('/').and_then(|(id, offset)| Some((id, offset.parse().ok()?)));
+        let Some((update, offset)) = self.update.as_mut().zip(place).filter(|(u, (id, _))| u.id == *id).map(|(u, (_, o))| (u, o))
+        else {
+            return error(404, "There is no such update. Begin again.");
+        };
+        let now_ms = board.now_ms();
+        let problem = match update.take(offset, r.body, self.info.image, now_ms, |o, b| board.write_firmware(o, b)) {
+            Ok(false) => return reply(200, json!({ "received": update.received })),
+            Err(Problem::Gap(received)) => {
+                return reply(409, json!({ "error": "The blocks must come in order.", "received": received }));
+            }
+            Err(Problem::Length) => return error(422, format!("Send {BLOCK} bytes, and in the last block the rest.")),
+            Ok(true) if board.use_firmware() => {
+                let received = update.received;
+                (self.update, self.updated) = (None, true);
+                return Reply { restart: Some(Start::Normal), ..reply(200, json!({ "received": received, "restarting": true })) };
+            }
+            Err(Problem::Foreign) => error(422, format!("This is not firmware for this board. It needs the image {}.", self.info.image)),
+            Err(Problem::Damaged) => error(422, "The update arrived damaged. Try again."),
+            Ok(true) | Err(Problem::Flash) => error(500, "The update could not be stored."),
+        };
+        self.update = None;
+        problem
+    }
+
+    /// New firmware is coming in: the radios can wait.
+    pub fn updating(&mut self, board: &impl Board) -> bool {
+        self.expire_update(board);
+        self.updated || self.update.is_some()
+    }
+
+    /// The next start is into new firmware.
+    pub fn updated(&self) -> bool {
+        self.updated
+    }
+
+    fn expire_update(&mut self, board: &impl Board) {
+        self.update = self.update.take().filter(|u| u.alive(board.now_ms()));
     }
 
     fn describe(&self, board: &impl Board) -> Value {
@@ -190,6 +294,8 @@ impl Api {
             "edition": product(i.radios).0,
             "product_name": product(i.radios).1,
             "board": i.board,
+            "image": i.image,
+            "screen": i.radios.screen,
             "firmware": i.version,
             "uptime_seconds": board.now_ms() / 1000,
             "output": "lines",
@@ -207,6 +313,19 @@ impl Api {
     fn status(&self, board: &impl Board) -> Value {
         let mut v = board.status();
         v["restart_needed"] = self.restart_needed.into();
+        let update = self.update.as_ref().filter(|u| u.alive(board.now_ms()));
+        let state = match update {
+            Some(_) => "receiving",
+            None if self.updated => "restarting",
+            None if board.on_trial() => "trial",
+            None => "idle",
+        };
+        v["update"] = json!({
+            "state": state,
+            "received": update.map(|u| u.received),
+            "size": update.map(|u| u.size),
+            "rolled_back": board.rolled_back(),
+        });
         for (key, radio) in [("wifi", Radio::Wifi), ("bluetooth", Radio::Bluetooth), ("sx1262", Radio::Sx1262)] {
             if self.info.radios.have(radio) {
                 let job = self.settings.task(self.info.radios, radio);
@@ -214,7 +333,7 @@ impl Api {
                 let state = match (&job, &error) {
                     (None, _) => "off",
                     (_, Some(_)) => "error",
-                    _ if radio != Radio::Sx1262 && self.info.mode == "setup" => "paused",
+                    _ if radio != Radio::Sx1262 && (self.info.mode == "setup" || update.is_some()) => "paused",
                     _ => "listening",
                 };
                 v["radios"][key] = json!({ "state": state, "mode": job.map(|t| t.mode.id), "error": error });
@@ -228,7 +347,7 @@ impl Api {
         match self.settings.patched(&patch, self.info.radios) {
             Err(e) => error(422, e),
             // The request is signed but not encrypted.
-            Ok(new) if r.via == Via::Network && !new.wifi.same_access(&self.settings.wifi) => {
+            Ok(new) if r.via.open() && !new.wifi.same_access(&self.settings.wifi) => {
                 error(403, "Change the Wi-Fi network over USB or in setup mode.")
             }
             Ok(new) => self.store(new, board, None),
@@ -307,6 +426,9 @@ mod tests {
         random: u8,
         saved: Option<Settings>,
         broken: bool,
+        flash: Vec<u8>,
+        used: bool,
+        trial: bool,
     }
 
     impl Board for Fake {
@@ -333,6 +455,21 @@ mod tests {
             self.saved = Some(s.clone());
             !self.broken
         }
+        fn write_firmware(&mut self, offset: u32, block: &[u8]) -> bool {
+            self.flash.truncate(offset as usize);
+            self.flash.extend(block);
+            !self.broken
+        }
+        fn use_firmware(&mut self) -> bool {
+            self.used = true;
+            true
+        }
+        fn on_trial(&self) -> bool {
+            self.trial
+        }
+        fn rolled_back(&self) -> bool {
+            false
+        }
     }
 
     const PASSWORD: &str = "correct horse battery";
@@ -341,8 +478,9 @@ mod tests {
         let info = Info {
             version: "0.1.0",
             board: "Test",
+            image: "test",
             id: "e4b0638ad404".into(),
-            radios: Radios { wifi: true, wifi_5ghz: false, bluetooth: true, sx1262: true },
+            radios: Radios { wifi: true, wifi_5ghz: false, bluetooth: true, sx1262: true, screen: true },
             mode: "listen",
         };
         let mut s = Settings { key: "ABCD-EFGH-JKMN".into(), ..Settings::default() };
@@ -469,6 +607,102 @@ mod tests {
         let s = ask(&mut a, &mut f, Via::Network, "GET", "/api/v1/status", "", "").body;
         assert_eq!(s["radios"]["wifi"], json!({ "state": "off", "mode": null, "error": null }));
         assert_eq!((&s["radios"]["bluetooth"]["state"], &s["radios"]["sx1262"]["error"]), (&json!("listening"), &json!("no answer")));
+    }
+
+    /// Begin an update with `data`; the path of its blocks.
+    fn begin(a: &mut Api, f: &mut Fake, via: Via, data: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let body = json!({ "image": "test", "size": data.len(), "sha256": crate::Hex(&Sha256::digest(data)).to_string() }).to_string();
+        let s = sign(a, f, "ABCD-EFGH-JKMN", "POST", "/api/v1/update", &body);
+        let r = ask(a, f, via, "POST", "/api/v1/update", &s, &body);
+        assert_eq!((r.status, &r.body["block"]), (200, &json!(4096)), "{}", r.body);
+        format!("/api/v1/update/{}", r.body["id"].as_str().unwrap())
+    }
+
+    fn send(a: &mut Api, f: &mut Fake, path: &str, offset: usize, block: &[u8]) -> Reply {
+        let path = format!("{path}/{offset}");
+        a.handle(&Request { via: Via::Bluetooth, method: "PUT", path: &path, authorization: "", body: block }, f)
+    }
+
+    #[test]
+    fn new_firmware_comes_in_over_the_air() {
+        let data = crate::update::tests::firmware("test", 10_000);
+        for via in [Via::Network, Via::Bluetooth] {
+            let (mut a, mut f) = (api(), Fake::default());
+            let state = |a: &mut Api, f: &mut Fake| ask(a, f, Via::Usb, "GET", "/api/v1/status", "", "").body["update"].clone();
+            assert_eq!(state(&mut a, &mut f)["state"], "idle");
+            let path = begin(&mut a, &mut f, via, &data);
+            assert_eq!(send(&mut a, &mut f, "/api/v1/update/0", 0, &data[..4096]).status, 404);
+            assert_eq!(send(&mut a, &mut f, &path, 0, &data[..4096]).body, json!({ "received": 4096 }));
+            let gap = send(&mut a, &mut f, &path, 8192, &data[8192..]);
+            assert_eq!((gap.status, &gap.body["received"]), (409, &json!(4096)));
+            assert_eq!(state(&mut a, &mut f), json!({ "state": "receiving", "received": 4096, "size": 10_000, "rolled_back": false }));
+            assert_eq!(send(&mut a, &mut f, &path, 4096, &data[4096..8192]).status, 200);
+            assert!(!f.used);
+            let last = send(&mut a, &mut f, &path, 8192, &data[8192..]);
+            assert_eq!((last.status, last.restart, f.used), (200, Some(Start::Normal), true));
+            assert_eq!(state(&mut a, &mut f)["state"], "restarting");
+            assert_eq!(f.flash, data);
+        }
+    }
+
+    #[test]
+    fn firmware_that_must_not_get_in() {
+        let (mut a, mut f) = (api(), Fake::default());
+        let good = crate::update::tests::firmware("test", 5000);
+        let hash = "00".repeat(32);
+        let body = |image: &str, size: u32| json!({ "image": image, "size": size, "sha256": hash }).to_string();
+        for via in [Via::Network, Via::Bluetooth] {
+            assert_eq!(ask(&mut a, &mut f, via, "POST", "/api/v1/update", "", &body("test", 5000)).status, 401);
+        }
+        for (via, b, status) in [
+            (Via::Usb, body("test", 5000), 400),
+            (Via::Setup, body("other", 5000), 409),
+            (Via::Setup, body("test", 4_000_000), 422),
+            (Via::Setup, body("test", 0), 422),
+            (Via::Setup, r#"{"image":"test","size":5000}"#.into(), 422),
+            (Via::Setup, "x".into(), 400),
+        ] {
+            assert_eq!(ask(&mut a, &mut f, via, "POST", "/api/v1/update", "", &b).status, status, "{b}");
+        }
+        // Another board's, though announced as this one's.
+        let foreign = crate::update::tests::firmware("other", 5000);
+        let path = begin(&mut a, &mut f, Via::Network, &foreign);
+        assert_eq!(send(&mut a, &mut f, &path, 0, &foreign[..4096]).status, 422);
+        assert!(f.flash.is_empty());
+        // Changed on the way.
+        let path = begin(&mut a, &mut f, Via::Network, &good);
+        assert_eq!(send(&mut a, &mut f, &path, 0, &good[..4096]).status, 200);
+        assert_eq!(send(&mut a, &mut f, &path, 4096, &[0; 904]).status, 422);
+        assert_eq!(send(&mut a, &mut f, &path, 4096, &good[4096..]).status, 404);
+        // Given up on.
+        let path = begin(&mut a, &mut f, Via::Network, &good);
+        f.now += 60_000;
+        assert_eq!(send(&mut a, &mut f, &path, 0, &good[..4096]).status, 404);
+        assert!(!a.updating(&f) && !f.used);
+        // The old version is still needed.
+        f.trial = true;
+        assert_eq!(ask(&mut a, &mut f, Via::Setup, "POST", "/api/v1/update", "", &body("test", 5000)).status, 409);
+    }
+
+    #[test]
+    fn bluetooth_tells_strangers_little() {
+        let (mut a, mut f) = (api(), Fake::default());
+        let b = Via::Bluetooth;
+        assert_eq!(ask(&mut a, &mut f, b, "GET", "/api/v1/system/info", "", "").status, 200);
+        for path in ["status", "config", "lines", "modes", "key", "wifi/networks", "nope"].map(|p| format!("/api/v1/{p}")) {
+            assert_eq!(ask(&mut a, &mut f, b, "GET", &path, "", "").status, 401, "{path}");
+            let s = sign(&mut a, &mut f, "ABCD-EFGH-JKMN", "GET", &path, "");
+            let status = ask(&mut a, &mut f, b, "GET", &path, &s, "").status;
+            let want = if path.ends_with("key") || path.ends_with("networks") { 403 } else if path.ends_with("nope") { 404 } else { 200 };
+            assert_eq!(status, want, "{path}");
+        }
+        for (path, body, want) in [("config", r#"{"name":"Roof"}"#, 200), ("config", r#"{"wifi":{"ssid":"evil"}}"#, 403)] {
+            let path = format!("/api/v1/{path}");
+            assert_eq!(ask(&mut a, &mut f, b, "PUT", &path, "", body).status, 401);
+            let s = sign(&mut a, &mut f, "ABCD-EFGH-JKMN", "PUT", &path, body);
+            assert_eq!(ask(&mut a, &mut f, b, "PUT", &path, &s, body).status, want);
+        }
     }
 
     #[test]

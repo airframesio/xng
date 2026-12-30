@@ -19,7 +19,7 @@ board-heltec-wifi-lora-32-v3 = ["esp32s3", "wifi", "sx1262"]
 board-esp32-p4-function-ev = ["esp32p4", "sx1262"]
 
 # Radios. `wifi` is the chip's own radio: Wi-Fi, Bluetooth and the network.
-wifi = ["dep:esp-radio", "dep:embassy-net", "dep:edge-dhcp"]
+wifi = ["dep:esp-radio", "dep:xng-mini-ble", "dep:embassy-net", "dep:edge-dhcp"]
 sx1262 = ["dep:xng-mini-sx1262", "dep:embedded-hal-bus"]
 
 # Screens. They show what the Wi-Fi radio hears, so they need `wifi`.
@@ -32,6 +32,7 @@ esp32p4 = ["esp-hal/esp32p4", "esp-rtos/esp32p4", "esp-backtrace/esp32p4", "esp-
 
 [dependencies]
 xng-mini-core.workspace = true
+xng-mini-ble = { workspace = true, optional = true }
 xng-mini-sx1262 = { workspace = true, optional = true }
 xng-mini-screen = { workspace = true, optional = true }
 xng-display = { path = "../../crates/xng-display", optional = true }

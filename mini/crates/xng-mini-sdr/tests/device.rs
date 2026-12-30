@@ -121,6 +121,14 @@ fn a_device_from_dongle_to_network() {
     assert_eq!(info["product"], "Airframes Decoder");
     assert_eq!(info["device_name"], "Test board E4F5");
     assert_eq!(info["hostname"], "airframes-d3e4f5");
+    // Not for a web page elsewhere whose name leads here, to read or to write.
+    for method in ["GET", "PUT"] {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(s, "{method} /api/v1/config HTTP/1.1\r\nHost: evil.example\r\nX-Airframes: 1\r\n\r\n").unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        assert!(out.starts_with("HTTP/1.1 403 "), "{out}");
+    }
 
     // Someone listening on the JSON port and over UDP before the first message.
     let feed = TcpStream::connect(("127.0.0.1", json_port)).unwrap();

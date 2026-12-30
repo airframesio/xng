@@ -61,6 +61,8 @@ pub struct State {
     trouble: [RefCell<Option<String>>; 3],
     /// Per radio: what it should listen for.
     jobs: Cell<[Option<Task>; 3]>,
+    /// New firmware is coming in.
+    updating: Cell<bool>,
     /// The address on a joined network.
     pub address: Cell<Option<[u8; 4]>>,
     pub join: Cell<Join>,
@@ -89,6 +91,7 @@ impl State {
             log: Default::default(),
             counters: Default::default(),
             trouble: Default::default(),
+            updating: Cell::new(false),
             address: Cell::new(None),
             jobs: Default::default(),
             join: Default::default(),
@@ -130,13 +133,16 @@ impl State {
     }
 
     pub fn job(&self, radio: Radio) -> Option<Task> {
-        self.jobs.get()[radio as usize]
+        // An update has the chip's own radio to itself.
+        let busy = self.updating.get() && radio != Radio::Sx1262;
+        self.jobs.get()[radio as usize].filter(|_| !busy)
     }
 
     #[cfg(feature = "wifi")]
     pub fn answer(&self, r: &xng_mini_core::api::Request) -> xng_mini_core::api::Reply {
         let reply = self.api.borrow_mut().handle(r, &mut Hardware(self));
         self.after(reply.restart);
+        self.updating.set(self.api.borrow_mut().updating(&Hardware(self)));
         self.try_network(r.method, reply.status);
         reply
     }
@@ -170,6 +176,28 @@ impl State {
         if let Some(start) = restart {
             self.restart.set(Some((Instant::now() + embassy_time::Duration::from_millis(700), start)));
         }
+    }
+
+    /// An update that stopped coming ends by itself.
+    pub fn check_update(&self) {
+        if self.updating.get() {
+            self.updating.set(self.api.borrow_mut().updating(&Hardware(self)));
+        }
+    }
+
+    /// The restart is into new firmware.
+    #[cfg(feature = "wifi")]
+    pub fn updated(&self) -> bool {
+        self.api.borrow().updated()
+    }
+
+    pub fn on_trial(&self) -> bool {
+        self.store.borrow().on_trial()
+    }
+
+    /// The new firmware works, so it stays.
+    pub fn confirm(&self) {
+        self.store.borrow_mut().confirm();
     }
 
     pub fn restart_due(&self) -> Option<Start> {
@@ -228,6 +256,22 @@ impl Board for Hardware<'_> {
 
     fn save(&mut self, settings: &Settings) -> bool {
         self.0.store.borrow_mut().save(settings)
+    }
+
+    fn write_firmware(&mut self, offset: u32, block: &[u8]) -> bool {
+        self.0.store.borrow_mut().write_firmware(offset, block)
+    }
+
+    fn use_firmware(&mut self) -> bool {
+        self.0.store.borrow_mut().use_firmware()
+    }
+
+    fn on_trial(&self) -> bool {
+        self.0.store.borrow().on_trial()
+    }
+
+    fn rolled_back(&self) -> bool {
+        self.0.store.borrow().rolled_back()
     }
 }
 

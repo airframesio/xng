@@ -59,11 +59,13 @@ Each radio does one of these at a time:
   need v3.0 or newer.
 - **The T-Display S3 Long's screen** shows the number of drones heard in the last
   minute, the latest one's ID and signal, and what the radios hear. In setup it
-  shows the network and password. Screens of other boards stay dark.
+  shows the network and password. The Airwaves OS logo comes first, for 5 seconds or
+  as long as you set. Screens of other boards stay dark.
 - **Another ESP32-S3 board** with at least 4 MB of flash should run the
   `esp32-s3-devkitc-1` image, which uses no pins but USB, UART0 and the BOOT button.
 - **Nothing is transmitted** while the board listens. It does transmit when it opens
-  its setup network, joins yours, or searches for networks because you asked.
+  its setup network, joins yours, or searches for networks because you asked. It also
+  says over Bluetooth that it is there, for the Airframes apps; that can be turned off.
 
 ### Wiring an SX1262 module
 
@@ -135,6 +137,18 @@ prefer USB where Wi-Fi drones matter. Flashing a newer image keeps the settings.
 
 [`API.md`](API.md) describes the interface for apps.
 
+### Updating
+
+Flash the first version over USB. Later ones also go over Wi-Fi: open the settings
+page, choose the release's `.bin` file for your board under *Update*, and install it.
+Apps can do the same over Wi-Fi or Bluetooth. Settings stay. If the new version does
+not start, or does not get back on your network, the board returns to the old one within
+about 3 minutes.
+
+Updates are accepted only with the device password. They are checked for damage and
+for the right board, but not for who made them. The ESP32-P4 with an RTL-SDR is
+updated over USB only.
+
 ### What the board sends
 
 One line per frame, at 115200 baud, on the chip's own USB port if a host is
@@ -185,6 +199,7 @@ from an Airframes app or with [`API.md`](API.md). It can feed Airframes directly
 | Path | What |
 |---|---|
 | `crates/xng-mini-core` | The modes, finding Remote ID, the serial lines, the settings and the management interface. No chip code |
+| `crates/xng-mini-ble` | Bluetooth: receiving advertisements and serving apps at once. No chip code |
 | `crates/xng-mini-screen` | What a board's own screen shows. Drawn with xng's `xng-display` |
 | `crates/xng-mini-sx1262` | Receive-only SX1262 driver over `embedded-hal` |
 | `firmware` | The program for boards that send lines, in Rust without an operating system; the boards are in `board.rs` |
@@ -218,6 +233,9 @@ The S3 is an Xtensa chip and needs Espressif's toolchain:
 need [ESP-IDF](https://docs.espressif.com/projects/esp-idf/) 5.5 and
 `rustup component add rust-src`; run its `export.sh` first.
 
+`tests/bluetooth.py` updates a simulated board over simulated Bluetooth; it says at the
+top how to run it.
+
 The decoders of `xng-mini-sdr` are also tested on recordings, which takes a minute:
 
 ```bash
@@ -235,5 +253,6 @@ whatever xng is doing.
 2. On GitHub, run the **xng-mini** workflow on `master` with *publish* ticked,
    or push the tag `mini-vX.Y.Z`.
 
-The workflow builds every image and publishes them with checksums. It never
+The workflow builds every image and publishes them with checksums and an
+`images.json` for apps. It never
 marks the release "latest": that stays with xng.

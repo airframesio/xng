@@ -47,7 +47,18 @@ impl Drones {
     fn heard(&mut self, _: &xng_mini_core::RemoteId, _: i32, _: u64) {}
 }
 
-esp_bootloader_esp_idf::esp_app_desc!();
+// An update is known by the image name in it.
+esp_bootloader_esp_idf::esp_app_desc!(
+    env!("CARGO_PKG_VERSION"),
+    board::IMAGE,
+    esp_bootloader_esp_idf::BUILD_TIME,
+    esp_bootloader_esp_idf::BUILD_DATE,
+    esp_bootloader_esp_idf::ESP_IDF_COMPATIBLE_VERSION,
+    esp_bootloader_esp_idf::MMU_PAGE_SIZE,
+    0,
+    u16::MAX,
+    esp_bootloader_esp_idf::SECURE_VERSION
+);
 
 /// How often to look for received frames. The SX1262 holds one packet, and
 /// the shortest FANET packet takes longer than this on the air.
@@ -66,6 +77,11 @@ const HOLD: Duration = Duration::from_secs(3);
 /// an address take up to 80 seconds.
 #[cfg(feature = "wifi")]
 const TRY_SECONDS: u64 = 120;
+/// New firmware works when it has run this long, and has joined the network
+/// if the one before had.
+const TRIAL_SECONDS: u64 = 20;
+/// Otherwise the one before comes back after this long.
+const TRIAL_LIMIT_SECONDS: u64 = 180;
 
 #[esp_hal::main]
 async fn main(spawner: embassy_executor::Spawner) {
@@ -81,6 +97,15 @@ async fn main(spawner: embassy_executor::Spawner) {
     let flash = esp_hal::flash::Flash::new(p.FLASH, Default::default()).expect("flash");
     #[allow(unused_mut)]
     let (mut store, mut settings) = store::Store::open(flash);
+    // Should it hang, this restarts it, and the start after that goes back.
+    let mut watchdog = esp_hal::rtc_cntl::Rtc::new(p.RTC_TIMER).rwdt;
+    if store.on_trial() {
+        println!("# new firmware, on trial");
+        use esp_hal::rtc_cntl::{RwdtStage, RwdtStageAction};
+        watchdog.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(TRIAL_LIMIT_SECONDS + 20));
+        watchdog.set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
+        watchdog.enable();
+    }
     #[cfg(feature = "wifi")]
     if settings.key.is_empty() {
         let mut random = [0; 12];
@@ -98,7 +123,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         Start::Normal => "listen",
     };
     let id = esp_hal::efuse::base_mac_address().as_bytes().iter().map(|b| alloc::format!("{b:02x}")).collect();
-    let info = Info { version: env!("CARGO_PKG_VERSION"), board: board::NAME, id, radios: board::RADIOS, mode };
+    let info = Info { version: env!("CARGO_PKG_VERSION"), board: board::NAME, image: board::IMAGE, id, radios: board::RADIOS, mode };
     let state: &'static State = Box::leak(Box::new(State::new(Api::new(info, settings), store)));
 
     let mut console = board::console!(p);
@@ -135,13 +160,15 @@ async fn main(spawner: embassy_executor::Spawner) {
     let _ = spawner;
     // During setup the radio serves the setup network, so it does not listen.
     #[cfg(feature = "wifi")]
-    let mut chip = (start == Start::Normal).then(|| (wifi::Receiver::new(controller), ble::Receiver::new(p.BT)));
+    let mut chip = (start == Start::Normal).then(|| (wifi::Receiver::new(controller), ble::Receiver::new(p.BT, spawner)));
     #[cfg(feature = "wifi")]
     let mut drones = Drones::default();
     #[cfg(feature = "sx1262")]
     let mut lora = lora::Receiver::new(board::sx1262!(p));
     #[cfg(feature = "axs15231b")]
     let mut screen = screen::Screen::new(board::screen!(p));
+    #[cfg(feature = "axs15231b")]
+    let logo_until = Instant::now() + Duration::from_secs(state.api.borrow().settings().screen.logo_seconds.into());
 
     #[cfg(feature = "wifi")]
     let mut trying = next == boot::Next::Try && mode == "network";
@@ -157,6 +184,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         lora.poll(state);
         #[cfg(feature = "axs15231b")]
         screen.poll(|| match &mut chip {
+            _ if Instant::now() < logo_until => xng_mini_screen::Picture::Logo,
             Some((wifi, _)) => {
                 let status = xng_mini_screen::Status {
                     wifi_per_second: wifi.rate(state),
@@ -170,7 +198,27 @@ async fn main(spawner: embassy_executor::Spawner) {
                 xng_mini_screen::Picture::setup(&api.info.hostname(), &api.settings().key)
             }
         });
+        state.check_update();
+        if state.on_trial() {
+            let up = Instant::now().as_secs();
+            #[cfg(feature = "wifi")]
+            let works = next != boot::Next::Updated || state.join.get() == Join::Joined;
+            #[cfg(not(feature = "wifi"))]
+            let works = true;
+            if works && up >= TRIAL_SECONDS {
+                state.confirm();
+                watchdog.disable();
+                println!("# the new firmware works");
+            } else if up >= TRIAL_LIMIT_SECONDS {
+                println!("# the new firmware does not reach the network");
+                boot::restart(boot::Next::Normal);
+            }
+        }
         if let Some(to) = state.restart_due() {
+            #[cfg(feature = "wifi")]
+            if state.updated() && state.join.get() == Join::Joined {
+                boot::restart(boot::Next::Updated);
+            }
             // Set up over the air: whoever did it cannot see whether the
             // board joins, unless its own network comes back when it does not.
             #[cfg(feature = "wifi")]
@@ -244,6 +292,9 @@ mod boot {
         /// Join the network just set up; when that fails, back to setup.
         #[cfg_attr(not(feature = "wifi"), allow(dead_code))]
         Try,
+        /// Run new firmware, which has to join the network as the old one did.
+        #[cfg_attr(not(feature = "wifi"), allow(dead_code))]
+        Updated,
         /// Open the setup network, perhaps because joining failed.
         Setup(#[cfg_attr(not(feature = "wifi"), allow(dead_code))] Option<Why>),
     }
@@ -260,6 +311,8 @@ mod boot {
     #[cfg(feature = "wifi")]
     const TRY: u32 = 0x5E70_9B00;
     #[cfg(feature = "wifi")]
+    const UPDATED: u32 = 0x5E70_9C00;
+    #[cfg(feature = "wifi")]
     #[esp_hal::ram(unstable(rtc_fast, persistent))]
     static mut NEXT: u32 = 0;
 
@@ -274,6 +327,9 @@ mod boot {
             if next == TRY {
                 return Next::Try;
             }
+            if next == UPDATED {
+                return Next::Updated;
+            }
             if next & !0xFF == SETUP {
                 return Next::Setup(Why::from_code(next as u8));
             }
@@ -287,6 +343,7 @@ mod boot {
             let code = match next {
                 Next::Normal => 0,
                 Next::Try => TRY,
+                Next::Updated => UPDATED,
                 Next::Setup(why) => SETUP + why.map_or(0, |w| w as u32),
             };
             // SAFETY: as in `take`.
