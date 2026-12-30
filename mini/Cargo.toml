@@ -2,7 +2,7 @@
 # excludes it), so chip toolchains stay out of the xng build, and its own
 # version: releases are tagged mini-vX.Y.Z and follow their own schedule.
 [workspace]
-members = ["crates/*", "firmware"]
+members = ["crates/*", "firmware", "firmware-p4/rust"]
 # The firmware builds only for a chip; everything else builds and tests on the
 # host with a plain `cargo test`.
 default-members = ["crates/*"]
@@ -29,3 +29,13 @@ lto = "fat"
 codegen-units = 1
 debug = 1
 overflow-checks = true
+
+# The decoders in firmware-p4 have a chip to fill: no overflow checks there.
+[profile.sdr]
+inherits = "release"
+panic = "abort"
+overflow-checks = false
+
+# Without it the decoder tests take minutes.
+[profile.test]
+opt-level = 2

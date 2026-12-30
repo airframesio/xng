@@ -7,7 +7,8 @@
 #   mini/build.sh all
 #
 # Needs jq, espflash and a Rust toolchain with the chip's target; the ESP32-S3
-# needs Espressif's toolchain (`espup install`). See README.md.
+# needs Espressif's toolchain (`espup install`). The images with an `idf` entry
+# need ESP-IDF 5.5 instead of espflash (`. export.sh`). See README.md.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -19,14 +20,24 @@ fi
 
 version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' Cargo.toml)
 rows=$(jq -r --arg want "$want" \
-  '.[] | select($want == "all" or .image == $want) | [.image, .chip, .target, .features, .flash] | @tsv' images.json)
+  '.[] | select($want == "all" or .image == $want) | [.image, .chip, .target // "-", .features // "-", .flash, .idf // "-"] | @tsv' images.json)
 if [ -z "$rows" ]; then
   echo "no image called $want; run $0 to list them" >&2
   exit 1
 fi
 
 mkdir -p dist
-while IFS=$'\t' read -r image chip target features flash; do
+while IFS=$'\t' read -r image chip target features flash idf; do
+  if [ "$idf" != - ]; then
+    echo "== $image"
+    out="$PWD/target/idf/$image"
+    # A stale sdkconfig would win over changed defaults.
+    rm -f "$out/sdkconfig"
+    idf.py -C firmware-p4 -B "$out" -DSDKCONFIG="$out/sdkconfig" -DSDKCONFIG_DEFAULTS="$idf" build </dev/null
+    (cd "$out" && esptool.py --chip "$chip" merge_bin -o image.bin @flash_args)
+    mv "$out/image.bin" "dist/xng-mini-$version-$image.bin"
+    continue
+  fi
   toolchain=()
   case "$target" in
     # Xtensa is not in upstream LLVM: Espressif's compiler, and a core library

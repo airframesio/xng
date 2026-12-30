@@ -1,2 +1,6 @@
 /target
 /dist
+/firmware-p4/managed_components
+/firmware-p4/build*
+/firmware-p4/sdkconfig
+/firmware-p4/sdkconfig.old

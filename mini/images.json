@@ -37,6 +37,20 @@
     "target": "riscv32imafc-unknown-none-elf",
     "features": "board-esp32-p4-function-ev",
     "flash": "16mb",
-    "about": "ESP32-P4-Function-EV-Board (chip v3.x) with an SX1262 module: FANET, ADS-L, Meshtastic or MeshCore"
+    "about": "ESP32-P4-Function-EV-Board (chip v3.x) with an SX1262 module instead of a dongle: FANET, ADS-L, Meshtastic or MeshCore"
+  },
+  {
+    "image": "esp32-p4-rtl-sdr-rev1",
+    "chip": "esp32p4",
+    "idf": "sdkconfig.defaults;sdkconfig.rev1",
+    "flash": "8mb",
+    "about": "ESP32-P4-Function-EV-Board (chip before v3.0) with an RTL-SDR on USB: decodes ACARS, VDL2, HFDL, ADS-B, AIS and 13 more by itself, on Ethernet"
+  },
+  {
+    "image": "esp32-p4-rtl-sdr-rev3",
+    "chip": "esp32p4",
+    "idf": "sdkconfig.defaults",
+    "flash": "8mb",
+    "about": "ESP32-P4-Function-EV-Board (chip v3.0 and later) with an RTL-SDR on USB: decodes ACARS, VDL2, HFDL, ADS-B, AIS and 13 more by itself, on Ethernet"
   }
 ]

@@ -1,0 +1,6 @@
+# The settings (nvs) lie behind the application: flashing a release image at
+# address 0 leaves them alone.
+# Name,  Type, SubType, Offset,   Size
+phy,     data, phy,     0xf000,   0x1000
+app,     app,  factory, 0x10000,  0x600000
+nvs,     data, nvs,     0x610000, 0x6000

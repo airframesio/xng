@@ -15,8 +15,8 @@ use esp_println::println;
 use esp_radio::wifi::ap::AccessPointConfig;
 use esp_radio::wifi::sta::StationConfig;
 use esp_radio::wifi::{AuthenticationMethodConfig, Config as Wifi, Interface, WifiController, WifiError};
-use xng_mini_core::api::{own_host, Request, Via, LINES_PORT, PRODUCT};
-use xng_mini_core::{dns, http};
+use xng_mini_core::api::{Request, Via, LINES_PORT, PRODUCT};
+use xng_mini_core::{auth::own_host, dns, http};
 
 /// The board's address on its setup network.
 pub const SETUP_IP: [u8; 4] = [192, 168, 4, 1];

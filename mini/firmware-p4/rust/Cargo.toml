@@ -1,0 +1,18 @@
+[package]
+name = "xng-mini-p4"
+description = "xng-mini-sdr on an ESP32-P4: joins it to the board code in ../main"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+xng-mini-sdr = { path = "../../crates/xng-mini-sdr" }
+rtl2832 = { path = "../../crates/rtl2832" }
+serde_json = "1"
+log = "0.4"

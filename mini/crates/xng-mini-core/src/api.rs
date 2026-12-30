@@ -2,11 +2,10 @@
 //! the one Airframes' app uses for its other decoder boards. The contract is
 //! `mini/API.md`; a change there and here goes together.
 
-use crate::{modes::Radio, Hex, Radios, Settings};
-use alloc::{format, string::{String, ToString}, vec::Vec};
-use hmac::{Hmac, Mac};
+use crate::auth::Nonces;
+use crate::{modes::Radio, Radios, Settings};
+use alloc::{format, string::String, vec::Vec};
 use serde_json::{json, Value};
-use sha2::Sha256;
 
 /// How an app recognizes the board, on the network and in its answers.
 pub const PRODUCT: &str = "Airframes Decoder";
@@ -96,14 +95,12 @@ pub struct Api {
     /// The Wi-Fi settings differ from those the board started with. The rest
     /// takes effect at once.
     restart_needed: bool,
-    nonces: [Option<([u8; 16], u64)>; 8],
+    nonces: Nonces,
 }
-
-const NONCE_MS: u64 = 60_000;
 
 impl Api {
     pub fn new(info: Info, settings: Settings) -> Self {
-        Self { info, settings, restart_needed: false, nonces: [None; 8] }
+        Self { info, settings, restart_needed: false, nonces: Nonces::default() }
     }
 
     pub fn settings(&self) -> &Settings {
@@ -148,7 +145,10 @@ impl Api {
             ("PUT", "config") | ("POST", "system/reboot" | "system/reset") => {}
             _ => return error(404, "Nothing here."),
         }
-        if r.via == Via::Network && !self.signed(r, board.now_ms()) {
+        let signed = |nonces: &mut Nonces| {
+            nonces.signed(&self.settings.key, r.method, r.path, r.authorization, r.body, board.now_ms())
+        };
+        if r.via == Via::Network && !signed(&mut self.nonces) {
             return error(401, "Changes need the device password.");
         }
         match path {
@@ -239,48 +239,10 @@ impl Api {
     }
 
     fn nonce(&mut self, board: &mut impl Board) -> Value {
-        let mut n = [0; 16];
-        board.random(&mut n);
-        let now = board.now_ms();
-        let slot = self.nonces.iter_mut().min_by_key(|s| s.map_or(0, |(_, t)| t + 1)).expect("not empty");
-        *slot = Some((n, now));
-        json!({ "nonce": Hex(&n).to_string() })
+        let mut random = [0; 16];
+        board.random(&mut random);
+        json!({ "nonce": self.nonces.issue(random, board.now_ms()) })
     }
-
-    /// Whether the request carries a fresh nonce signed with the device
-    /// password. Each nonce works once.
-    fn signed(&mut self, r: &Request, now_ms: u64) -> bool {
-        let mut parts = r.authorization.split(' ');
-        let (Some("Airframes"), Some(nonce), Some(signature), None) = (parts.next(), parts.next(), parts.next(), parts.next())
-        else {
-            return false;
-        };
-        let slot = self.nonces.iter_mut().find(|s| s.is_some_and(|(n, _)| Hex(&n).to_string() == nonce));
-        let Some((_, made)) = slot.and_then(Option::take) else { return false };
-        if now_ms.saturating_sub(made) > NONCE_MS || self.settings.key.is_empty() {
-            return false;
-        }
-        let Some(signature) = unhex(signature) else { return false };
-        // `verify_slice` takes the same time wherever they differ.
-        signer(&self.settings.key, r.method, r.path, nonce, r.body).verify_slice(&signature).is_ok()
-    }
-}
-
-fn signer(key: &str, method: &str, path: &str, nonce: &str, body: &[u8]) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).expect("any length");
-    for part in [method, path, nonce] {
-        mac.update(part.as_bytes());
-        mac.update(b"\n");
-    }
-    mac.update(body);
-    mac
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.is_ascii() || s.len() % 2 != 0 {
-        return None;
-    }
-    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
 }
 
 fn modes(radios: Radios) -> Value {
@@ -299,27 +261,6 @@ fn modes(radios: Radios) -> Value {
         })
     };
     radios.modes().map(one).collect()
-}
-
-/// A device password: 60 random bits as `XXXX-XXXX-XXXX`, without letters
-/// that look like digits. In capitals, because a board's small screen has no
-/// others.
-pub fn new_key(random: [u8; 12]) -> String {
-    let mut key = String::new();
-    for (i, b) in random.iter().enumerate() {
-        if i > 0 && i % 4 == 0 {
-            key.push('-');
-        }
-        key.push(b"0123456789ABCDEFGHJKMNPQRSTVWXYZ"[(b & 31) as usize] as char);
-    }
-    key
-}
-
-/// Whether a browser asked for this board by its own address. Another name
-/// means a web page elsewhere is trying to reach it through the browser.
-pub fn own_host(host: &str, ip: [u8; 4], name: &str) -> bool {
-    let [a, b, c, d] = ip;
-    host == format!("{a}.{b}.{c}.{d}") || host.strip_suffix(".local").is_some_and(|h| h.eq_ignore_ascii_case(name))
 }
 
 #[cfg(test)]
@@ -379,16 +320,7 @@ mod tests {
 
     fn sign(a: &mut Api, f: &mut Fake, key: &str, method: &str, path: &str, body: &str) -> String {
         let n = ask(a, f, Via::Network, "GET", "/api/v1/nonce", "", "").body["nonce"].as_str().unwrap().to_string();
-        let mac = signer(key, method, path, &n, body.as_bytes()).finalize().into_bytes();
-        format!("Airframes {n} {}", Hex(&mac))
-    }
-
-    /// The example in API.md, for whoever writes the other end.
-    #[test]
-    fn the_documented_signature() {
-        let mac = signer("ABCD-EFGH-JKMN", "PUT", "/api/v1/config", "000102030405060708090a0b0c0d0e0f", br#"{"name":"Roof"}"#);
-        let hex = Hex(&mac.finalize().into_bytes()).to_string();
-        assert!(include_str!("../../../API.md").contains(&hex), "{hex}");
+        crate::auth::authorization(key, method, path, &n, body.as_bytes())
     }
 
     #[test]
@@ -411,7 +343,7 @@ mod tests {
             assert_eq!(ask(&mut a, &mut f, n, "PUT", path, &s, body).status, 401);
         }
         let late = sign(&mut a, &mut f, key, "PUT", path, body);
-        f.now += NONCE_MS + 1;
+        f.now += crate::auth::NONCE_MS + 1;
         assert_eq!(ask(&mut a, &mut f, n, "PUT", path, &late, body).status, 401);
         // Even signed, a network cannot send the board elsewhere, wipe it or
         // read its password.
@@ -467,7 +399,6 @@ mod tests {
         assert_eq!((r.status, r.restart), (200, Some(Start::Normal)));
         let s = f.saved.unwrap();
         assert!(s == Settings::default());
-        assert_eq!(new_key([0, 1, 9, 10, 31, 32, 255, 17, 18, 20, 26, 27]), "019A-Z0ZH-JMTV");
     }
 
     /// What Airframes' app reads of any decoder board.
@@ -491,12 +422,5 @@ mod tests {
         let (mut a, mut f) = (api(), Fake { broken: true, ..Default::default() });
         assert_eq!(ask(&mut a, &mut f, Via::Usb, "PUT", "/api/v1/config", "", r#"{"name":"x"}"#).status, 500);
         assert_eq!(a.settings().name, "");
-    }
-
-    #[test]
-    fn other_sites_cannot_pose_as_the_board() {
-        let ip = [192, 168, 4, 1];
-        assert!(own_host("192.168.4.1", ip, "airframes-8ad404") && own_host("Airframes-8AD404.local", ip, "airframes-8ad404"));
-        assert!(!own_host("evil.example", ip, "airframes-8ad404") && !own_host("", ip, "airframes-8ad404"));
     }
 }

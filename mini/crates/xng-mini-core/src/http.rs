@@ -10,6 +10,8 @@ pub const MAX_REQUEST: usize = 4096;
 pub struct Request<'a> {
     pub method: &'a str,
     pub path: &'a str,
+    /// Behind the question mark.
+    pub query: &'a str,
     /// Without the port.
     pub host: &'a str,
     pub authorization: &'a str,
@@ -36,14 +38,18 @@ pub fn parse(received: &[u8]) -> Result<Option<Request<'_>>, Bad> {
     if !version.starts_with("HTTP/1.") || !target.starts_with('/') {
         return Err(Bad);
     }
-    let path = target.split('?').next().unwrap_or(target);
-    let mut r = Request { method, path, host: "", authorization: "", trusted: false, body: &[] };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let mut r = Request { method, path, query, host: "", authorization: "", trusted: false, body: &[] };
     let mut length = None;
     for line in lines {
         let (name, value) = line.split_once(':').ok_or(Bad)?;
         let value = value.trim();
         if name.eq_ignore_ascii_case("host") {
-            r.host = value.rsplit_once(':').map_or(value, |(h, _)| h);
+            r.host = match value.rsplit_once(':') {
+                // Not the end of an IPv6 address.
+                Some((h, port)) if !port.ends_with(']') => h,
+                _ => value,
+            };
         } else if name.eq_ignore_ascii_case("authorization") {
             r.authorization = value;
         } else if name.eq_ignore_ascii_case("x-airframes") {
@@ -100,6 +106,7 @@ mod tests {
         let want = Request {
             method: "PUT",
             path: "/api/v1/config",
+            query: "x",
             host: "airframes-8ad404.local",
             authorization: "Airframes a b",
             trusted: true,

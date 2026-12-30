@@ -22,26 +22,16 @@ on:
     paths:
       - "mini/**"
       - ".github/workflows/mini.yml"
-      # The crates the firmware shares with xng.
-      - "crates/xng-odid/**"
-      - "crates/xng-display/**"
-      - "crates/xng-wifi/**"
-      - "crates/xng-mode-rid-wifi/**"
-      - "crates/xng-mode-rid-nan/**"
-      - "crates/xng-mode-rid-bt/**"
+      # xng's decoders are in the firmware.
+      - "crates/**"
       - "Cargo.toml"
   pull_request:
     branches: [ "master" ]
     paths:
       - "mini/**"
       - ".github/workflows/mini.yml"
-      # The crates the firmware shares with xng.
-      - "crates/xng-odid/**"
-      - "crates/xng-display/**"
-      - "crates/xng-wifi/**"
-      - "crates/xng-mode-rid-wifi/**"
-      - "crates/xng-mode-rid-nan/**"
-      - "crates/xng-mode-rid-bt/**"
+      # xng's decoders are in the firmware.
+      - "crates/**"
       - "Cargo.toml"
   workflow_dispatch:
     inputs:
@@ -71,6 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       images: ${{ steps.plan.outputs.images }}
+      idf_images: ${{ steps.plan.outputs.idf_images }}
       tag: ${{ steps.plan.outputs.tag }}
       publish: ${{ steps.plan.outputs.publish }}
     steps:
@@ -108,7 +99,8 @@ jobs:
           {
             echo "tag=$tag"
             echo "publish=$publish"
-            echo "images=$(jq -c . mini/images.json)"
+            echo "images=$(jq -c 'map(select(.idf == null))' mini/images.json)"
+            echo "idf_images=$(jq -c 'map(select(.idf != null))' mini/images.json)"
           } >> "$GITHUB_OUTPUT"
 
   test:
@@ -172,9 +164,44 @@ jobs:
           path: mini/dist/*.bin
           if-no-files-found: error
 
+  # The ESP32-P4 with an RTL-SDR uses ESP-IDF, for its USB host and Ethernet.
+  build-idf:
+    name: ${{ matrix.image.image }}
+    needs: plan
+    runs-on: ubuntu-latest
+    container: espressif/idf:v5.5.7
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ${{ fromJSON(needs.plan.outputs.idf_images) }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      # Pinned: the standard library is built from source for this chip.
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: rust-src
+      - name: Install jq
+        run: command -v jq || (apt-get update -q && apt-get install -qy jq)
+      - name: Build the image
+        env:
+          IMAGE: ${{ matrix.image.image }}
+        run: |
+          . "$IDF_PATH/export.sh"
+          mini/build.sh "$IMAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xng-mini-${{ matrix.image.image }}
+          path: mini/dist/*.bin
+          if-no-files-found: error
+
   release:
     name: Publish release
-    needs: [plan, test, build]
+    needs: [plan, test, build, build-idf]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:

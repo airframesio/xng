@@ -4,10 +4,26 @@ How apps, the settings page and people set up and manage an Airframes decoder
 board. It is the same over USB serial, on the board's own setup network and on
 a network it has joined.
 
-`crates/xng-mini-core/src/api.rs` implements it, and
-`cargo run -p xng-mini-core --example board` runs it on your computer, without
-a board, for work on an app. `web/index.html` is the board's own page and a
-complete client.
+There are two kinds of board, told apart by `output` in
+[`system/info`](#systeminfo). Everything here is about both, except where it says
+otherwise:
+
+- **`lines`**: ESP32-C5, S3 and P4 boards that receive with their own radio or an
+  SX1262 and send raw frames for xng to decode.
+- **`messages`**: ESP32-P4 boards with an RTL-SDR, which decode by themselves. See
+  [Boards that decode](#boards-that-decode).
+
+To work on an app without a board, run one on your computer:
+
+```bash
+cargo run -p xng-mini-core --example board                # port 8088
+cargo run -p xng-mini-core --example board -- setup       # the same, in setup mode
+cargo run --release -p xng-mini-sdr --bin xng-mini-sdr-sim   # a board that decodes, port 8080
+```
+
+Their device password is `ABCD-EFGH-JKMN`. `web/index.html` is the settings page
+and a complete client. The code is `crates/xng-mini-core/src/api.rs` and
+`crates/xng-mini-sdr/src/http.rs`.
 
 ## Who may do what
 
@@ -36,7 +52,8 @@ device password. A board with a screen shows both; otherwise read the password
 over USB. Phones then open the page by themselves; the address is
 `http://192.168.4.1/`. The Wi-Fi and Bluetooth radios do not receive meanwhile.
 Setup ends with a restart, with the button again, or after 10 minutes without
-a request. A loss of power ends it too.
+a request. A loss of power ends it too. Boards that decode have Ethernet and no
+setup network.
 
 **Finding it afterwards.** Once it has joined a network, the board announces
 the multicast DNS service `_http._tcp` on port 80 with these TXT records:
@@ -59,7 +76,9 @@ do not know.
 page elsewhere cannot send. Use the board's address or its `.local` name:
 other `Host` names are refused. One request per connection, 4096 bytes at most.
 
-**USB serial.** One line per request, one line back, which starts with `@`:
+**USB serial.** One line per request, one line back, which starts with `@`.
+Opening or closing the port can restart a board: when no answer comes within 5
+seconds, send the request again.
 
 ```text
 GET /api/v1/key
@@ -185,3 +204,26 @@ nc airframes-8ad404.local 4164 | xng extern --format mini   # with wifi.stream o
 `lines` in the interface has the latest 24, as
 `{"seq": 12, "mode": "fanet", "line": "fanet rssi=-97 ..."}`; `seq` counts from
 the start of the board.
+
+## Boards that decode
+
+An ESP32-P4 with an RTL-SDR has no `radios` in `system/info`, `output` is
+`messages`, `mode` is always `network`, and `temperature_c`, `memory_free` and
+`clock_set` are added. Setup, the device password, signing and the USB lines are
+as above. These differ:
+
+- **`modes`** has no `radio` and `choices`; several `channels` can be given, up to
+  `max_channels`, and `needs` names an antenna or dongle beyond the usual.
+- **`config`** has no `wifi`. Up to 8 `jobs` take turns on the one tuner,
+  `dwell_seconds` each. Also `gain_tenths_db` (`null`: automatic), `ppm`,
+  `bias_tee`, `station`, `feed_airframes` and `udp`, a list of `host:port`. All
+  take effect at once.
+- **`status`** has `radio` (`searching`, `listening` or `error`, with `model`,
+  `mode` and `channels`) in place of `radios`, and `level_dbfs`, `cpu`, `lost` and
+  `feed`.
+- **`GET /api/v1/messages?since=<seq>&limit=<n>`** in place of `lines`: decoded
+  messages as `{"seq": 1, "message": {...}}`, in xng's own JSON.
+- **There is no settings page yet**; use an app or USB.
+
+Messages also go out on TCP 15550, as JSON lines in the format of acarsdec,
+dumpvdl2, dumphfdl or JAERO, and Mode S frames on TCP 30005 in Beast format.

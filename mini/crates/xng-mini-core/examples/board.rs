@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::time::Instant;
-use xng_mini_core::api::{own_host, Api, Board, Info, Request, Via};
-use xng_mini_core::{http, modes::Radio, Radios, Settings};
+use xng_mini_core::api::{Api, Board, Info, Request, Via};
+use xng_mini_core::{auth::own_host, http, modes::Radio, Radios, Settings};
 
 const PAGE: &str = include_str!("../../../web/index.html");
 

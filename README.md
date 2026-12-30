@@ -1103,9 +1103,10 @@ be tracked, and other frames are shown on their own.
 ### xng-mini: microcontroller receivers
 
 [xng-mini](mini/README.md) is firmware for ESP32-C5, ESP32-S3 and ESP32-P4
-boards, with an optional SX1262, that receives drone Remote ID and FANET and
-sends it to xng over USB serial. It is early, not yet run on real boards, and
-has its own versions and releases (`mini-v…`).
+boards. With their own radio or an SX1262 they receive drone Remote ID, FANET,
+ADS-L, Meshtastic and MeshCore and send it to xng over USB or Wi-Fi; an ESP32-P4
+with an RTL-SDR decodes ACARS, ADS-B, AIS and more by itself. It is early, has
+run on one board so far, and has its own versions and releases (`mini-v…`).
 
 ```bash
 (stty 115200 raw -echo; xng extern --format mini --http 0.0.0.0:8080) < /dev/ttyACM0

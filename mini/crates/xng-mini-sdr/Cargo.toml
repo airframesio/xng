@@ -1,0 +1,38 @@
+[package]
+name = "xng-mini-sdr"
+description = "xng's decoders for small devices with an RTL-SDR: one tuner, one JSON API, no OS assumed beyond Rust std"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+# xng's own decoders: a fix there reaches both.
+xng-types = { path = "../../../crates/xng-types" }
+xng-dsp = { path = "../../../crates/xng-dsp" }
+xng-mode-acars = { path = "../../../crates/xng-mode-acars" }
+xng-mode-adsb = { path = "../../../crates/xng-mode-adsb" }
+xng-mode-aero = { path = "../../../crates/xng-mode-aero" }
+xng-mode-ais = { path = "../../../crates/xng-mode-ais" }
+xng-mode-aprs = { path = "../../../crates/xng-mode-aprs" }
+xng-mode-atcs = { path = "../../../crates/xng-mode-atcs" }
+xng-mode-dsc = { path = "../../../crates/xng-mode-dsc" }
+xng-mode-eot = { path = "../../../crates/xng-mode-eot" }
+xng-mode-flex = { path = "../../../crates/xng-mode-flex" }
+xng-mode-hfdl = { path = "../../../crates/xng-mode-hfdl" }
+xng-mode-navtex = { path = "../../../crates/xng-mode-navtex" }
+xng-mode-pocsag = { path = "../../../crates/xng-mode-pocsag" }
+xng-mode-sarsat = { path = "../../../crates/xng-mode-sarsat" }
+xng-mode-sonde = { path = "../../../crates/xng-mode-sonde" }
+xng-mode-stdc = { path = "../../../crates/xng-mode-stdc" }
+xng-mode-uat = { path = "../../../crates/xng-mode-uat" }
+xng-mode-vdes = { path = "../../../crates/xng-mode-vdes" }
+xng-mode-vdl2 = { path = "../../../crates/xng-mode-vdl2" }
+xng-mini-core.workspace = true
+num-complex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+log = "0.4"

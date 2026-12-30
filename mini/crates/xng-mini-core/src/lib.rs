@@ -10,6 +10,7 @@
 extern crate alloc;
 
 pub mod api;
+pub mod auth;
 mod bluetooth;
 pub mod dns;
 mod hop;

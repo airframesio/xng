@@ -79,7 +79,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         let source = esp_hal::rng::TrngSource::new(p.RNG, p.ADC1);
         esp_hal::rng::Trng::try_new().expect("its source is on").read(&mut random);
         drop(source);
-        settings.key = xng_mini_core::api::new_key(random);
+        settings.key = xng_mini_core::auth::new_key(random);
         store.save(&settings);
     }
     let start = boot::take();
