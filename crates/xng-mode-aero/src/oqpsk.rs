@@ -41,6 +41,9 @@ const LOCK_MSE_HOLD: f32 = 0.65;
 const LOCK_QUAD_HOLD: f32 = 0.1;
 /// A held lock whose coarse estimate is further off than this is false.
 const LOCK_CFO_HZ: f64 = 4.0;
+/// The coarse search covers this far to either side of the channel, 2.3 ppm at
+/// 1545 MHz. Further off, the channel filter starts to cut into the signal.
+const MAX_CFO_HZ: f64 = 3_500.0;
 /// FFT length for coarse-CFO acquisition while unlocked (JAERO's coarse
 /// estimator also works on a 2^14 baseband spectrum).
 const ACQ_FFT: usize = 16_384;
@@ -309,10 +312,13 @@ impl OqpskDemod {
                     if self.acq_blocks >= 2 {
                         let res = self.fs / ACQ_FFT as f64;
                         let tone = (self.bit_rate / 2.0 / res).round() as i64;
-                        let range = (3_000.0 / res) as i64;
+                        // The whole window around the channel, wherever the
+                        // estimate is now: noise can't walk it away.
+                        let range = (2.0 * MAX_CFO_HZ / res) as i64;
+                        let at = (2.0 * self.nco_freq_hz / res).round() as i64;
                         let idx = |k: i64| k.rem_euclid(ACQ_FFT as i64) as usize;
                         let mut best = (f32::MIN, 0i64);
-                        for k in -range..=range {
+                        for k in -range - at..=range - at {
                             let mut s = 0.0f32;
                             for j in -1..=1 {
                                 s += self.acq_spec[idx(k - tone + j)]
@@ -761,5 +767,34 @@ mod demod_tests {
             let ber = rail_ber(&bits, &rx);
             assert!(ber < 0.001, "cfo={cfo}: BER {ber}");
         }
+    }
+
+    /// The search never leaves its window, so noise can't walk it away and the
+    /// carrier is found again when it comes back.
+    #[test]
+    fn finds_the_carrier_again_after_a_long_fade() {
+        let mut rng = Lcg(7);
+        let bits: Vec<u8> = (0..31_500).map(|_| rng.bit()).collect();
+        let check = |mut demod: OqpskDemod, cfo: f64, what: &str| {
+            demod.process(&modulate_oqpsk(&bits, CHANNEL_RATE_HR, cfo, 0.1), &mut Vec::new());
+            assert!(demod.locked() && (demod.nco_freq_hz - cfo).abs() < 5.0, "{what}, {cfo} Hz: at {} Hz", demod.nco_freq_hz);
+        };
+        for cfo in [-3_400.0, -2_000.0, 2_000.0, 3_400.0] {
+            check(OqpskDemod::new(CHANNEL_RATE_HR), cfo, "far off");
+        }
+        // Half a sample rate off, the squared signal looks as if on frequency.
+        for start in [6_000.0, -12_000.0, 24_000.0] {
+            let mut demod = OqpskDemod::new(CHANNEL_RATE_HR);
+            demod.nco_freq_hz = start;
+            check(demod, 30.0, "start");
+        }
+        let mut demod = OqpskDemod::new(CHANNEL_RATE_HR);
+        let mut noise = || (0..12).map(|_| rng.bit() as f32 - 0.5).sum::<f32>() * 0.02;
+        for _ in 0..60 {
+            let second: Vec<_> = (0..48_000).map(|_| Complex::new(noise(), noise())).collect();
+            demod.process(&second, &mut Vec::new());
+            assert!(demod.nco_freq_hz.abs() < MAX_CFO_HZ + 50.0);
+        }
+        check(demod, 30.0, "noise");
     }
 }
