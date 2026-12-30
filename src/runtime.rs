@@ -1098,11 +1098,12 @@ impl ModeChannel {
                 let frames = dec.process(iq);
                 let seen = frames.len() as u64;
                 let level = dec.level_dbfs();
-                let msgs = frames
+                let msgs: Vec<Message> = frames
                     .iter()
                     .map(|f| xng_mode_navtex::to_message(f, freq, level, prov.clone()))
                     .collect();
-                (msgs, seen, seen)
+                let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+                (msgs, seen, ok)
             }
             Self::Sonde(dec) => {
                 // Every sonde type (RS41, DFM, ...) decodes on the channel.
@@ -1768,6 +1769,21 @@ impl ModeChannel {
             out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
             return;
         }
+        if let Self::Navtex(dec) = self {
+            // A message cut short by the end of the recording.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_navtex::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let msgs: Vec<Message> = dec
+                .flush()
+                .iter()
+                .map(|f| xng_mode_navtex::to_message(f, freq, level, prov.clone()))
+                .collect();
+            let seen = msgs.len() as u64;
+            let ok = msgs.iter().filter(|m| m.decode.crc_ok).count() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
         if let Self::Flex(dec) = self {
             // Pages still waiting for a fragment when the recording ended.
             let freq = freqs[0];
@@ -2126,12 +2142,14 @@ async fn shutdown_signal() {
 pub(crate) fn spawn_interrupt_handler(stop: Arc<AtomicBool>, what: &'static str) {
     tokio::spawn(async move {
         shutdown_signal().await;
-        tracing::info!("interrupt received, stopping {what} (signal again to force quit)");
+        // Nothing before this may fail: in `xng ... 2>&1 | tee log`, Ctrl-C
+        // ends tee too, and the log has nowhere to go.
         stop.store(true, Ordering::Relaxed);
+        tracing::info!("interrupt received, stopping {what} (signal again to force quit)");
         // A session reading IQ from a quiet pipe is blocked in that read.
         xng_sdr::file::stop_stdin();
         shutdown_signal().await;
-        eprintln!("forced quit");
+        let _ = std::io::Write::write_all(&mut std::io::stderr(), b"forced quit\n");
         std::process::exit(130);
     });
 }

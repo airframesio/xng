@@ -76,6 +76,10 @@ jobs:
           # Install only the declared dependencies there.
           - { arch: armhf, platform: linux/arm/v7, image: 'debian:bookworm', apt: '--no-install-recommends' }
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: packaging
       - uses: actions/download-artifact@v4
         with:
           name: dist-linux-${{ matrix.arch }}
@@ -85,12 +89,14 @@ jobs:
         uses: docker/setup-qemu-action@v3
       - name: Install the .deb and run xng
         run: |
-          docker run --rm --platform ${{ matrix.platform }} -v "$PWD/dist:/dist" ${{ matrix.image }} sh -euxc '
+          docker run --rm --platform ${{ matrix.platform }} -v "$PWD/dist:/dist" -v "$PWD/packaging:/packaging:ro" ${{ matrix.image }} sh -euxc '
             apt-get update
             DEBIAN_FRONTEND=noninteractive apt-get install -y ${{ matrix.apt }} /dist/*.deb
             xng --version
             xng devices
             mkdir /t && tar -C /t -xzf /dist/*.tar.gz && /t/*/xng --version
+            sh /packaging/check-libfobos.sh xng /usr/lib/xng/libfobos.so.0
+            sh /packaging/check-libfobos.sh /t/*/xng /t/*/libfobos.so.0
           '
 
   # Pull requests that change this workflow build these too (nothing is
@@ -152,13 +158,18 @@ jobs:
       - name: Build (Windows)
         if: matrix.windows
         run: cargo build --release --features sherpa
+      # libfobos, which xng loads at run time for a Fobos SDR.
+      - name: Build libfobos
+        shell: bash
+        run: packaging/build-libfobos.sh target/libfobos
       - name: Package zip (Windows)
         if: matrix.windows
         shell: bash
         run: |
           PKG=xng-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir -p dist/${PKG}
-          cp target/release/xng.exe README.md LICENSE-MIT LICENSE-APACHE dist/${PKG}/
+          cp target/release/xng.exe README.md LICENSE-MIT LICENSE-APACHE target/libfobos/* dist/${PKG}/
+          sh packaging/check-libfobos.sh dist/${PKG}/xng.exe fobos.dll
           (cd dist && 7z a ${PKG}.zip ${PKG})
           rm -r dist/${PKG}
       - name: Package tarball
@@ -166,7 +177,8 @@ jobs:
         run: |
           PKG=xng-${GITHUB_REF_NAME}-${{ matrix.target }}
           mkdir -p dist/${PKG}
-          cp target/release/xng README.md LICENSE-MIT LICENSE-APACHE dist/${PKG}/
+          cp target/release/xng README.md LICENSE-MIT LICENSE-APACHE target/libfobos/* dist/${PKG}/
+          sh packaging/check-libfobos.sh dist/${PKG}/xng "/dist/${PKG}/libfobos.0.dylib"
           tar -C dist -czf dist/${PKG}.tar.gz ${PKG}
           rm -r dist/${PKG}
       - uses: actions/upload-artifact@v4
@@ -244,7 +256,9 @@ jobs:
 
           Binaries are built with SoapySDR plus the native Airspy backends;
           they need `libsoapysdr` (and `libairspy`/`libairspyhf` for native
-          Airspy) at runtime — the .deb declares these. Multi-arch Docker
+          Airspy) at runtime — the .deb declares these. For the RigExpert
+          Fobos SDR they carry its library, libfobos (LGPL-2.1): keep it
+          beside `xng` when you move the binary. Multi-arch Docker
           images (amd64/arm64/armv7) are published to
           `ghcr.io/airframesio/xng` for the same tag.
 

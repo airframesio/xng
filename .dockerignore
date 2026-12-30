@@ -12,6 +12,9 @@ docs
 bench
 packaging
 !packaging/docker
+!packaging/build-libfobos.sh
+!packaging/check-libfobos.sh
+!packaging/libfobos
 Dockerfile
 .dockerignore
 flake.nix

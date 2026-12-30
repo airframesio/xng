@@ -128,7 +128,8 @@ serves five carriers.
 
 ## Outputs and feeding
 
-Every mode and command shares one output set: pretty console, JSON/JSONL,
+Every mode, and every command that decodes (not `survey`, `scan` and `tui`),
+shares one output set: pretty console, JSON/JSONL,
 acarsdec-compatible UDP, Airframes feeding, Prometheus `/metrics`,
 SBS/Beast (Mode S), NMEA AIVDM (AIS), MQTT, ZMQ and live figures on a
 display ([DISPLAYS.md](notes/DISPLAYS.md)). Airframes feeding

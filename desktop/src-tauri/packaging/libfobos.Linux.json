@@ -1,0 +1,15 @@
+{
+  "bundle": {
+    "linux": {
+      "deb": {
+        "depends": ["libsoapysdr0.8", "libairspy0", "libairspyhf1", "libusb-1.0-0"],
+        "files": {
+          "/usr/lib/xng-desktop/libfobos.so.0": "target/libfobos/libfobos.so.0",
+          "/usr/share/doc/xng-desktop/LICENSE-libfobos.txt": "target/libfobos/LICENSE-libfobos.txt",
+          "/usr/lib/udev/rules.d/70-xng-desktop-fobos-sdr.rules": "../../packaging/libfobos/70-xng-fobos-sdr.rules"
+        },
+        "postInstallScript": "../../packaging/libfobos/postinst"
+      }
+    }
+  }
+}

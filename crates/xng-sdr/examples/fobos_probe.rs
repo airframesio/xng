@@ -104,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    println!("libfobos {}", fobos::lib_version());
+    println!("libfobos {}", fobos::lib_version()?);
     let found = fobos::enumerate()?;
     println!("{} Fobos SDR(s): {}", found.len(), found.join(", "));
     let gain = FobosGain::from_stages(lna, vga);

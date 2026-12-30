@@ -260,6 +260,11 @@ fi
 if [ -f bench/data/navtex_62500.cs16 ]; then
   navtex=$(count bench/data/navtex_62500.cs16 cs16 navtex 62500 516000 518000)
   check navtex_offair "$navtex"
+  check_max navtex_offair_max "$navtex"
+  navtex_text=$("$XNG" decode bench/data/navtex_62500.cs16 -f cs16 -m navtex -r 62500 \
+    -c 516000 --channels 518000 --json 2>/dev/null |
+    grep -c 'SHOAL LT H LLNR 6894) TRLB MISSING\.\\n2\. CANCEL AT TIME//100400Z SEP 20//"' || true)
+  check navtex_offair_text "$navtex_text"
 else
   echo "skip: bench/data/navtex_62500.cs16 not present (release asset)"
 fi

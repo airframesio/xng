@@ -164,11 +164,11 @@ Two entry points:
   any capture rate ≥ `CHANNEL_RATE` (a non-integer multiple is resampled by the
   DDC); `freq_offset_hz` is the FLEX channel center relative to the capture
   center; `baud` must be **1600** (the only rate this 2-level core supports) or
-  `new` returns `Err`. `process(iq)` feeds the DDC + demod, accumulates the
-  channel's bit history (re-scanning from a small overlap before the last scan
-  point so a Sync 1 straddling a chunk boundary is still found), and emits
-  `FlexFrame`s as frames decode. Dedups by `capcode|cycle|frame|kind|
-  long_address|text` so a growing buffer does not re-emit the same page. When
+  `new` returns `Err`. `process(iq)` feeds the DDC + demod, scans the new
+  data plus one frame before it (so a frame straddling a chunk boundary is still
+  found), emits `FlexFrame`s as frames decode, and then drops all but that one
+  frame, so memory stays bounded. Pages found twice in the overlap are dropped by
+  `capcode|cycle|frame|kind|long_address|text`, remembered for 10 s. When
   `input_rate == CHANNEL_RATE` and offset is 0 the DDC is skipped (IQ is already
   channelized).
 - `decode_bits(bits, baud)` — the verified bit→message core (in `lib.rs`): finds

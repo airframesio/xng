@@ -380,7 +380,8 @@ struct OutputOpts {
     /// Rotate live figures (messages, aircraft, nearest, vessels, drones,
     /// latest) over a screen, e.g. a Divoom Timebox-Evo:
     /// "driver=timebox-evo,address=11:22:33:44:55:66",
-    /// or port= or tcp=HOST:PORT instead of address=.
+    /// or port= or tcp=HOST:PORT instead of address=. A Divoom Pixoo 64 is
+    /// "driver=pixoo-64,address=192.168.1.50".
     /// Also brightness=0-100, show=aircraft+latest, seconds=8. Repeatable;
     /// see `xng display` to list, find and try displays
     #[arg(long, value_name = "DISPLAY")]
@@ -591,7 +592,7 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr/fobos; add backend=soapy to override).
+        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr; fobos is on by default; add backend=soapy to override).
         /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
         /// are native too when built with --features bladerf/pluto/usrp.
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency
@@ -843,7 +844,7 @@ fn init_logging(verbose: u8) {
     // Colour only for a terminal: a program that launches xng and reads its
     // stderr (HFDL Observer) gets plain lines to log and match on.
     let ansi = std::io::IsTerminal::is_terminal(&std::io::stderr()) && std::env::var_os("NO_COLOR").is_none();
-    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).init();
+    tracing_subscriber::fmt().with_env_filter(filter).with_ansi(ansi).with_writer(std::io::stderr).log_internal_errors(false).init();
 }
 
 /// Parse the command line, set up logging and the decode pool, and run the

@@ -1,5 +1,10 @@
-//! Native RigExpert Fobos SDR capture via libfobos (LGPL-2.1 library, linked
-//! dynamically; the FFI declarations below are transcribed from fobos.h).
+//! Native RigExpert Fobos SDR capture via libfobos (an LGPL-2.1 library;
+//! the FFI declarations below are transcribed from fobos.h).
+//!
+//! libfobos is loaded at run time, so building xng needs nothing of it and
+//! one xng binary serves machines with and without it. The release packages
+//! carry a copy beside xng ([`library_candidates`] has the places searched).
+//! It is loaded only when a Fobos SDR is plugged in or asked for by name.
 //!
 //! Direct FFI, so a Fobos works without SoapySDR and SoapyFobosSDR. The
 //! radio is a 14-bit, two-ADC receiver on USB 3: a MAX2830 zero-IF tuner
@@ -38,7 +43,8 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod ffi {
@@ -50,13 +56,44 @@ mod ffi {
 
     pub type RxCb = unsafe extern "C" fn(buf: *mut c_float, buf_length: u32, ctx: *mut c_void);
 
-    extern "C" {
-        pub fn fobos_rx_get_api_info(lib_version: *mut c_char, drv_version: *mut c_char) -> c_int;
-        pub fn fobos_rx_get_device_count() -> c_int;
-        pub fn fobos_rx_list_devices(serials: *mut c_char) -> c_int;
-        pub fn fobos_rx_open(out_dev: *mut *mut Device, index: u32) -> c_int;
-        pub fn fobos_rx_close(dev: *mut Device) -> c_int;
-        pub fn fobos_rx_get_board_info(
+    /// Declares libfobos's functions: a table of pointers filled from the
+    /// loaded library, and a function of the same name for each that calls
+    /// through it.
+    macro_rules! library {
+        ($(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty;)*) => {
+            #[derive(Debug)]
+            pub struct Api {
+                $($name: unsafe extern "C" fn($($ty),*) -> $ret,)*
+            }
+
+            impl Api {
+                /// The functions of `lib`, or which one it lacks.
+                ///
+                /// # Safety
+                /// `lib` must be libfobos, and stay loaded while the result
+                /// is in use.
+                pub unsafe fn resolve(lib: &libloading::Library) -> Result<Self, String> {
+                    Ok(Self {
+                        $($name: *lib
+                            .get(concat!(stringify!($name), "\0").as_bytes())
+                            .map_err(|e| format!("it has no {}: {e}", stringify!($name)))?,)*
+                    })
+                }
+            }
+
+            $(pub unsafe fn $name($($arg: $ty),*) -> $ret {
+                (super::loaded().$name)($($arg),*)
+            })*
+        };
+    }
+
+    library! {
+        fn fobos_rx_get_api_info(lib_version: *mut c_char, drv_version: *mut c_char) -> c_int;
+        fn fobos_rx_get_device_count() -> c_int;
+        fn fobos_rx_list_devices(serials: *mut c_char) -> c_int;
+        fn fobos_rx_open(out_dev: *mut *mut Device, index: u32) -> c_int;
+        fn fobos_rx_close(dev: *mut Device) -> c_int;
+        fn fobos_rx_get_board_info(
             dev: *mut Device,
             hw_revision: *mut c_char,
             fw_version: *mut c_char,
@@ -64,22 +101,137 @@ mod ffi {
             product: *mut c_char,
             serial: *mut c_char,
         ) -> c_int;
-        pub fn fobos_rx_set_frequency(dev: *mut Device, value: c_double, actual: *mut c_double) -> c_int;
-        pub fn fobos_rx_set_direct_sampling(dev: *mut Device, enabled: c_uint) -> c_int;
-        pub fn fobos_rx_set_lna_gain(dev: *mut Device, value: c_uint) -> c_int;
-        pub fn fobos_rx_set_vga_gain(dev: *mut Device, value: c_uint) -> c_int;
-        pub fn fobos_rx_set_samplerate(dev: *mut Device, value: c_double, actual: *mut c_double) -> c_int;
-        pub fn fobos_rx_read_async(
-            dev: *mut Device,
-            cb: RxCb,
-            ctx: *mut c_void,
-            buf_count: u32,
-            buf_length: u32,
-        ) -> c_int;
-        pub fn fobos_rx_cancel_async(dev: *mut Device) -> c_int;
-        pub fn fobos_rx_set_clk_source(dev: *mut Device, value: c_int) -> c_int;
-        pub fn fobos_rx_error_name(error: c_int) -> *const c_char;
+        fn fobos_rx_set_frequency(dev: *mut Device, value: c_double, actual: *mut c_double) -> c_int;
+        fn fobos_rx_set_direct_sampling(dev: *mut Device, enabled: c_uint) -> c_int;
+        fn fobos_rx_set_lna_gain(dev: *mut Device, value: c_uint) -> c_int;
+        fn fobos_rx_set_vga_gain(dev: *mut Device, value: c_uint) -> c_int;
+        fn fobos_rx_set_samplerate(dev: *mut Device, value: c_double, actual: *mut c_double) -> c_int;
+        fn fobos_rx_read_async(dev: *mut Device, cb: RxCb, ctx: *mut c_void, buf_count: u32, buf_length: u32) -> c_int;
+        fn fobos_rx_cancel_async(dev: *mut Device) -> c_int;
+        fn fobos_rx_set_clk_source(dev: *mut Device, value: c_int) -> c_int;
+        fn fobos_rx_error_name(error: c_int) -> *const c_char;
     }
+}
+
+/// The library's file name.
+#[cfg(target_os = "windows")]
+const LIB_NAME: &str = "fobos.dll";
+#[cfg(target_os = "macos")]
+const LIB_NAME: &str = "libfobos.0.dylib";
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const LIB_NAME: &str = "libfobos.so.0";
+
+/// Names the library file to load, in place of every other place searched.
+const LIB_ENV: &str = "XNG_FOBOS_LIB";
+
+/// Where libfobos may be, best first: `XNG_FOBOS_LIB` alone when it is set;
+/// else the copy that came with xng (beside the program in the tarballs and
+/// the Windows builds, `lib/xng` or `lib/xng-desktop` next to its `bin` in
+/// the .debs and the Docker image, `Frameworks` in the macOS app), then an
+/// installed one.
+fn library_candidates() -> Vec<PathBuf> {
+    if let Some(p) = std::env::var_os(LIB_ENV).filter(|p| !p.is_empty()) {
+        return vec![p.into()];
+    }
+    let mut v = Vec::new();
+    let exe = std::env::current_exe();
+    // Resolved, so that a link to xng in some bin folder still finds it.
+    #[cfg(unix)]
+    let exe = exe.and_then(|p| p.canonicalize());
+    if let Some(dir) = exe.ok().as_deref().and_then(Path::parent) {
+        v.push(dir.join(LIB_NAME));
+        #[cfg(unix)]
+        if let Some(up) = dir.parent() {
+            #[cfg(target_os = "macos")]
+            v.push(up.join("Frameworks").join(LIB_NAME));
+            for sub in ["lib/xng", "lib/xng-desktop"] {
+                v.push(up.join(sub).join(LIB_NAME));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    for dir in ["/opt/homebrew/lib", "/usr/local/lib"] {
+        v.push(Path::new(dir).join(LIB_NAME));
+    }
+    // By name: the system's library folders. (Not on Windows, where that
+    // search has no folder of its own for installed libraries.)
+    #[cfg(unix)]
+    v.push(LIB_NAME.into());
+    #[cfg(all(unix, not(target_os = "macos")))]
+    v.push(Path::new("/usr/local/lib").join(LIB_NAME));
+    v
+}
+
+fn load_library(path: &Path) -> Result<libloading::Library, libloading::Error> {
+    #[cfg(windows)]
+    if path.components().count() > 1 {
+        use libloading::os::windows::{
+            LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, Library,
+        };
+        // fobos.dll needs the libusb-1.0.dll in its own folder.
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS;
+        // Windows takes the first flag only with a full path.
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+        // SAFETY: as below.
+        return unsafe { Library::load_with_flags(path, flags) }.map(Into::into);
+    }
+    // SAFETY: runs the library's initialisers, as linking against it would;
+    // libfobos and libusb have none that need care.
+    unsafe { libloading::Library::new(path) }
+}
+
+fn load() -> Result<ffi::Api, String> {
+    let mut problems = Vec::new();
+    for path in library_candidates() {
+        // Not there is the usual case; anything else is worth reporting.
+        if path.components().count() > 1 && !path.exists() {
+            if std::env::var_os(LIB_ENV).is_some_and(|p| !p.is_empty()) {
+                problems.push(format!("{LIB_ENV}: {} does not exist", path.display()));
+            }
+            continue;
+        }
+        match load_library(&path) {
+            Ok(lib) => match unsafe { ffi::Api::resolve(&lib) } {
+                Ok(api) => {
+                    tracing::debug!("fobos: loaded {}", path.display());
+                    // Its functions are called for the rest of the
+                    // process's life.
+                    std::mem::forget(lib);
+                    return Ok(api);
+                }
+                Err(e) => problems.push(format!("{}: {e}", path.display())),
+            },
+            Err(e) => problems.push(format!("{}: {e}", path.display())),
+        }
+    }
+    let why = if problems.is_empty() { String::new() } else { format!(" ({})", problems.join("; ")) };
+    Err(format!(
+        "libfobos, the Fobos SDR's library, could not be loaded{why}. The xng release packages include it as \
+         {LIB_NAME}: keep that file beside the xng program, or build it from https://github.com/rigexpert/libfobos \
+         and name it with {LIB_ENV}"
+    ))
+}
+
+fn api() -> &'static Result<ffi::Api, String> {
+    static API: OnceLock<Result<ffi::Api, String>> = OnceLock::new();
+    API.get_or_init(|| {
+        let api = load();
+        if api.is_ok() {
+            library_chatter_to_stderr();
+        }
+        api
+    })
+}
+
+/// Load libfobos, or say why it cannot be. Everything public here that
+/// reaches the library goes through this first.
+pub fn require() -> Result<(), SdrError> {
+    api().as_ref().map(|_| ()).map_err(|e| SdrError::Device(e.clone()))
+}
+
+/// The loaded library, for the calls in [`ffi`].
+fn loaded() -> &'static ffi::Api {
+    api().as_ref().expect("require() comes before any libfobos call")
 }
 
 /// The tuner path's range (libfobos's band plan, which works in whole MHz).
@@ -157,13 +309,14 @@ fn cstr(buf: &[c_char]) -> String {
     unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().trim().to_owned()
 }
 
-/// libfobos's version line, e.g. `2.4.1 Jun 18 2026 12:00:00` (linkage smoke
-/// test; works without hardware).
-pub fn lib_version() -> String {
+/// libfobos's version line, e.g. `2.4.1 Jun 18 2026 12:00:00` (works
+/// without hardware).
+pub fn lib_version() -> Result<String, SdrError> {
+    require()?;
     let mut lib = [0 as c_char; INFO_LEN];
     let mut drv = [0 as c_char; INFO_LEN];
     unsafe { ffi::fobos_rx_get_api_info(lib.as_mut_ptr(), drv.as_mut_ptr()) };
-    cstr(&lib)
+    Ok(cstr(&lib))
 }
 
 fn error_name(ret: c_int) -> String {
@@ -184,8 +337,63 @@ fn check(what: &str, ret: c_int) -> Result<(), SdrError> {
 /// (the index `fobos_rx_open` takes). A unit that could not be opened to
 /// read its serial (permissions, or in use) is listed as `XXXXXXXXXXXX`,
 /// the library's placeholder.
+///
+/// Without a Fobos SDR on the USB bus this does not touch libfobos. One
+/// that is there but cannot be used (no library, or firmware libfobos does
+/// not speak to) is reported in the log, once each, and not listed.
 pub fn enumerate() -> Result<Vec<String>, SdrError> {
-    list_devices().map(|l| l.serials)
+    static FIRMWARE: std::sync::Once = std::sync::Once::new();
+    static LIBRARY: std::sync::Once = std::sync::Once::new();
+    let on_bus = on_usb();
+    if let Some(bus) = &on_bus {
+        if bus.other_firmware > 0 {
+            FIRMWARE.call_once(|| {
+                tracing::warn!(
+                    "a Fobos SDR is connected with firmware libfobos cannot use (RigExpert's \"agile\" firmware has \
+                     a library of its own). Load the regular firmware to use it here"
+                )
+            });
+        }
+        if bus.usable == 0 {
+            return Ok(Vec::new());
+        }
+    }
+    match require() {
+        Ok(()) => list_devices().map(|l| l.serials),
+        Err(e) => {
+            if on_bus.is_some() {
+                LIBRARY.call_once(|| tracing::warn!("a Fobos SDR is connected, but {e}"));
+            }
+            Ok(Vec::new())
+        }
+    }
+}
+
+const USB_VENDOR: u16 = 0x16d0;
+const USB_PRODUCT: u16 = 0x132e;
+/// The USB device release libfobos accepts: the regular firmware's.
+const USB_RELEASE: u16 = 0x0000;
+
+struct OnUsb {
+    usable: usize,
+    other_firmware: usize,
+}
+
+/// The Fobos SDRs on the USB bus, read without libfobos. `None` when the
+/// bus cannot be read, or when `XNG_FOBOS_LIB` names a library: then that
+/// library is asked instead.
+fn on_usb() -> Option<OnUsb> {
+    use nusb::MaybeFuture;
+    if std::env::var_os(LIB_ENV).is_some_and(|p| !p.is_empty()) {
+        return None;
+    }
+    let mut n = OnUsb { usable: 0, other_firmware: 0 };
+    for d in nusb::list_devices().wait().ok()? {
+        if (d.vendor_id(), d.product_id()) == (USB_VENDOR, USB_PRODUCT) {
+            if d.device_version() == USB_RELEASE { n.usable += 1 } else { n.other_firmware += 1 }
+        }
+    }
+    Some(n)
 }
 
 /// The library's device list: serials by index, and how many devices it
@@ -196,7 +404,7 @@ struct DeviceList {
 }
 
 fn list_devices() -> Result<DeviceList, SdrError> {
-    library_chatter_to_stderr();
+    require()?;
     let count = unsafe { ffi::fobos_rx_get_device_count() };
     if count <= 0 {
         return Ok(DeviceList { serials: Vec::new(), count: 0 });
@@ -533,7 +741,7 @@ impl FobosIqSource {
         check_freq(cfg.input, cfg.center_freq_hz)?;
         let rate = check_rate(cfg.input, cfg.sample_rate)?;
         crate::check_ppm("fobos", cfg.ppm)?;
-        library_chatter_to_stderr();
+        require()?;
 
         let index = match &cfg.serial {
             Some(sn) => index_of(&list_devices()?, sn)?,
@@ -804,10 +1012,18 @@ fn health(s: &StreamStats) -> StreamHealth {
 mod tests {
     use super::*;
 
+    // CI has a job with libfobos installed, which names it in XNG_FOBOS_LIB,
+    // and one without.
     #[test]
-    fn linkage_and_enumeration_work_without_hardware() {
-        let v = lib_version();
-        assert!(v.starts_with(|c: char| c.is_ascii_digit()), "{v}");
+    fn the_library_loads_and_lists_without_hardware() {
+        match lib_version() {
+            Ok(v) => assert!(v.starts_with(|c: char| c.is_ascii_digit()), "{v}"),
+            Err(e) => {
+                assert!(std::env::var_os(LIB_ENV).is_none(), "{e}");
+                assert!(e.to_string().contains(LIB_NAME), "{e}");
+            }
+        }
+        // No library is no Fobos SDRs, not an error.
         enumerate().expect("enumerate");
     }
 
@@ -829,6 +1045,9 @@ mod tests {
     fn opening_without_a_radio_says_so() {
         if !enumerate().unwrap().is_empty() {
             return; // a real unit is attached: nothing to check here
+        }
+        if require().is_err() {
+            return; // the message is then load()'s, checked above
         }
         let cfg = FobosConfig {
             serial: None,

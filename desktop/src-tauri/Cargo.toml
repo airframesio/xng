@@ -1,7 +1,7 @@
 [package]
 name = "xng-desktop"
 description = "xng desktop app: the xng multi-mode SDR decoder with a live map, message browser and spectrum"
-version = "0.46.1"
+version = "0.47.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/airframesio/xng"
@@ -22,12 +22,14 @@ name = "xng-desktop"
 path = "src/main.rs"
 
 [features]
-default = ["soapy"]
+default = ["soapy", "fobos"]
 # Same SDR backends as the CLI.
 soapy = ["xng/soapy"]
 airspy = ["xng/airspy"]
 airspyhf = ["xng/airspyhf"]
 rtlsdr = ["xng/rtlsdr"]
+# Loads libfobos at run time; the installers carry it (see desktop.yml).
+fobos = ["xng/fobos"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

@@ -2372,6 +2372,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-kit-sys"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06d3a048d09fbb6597dbf7c69f40d14df4a49487db1487191618c893fc3b1c26"
+dependencies = [
+ "core-foundation-sys",
+ "mach2",
+]
+
+[[package]]
 name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2792,6 +2802,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "mach2"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a1b95cd5421ec55b445b5ae102f5ea0e768de1f82bd3001e11f426c269c3aea"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "markup5ever"
 version = "0.39.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3061,6 +3080,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cabcc654086861f9e1bc5115258de62ef92c79b20f4615a1b0cc57c4e82027d4"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "nusb"
+version = "0.2.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2df4e0fe9f44010e2093d0f235c57d2158a0a0992f04bb84994f4f67059c3159"
+dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
+ "futures-core",
+ "io-kit-sys",
+ "js-sys",
+ "linux-raw-sys",
+ "log",
+ "once_cell",
+ "rustix",
+ "slab",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6984,7 +7025,7 @@ dependencies = [
 
 [[package]]
 name = "xng"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7066,7 +7107,7 @@ dependencies = [
 
 [[package]]
 name = "xng-acars"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "base64 0.22.1",
  "crc",
@@ -7079,7 +7120,7 @@ dependencies = [
 
 [[package]]
 name = "xng-desktop"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -7101,11 +7142,11 @@ dependencies = [
 
 [[package]]
 name = "xng-display"
-version = "0.46.1"
+version = "0.47.0"
 
 [[package]]
 name = "xng-dsp"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "crc",
  "num-complex",
@@ -7114,7 +7155,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-acars"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7126,7 +7167,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-adsb"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7137,7 +7178,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-adsl"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7149,7 +7190,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-aero"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7164,7 +7205,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-airband"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7178,7 +7219,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-ais"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7189,7 +7230,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-aprs"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7201,7 +7242,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-atcs"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7213,7 +7254,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-atv"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7225,7 +7266,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-ble5"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7239,7 +7280,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-bluetooth"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7251,7 +7292,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dme"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7263,7 +7304,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-droneid"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7275,7 +7316,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dronelink"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7287,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dronerf"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7300,7 +7341,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-dsc"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7312,7 +7353,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-eot"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7324,7 +7365,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-flex"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7336,7 +7377,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-fpv"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7348,7 +7389,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-ft8"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7362,7 +7403,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-hfdl"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7375,7 +7416,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-iridium"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "crc",
@@ -7391,7 +7432,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-itc"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7402,7 +7443,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-lora"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "aes",
  "base64 0.22.1",
@@ -7420,7 +7461,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-navaid"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7433,7 +7474,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-navtex"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7445,7 +7486,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-pocsag"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7457,7 +7498,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-rid-bt"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7470,7 +7511,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-rid-nan"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -7478,7 +7519,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-rid-wifi"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7493,7 +7534,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-sarsat"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7506,7 +7547,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-sonde"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7519,7 +7560,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-stdc"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7532,7 +7573,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-time"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7544,7 +7585,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-uat"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7556,7 +7597,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-vdes"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7567,7 +7608,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-vdl2"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7580,7 +7621,7 @@ dependencies = [
 
 [[package]]
 name = "xng-mode-wspr"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "num-complex",
@@ -7594,7 +7635,7 @@ dependencies = [
 
 [[package]]
 name = "xng-odid"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7604,10 +7645,11 @@ dependencies = [
 
 [[package]]
 name = "xng-sdr"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "libloading 0.8.9",
  "num-complex",
+ "nusb",
  "pkg-config",
  "soapysdr",
  "thiserror 2.0.21",
@@ -7616,7 +7658,7 @@ dependencies = [
 
 [[package]]
 name = "xng-types"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "serde",
@@ -7626,7 +7668,7 @@ dependencies = [
 
 [[package]]
 name = "xng-wifi"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "chrono",
  "libc",
@@ -7635,7 +7677,7 @@ dependencies = [
 
 [[package]]
 name = "xng-wifi-ofdm"
-version = "0.46.1"
+version = "0.47.0"
 dependencies = [
  "num-complex",
  "rustfft",

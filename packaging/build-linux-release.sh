@@ -29,7 +29,7 @@ SUDO=; [ "$(id -u)" -ne 0 ] && SUDO=sudo
 export DEBIAN_FRONTEND=noninteractive
 
 HOST_ARCH=$(dpkg --print-architecture)
-LIBS="libsoapysdr-dev libairspy-dev libairspyhf-dev"
+LIBS="libsoapysdr-dev libairspy-dev libairspyhf-dev libusb-1.0-0-dev"
 $SUDO apt-get update
 $SUDO apt-get install -y --no-install-recommends \
   build-essential ca-certificates curl unzip git pkg-config clang libclang-dev cmake dpkg-dev file
@@ -62,6 +62,7 @@ else
   export CXX_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-g++
   export AR_armv7_unknown_linux_gnueabihf=arm-linux-gnueabihf-ar
   export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+  export LIBFOBOS_CC=arm-linux-gnueabihf-gcc
   export PKG_CONFIG_ALLOW_CROSS=1
   export PKG_CONFIG_LIBDIR=/usr/lib/arm-linux-gnueabihf/pkgconfig:/usr/share/pkgconfig
   export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="--target=arm-linux-gnueabihf --sysroot=/usr/arm-linux-gnueabihf -idirafter /usr/include"
@@ -87,13 +88,17 @@ if [ "$(printf '%s\nGLIBC_2.35\n' "$NEED" | sort -V | tail -1)" != GLIBC_2.35 ];
   exit 1
 fi
 
+# libfobos, which xng loads at run time for a Fobos SDR.
+LIBFOBOS_DIR=$PWD/target/libfobos-$ARCH
+packaging/build-libfobos.sh "$LIBFOBOS_DIR"
+
 mkdir -p dist
 PKG=xng-${TAG}-${TARGET}
 rm -rf "dist/$PKG" && mkdir -p "dist/$PKG"
-cp "$BIN" README.md LICENSE-MIT LICENSE-APACHE "dist/$PKG/"
+cp "$BIN" README.md LICENSE-MIT LICENSE-APACHE "$LIBFOBOS_DIR"/* packaging/libfobos/70-xng-fobos-sdr.rules "dist/$PKG/"
 tar -C dist -czf "dist/$PKG.tar.gz" "$PKG"
 rm -r "dist/$PKG"
 
-XNG_BIN=$BIN DEB_ARCH=$ARCH ./build_deb_package.sh
+XNG_BIN=$BIN DEB_ARCH=$ARCH LIBFOBOS_DIR=$LIBFOBOS_DIR ./build_deb_package.sh
 cp "build/xng-${VERSION}-${ARCH}.deb" dist/
 ls -l dist

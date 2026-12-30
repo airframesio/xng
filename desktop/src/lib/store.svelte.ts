@@ -29,6 +29,12 @@ const SETTINGS_KEY = "xng.settings.v1";
 
 export type SourceKind = "device" | "file" | "station" | "extern";
 
+/** The pixel display setting, which two forms offer. */
+export const DISPLAY = {
+  example: "driver=timebox-evo,address=11:22:33:44:55:66",
+  help: "Shows live figures on a paired Divoom Timebox-Evo. Its address is in the Bluetooth settings; on Windows use tcp=host:port instead. A Divoom Pixoo 64 on Wi-Fi is driver=pixoo-64,address=192.168.1.50.",
+};
+
 /** Everything the setup form holds, as the strings the user typed. */
 export interface Settings {
   sourceKind: SourceKind;

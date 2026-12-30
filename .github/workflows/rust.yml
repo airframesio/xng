@@ -78,7 +78,10 @@ jobs:
     - name: Build
       run: cargo build --release --features airspy,airspyhf,sherpa
     - name: Build Debian package
-      run: ./build_deb_package.sh
+      run: |
+        sudo apt-get install -y --no-install-recommends libusb-1.0-0-dev cmake
+        packaging/build-libfobos.sh target/libfobos
+        LIBFOBOS_DIR=target/libfobos ./build_deb_package.sh
     - uses: actions/upload-artifact@v4
       with:
         name: xng-debian-package-latest
@@ -109,10 +112,9 @@ jobs:
   # bladerf, pluto, usrp, rtlsdr, fobos) only reach xng-sdr and the crates that
   # depend on it; every other crate builds exactly as in the `test` job, so only
   # those are tested again here. The release builds leave hackrf, limesdr,
-  # bladerf, pluto, usrp, rtlsdr and fobos out, so the packages need no
-  # libhackrf, LimeSuite, libbladeRF, libiio, UHD, librtlsdr or libfobos.
-  # sdrplay links nothing (SDRplay's API is loaded at run time), so it needs
-  # no package.
+  # bladerf, pluto, usrp and rtlsdr out, so the packages need no
+  # libhackrf, LimeSuite, libbladeRF, libiio, UHD or librtlsdr. sdrplay and
+  # fobos link nothing (their libraries are loaded at run time).
   test-airspy:
     runs-on: ubuntu-latest
     steps:
@@ -122,14 +124,11 @@ jobs:
         sudo apt-get update || echo "::warning::apt-get update failed; installing from the image's package lists"
         sudo apt-get install -y --no-install-recommends libsoapysdr-dev libairspy-dev libairspyhf-dev libhackrf-dev liblimesuite-dev \
           libbladerf-dev libiio-dev libuhd-dev librtlsdr-dev libusb-1.0-0-dev cmake
-    # No distribution packages libfobos: build the commit the backend was
-    # written against (v2.4.1).
+    # The library the packages carry; its tests load it from here.
     - name: Build libfobos
       run: |
-        git init -q "$RUNNER_TEMP/libfobos" && cd "$RUNNER_TEMP/libfobos"
-        git fetch -q --depth 1 https://github.com/rigexpert/libfobos 1e0fab3d361ee553faa88f67d2ef0ae502483151
-        git checkout -q FETCH_HEAD
-        cmake -B build && cmake --build build && sudo cmake --install build && sudo ldconfig
+        packaging/build-libfobos.sh "$RUNNER_TEMP/libfobos"
+        echo "XNG_FOBOS_LIB=$RUNNER_TEMP/libfobos/libfobos.so.0" >> "$GITHUB_ENV"
     # Same dependencies as `test`: reuse its cache.
     - uses: Swatinem/rust-cache@v2
       with:

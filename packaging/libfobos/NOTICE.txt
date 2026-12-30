@@ -1,0 +1,14 @@
+xng uses libfobos, RigExpert's library for the Fobos SDR, to receive with
+that radio. It is a separate file that xng loads when it runs (libfobos.so.0,
+libfobos.0.dylib or fobos.dll), under the GNU Lesser General Public License,
+version 2.1, which follows. You may replace the file with your own build, or
+name another one with the environment variable XNG_FOBOS_LIB.
+
+  Source: https://github.com/rigexpert/libfobos
+  Commit: 1e0fab3d361ee553faa88f67d2ef0ae502483151 (v2.4.1), unmodified
+  Build:  packaging/build-libfobos.sh in https://github.com/airframesio/xng
+
+The Windows packages also carry libusb-1.0.dll, which libfobos needs, from
+libusb's own 1.0.29 release, under the same licence:
+
+  Source: https://github.com/libusb/libusb/releases/tag/v1.0.29
