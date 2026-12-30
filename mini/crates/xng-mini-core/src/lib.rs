@@ -15,6 +15,7 @@ mod bluetooth;
 pub mod dns;
 mod hop;
 pub mod http;
+pub mod join;
 mod line;
 pub mod modes;
 pub mod record;

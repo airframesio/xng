@@ -58,6 +58,9 @@ pub trait Board {
     fn trouble(&self, radio: Radio) -> Option<String>;
     /// The latest lines sent to xng, the oldest first.
     fn lines(&self) -> Value;
+    /// Wi-Fi networks near the board, as [`crate::join::list`] makes it.
+    /// Looks for them again where it can.
+    fn networks(&mut self) -> Value;
     fn now_ms(&self) -> u64;
     fn random(&mut self, out: &mut [u8]);
     /// Keep the settings. False: they could not be written.
@@ -140,8 +143,12 @@ impl Api {
             ("GET", "modes") => return reply(200, modes(radios)),
             ("GET", "lines") => return reply(200, board.lines()),
             ("GET", "nonce") => return reply(200, self.nonce(board)),
-            ("GET", "key") if r.via == Via::Usb => return reply(200, json!({ "key": self.settings.key })),
-            ("GET", "key") => return error(403, "The device password is given out over USB only."),
+            // Not for everyone on a network: the names tell where the board is.
+            ("GET", "wifi/networks") if radios.wifi && r.via != Via::Network => return reply(200, board.networks()),
+            ("GET", "wifi/networks") if radios.wifi => return error(403, "The networks are listed over USB or in setup mode only."),
+            // In setup mode they joined with it.
+            ("GET", "key") if r.via != Via::Network => return reply(200, json!({ "key": self.settings.key })),
+            ("GET", "key") => return error(403, "The device password is given out over USB or in setup mode only."),
             ("PUT", "config") | ("POST", "system/reboot" | "system/reset") => {}
             _ => return error(404, "Nothing here."),
         }
@@ -285,6 +292,9 @@ mod tests {
         fn lines(&self) -> Value {
             json!([])
         }
+        fn networks(&mut self) -> Value {
+            crate::join::list(false, &[])
+        }
         fn now_ms(&self) -> u64 {
             self.now
         }
@@ -321,6 +331,14 @@ mod tests {
     fn sign(a: &mut Api, f: &mut Fake, key: &str, method: &str, path: &str, body: &str) -> String {
         let n = ask(a, f, Via::Network, "GET", "/api/v1/nonce", "", "").body["nonce"].as_str().unwrap().to_string();
         crate::auth::authorization(key, method, path, &n, body.as_bytes())
+    }
+
+    #[test]
+    fn nearby_networks_are_not_for_everyone() {
+        let (mut a, mut f) = (api(), Fake::default());
+        for (via, status) in [(Via::Usb, 200), (Via::Setup, 200), (Via::Network, 403)] {
+            assert_eq!(ask(&mut a, &mut f, via, "GET", "/api/v1/wifi/networks", "", "").status, status);
+        }
     }
 
     #[test]

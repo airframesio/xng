@@ -3,19 +3,23 @@
 //! `wifi.rs`.
 
 use crate::store::Store;
-use alloc::{collections::VecDeque, string::{String, ToString}};
+use alloc::{collections::VecDeque, string::{String, ToString}, vec::Vec};
 use core::cell::{Cell, RefCell};
 use core::fmt::Display;
 use embassy_time::Instant;
 use esp_println::println;
 use serde_json::{json, Value};
 use xng_mini_core::api::{Api, Board, Start};
+use xng_mini_core::join::{self, Found, Join};
 use xng_mini_core::modes::{Mode, Radio};
 use xng_mini_core::Settings;
 
 /// Lines kept for the settings page and for whoever reads them over the
 /// network.
 const KEPT: usize = 24;
+
+/// A list of networks is not made again for this long.
+const FRESH: embassy_time::Duration = embassy_time::Duration::from_secs(10);
 
 /// Counters since the start.
 #[derive(Default)]
@@ -50,6 +54,7 @@ type Job = Option<(&'static Mode, Option<u32>)>;
 pub struct State {
     /// Different after every start: the counters began again.
     boot: u32,
+    setup: bool,
     pub api: RefCell<Api>,
     store: RefCell<Store>,
     pub log: RefCell<Log>,
@@ -60,6 +65,15 @@ pub struct State {
     jobs: Cell<[Job; 3]>,
     /// The address on a joined network.
     pub address: Cell<Option<[u8; 4]>>,
+    pub join: Cell<Join>,
+    /// In setup mode: try to join the network in the settings.
+    #[cfg(feature = "wifi")]
+    pub attempt: Cell<bool>,
+    /// Wi-Fi networks near the board, and when they were looked for.
+    pub networks: RefCell<Vec<Found>>,
+    pub scanned: Cell<Option<Instant>>,
+    /// Somebody wants to see them.
+    pub scan: Cell<bool>,
     /// Restart when this time has come.
     restart: Cell<Option<(Instant, Start)>>,
     /// The last request to the settings page or the interface.
@@ -70,6 +84,7 @@ pub struct State {
 impl State {
     pub fn new(api: Api, store: Store) -> Self {
         let state = Self {
+            setup: api.info.mode == "setup",
             boot: esp_hal::rng::Rng::new().random(),
             api: RefCell::new(api),
             store: RefCell::new(store),
@@ -78,6 +93,12 @@ impl State {
             trouble: Default::default(),
             address: Cell::new(None),
             jobs: Default::default(),
+            join: Default::default(),
+            #[cfg(feature = "wifi")]
+            attempt: Cell::new(false),
+            networks: Default::default(),
+            scanned: Cell::new(None),
+            scan: Cell::new(false),
             restart: Cell::new(None),
             #[cfg(feature = "wifi")]
             used: Cell::new(Instant::now()),
@@ -118,6 +139,7 @@ impl State {
     pub fn answer(&self, r: &xng_mini_core::api::Request) -> xng_mini_core::api::Reply {
         let reply = self.api.borrow_mut().handle(r, &mut Hardware(self));
         self.after(reply.restart);
+        self.try_network(r.method, reply.status);
         reply
     }
 
@@ -125,7 +147,21 @@ impl State {
         let answer = self.api.borrow_mut().handle_line(line, &mut Hardware(self));
         let (text, restart) = answer?;
         self.after(restart);
+        #[cfg(feature = "wifi")]
+        self.try_network(line.trim_start().split(' ').next().unwrap_or(""), if text.starts_with("@ 200 ") { 200 } else { 0 });
         Some(text)
+    }
+
+    /// In setup mode new settings are tried at once, while the setup network
+    /// stays: whoever sent them learns if the password is right.
+    #[cfg(feature = "wifi")]
+    fn try_network(&self, method: &str, status: u16) {
+        if self.setup && method == "PUT" && status == 200 {
+            let join = self.api.borrow().settings().wifi.join;
+            self.attempt.set(join);
+            self.address.set(None);
+            self.join.set(if join { Join::Joining } else { Join::Off });
+        }
     }
 
     /// Take up what a request changed. A restart leaves time for the reply to
@@ -158,6 +194,7 @@ impl Board for Hardware<'_> {
             "sx1262_packets": c.packets.get(),
             "sx1262_bad_packets": c.bad_packets.get(),
             "address": self.0.address.get().map(|[a, b, c, d]| alloc::format!("{a}.{b}.{c}.{d}")),
+            "network": self.0.join.get().view(),
             "memory_free": esp_alloc::HEAP.free(),
         })
     }
@@ -170,6 +207,17 @@ impl Board for Hardware<'_> {
         let log = self.0.log.borrow();
         let first = log.count - log.kept.len() as u32 + 1;
         (first..).zip(&log.kept).map(|(seq, (mode, line))| json!({ "seq": seq, "mode": mode, "line": line })).collect()
+    }
+
+    fn networks(&mut self) -> Value {
+        let s = self.0;
+        // The setup network would suffer from a search, so it has the list
+        // from before it opened.
+        let old = s.scanned.get().is_none_or(|t| t.elapsed() > FRESH);
+        if old && !s.setup {
+            s.scan.set(true);
+        }
+        join::list(s.scan.get(), &s.networks.borrow())
     }
 
     fn now_ms(&self) -> u64 {

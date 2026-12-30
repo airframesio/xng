@@ -43,7 +43,7 @@ drivers are tested on a computer.
 - **Another ESP32-S3 board** with at least 4 MB of flash should run the
   `esp32-s3-devkitc-1` image, which uses no pins but USB, UART0 and the BOOT button.
 - **Nothing is transmitted** while the board listens. It does transmit when it opens
-  its setup network or joins yours.
+  its setup network, joins yours, or searches for networks because you asked.
 
 ### Wiring an SX1262 module
 
@@ -91,7 +91,9 @@ network:
 - **With a phone or computer over Wi-Fi.** Hold the BOOT button for 3 seconds. Join
   the network `airframes-xxxxxx`; the settings page opens by itself or is at
   `http://192.168.4.1/`. The network's password is the board's own **device
-  password**, shown on its screen or given over USB.
+  password**, given over USB or shown on its screen, there also as a code for the
+  phone's camera. Pick your Wi-Fi network from the list; the board says at once
+  whether it could join.
 - **Over USB**, with one line per request in the serial port:
 
   ```text

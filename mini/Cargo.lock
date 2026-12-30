@@ -1870,6 +1870,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcodegen-no-heap"
+version = "1.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d0e2c0bf8be8a1c4a4f48973dabf26943f05da2bfc2d3180aae62409dbba6f0c"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2756,6 +2762,7 @@ dependencies = [
 name = "xng-mini-screen"
 version = "0.1.0"
 dependencies = [
+ "qrcodegen-no-heap",
  "xng-display",
  "xng-mini-core",
  "xng-odid",

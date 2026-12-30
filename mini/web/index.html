@@ -42,8 +42,9 @@
       <label class="check"><input type="checkbox" id="join">Join it, to manage the board from your network</label>
       <p id="joinnote">While joined, Remote ID over Wi-Fi is heard only on that network's channel. Bluetooth and the SX1262 are not affected.</p>
       <div id="access">
-        <label>Name<input id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
-        <label>Password<input id="password" type="password" maxlength="63" autocomplete="new-password"></label>
+        <label id="near" hidden>Network<select id="networks"></select></label>
+        <label id="other">Name<input id="ssid" maxlength="32" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
+        <label id="secret">Password<input id="password" type="password" maxlength="63" autocomplete="new-password"></label>
         <label class="check"><input type="checkbox" id="show">Show the password</label>
       </div>
       <p id="accessnote" hidden>To change the network's name or password, connect over USB or use setup mode.</p>
@@ -156,6 +157,42 @@ function drawRadios() {
     $("radios").append(label, channel);
   }
 }
+// The board lists the networks it can hear; any other name can be typed.
+function drawNetworks({ networks }) {
+  const list = $("networks"), other = "\n", mine = config.wifi.ssid;
+  list.replaceChildren(...networks.map(n => {
+    const o = option(n.ssid, n.ssid + { open: " (open)", password: "", unsupported: " (not supported)" }[n.security]);
+    o.disabled = n.security === "unsupported"; o.dataset.open = n.security === "open" ? "1" : "";
+    return o;
+  }), option(other, "Another network"));
+  list.value = networks.some(n => n.ssid === mine) || !mine ? mine || networks.find(n => n.security !== "unsupported")?.ssid || other : other;
+  list.onchange = () => {
+    const typed = list.value === other;
+    $("other").hidden = !typed; $("secret").hidden = !!list.selectedOptions[0].dataset.open;
+    if (!typed) $("ssid").value = list.value;
+    if ($("secret").hidden) $("password").value = "";
+  };
+  $("near").hidden = !networks.length;
+  if (networks.length) list.onchange();
+}
+const WHY = {
+  password: "The network did not take the password. Check it and save again.",
+  not_found: "The board does not find that network. It may be too far away, or 5 GHz only.",
+  no_address: "The board joined, but got no address from the network.",
+  other: "The board could not join the network.",
+};
+const pause = ms => new Promise(done => setTimeout(done, ms));
+/** Wait for the board to join. Its own network can drop out meanwhile. */
+async function joined() {
+  for (let i = 0; i < 90; i++) {
+    await pause(1000);
+    let s;
+    try { s = await call("GET", "status"); } catch { continue; }
+    if (s.network?.state === "failed") throw Error(WHY[s.network.error] || WHY.other);
+    if (s.network?.state !== "joining") return s.address;
+  }
+  throw Error("The board did not answer. Join its network again to see what happened.");
+}
 function draw() {
   document.title = $("title").textContent = info.device_name;
   $("about").textContent = `${info.board}, xng-mini ${info.firmware}` + (setup() ? ". Setup mode: receiving pauses until you save or restart." : "");
@@ -192,8 +229,14 @@ $("form").onsubmit = async e => {
     info = await call("GET", "system/info");
     document.title = $("title").textContent = info.device_name;
     if (setup()) {
+      let where = "";
+      if (config.wifi.join) {
+        say(`Joining ${config.wifi.ssid}…`);
+        const address = await joined();
+        where = ` Find it at http://${info.hostname}.local/` + (address ? ` or http://${address}/.` : ".");
+      }
       await call("POST", "system/reboot");
-      say("Saved. The board is starting; you can close this page.", "good");
+      say("Saved. The board is starting; you can close this page." + where, "good");
       clearInterval(timer);
       return;
     }
@@ -232,7 +275,9 @@ let timer;
 (async () => {
   try {
     info = await call("GET", "system/info"); modes = await call("GET", "modes"); config = await call("GET", "config");
-    draw(); await refresh();
+    draw();
+    if (setup() && config.wifi) await call("GET", "wifi/networks").then(drawNetworks, () => {});
+    await refresh();
     timer = setInterval(() => document.hidden || refresh().catch(() => {}), 4000);
   } catch (e) { $("about").textContent = e.message; $("about").className = "bad"; }
 })();

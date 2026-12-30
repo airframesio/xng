@@ -33,6 +33,8 @@ use esp_hal::timer::timg::TimerGroup;
 use esp_println::println;
 use state::State;
 use xng_mini_core::api::{Api, Info, Start};
+#[cfg(feature = "wifi")]
+use xng_mini_core::join::{Join, Why};
 
 #[cfg(feature = "axs15231b")]
 use xng_mini_screen::Drones;
@@ -55,6 +57,9 @@ const STATUS_PERIOD: Duration = Duration::from_secs(60);
 /// silence a receiver.
 #[cfg(feature = "wifi")]
 const SETUP_IDLE: Duration = Duration::from_secs(600);
+/// How long the first try to join a network may take.
+#[cfg(feature = "wifi")]
+const TRY_SECONDS: u64 = 75;
 /// How long to hold the button to start or leave setup.
 #[cfg(feature = "wifi")]
 const HOLD: Duration = Duration::from_secs(3);
@@ -82,7 +87,8 @@ async fn main(spawner: embassy_executor::Spawner) {
         settings.key = xng_mini_core::auth::new_key(random);
         store.save(&settings);
     }
-    let start = boot::take();
+    let next = boot::take();
+    let start = if matches!(next, boot::Next::Setup(_)) { Start::Setup } else { Start::Normal };
     let mode = match start {
         Start::Setup => "setup",
         Start::Normal if board::RADIOS.wifi && settings.wifi.join => "network",
@@ -109,9 +115,14 @@ async fn main(spawner: embassy_executor::Spawner) {
     #[cfg(feature = "wifi")]
     {
         let opened = match mode {
-            "setup" => net::open_setup(spawner, state, controller),
+            "setup" => {
+                if let boot::Next::Setup(Some(why)) = next {
+                    state.join.set(Join::Failed(why));
+                }
+                net::open_setup(spawner, state, controller).await
+            }
             "network" => net::join(spawner, state, controller),
-            _ => Ok(()),
+            _ => net::search_on_request(controller, state).map(|t| spawner.spawn(t)).map_err(|_| "searching".into()),
         };
         if let Err(e) = opened {
             println!("# network: {}", e);
@@ -129,6 +140,8 @@ async fn main(spawner: embassy_executor::Spawner) {
     #[cfg(feature = "axs15231b")]
     let mut screen = screen::Screen::new(board::screen!(p));
 
+    #[cfg(feature = "wifi")]
+    let mut trying = next == boot::Next::Try && mode == "network";
     let mut next_status = Instant::now() + STATUS_PERIOD;
     loop {
         console.poll(state);
@@ -147,25 +160,40 @@ async fn main(spawner: embassy_executor::Spawner) {
                     packets: lora.packets(state),
                     address: state.address.get(),
                 };
-                xng_mini_screen::card(&mut drones, &status, Instant::now().as_millis())
+                xng_mini_screen::card(&mut drones, &status, Instant::now().as_millis()).into()
             }
             None => {
                 let api = state.api.borrow();
-                xng_mini_screen::setup_card(&api.info.hostname(), &api.settings().key)
+                xng_mini_screen::Picture::setup(&api.info.hostname(), &api.settings().key)
             }
         });
-        if let Some(start) = state.restart_due() {
-            boot::restart(start);
+        if let Some(to) = state.restart_due() {
+            // Set up over the air: whoever did it cannot see whether the
+            // board joins, unless its own network comes back when it does not.
+            #[cfg(feature = "wifi")]
+            if start == Start::Setup && to == Start::Normal && state.api.borrow().settings().wifi.join {
+                boot::restart(boot::Next::Try);
+            }
+            boot::restart(to.into());
+        }
+        #[cfg(feature = "wifi")]
+        if trying {
+            match state.join.get() {
+                Join::Joined => trying = false,
+                Join::Failed(why) => boot::restart(boot::Next::Setup(Some(why))),
+                _ if Instant::now().as_secs() > TRY_SECONDS => boot::restart(boot::Next::Setup(Some(Why::Other))),
+                _ => {}
+            }
         }
         #[cfg(feature = "wifi")]
         {
             let other = if start == Start::Setup { Start::Normal } else { Start::Setup };
             if button.held() {
-                boot::restart(other);
+                boot::restart(other.into());
             }
             if start == Start::Setup && state.used.get().elapsed() > SETUP_IDLE {
                 println!("# setup: nobody came, listening again");
-                boot::restart(Start::Normal);
+                boot::restart(boot::Next::Normal);
             }
         }
         if Instant::now() >= next_status {
@@ -205,36 +233,64 @@ impl Button {
 /// loss of power the board listens.
 mod boot {
     use super::Start;
+    use xng_mini_core::join::Why;
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Next {
+        Normal,
+        /// Join the network just set up; when that fails, back to setup.
+        #[cfg_attr(not(feature = "wifi"), allow(dead_code))]
+        Try,
+        /// Open the setup network, perhaps because joining failed.
+        Setup(#[cfg_attr(not(feature = "wifi"), allow(dead_code))] Option<Why>),
+    }
+
+    impl From<Start> for Next {
+        fn from(start: Start) -> Self {
+            if start == Start::Setup { Self::Setup(None) } else { Self::Normal }
+        }
+    }
+
+    /// The reason to go back is added to it.
     #[cfg(feature = "wifi")]
-    const SETUP: u32 = 0x5E70_9A11;
+    const SETUP: u32 = 0x5E70_9A00;
+    #[cfg(feature = "wifi")]
+    const TRY: u32 = 0x5E70_9B00;
     #[cfg(feature = "wifi")]
     #[esp_hal::ram(unstable(rtc_fast, persistent))]
     static mut NEXT: u32 = 0;
 
     /// Good for one start.
-    pub fn take() -> Start {
+    pub fn take() -> Next {
         #[cfg(feature = "wifi")]
         {
             // SAFETY: only here and in `restart`, both on the main task.
             // Volatile: the compiler does not know that it outlives us.
             let next = unsafe { (&raw const NEXT).read_volatile() };
             unsafe { (&raw mut NEXT).write_volatile(0) };
-            if next == SETUP {
-                return Start::Setup;
+            if next == TRY {
+                return Next::Try;
+            }
+            if next & !0xFF == SETUP {
+                return Next::Setup(Why::from_code(next as u8));
             }
         }
-        Start::Normal
+        Next::Normal
     }
 
-    pub fn restart(start: Start) -> ! {
+    pub fn restart(next: Next) -> ! {
         #[cfg(feature = "wifi")]
-        // SAFETY: as in `take`.
-        unsafe {
-            (&raw mut NEXT).write_volatile(if start == Start::Setup { SETUP } else { 0 })
-        };
+        {
+            let code = match next {
+                Next::Normal => 0,
+                Next::Try => TRY,
+                Next::Setup(why) => SETUP + why.map_or(0, |w| w as u32),
+            };
+            // SAFETY: as in `take`.
+            unsafe { (&raw mut NEXT).write_volatile(code) };
+        }
         #[cfg(not(feature = "wifi"))]
-        let _ = start;
+        let _ = next;
         esp_hal::system::software_reset()
     }
 }
@@ -244,5 +300,5 @@ mod boot {
 #[unsafe(no_mangle)]
 extern "Rust" fn custom_halt() -> ! {
     esp_hal::delay::Delay::new().delay_millis(1000);
-    boot::restart(Start::Normal)
+    boot::restart(boot::Next::Normal)
 }

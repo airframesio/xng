@@ -11,4 +11,5 @@ publish.workspace = true
 [dependencies]
 xng-display = { path = "../../../crates/xng-display" }
 xng-mini-core.workspace = true
+qrcodegen-no-heap = "1.8"
 xng-odid = { path = "../../../crates/xng-odid", default-features = false }

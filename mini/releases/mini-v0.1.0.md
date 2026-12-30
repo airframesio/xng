@@ -10,7 +10,8 @@ receiver.
 - **An ESP32-P4 with an RTL-SDR** decodes ACARS, VDL2, HFDL, ADS-B, AIS and 13 more by
   itself, and can feed Airframes.
 - **Settings** over USB, or on a page that the board serves on its own Wi-Fi network
-  or yours. Every board has its own password for changes.
+  or yours. Every board has its own password for changes. Pick your Wi-Fi network
+  from a list; the board says at once whether it could join.
 - **A status screen** on the LilyGo T-Display S3 Long.
 - **`xng extern --format mini`** reads what the boards send. It is on xng's master
   branch and will be in the first xng release after 0.46.1.

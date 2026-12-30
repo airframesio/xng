@@ -30,7 +30,7 @@ and a complete client. The code is `crates/xng-mini-core/src/api.rs` and
 | Reached over | Read | Change | Wi-Fi name and password, reset | Read the device password |
 |---|---|---|---|---|
 | USB serial | yes | yes | yes | yes |
-| Setup network | yes | yes | yes | no |
+| Setup network | yes | yes | yes | yes |
 | Joined network | yes | [signed](#signing-a-change) | no | no |
 
 The **device password** looks like `ABCD-EFGH-JKMN`. The board makes it up at its
@@ -44,16 +44,27 @@ names of the board and of the Wi-Fi network and what it receives.
 ## Setting up a board
 
 **Over USB** (a desktop app). Open the serial port at 115200 baud, send
-`GET /api/v1/key` and keep the answer, then send the settings and a restart.
+`GET /api/v1/key` and keep the answer. Offer the [networks](#wifinetworks) the board
+hears, send the settings and a restart, then watch `network` in
+[`status`](#status): it says `joined`, or why not.
 
 **Over Wi-Fi** (a phone, or no app at all). Hold the BOOT button for 3 seconds.
 The board restarts and opens the network `airframes-xxxxxx`, whose password is the
-device password. A board with a screen shows both; otherwise read the password
-over USB. Phones then open the page by themselves; the address is
-`http://192.168.4.1/`. The Wi-Fi and Bluetooth radios do not receive meanwhile.
+device password. A board with a screen shows both, also as a QR code with
+`WIFI:T:WPA;S:<network>;P:<password>;;`, which a phone's camera can join with;
+otherwise read the password over USB. Phones then open the page by themselves; the
+address is `http://192.168.4.1/`. The Wi-Fi and Bluetooth radios do not receive meanwhile.
 Setup ends with a restart, with the button again, or after 10 minutes without
 a request. A loss of power ends it too. Boards that decode have Ethernet and no
 setup network.
+
+In setup mode, a `PUT config` with `wifi.join` on makes the board try that network
+at once, while its own stays open. Ask for `status` every second until `network`
+says `joined`, with the board's new `address`, or `failed`; send the settings again
+to try again. The setup network moves to the other one's channel for this, so a
+phone can lose it for some seconds: go on asking. Then restart the board. If it
+cannot join after that, it opens the setup network again within about a minute, with
+the reason in `status`.
 
 **Finding it afterwards.** Once it has joined a network, the board announces
 the multicast DNS service `_http._tcp` on port 80 with these TXT records:
@@ -99,8 +110,9 @@ Received frames and `#` status lines appear between them.
 | `GET /api/v1/lines` | The latest lines received, the oldest first |
 | `POST /api/v1/system/reboot` | Restart. `{"mode":"setup"}`: into setup mode |
 | `POST /api/v1/system/reset` | Erase all settings and passwords, and restart |
+| `GET /api/v1/wifi/networks` | Wi-Fi networks near the board. USB and setup network only |
 | `GET /api/v1/nonce` | For the next signature |
-| `GET /api/v1/key` | The device password. USB only |
+| `GET /api/v1/key` | The device password. USB and setup network only |
 
 ### `system/info`
 
@@ -150,6 +162,20 @@ Send only what changes; inside `wifi` too. A change is taken whole or not at
 all. `jobs` and `name` take effect at once, `wifi` after a restart, which
 `restart_needed` in `status` asks for.
 
+### `wifi/networks`
+
+```json
+{"scanning": false,
+ "networks": [{"ssid": "home", "rssi_dbm": -52, "channel": 6, "security": "password"}]}
+```
+
+Wi-Fi networks near the board, the strongest first, one entry per name, at most 24.
+Over USB and in setup mode only: the names tell where a board is. `security` is
+`open`, `password` or `unsupported` (company log-ins and WEP). Over USB a request
+starts a search unless the list is under 10 seconds old: ask again while `scanning`
+is true. In setup mode the list is from just before the setup network opened. The
+board transmits for a search. 404: no Wi-Fi, or older firmware.
+
 ### `status`
 
 ```json
@@ -158,11 +184,15 @@ all. `jobs` and `name` take effect at once, `wifi` after a restart, which
  "radios": {"wifi": {"state": "listening", "mode": "rid-wifi", "error": null},
             "sx1262": {"state": "error", "mode": "fanet", "error": "No answer from the SX1262. Is it connected?"}},
  "wifi_frames": 15409, "wifi_dropped": 0, "bluetooth_adverts": 830,
+ "network": {"state": "joined", "error": null},
  "sx1262_packets": 0, "sx1262_bad_packets": 0, "memory_free": 60000}
 ```
 
 - `boot` differs after every start: the counters began again.
-- `state`: `listening`, `off`, `paused` (during setup) or `error`.
+- `network.state`: `off`, `joining`, `joined` or `failed`, for the network in
+  `config`. `network.error`: `password`, `not_found`, `no_address` or `other`. A
+  board that failed goes on trying, except in setup mode.
+- `state` of a radio: `listening`, `off`, `paused` (during setup) or `error`.
 - `wifi_frames` and `bluetooth_adverts` count traffic of any kind, which shows
   that the radio receives.
 

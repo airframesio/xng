@@ -14,8 +14,11 @@ use embassy_time::{with_timeout, Duration, Instant, Timer};
 use esp_println::println;
 use esp_radio::wifi::ap::AccessPointConfig;
 use esp_radio::wifi::sta::StationConfig;
-use esp_radio::wifi::{AuthenticationMethodConfig, Config as Wifi, Interface, WifiController, WifiError};
+use esp_radio::wifi::scan::{ScanConfig, ScanTypeConfig};
+use esp_radio::wifi::{AuthenticationMethod, AuthenticationMethodConfig, Config as Wifi, ConnectionError, DisconnectReason};
+use esp_radio::wifi::{Interface, WifiController};
 use xng_mini_core::api::{Request, Via, LINES_PORT, PRODUCT};
+use xng_mini_core::join::{networks, Found, Join, Security, Why};
 use xng_mini_core::{auth::own_host, dns, http};
 
 /// The board's address on its setup network.
@@ -37,15 +40,15 @@ fn password(text: &str) -> Result<AuthenticationMethodConfig, &'static str> {
 
 /// Open the setup network. Its name is the board's, its password the device
 /// password.
-pub fn open_setup(spawner: Spawner, state: &'static State, controller: Controller) -> Result<(), String> {
-    let (name, key) = {
-        let api = state.api.borrow();
-        (api.info.hostname(), api.settings().key.clone())
-    };
-    let ssid = name.as_str().try_into().map_err(|_| "the name does not fit")?;
-    let config = AccessPointConfig::default().with_ssid(ssid).with_authentication(password(&key)?);
-    controller.borrow_mut().set_config(&Wifi::AccessPoint(config)).map_err(|e| format!("{e:?}"))?;
-    println!("# setup: join the Wi-Fi network {} and open http://192.168.4.1/", name);
+pub async fn open_setup(spawner: Spawner, state: &'static State, controller: Controller) -> Result<(), String> {
+    // Before the network opens: a search would leave its channel.
+    search(state, &mut controller.borrow_mut()).await;
+    // Able to join another network as well from the start: a change of mode
+    // would close this one.
+    let config = Wifi::AccessPointStation(StationConfig::default(), setup_network(state)?);
+    controller.borrow_mut().set_config(&config).map_err(|e| format!("{e:?}"))?;
+    println!("# setup: join the Wi-Fi network {} and open http://192.168.4.1/", state.api.borrow().info.hostname());
+    spawner.spawn(try_networks(spawner, controller, state).map_err(|_| "joining")?);
 
     let ip = Ipv4Address::from(SETUP_IP);
     let config = StaticConfigV4 { address: Ipv4Cidr::new(ip, 24), gateway: None, dns_servers: Default::default() };
@@ -55,20 +58,95 @@ pub fn open_setup(spawner: Spawner, state: &'static State, controller: Controlle
     serve(spawner, state, stack, Via::Setup)
 }
 
-/// Join the network in the settings, and stay on it.
-pub fn join(spawner: Spawner, state: &'static State, controller: Controller) -> Result<(), String> {
+fn setup_network(state: &State) -> Result<AccessPointConfig, String> {
+    let api = state.api.borrow();
+    let ssid = api.info.hostname().as_str().try_into().map_err(|_| "the name does not fit")?;
+    Ok(AccessPointConfig::default().with_ssid(ssid).with_authentication(password(&api.settings().key)?))
+}
+
+fn home_network(state: &State) -> Result<StationConfig, String> {
     let api = state.api.borrow();
     let wifi = &api.settings().wifi;
     let ssid = wifi.ssid.as_str().try_into().map_err(|_| "the network's name does not fit")?;
-    let config = StationConfig::default().with_ssid(ssid).with_authentication(password(&wifi.password)?);
-    controller.borrow_mut().set_config(&Wifi::Station(config)).map_err(|e| format!("{e:?}"))?;
+    Ok(StationConfig::default().with_ssid(ssid).with_authentication(password(&wifi.password)?))
+}
 
+/// In setup mode: see if the board can join what it was just given, and which
+/// address it gets there.
+#[embassy_executor::task]
+#[allow(clippy::await_holding_refcell_ref)]
+async fn try_networks(spawner: Spawner, controller: Controller, state: &'static State) {
+    let mut stack = None;
+    loop {
+        Timer::after(Duration::from_millis(200)).await;
+        if !state.attempt.replace(false) {
+            continue;
+        }
+        // The answer to the request goes out before the channel changes.
+        Timer::after(Duration::from_millis(500)).await;
+        let mut held = controller.borrow_mut();
+        let _ = with_timeout(Duration::from_secs(5), held.disconnect_async()).await;
+        let config = home_network(state).and_then(|home| Ok(Wifi::AccessPointStation(home, setup_network(state)?)));
+        let ready = config.and_then(|c| held.set_config(&c).map_err(|e| format!("{e:?}")));
+        let mut outcome = Err(Why::Other);
+        match ready {
+            Err(e) => println!("# cannot try the Wi-Fi network: {}", e),
+            // Once can be bad luck: a weak signal looks like a wrong password.
+            Ok(()) => {
+                for _ in 0..2 {
+                    outcome = connect(&mut held).await.map_err(|(why, text)| {
+                        println!("# could not join the Wi-Fi network: {}", text);
+                        why
+                    });
+                    if outcome.is_ok() || state.attempt.get() {
+                        break;
+                    }
+                }
+            }
+        }
+        if outcome.is_ok() {
+            let stack = *stack.get_or_insert_with(|| start(spawner, Interface::station(), Config::dhcpv4(dhcp_config(state))));
+            let since = Instant::now();
+            outcome = loop {
+                if let Some(c) = stack.config_v4() {
+                    state.address.set(Some(c.address.address().octets()));
+                    break Ok(());
+                }
+                if since.elapsed() > ADDRESS || state.attempt.get() {
+                    break Err(Why::NoAddress);
+                }
+                Timer::after(Duration::from_millis(200)).await;
+            };
+        }
+        // Unless there is something newer to try.
+        if !state.attempt.get() {
+            state.join.set(outcome.map_or_else(Join::Failed, |()| Join::Joined));
+        }
+    }
+}
+
+async fn connect(controller: &mut WifiController<'static>) -> Result<(), (Why, String)> {
+    match with_timeout(Duration::from_secs(20), controller.connect_async()).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err((why(&e), format!("{e:?}"))),
+        Err(_) => Err((Why::Other, "no answer".into())),
+    }
+}
+
+fn dhcp_config(state: &State) -> DhcpConfig {
     let mut dhcp = DhcpConfig::default();
-    dhcp.hostname = api.info.hostname().as_str().try_into().ok();
-    let stack = start(spawner, Interface::station(), Config::dhcpv4(dhcp));
-    spawner.spawn(stay_joined(controller).map_err(|_| "joining")?);
+    dhcp.hostname = state.api.borrow().info.hostname().as_str().try_into().ok();
+    dhcp
+}
+
+/// Join the network in the settings, and stay on it.
+pub fn join(spawner: Spawner, state: &'static State, controller: Controller) -> Result<(), String> {
+    controller.borrow_mut().set_config(&Wifi::Station(home_network(state)?)).map_err(|e| format!("{e:?}"))?;
+    let stack = start(spawner, Interface::station(), Config::dhcpv4(dhcp_config(state)));
+    state.join.set(Join::Joining);
+    spawner.spawn(stay_joined(controller, state).map_err(|_| "joining")?);
     spawner.spawn(announce(stack, state).map_err(|_| "announcing")?);
-    if wifi.stream {
+    if state.api.borrow().settings().wifi.stream {
         for _ in 0..STREAMS {
             spawner.spawn(stream(stack, state).map_err(|_| "line stream")?);
         }
@@ -76,12 +154,54 @@ pub fn join(spawner: Spawner, state: &'static State, controller: Controller) -> 
     serve(spawner, state, stack, Via::Network)
 }
 
+/// Look for networks when somebody asks, while the board has none to join.
+#[embassy_executor::task]
+#[allow(clippy::await_holding_refcell_ref)]
+pub async fn search_on_request(controller: Controller, state: &'static State) {
+    loop {
+        if state.scan.get() {
+            search(state, &mut controller.borrow_mut()).await;
+        }
+        Timer::after(Duration::from_millis(200)).await;
+    }
+}
+
+/// Make the list of networks. This asks for them, so the board transmits.
+async fn search(state: &State, controller: &mut WifiController<'static>) {
+    let ms = esp_hal::time::Duration::from_millis;
+    let config = ScanConfig::default().with_scan_type(ScanTypeConfig::Active { min: ms(30), max: ms(100) });
+    match with_timeout(Duration::from_secs(12), controller.scan_async(&config)).await {
+        Ok(Ok(found)) => {
+            let found = found.iter().map(|a| Found {
+                ssid: a.ssid.as_str().into(),
+                rssi_dbm: a.signal_strength,
+                channel: a.channel,
+                security: match a.auth_method {
+                    Some(AuthenticationMethod::None) => Security::Open,
+                    Some(
+                        AuthenticationMethod::Wpa2Personal
+                        | AuthenticationMethod::WpaWpa2Personal
+                        | AuthenticationMethod::Wpa3Personal
+                        | AuthenticationMethod::Wpa2Wpa3Personal,
+                    ) => Security::Password,
+                    _ => Security::Unsupported,
+                },
+            });
+            *state.networks.borrow_mut() = networks(found.collect());
+        }
+        Ok(Err(e)) => println!("# no search for networks: {:?}", e),
+        Err(_) => println!("# the search for networks did not end"),
+    }
+    state.scanned.set(Some(Instant::now()));
+    state.scan.set(false);
+}
+
 fn start(spawner: Spawner, interface: Interface, config: Config) -> Stack<'static> {
     let resources = alloc::boxed::Box::leak(alloc::boxed::Box::new(StackResources::<10>::new()));
     let rng = esp_hal::rng::Rng::new();
     let seed = (rng.random() as u64) << 32 | rng.random() as u64;
     let (stack, runner) = embassy_net::new(interface, config, resources, seed);
-    spawner.spawn(run(runner).expect("only one network"));
+    spawner.spawn(run(runner).expect("two networks at most"));
     stack
 }
 
@@ -92,41 +212,71 @@ fn serve(spawner: Spawner, state: &'static State, stack: Stack<'static>, via: Vi
     Ok(())
 }
 
-#[embassy_executor::task]
+#[embassy_executor::task(pool_size = 2)]
 async fn run(mut runner: Runner<'static, Interface>) {
     runner.run().await
 }
+
+/// How long an access point may take to give out an address.
+const ADDRESS: Duration = Duration::from_secs(30);
 
 /// While this holds on to the controller, `wifi.rs` leaves the channel alone;
 /// between attempts it goes on hopping.
 #[embassy_executor::task]
 #[allow(clippy::await_holding_refcell_ref)]
-async fn stay_joined(controller: Controller) {
+async fn stay_joined(controller: Controller, state: &'static State) {
     let mut pause = 5;
+    let mut failures = 0;
     let mut told = None;
     loop {
-        let attempt = with_timeout(Duration::from_secs(20), controller.borrow_mut().connect_async()).await;
-        let outcome = match attempt {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(e)) => Err(format!("{e:?}")),
-            Err(_) => Err("no answer".into()),
-        };
-        if told.as_ref() != Some(&outcome) {
-            match &outcome {
-                Ok(()) => println!("# joined the Wi-Fi network"),
-                Err(e) => println!("# could not join the Wi-Fi network, trying again: {}", e),
+        let mut held = controller.borrow_mut();
+        if let Err((why, text)) = connect(&mut held).await {
+            drop(held);
+            failures += 1;
+            // Once can be bad luck: a weak signal looks like a wrong password.
+            if failures >= 2 {
+                state.join.set(Join::Failed(why));
             }
-        }
-        let joined = outcome.is_ok();
-        told = Some(outcome);
-        if joined {
-            pause = 5;
-            let _: Result<_, WifiError> = controller.borrow().wait_for_disconnect_async().await;
+            if told.as_ref() != Some(&text) {
+                println!("# could not join the Wi-Fi network, trying again: {}", text);
+                told = Some(text);
+            }
+        } else {
+            println!("# joined the Wi-Fi network");
+            (pause, failures, told) = (5, 0, None);
+            let since = Instant::now();
+            while held.is_connected() {
+                state.join.set(match state.address.get() {
+                    Some(_) => Join::Joined,
+                    None if since.elapsed() > ADDRESS => Join::Failed(Why::NoAddress),
+                    None => Join::Joining,
+                });
+                if state.scan.get() {
+                    search(state, &mut held).await;
+                }
+                Timer::after(Duration::from_millis(200)).await;
+            }
+            drop(held);
             println!("# lost the Wi-Fi network");
-            told = None;
+            state.join.set(Join::Joining);
         }
-        Timer::after(Duration::from_secs(pause)).await;
+        for _ in 0..pause * 5 {
+            if state.scan.get() {
+                search(state, &mut controller.borrow_mut()).await;
+            }
+            Timer::after(Duration::from_millis(200)).await;
+        }
         pause = (pause * 2).min(60);
+    }
+}
+
+fn why(e: &ConnectionError) -> Why {
+    use DisconnectReason::*;
+    let ConnectionError::Failed(info) = e else { return Why::Other };
+    match info.reason {
+        FourWayHandshakeTimeout | HandshakeTimeout | AuthenticationFailed | AuthenticationExpired | MicFailure => Why::Password,
+        NoAccessPointFound => Why::NotFound,
+        _ => Why::Other,
     }
 }
 

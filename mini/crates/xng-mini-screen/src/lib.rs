@@ -93,15 +93,89 @@ pub fn card(drones: &mut Drones, status: &Status, now_ms: u64) -> Card {
     }
 }
 
-/// The card during setup: the network to join and its password, large, since
-/// it has to be typed.
-pub fn setup_card(network: &str, password: &str) -> Card {
-    Card {
-        icon: Icon::Signal,
-        value: password.into(),
-        title: format!("Wi-Fi {network}"),
-        detail: "password above, then http://192.168.4.1".into(),
-        color: Rgb::AMBER,
+/// What the screen shows: a card, and a QR code beside it during setup.
+#[derive(Clone, PartialEq)]
+pub struct Picture {
+    pub card: Card,
+    qr: Option<Qr>,
+}
+
+impl From<Card> for Picture {
+    fn from(card: Card) -> Self {
+        Self { card, qr: None }
+    }
+}
+
+/// The dark modules of a QR code, row by row.
+#[derive(Clone, PartialEq)]
+struct Qr {
+    size: i32,
+    dark: Vec<bool>,
+}
+
+impl Qr {
+    /// `None` when the text is too long for a screen this small.
+    fn new(text: &str) -> Option<Self> {
+        use qrcodegen_no_heap::{QrCode, QrCodeEcc, Version};
+        const MOST: Version = Version::new(4);
+        let (mut a, mut b) = ([0; MOST.buffer_len()], [0; MOST.buffer_len()]);
+        let code = QrCode::encode_text(text, &mut a, &mut b, QrCodeEcc::Low, Version::MIN, MOST, None, true).ok()?;
+        let size = code.size();
+        let dark = (0..size).flat_map(|y| (0..size).map(move |x| (x, y))).map(|(x, y)| code.get_module(x, y)).collect();
+        Some(Self { size, dark })
+    }
+
+    /// In a white square from the right edge, as high as the canvas.
+    fn draw(&self, canvas: &mut impl Canvas) {
+        let (width, side) = (canvas.size().0 as i32, canvas.size().1 as i32);
+        // A code needs four modules of white around it; three do in practice.
+        let module = side / (self.size + 6);
+        let (left, top) = (width - side + (side - module * self.size) / 2, (side - module * self.size) / 2);
+        canvas.fill(width - side, 0, side, side, Rgb::WHITE);
+        for (i, _) in self.dark.iter().enumerate().filter(|(_, dark)| **dark) {
+            let i = i as i32;
+            canvas.fill(left + i % self.size * module, top + i / self.size * module, module, module, Rgb::BLACK);
+        }
+    }
+}
+
+impl Picture {
+    /// During setup: the network to join and its password, and both as a
+    /// code that a phone's camera reads.
+    pub fn setup(network: &str, password: &str) -> Self {
+        let card = Card {
+            icon: Icon::Signal,
+            value: password.into(),
+            title: format!("Wi-Fi {network}"),
+            detail: "or scan the code to join".into(),
+            color: Rgb::AMBER,
+        };
+        // Neither holds a character that has to be escaped here.
+        Self { card, qr: Qr::new(&format!("WIFI:T:WPA;S:{network};P:{password};;")) }
+    }
+
+    pub fn draw(&self, canvas: &mut impl Canvas) {
+        match &self.qr {
+            None => xng_display::draw(&self.card, 0, canvas),
+            Some(qr) => {
+                xng_display::draw(&self.card, 0, &mut Beside(canvas));
+                qr.draw(canvas);
+            }
+        }
+    }
+}
+
+/// A canvas without the square at its right.
+struct Beside<'a, C>(&'a mut C);
+
+impl<C: Canvas> Canvas for Beside<'_, C> {
+    fn size(&self) -> (u16, u16) {
+        let (width, height) = self.0.size();
+        (width - height, height)
+    }
+
+    fn fill(&mut self, x: i32, y: i32, w: i32, h: i32, color: Rgb) {
+        self.0.fill(x, y, w, h, color);
     }
 }
 
@@ -214,16 +288,26 @@ mod tests {
         assert_eq!(card(&mut d, &status, 63_000).value, "32 drones");
     }
 
-    /// The password is no use when it is cut short.
+    /// The password is no use when it is cut short, nor the code when a
+    /// module is off.
     #[test]
-    fn the_setup_password_fits() {
-        let c = setup_card("airframes-8ad404", "ABCD-EFGH-JKMN");
+    fn setup_shows_the_password_and_a_code() {
+        let p = Picture::setup("airframes-8ad404", "ABCD-EFGH-JKMN");
+        assert_eq!(xng_display::steps(&p.card, PANEL.1 - PANEL.0, PANEL.0), 1);
         let mut whole = Frame::new(PANEL.1, PANEL.0);
-        draw(&c, 0, &mut whole);
-        // 14 characters of 4 font pixels, 11 pixels each.
-        assert_eq!(xng_display::steps(&c, PANEL.1, PANEL.0), 1);
-        let white = |x: u16| (0..PANEL.0).any(|y| whole.get(x, y) == Rgb::WHITE);
-        let columns: Vec<u16> = (0..PANEL.1).filter(|x| white(*x)).collect();
-        assert!(columns.len() > 300 && columns[0] > 0 && *columns.last().unwrap() < PANEL.1 - 1);
+        p.draw(&mut whole);
+        let qr = p.qr.unwrap();
+        assert_eq!(qr.size, 29);
+        let (left, top) = (460 + 17, 17);
+        for (i, dark) in qr.dark.iter().enumerate() {
+            let (x, y) = (i as u16 % 29, i as u16 / 29);
+            let want = if *dark { Rgb::BLACK } else { Rgb::WHITE };
+            assert_eq!(whole.get(left + x * 5 + 2, top + y * 5 + 2), want);
+        }
+        if let Ok(path) = std::env::var("PICTURE") {
+            let mut ppm = b"P6 640 180 255\n".to_vec();
+            (0..180).for_each(|y| (0..640).for_each(|x| { let Rgb(r, g, b) = whole.get(x, y); ppm.extend([r, g, b]) }));
+            std::fs::write(path, ppm).unwrap();
+        }
     }
 }

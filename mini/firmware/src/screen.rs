@@ -10,8 +10,7 @@ use esp_hal::gpio::Output;
 use esp_hal::spi::master::{Address, Command, DataMode, Spi};
 use esp_hal::Blocking;
 use esp_println::println;
-use xng_display::{draw, Card};
-use xng_mini_screen::Strip;
+use xng_mini_screen::{Picture, Strip};
 
 const PANEL: (u16, u16) = (180, 640);
 const ROWS: u16 = 16;
@@ -28,7 +27,7 @@ pub struct Pins {
 pub struct Screen {
     pins: Pins,
     strip: [u8; PANEL.0 as usize * 2 * ROWS as usize],
-    shown: Option<Card>,
+    shown: Option<Picture>,
     /// Next row to send; `None` between pictures.
     row: Option<u16>,
     next: Instant,
@@ -68,24 +67,24 @@ impl Screen {
         screen
     }
 
-    /// `card` is asked for once a second, for the time to show it.
-    pub fn poll(&mut self, card: impl FnOnce() -> Card) {
+    /// `picture` is asked for once a second, for the time to show it.
+    pub fn poll(&mut self, picture: impl FnOnce() -> Picture) {
         if self.row.is_none() {
             if Instant::now() < self.next {
                 return;
             }
             self.next = Instant::now() + REFRESH;
-            let card = card();
-            if self.shown.as_ref() == Some(&card) && !self.torn {
+            let picture = picture();
+            if self.shown.as_ref() == Some(&picture) && !self.torn {
                 return;
             }
-            self.shown = Some(card);
+            self.shown = Some(picture);
             self.torn = false;
             self.command(0x2A, &span(PANEL.0));
             self.command(0x2B, &span(PANEL.1));
         }
-        let (Some(card), row) = (&self.shown, self.row.unwrap_or(0)) else { return };
-        draw(card, 0, &mut Strip { panel: PANEL, row, bytes: &mut self.strip });
+        let (Some(picture), row) = (&self.shown, self.row.unwrap_or(0)) else { return };
+        picture.draw(&mut Strip { panel: PANEL, row, bytes: &mut self.strip });
         // The first strip carries the command to write pixels; the others
         // continue it, with the panel still selected.
         let (command, address) = if row == 0 {
