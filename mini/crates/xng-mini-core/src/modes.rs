@@ -306,8 +306,8 @@ pub const MODES: &[Mode] = &[
             id: "speed",
             label: "Speed",
             choices: &[
+                // Not 512: the SX1262 receives 600 bit/s and more.
                 pocsag_speed!("1200", "1200 bit/s", 1200),
-                pocsag_speed!("512", "512 bit/s", 512),
                 pocsag_speed!("2400", "2400 bit/s", 2400),
             ],
         }),
@@ -424,8 +424,8 @@ mod tests {
         let us = LoraConfig { frequency_hz: 923_200_000, ..LoraConfig::FANET_US };
         assert_eq!(task("fanet", 0, Some(923_200_000)).config(), Some(Config::Lora(us)));
         assert_eq!(task(RID_WIFI, 0, None).config(), None);
-        let Some(Config::Fsk(slow)) = task(POCSAG, 1, Some(152_480_000)).config() else { panic!() };
-        assert_eq!((slow.bit_rate, slow.frequency_hz), (512, 152_480_000));
+        let Some(Config::Fsk(fast)) = task(POCSAG, 1, Some(152_480_000)).config() else { panic!() };
+        assert_eq!((fast.bit_rate, fast.frequency_hz), (2_400, 152_480_000));
     }
 
     #[test]

@@ -596,7 +596,7 @@ mod tests {
         let one = |id: &str| m.as_array().unwrap().iter().find(|m| m["id"] == id).unwrap();
         assert_eq!((&one("fanet")["channels"], one("fanet").get("options")), (&json!([868_200_000]), None));
         let o = &one("pocsag")["options"][0];
-        assert_eq!((&o["id"], &o["default"], o["choices"].as_array().unwrap().len()), (&json!("speed"), &json!("1200"), 3));
+        assert_eq!((&o["id"], &o["default"], o["choices"].as_array().unwrap().len()), (&json!("speed"), &json!("1200"), 2));
         assert_eq!((&o["choices"][1]["channels"][0]["hz"], &one("pocsag")["max_channels"]), (&json!(439_987_500), &json!(1)));
         // This board has no 5 GHz.
         let wifi = &one("rid-wifi")["options"][0]["choices"];

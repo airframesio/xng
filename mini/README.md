@@ -43,7 +43,7 @@ Each radio does one of these at a time:
 | | AIS | Ships, on channel A or B |
 | | Meshtastic | Presets LongFast, MediumSlow, MediumFast, ShortSlow and ShortFast |
 | | MeshCore, APRS over LoRa | |
-| | POCSAG | Pagers at 512, 1200 or 2400 bit/s |
+| | POCSAG | Pagers at 1200 or 2400 bit/s |
 | | ATCS | North American railroads. Frames of up to 24 blocks; longer ones are lost |
 
 - **An SX1262 module is made for one band.** Its filter and antenna are usually for
