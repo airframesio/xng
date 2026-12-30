@@ -12,6 +12,8 @@ const A: u16 = 1;
 const PTR: u16 = 12;
 const TXT: u16 = 16;
 const SRV: u16 = 33;
+/// Says which kinds of record a name has, and so which it has not.
+const NSEC: u16 = 47;
 const ANY: u16 = 255;
 /// "This is the only record of its kind": drop what is cached.
 const FLUSH: u16 = 0x8000;
@@ -137,7 +139,9 @@ impl Announcement<'_> {
             is(&q.name, &SERVICE) && of(PTR)
                 || is(&q.name, &ALL_SERVICES) && of(PTR)
                 || is(&q.name, &instance) && (of(SRV) || of(TXT))
-                || is(&q.name, &host) && of(A)
+                // Of any kind: Macs ask for an IPv6 address too, and wait 5 s
+                // unless they are told that there is none.
+                || is(&q.name, &host)
         };
         let q = asked.iter().find(wanted)?;
         let services = is(&q.name, &ALL_SERVICES);
@@ -158,7 +162,7 @@ impl Announcement<'_> {
         let host = [self.host, "local"];
         let flush = if question.is_some() { 0 } else { FLUSH };
         let mut out = id.to_vec();
-        out.extend([0x84, 0, 0, question.is_some() as u8, 0, 4 + services as u8, 0, 0, 0, 0]);
+        out.extend([0x84, 0, 0, question.is_some() as u8, 0, 5 + services as u8, 0, 0, 0, 0]);
         out.extend_from_slice(question.unwrap_or_default());
         if services {
             put_record(&mut out, &ALL_SERVICES, PTR, 1, TTL_S, &encoded(&SERVICE));
@@ -171,6 +175,9 @@ impl Announcement<'_> {
         let txt: Vec<u8> = self.txt.iter().flat_map(|t| [&[t.len() as u8], t.as_bytes()].concat()).collect();
         put_record(&mut out, &instance, TXT, 1 | flush, TTL_S, &txt);
         put_record(&mut out, &host, A, 1 | flush, TTL_S, &self.ip);
+        // One byte of kinds, of which only the A record's bit is set.
+        let only_a = [&encoded(&host)[..], &[0, 1, 0x80 >> A]].concat();
+        put_record(&mut out, &host, NSEC, 1 | flush, TTL_S, &only_a);
         out
     }
 }
@@ -214,7 +221,8 @@ mod tests {
             (&ALL_SERVICES, PTR, true),
             (&["Roof. North", "_http", "_tcp", "local"], SRV, true),
             (&["airframes-8ad404", "local"], A, true),
-            (&["airframes-8ad404", "local"], TXT, false),
+            (&["airframes-8ad404", "local"], 28, true),
+            (&["airframes-000000", "local"], 28, false),
             (&["_ipp", "_tcp", "local"], PTR, false),
             (&["airframes-000000", "local"], A, false),
         ] {
@@ -222,9 +230,11 @@ mod tests {
         }
         let a = BOARD.answer(&query(&SERVICE, PTR), false).unwrap();
         assert_eq!(a, BOARD.hello());
-        assert_eq!(a[..12], [0, 0, 0x84, 0, 0, 0, 0, 4, 0, 0, 0, 0]);
+        assert_eq!(a[..12], [0, 0, 0x84, 0, 0, 0, 0, 5, 0, 0, 0, 0]);
+        // The last record: this name has an IPv4 address and nothing else.
+        assert!(a.ends_with(b"\x10airframes-8ad404\x05local\0\0\x01\x40"));
         let one_shot = BOARD.answer(&query(&SERVICE, PTR), true).unwrap();
-        assert_eq!(one_shot[..8], [0x12, 0x34, 0x84, 0, 0, 1, 0, 4]);
+        assert_eq!(one_shot[..8], [0x12, 0x34, 0x84, 0, 0, 1, 0, 5]);
     }
 
     #[test]
