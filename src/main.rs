@@ -377,6 +377,14 @@ struct OutputOpts {
     /// or ipc:///tmp/xng.sock); prefix with connect: to connect to a collector
     #[arg(long)]
     zmq: Vec<String>,
+    /// Rotate live figures (messages, aircraft, nearest, vessels, drones,
+    /// latest) over a screen, e.g. a Divoom Timebox-Evo:
+    /// "driver=timebox-evo,address=11:22:33:44:55:66",
+    /// or port= or tcp=HOST:PORT instead of address=.
+    /// Also brightness=0-100, show=aircraft+latest, seconds=8. Repeatable;
+    /// see `xng display` to list, find and try displays
+    #[arg(long, value_name = "DISPLAY")]
+    display: Vec<outputs::display::DisplayTarget>,
     /// Upload decoded radiosondes (and the station's receiver-pos) to
     /// SondeHub under this callsign
     #[arg(long, value_name = "CALLSIGN")]
@@ -537,6 +545,7 @@ impl OutputOpts {
                 mqtt: self.mqtt.clone(),
                 mqtt_topic: self.mqtt_topic.clone(),
                 zmq: self.zmq.clone(),
+                display: self.display.clone(),
                 // Set per-session by the caller once the mode is known.
                 airframes: None,
                 own_ship_mmsi: None,
@@ -556,6 +565,11 @@ enum Command {
         /// are always listed)
         #[arg(default_value = "")]
         filter: String,
+    },
+    /// Screens that show live figures (`--display`): list what xng can drive, find paired ones, try one
+    Display {
+        #[command(subcommand)]
+        cmd: commands::display::DisplayCommand,
     },
     /// Decode from a recorded IQ file (multi-channel, mode via --mode)
     Decode {
@@ -834,6 +848,7 @@ fn init_logging(verbose: u8) {
 /// Parse the command line, set up logging and the decode pool, and run the
 /// chosen subcommand.
 fn main() -> anyhow::Result<()> {
+    outputs::display::relay_if_asked();
     let cli = Cli::parse();
     init_logging(cli.verbose);
     tracing::info!("xng v{}", env!("CARGO_PKG_VERSION"));
@@ -853,6 +868,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Command::Devices { filter } => commands::devices::run(&filter),
+        Command::Display { cmd } => commands::display::run(cmd),
         Command::Decode { file, format, tune, output, airband } => {
             // Remote ID over Bluetooth reads a packet capture. (An IQ
             // recording of a Bluetooth channel, named by --format or its
@@ -1102,6 +1118,7 @@ fn main() -> anyhow::Result<()> {
                         mqtt: None,
                         mqtt_topic: "xng".into(),
                         zmq: Vec::new(),
+                        display: Vec::new(),
                         airframes: None,
                         own_ship_mmsi: None,
                         sonde: Default::default(),

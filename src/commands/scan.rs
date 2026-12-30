@@ -812,6 +812,7 @@ pub(crate) fn scan_group(
             mqtt: None,
             mqtt_topic: "xng".into(),
             zmq: Vec::new(),
+            display: Vec::new(),
             airframes: None,
             own_ship_mmsi: None,
             sonde: Default::default(),

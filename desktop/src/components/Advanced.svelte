@@ -100,6 +100,7 @@
       {@render field("mqtt", "MQTT broker", "mqtt://user:pass@host:1883", "")}
       {@render field("mqttTopic", "MQTT topic prefix", "xng", "")}
       {@render field("zmq", "ZMQ PUB sockets", "tcp://0.0.0.0:5555", "Prefix with connect: to connect out instead of binding.")}
+      {@render field("display", "Pixel display", "driver=timebox-evo,address=11:22:33:44:55:66", "Shows live figures on a paired Divoom Timebox-Evo. Its address is in the Bluetooth settings; on Windows use tcp=host:port instead.")}
     </div>
   </fieldset>
 

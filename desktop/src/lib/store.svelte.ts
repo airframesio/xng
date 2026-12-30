@@ -73,6 +73,7 @@ export interface Settings {
   mqtt: string;
   mqttTopic: string;
   zmq: string;
+  display: string;
   ownShipMmsi: string;
 }
 
@@ -86,7 +87,7 @@ const DEFAULTS: Settings = {
   jsonl: "", udp: "",
   metrics: "", http: "", sbs: "", beast: "", nmeaTcp: "", nmeaUdp: "", nmeaTagBlocks: false,
   gsmtap: "", iridiumSatmap: "", gsFile: "", aircraftDb: "", mqtt: "", mqttTopic: "",
-  zmq: "", ownShipMmsi: "",
+  zmq: "", display: "", ownShipMmsi: "",
 };
 
 function loadSettings(): Settings {
@@ -185,6 +186,7 @@ export function buildRequest(): SessionRequest {
       mqtt: text(s.mqtt),
       mqttTopic: text(s.mqttTopic),
       zmq: list(s.zmq),
+      display: text(s.display),
       ownShipMmsi: num(s.ownShipMmsi),
     },
   };

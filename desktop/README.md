@@ -94,7 +94,7 @@ anyway" on the SmartScreen prompt.
 The Advanced panel maps one-to-one onto `xng listen` / `xng station` session
 options: sample rate, center, channels, gain, receiver position, demod
 effort, max ppm, decode threads, ACARS label and AIS filters, station ID,
-Airframes feeding, UDP, MQTT, ZMQ, JSONL, the web
+Airframes feeding, UDP, MQTT, ZMQ, a pixel display, JSONL, the web
 dashboard, Prometheus, SBS, Beast, NMEA TCP/UDP, GSMTAP, the Iridium
 satellite map, ground-station names and the aircraft database.
 

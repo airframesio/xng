@@ -133,6 +133,9 @@ pub struct OutputsToml {
     /// (`tcp://…`/`ipc://…`); prefix `connect:` to connect instead.
     #[serde(default)]
     pub zmq: Vec<String>,
+    /// Screens that show live figures, as `--display`.
+    #[serde(default, deserialize_with = "one_or_many")]
+    pub display: Vec<String>,
     /// Own-ship MMSI: emit an AIVDO position report for the station's own
     /// `receiver-pos` so chart plotters show the receiver (AIS-5c).
     pub own_ship_mmsi: Option<u32>,
@@ -591,6 +594,7 @@ pub fn build(
         mqtt: st.outputs.mqtt.clone(),
         mqtt_topic: st.outputs.mqtt_topic.clone().unwrap_or_else(|| "xng".into()),
         zmq: st.outputs.zmq.clone(),
+        display: crate::outputs::display::targets(&st.outputs.display).map_err(|e| anyhow::anyhow!("[outputs] {e}"))?,
         airframes: {
             if let Some(af) = &st.outputs.airframes {
                 af.check().map_err(|e| anyhow::anyhow!(e))?;
