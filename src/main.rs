@@ -650,8 +650,9 @@ enum Command {
     /// Wrap an external decoder (second-class): normalize its JSON
     /// output onto the xng bus and outputs
     Extern {
-        /// Input format: dumphfdl, dumpvdl2, acarsdec, or odid (Open Drone
-        /// ID frames as hex lines from an external Remote ID receiver)
+        /// Input format: dumphfdl, dumpvdl2, acarsdec, odid (Open Drone ID
+        /// frames as hex lines from an external Remote ID receiver), or mini
+        /// (the serial output of an xng-mini board)
         #[arg(long)]
         format: String,
         #[command(flatten)]
@@ -979,15 +980,16 @@ fn main() -> anyhow::Result<()> {
             let fmt: commands::extern_cmd::ExternFormat =
                 format.parse().map_err(|e: String| anyhow::anyhow!(e))?;
             let (mut outputs, station_ident) = output.build()?;
-            let mut router = output.airframes_router(
-                &station_ident,
-                &[
-                    xng_types::Mode::AcarsPoa,
-                    xng_types::Mode::Vdl2,
-                    xng_types::Mode::Hfdl,
-                    xng_types::Mode::Ais,
-                ],
-            )?;
+            let mut modes = vec![
+                xng_types::Mode::AcarsPoa,
+                xng_types::Mode::Vdl2,
+                xng_types::Mode::Hfdl,
+                xng_types::Mode::Ais,
+            ];
+            if fmt == commands::extern_cmd::ExternFormat::Mini {
+                modes.push(xng_types::Mode::Fanet);
+            }
+            let mut router = output.airframes_router(&station_ident, &modes)?;
             // Two extern runs (different decoders) under one station id
             // must not share a gateway session.
             if let Some(q) = &mut router.quic {

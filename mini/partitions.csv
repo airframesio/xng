@@ -1,0 +1,9 @@
+# The same for every board, so that 4 MB is enough. The settings lie behind the
+# applications: flashing a release image at address 0 leaves them alone. An
+# update over Wi-Fi or Bluetooth goes into the ota partition not in use.
+# Name,   Type, SubType, Offset,   Size
+otadata,  data, ota,     0x9000,   0x2000
+phy_init, data, phy,     0xB000,   0x1000
+ota_0,    app,  ota_0,   0x10000,  0x1E0000
+ota_1,    app,  ota_1,   0x1F0000, 0x1E0000
+settings, data, undefined,0x3D0000, 0x2000

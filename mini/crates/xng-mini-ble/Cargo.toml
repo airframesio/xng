@@ -1,0 +1,30 @@
+[package]
+name = "xng-mini-ble"
+description = "xng-mini on Bluetooth LE: hears advertisements and answers the management interface to whoever connects"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+xng-mini-core.workspace = true
+bt-hci = "0.10"
+bt-hci-transport = "0.1"
+embassy-futures = "0.1"
+embassy-sync = "0.8"
+embassy-time = "0.5"
+embedded-io = "0.7"
+embedded-io-async = "0.7"
+heapless = "0.9"
+static_cell = "2.1"
+# The pool and the queue hold a whole request in packets: the board may be busy writing to
+# flash while they come in, and one that finds no room is lost.
+trouble-host = { version = "0.8", default-features = false, features = ["peripheral", "gatt", "derive", "extended-advertising", "default-packet-pool-mtu-251", "default-packet-pool-size-32", "l2cap-rx-queue-size-32"] }
+
+[dev-dependencies]
+critical-section = { version = "1", features = ["std"] }
+embassy-executor = { version = "0.10", features = ["platform-std", "executor-thread"] }
+embassy-time = { version = "0.5", features = ["std"] }
+serde_json = "1"

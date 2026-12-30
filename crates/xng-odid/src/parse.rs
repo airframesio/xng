@@ -1,5 +1,7 @@
 //! Wire decoding of the 25-byte messages and of message packs.
 
+use alloc::{format, string::{String, ToString}, vec, vec::Vec};
+
 use crate::fields::*;
 use crate::{EPOCH_2019_UNIX_S, MESSAGE_LEN, MSG_TYPE_PACK, PACK_MAX_MESSAGES};
 
@@ -20,8 +22,8 @@ pub enum OdidError {
     EmptyPack,
 }
 
-impl std::fmt::Display for OdidError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for OdidError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             OdidError::TooShort { need, got } => write!(f, "need {need} bytes, got {got}"),
             OdidError::UnknownType(t) => write!(f, "unknown message type {t:#x}"),
@@ -33,7 +35,7 @@ impl std::fmt::Display for OdidError {
     }
 }
 
-impl std::error::Error for OdidError {}
+impl core::error::Error for OdidError {}
 
 /// Decode one 25-byte message. Bytes past the 25th are ignored (legacy
 /// advertisements may be padded). A message pack is an error here; use

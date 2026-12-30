@@ -7,6 +7,12 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["std"]
+# JSON details and the per-transmitter statistics. Without it the crate is
+# `no_std` (with `alloc`): the frame parsers alone, as xng-mini uses them.
+std = ["serde/std", "dep:serde_json"]
+
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { workspace = true, optional = true }

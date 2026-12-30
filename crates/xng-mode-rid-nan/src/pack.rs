@@ -2,6 +2,8 @@
 //! the NAN service info is well formed and which message types it holds.
 //! Decoding the messages themselves is `xng-odid`'s job.
 
+use alloc::vec::Vec;
+
 use serde::Serialize;
 
 /// Size of every Open Drone ID message.

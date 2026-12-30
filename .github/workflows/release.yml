@@ -285,7 +285,8 @@ jobs:
       # PR titles since the previous tag are listed.
       - name: Changelog since previous tag
         run: |
-          PREV=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          # v* only: xng-mini's releases are tagged mini-v*.
+          PREV=$(git describe --tags --match 'v[0-9]*' --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
           CHANGES="docs/releases/$GITHUB_REF_NAME.md"
           {
             if [ -f "$CHANGES" ]; then

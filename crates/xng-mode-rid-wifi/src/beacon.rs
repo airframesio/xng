@@ -14,7 +14,11 @@
 //! [`crate::france`]). Transmitters also answer probe requests with the
 //! same element, so probe responses are accepted too.
 
-use xng_wifi::{ds_channel, ssid, vendor_ies, WifiFrame};
+use alloc::{string::String, vec::Vec};
+
+use xng_wifi::{beacon_ies, ds_channel, parse_mac, ssid, vendor_ies};
+#[cfg(feature = "std")]
+use xng_wifi::WifiFrame;
 
 /// ASD-STAN CID used for the Remote ID vendor element.
 pub const OUI_ASD_STAN: [u8; 3] = [0xFA, 0x0B, 0xBC];
@@ -53,11 +57,18 @@ pub struct RidBeacon {
 /// Find every Remote ID element in a frame. Empty for frames that are not
 /// beacons or probe responses, that failed their FCS, or that carry no
 /// Remote ID element.
+#[cfg(feature = "std")]
 pub fn extract(frame: &WifiFrame) -> Vec<RidBeacon> {
     if !frame.fcs_usable() {
         return Vec::new();
     }
-    let (Some(mac), Some(ie)) = (frame.mac(), frame.beacon_ies()) else {
+    extract_mpdu(&frame.data)
+}
+
+/// [`extract`] for a bare MPDU (from Frame Control, FCS removed) whose FCS
+/// the receiver has already checked.
+pub fn extract_mpdu(mpdu: &[u8]) -> Vec<RidBeacon> {
+    let (Some(mac), Some(ie)) = (parse_mac(mpdu), beacon_ies(mpdu)) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -89,6 +100,7 @@ pub fn extract(frame: &WifiFrame) -> Vec<RidBeacon> {
 }
 
 /// Cheap pre-filter: could this frame carry Remote ID at all?
+#[cfg(feature = "std")]
 pub fn is_candidate(frame: &WifiFrame) -> bool {
     frame.beacon_ies().is_some()
 }

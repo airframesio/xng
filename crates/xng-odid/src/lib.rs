@@ -17,15 +17,28 @@
 //! A transport hands over the bytes that follow its own framing (after the
 //! message counter byte) and the sender address; see `PROVENANCE.md` for
 //! sources and `tests/` for the reference corpus.
+//!
+//! Without the default `std` feature this crate is `no_std` and holds only the
+//! parsers, which is how the xng-mini firmware (`mini/`) uses it.
+
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::{format, string::String, vec::Vec};
 
 mod fields;
+#[cfg(feature = "std")]
 mod message;
 mod parse;
+#[cfg(feature = "std")]
 mod track;
 
 pub use fields::*;
+#[cfg(feature = "std")]
 pub use message::{to_message, PROTOCOL};
 pub use parse::{parse_message, parse_messages, OdidError};
+#[cfg(feature = "std")]
 pub use track::{Anomaly, AuthData, DroneState, Tracker};
 
 /// Size of one Open Drone ID message on every transport.

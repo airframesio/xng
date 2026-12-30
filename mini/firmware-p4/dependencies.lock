@@ -1,0 +1,21 @@
+dependencies:
+  idf:
+    source:
+      type: idf
+    version: 5.5.7
+  mdns:
+    component_hash: 6f9f9b8ada157104824f3eb7ad7c2712b4b627425a98252329f5a14f07270d44
+    dependencies:
+    - name: idf
+      version: '>=5.0'
+    source:
+      git: https://github.com/espressif/esp-protocols.git
+      path: components/mdns
+      type: git
+    version: 3bfa00389de6f0d6d40efda8bea808380899a43d
+direct_dependencies:
+- idf
+- mdns
+manifest_hash: 9f7c2a5e3e9d04db559d34c62b00a8686ed86e956f73e7e11c810a25c2512412
+target: esp32p4
+version: 2.0.0

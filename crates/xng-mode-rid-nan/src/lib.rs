@@ -25,9 +25,19 @@
 //! deviation is visible (and usable as a transmitter fingerprint) rather
 //! than a silent drop.
 //!
+//! Without the default `std` feature this crate is `no_std` and holds only the
+//! frame parsers, which is how the xng-mini firmware (`mini/`) uses it.
+//!
 //! Sources: see `PROVENANCE.md`. No code was copied from any of them.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::{format, string::String, vec::Vec};
+
 use serde::Serialize;
+#[cfg(feature = "std")]
 use std::collections::HashMap;
 
 pub mod pack;
@@ -99,8 +109,8 @@ pub enum NanError {
     NoNanElement,
 }
 
-impl std::fmt::Display for NanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl core::fmt::Display for NanError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             NanError::TooShort => write!(f, "frame too short"),
             NanError::NotManagement => write!(f, "not a NAN-bearing management frame"),
@@ -120,7 +130,7 @@ impl std::fmt::Display for NanError {
     }
 }
 
-impl std::error::Error for NanError {}
+impl core::error::Error for NanError {}
 
 /// What kind of NAN frame was read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -750,10 +760,12 @@ pub fn mac_string(a: &[u8; 6]) -> String {
     a.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
+#[cfg(feature = "std")]
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
+#[cfg(feature = "std")]
 /// The NAN link metadata of a frame as JSON, for the `link` object of a
 /// drone message's details: what kind of NAN frame it was, the cluster,
 /// the service fields, and any [`Anomaly`] found.
@@ -841,6 +853,7 @@ pub enum CounterEvent {
     Missed(u8),
 }
 
+#[cfg(feature = "std")]
 /// Per-sender reception statistics from the message counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SenderStats {
@@ -849,6 +862,7 @@ pub struct SenderStats {
     pub missed: u64,
 }
 
+#[cfg(feature = "std")]
 impl SenderStats {
     /// Share of transmitted frames that were heard, 0.0 to 1.0.
     pub fn reception_ratio(&self) -> f64 {
@@ -862,6 +876,7 @@ impl SenderStats {
     }
 }
 
+#[cfg(feature = "std")]
 /// Follows each sender's message counter to tell repeats from new frames
 /// and count the frames that were missed.
 #[derive(Debug, Default)]
@@ -869,6 +884,7 @@ pub struct CounterTracker {
     senders: HashMap<[u8; 6], (u8, SenderStats)>,
 }
 
+#[cfg(feature = "std")]
 impl CounterTracker {
     pub fn new() -> Self {
         Self::default()

@@ -422,6 +422,24 @@ pub struct AdslFrame {
     pub crc8_ok: Option<bool>,
 }
 
+impl AdslFrame {
+    /// A packet (without its length byte) from a radio that demodulates by
+    /// itself, such as the SX1262 of an xng-mini board. The radio knows its
+    /// signal strength in dBm and nothing else about it.
+    pub fn from_radio(packet: Vec<u8>, phy: Phy, rssi_dbm: f32) -> Result<Self, FrameError> {
+        Ok(Self {
+            frame: Frame::parse(&packet)?,
+            wire_bytes: packet,
+            phy,
+            rssi_dbfs: rssi_dbm,
+            snr_db: 0.0,
+            freq_offset_hz: 0.0,
+            corrected_bits: 0,
+            crc8_ok: None,
+        })
+    }
+}
+
 struct Branch {
     ddc: Option<Ddc>,
     demod: demod::BurstDemod,

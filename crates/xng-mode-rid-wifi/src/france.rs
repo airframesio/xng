@@ -18,6 +18,8 @@
 //! | 10   | 1   | ground speed, m/s                         |
 //! | 11   | 2   | true course, degrees 0..359               |
 
+use alloc::string::{String, ToString};
+
 use serde::Serialize;
 
 /// A decoded French beacon. Absent fields were not in the frame.

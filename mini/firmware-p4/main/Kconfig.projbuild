@@ -1,0 +1,19 @@
+menu "Airframes decoder board"
+
+    config BOARD_ETH_PHY_ADDR
+        int "Ethernet PHY address"
+        default 1
+
+    config BOARD_ETH_PHY_RESET_GPIO
+        int "Ethernet PHY reset pin (-1 for none)"
+        default 51
+
+    config BOARD_ETH_MDC_GPIO
+        int "Ethernet MDC pin"
+        default 31
+
+    config BOARD_ETH_MDIO_GPIO
+        int "Ethernet MDIO pin"
+        default 52
+
+endmenu

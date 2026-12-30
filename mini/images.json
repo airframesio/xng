@@ -1,0 +1,63 @@
+[
+  {
+    "image": "esp32-c5-devkitc-1",
+    "product": "airwaves-os-mini",
+    "chip": "esp32c5",
+    "target": "riscv32imac-unknown-none-elf",
+    "features": "board-esp32-c5-devkitc-1",
+    "flash": "4mb",
+    "about": "ESP32-C5-DevKitC-1: drones on 2.4 and 5 GHz Wi-Fi and on Bluetooth"
+  },
+  {
+    "image": "esp32-s3-devkitc-1",
+    "product": "airwaves-os-mini",
+    "chip": "esp32s3",
+    "target": "xtensa-esp32s3-none-elf",
+    "features": "board-esp32-s3-devkitc-1",
+    "flash": "4mb",
+    "about": "ESP32-S3-DevKitC-1: drones on 2.4 GHz Wi-Fi and Bluetooth"
+  },
+  {
+    "image": "lilygo-t-display-s3-long",
+    "product": "airwaves-os-mini",
+    "chip": "esp32s3",
+    "target": "xtensa-esp32s3-none-elf",
+    "features": "board-lilygo-t-display-s3-long",
+    "flash": "16mb",
+    "about": "LilyGo T-Display S3 Long: drones on 2.4 GHz Wi-Fi and Bluetooth; with an SX1262 module also FANET, ADS-L, AIS, Meshtastic and more"
+  },
+  {
+    "image": "heltec-wifi-lora-32-v3",
+    "product": "airwaves-os-mini",
+    "chip": "esp32s3",
+    "target": "xtensa-esp32s3-none-elf",
+    "features": "board-heltec-wifi-lora-32-v3",
+    "flash": "8mb",
+    "about": "Heltec WiFi LoRa 32 V3 (ESP32-S3 + SX1262): drones on 2.4 GHz Wi-Fi and Bluetooth; FANET, ADS-L, AIS, Meshtastic and more"
+  },
+  {
+    "image": "esp32-p4-function-ev",
+    "product": "xng-mini",
+    "chip": "esp32p4",
+    "target": "riscv32imafc-unknown-none-elf",
+    "features": "board-esp32-p4-function-ev",
+    "flash": "16mb",
+    "about": "ESP32-P4-Function-EV-Board (chip v3.x) with an SX1262 module instead of a dongle: FANET, ADS-L, AIS, Meshtastic and more"
+  },
+  {
+    "image": "esp32-p4-rtl-sdr-rev1",
+    "product": "xng-mini",
+    "chip": "esp32p4",
+    "idf": "sdkconfig.defaults;sdkconfig.rev1",
+    "flash": "8mb",
+    "about": "ESP32-P4-Function-EV-Board (chip before v3.0) with an RTL-SDR on USB: decodes ACARS, VDL2, HFDL, ADS-B, AIS and 13 more by itself, on Ethernet"
+  },
+  {
+    "image": "esp32-p4-rtl-sdr-rev3",
+    "product": "xng-mini",
+    "chip": "esp32p4",
+    "idf": "sdkconfig.defaults",
+    "flash": "8mb",
+    "about": "ESP32-P4-Function-EV-Board (chip v3.0 and later) with an RTL-SDR on USB: decodes ACARS, VDL2, HFDL, ADS-B, AIS and 13 more by itself, on Ethernet"
+  }
+]

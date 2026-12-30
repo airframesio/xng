@@ -4,6 +4,8 @@
 //! `None`, so a consumer never mistakes a sentinel (`-1000 m`, `255 m/s`,
 //! `0xFFFF`) for a measurement.
 
+use alloc::{format, string::String, vec::Vec};
+
 use serde::{Serialize, Serializer};
 
 /// An enumeration carried as a small integer code. Codes the standard
@@ -250,6 +252,7 @@ pub struct Location {
 }
 
 impl Location {
+    #[cfg(feature = "std")]
     /// The fix time as an absolute UTC instant, taking the hour from the
     /// reception time: the latest hour that does not put the fix in the
     /// future (allowing a few seconds of clock difference). A fix sent just

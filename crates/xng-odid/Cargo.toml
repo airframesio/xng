@@ -7,8 +7,14 @@ license.workspace = true
 repository.workspace = true
 authors.workspace = true
 
+[features]
+default = ["std"]
+# The transmitter tracker and the normalized xng message. Without it the crate
+# is `no_std` (with `alloc`): the message parsers alone, as xng-mini uses them.
+std = ["serde/std", "chrono/std", "dep:serde_json", "dep:xng-types"]
+
 [dependencies]
-serde = { workspace = true }
-serde_json = { workspace = true }
-chrono = { workspace = true }
-xng-types = { workspace = true }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+serde_json = { workspace = true, optional = true }
+chrono = { version = "0.4", default-features = false, features = ["alloc", "serde"] }
+xng-types = { workspace = true, optional = true }

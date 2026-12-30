@@ -11,7 +11,7 @@
 //!   pack is 234 bytes, so reassembly is needed to read one.
 
 use crate::adv::{Advertisement, Origin, Phy};
-use std::collections::HashMap;
+use alloc::{collections::BTreeMap, vec::Vec};
 
 const EVT_LE_META: u8 = 0x3E;
 const SUBEVT_ADV_REPORT: u8 = 0x02;
@@ -45,7 +45,7 @@ fn phy_from_hci(p: u8) -> Phy {
 #[derive(Debug, Default)]
 pub struct HciDecoder {
     /// (address, random, SID) -> data collected so far.
-    partial: HashMap<([u8; 6], bool, u8), Vec<u8>>,
+    partial: BTreeMap<([u8; 6], bool, u8), Vec<u8>>,
 }
 
 impl HciDecoder {
