@@ -18,6 +18,7 @@ publish = false
 
 [workspace.dependencies]
 xng-mini-core = { path = "crates/xng-mini-core" }
+xng-mini-screen = { path = "crates/xng-mini-screen" }
 xng-mini-sx1262 = { path = "crates/xng-mini-sx1262" }
 embedded-hal = "1"
 

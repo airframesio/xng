@@ -24,6 +24,7 @@ on:
       - ".github/workflows/mini.yml"
       # The crates the firmware shares with xng.
       - "crates/xng-odid/**"
+      - "crates/xng-display/**"
       - "crates/xng-wifi/**"
       - "crates/xng-mode-rid-wifi/**"
       - "crates/xng-mode-rid-nan/**"
@@ -35,6 +36,7 @@ on:
       - ".github/workflows/mini.yml"
       # The crates the firmware shares with xng.
       - "crates/xng-odid/**"
+      - "crates/xng-display/**"
       - "crates/xng-wifi/**"
       - "crates/xng-mode-rid-wifi/**"
       - "crates/xng-mode-rid-nan/**"

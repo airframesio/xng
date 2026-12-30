@@ -29,7 +29,9 @@ on the host.
   chip revision v3.0 or newer; `espflash board-info` shows yours.
 - **Not received yet:** Remote ID over Bluetooth, which the C5 and S3 could do;
   the French national Remote ID beacon; ADS-L, which the SX1262 could do.
-- **Screens** are not used yet and stay dark.
+- **The T-Display S3 Long's screen** shows the number of drones heard in the
+  last minute, the latest one's ID and signal, and how much Wi-Fi is received.
+  Screens of other boards stay dark.
 - **Another ESP32-S3 board** with at least 8 MB of flash should run the
   `esp32-s3-devkitc-1` image, which uses no pins but USB and UART0.
 - Nothing is ever transmitted.
@@ -93,8 +95,9 @@ Remote ID lines are those of `xng extern --format odid`.
 | Path | What |
 |---|---|
 | `crates/xng-mini-core` | Finding Remote ID, channel hopping, the serial lines. No chip code |
+| `crates/xng-mini-screen` | What a board's own screen shows. Drawn with xng's `xng-display` |
 | `crates/xng-mini-sx1262` | Receive-only SX1262 driver over `embedded-hal` |
-| `firmware` | The program: `wifi.rs`, `lora.rs`, and the boards in `board.rs` |
+| `firmware` | The program: `wifi.rs`, `lora.rs`, `screen.rs`, and the boards in `board.rs` |
 | `images.json` | Every image: chip, target and features. The build and the releases read it |
 
 The Remote ID parsers are xng's own crates (`xng-odid`, `xng-wifi`,

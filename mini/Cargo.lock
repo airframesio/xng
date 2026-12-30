@@ -2050,6 +2050,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "xng-display"
+version = "0.46.1"
+
+[[package]]
 name = "xng-mini"
 version = "0.1.0"
 dependencies = [
@@ -2065,7 +2069,9 @@ dependencies = [
  "esp-radio",
  "esp-rtos",
  "heapless",
+ "xng-display",
  "xng-mini-core",
+ "xng-mini-screen",
  "xng-mini-sx1262",
 ]
 
@@ -2077,6 +2083,15 @@ dependencies = [
  "xng-mode-rid-wifi",
  "xng-odid",
  "xng-wifi",
+]
+
+[[package]]
+name = "xng-mini-screen"
+version = "0.1.0"
+dependencies = [
+ "xng-display",
+ "xng-mini-core",
+ "xng-odid",
 ]
 
 [[package]]

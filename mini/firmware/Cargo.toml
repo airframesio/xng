@@ -14,7 +14,7 @@ publish.workspace = true
 [features]
 board-esp32-c5-devkitc-1 = ["esp32c5", "wifi"]
 board-esp32-s3-devkitc-1 = ["esp32s3", "wifi"]
-board-lilygo-t-display-s3-long = ["esp32s3", "wifi", "sx1262"]
+board-lilygo-t-display-s3-long = ["esp32s3", "wifi", "sx1262", "axs15231b"]
 board-heltec-wifi-lora-32-v3 = ["esp32s3", "wifi", "sx1262"]
 board-esp32-p4-function-ev = ["esp32p4", "sx1262"]
 
@@ -26,6 +26,9 @@ fanet-us = []
 wifi = ["dep:esp-radio"]
 sx1262 = ["dep:xng-mini-sx1262", "dep:embedded-hal-bus"]
 
+# Screens. They show what the Wi-Fi radio hears, so they need `wifi`.
+axs15231b = ["dep:xng-mini-screen", "dep:xng-display"]
+
 # Chips.
 esp32c5 = ["esp-hal/esp32c5", "esp-rtos/esp32c5", "esp-backtrace/esp32c5", "esp-println/esp32c5", "esp-bootloader-esp-idf/esp32c5", "esp-alloc/esp32c5", "esp-radio?/esp32c5"]
 esp32s3 = ["esp-hal/esp32s3", "esp-rtos/esp32s3", "esp-backtrace/esp32s3", "esp-println/esp32s3", "esp-bootloader-esp-idf/esp32s3", "esp-alloc/esp32s3", "esp-radio?/esp32s3"]
@@ -34,6 +37,8 @@ esp32p4 = ["esp-hal/esp32p4", "esp-rtos/esp32p4", "esp-backtrace/esp32p4", "esp-
 [dependencies]
 xng-mini-core.workspace = true
 xng-mini-sx1262 = { workspace = true, optional = true }
+xng-mini-screen = { workspace = true, optional = true }
+xng-display = { path = "../../crates/xng-display", optional = true }
 critical-section = "1"
 embassy-executor = "0.10"
 embassy-time = "0.5"

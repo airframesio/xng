@@ -13,6 +13,8 @@ extern crate alloc;
 mod board;
 #[cfg(feature = "sx1262")]
 mod lora;
+#[cfg(feature = "axs15231b")]
+mod screen;
 #[cfg(feature = "wifi")]
 mod wifi;
 
@@ -41,12 +43,17 @@ async fn main(_spawner: embassy_executor::Spawner) {
     #[cfg(feature = "sx1262")]
     let mut lora = lora::Receiver::new(board::sx1262!(p));
 
+    #[cfg(feature = "axs15231b")]
+    let mut screen = screen::Screen::new(board::screen!(p));
+
     let mut next_status = Instant::now() + STATUS_PERIOD;
     loop {
         #[cfg(feature = "wifi")]
         wifi.poll();
         #[cfg(feature = "sx1262")]
         lora.poll();
+        #[cfg(feature = "axs15231b")]
+        screen.poll(|| wifi.card(lora.packets()));
         if Instant::now() >= next_status {
             next_status += STATUS_PERIOD;
             println!("# up {} s", Instant::now().as_secs());

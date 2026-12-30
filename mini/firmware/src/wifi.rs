@@ -36,6 +36,11 @@ pub struct Receiver {
     printed: u32,
     /// Channels the driver refused, counted.
     refused: u32,
+    #[cfg(feature = "axs15231b")]
+    drones: xng_mini_screen::Drones,
+    /// When the last card was made, and the frame count then.
+    #[cfg(feature = "axs15231b")]
+    counted: (Instant, u32),
 }
 
 impl Receiver {
@@ -68,6 +73,10 @@ impl Receiver {
             throttle: Throttle::default(),
             printed: 0,
             refused: 0,
+            #[cfg(feature = "axs15231b")]
+            drones: Default::default(),
+            #[cfg(feature = "axs15231b")]
+            counted: (Instant::now(), 0),
         }
     }
 
@@ -84,6 +93,8 @@ impl Receiver {
         // keep arriving meanwhile, and the SX1262 and the next hop must not
         // wait for a busy band to go quiet.
         while let Some(h) = critical_section::with(|cs| INBOX.borrow_ref_mut(cs).heard.pop_front()) {
+            #[cfg(feature = "axs15231b")]
+            self.drones.heard(&h.rid, h.rssi_dbm, now.as_millis());
             let key: [&[u8]; 3] = [&h.rid.sender, h.rid.transport.as_str().as_bytes(), &h.rid.messages];
             if self.throttle.allow(&key, now.as_millis()) {
                 println!("{}", RidLine { rid: &h.rid, rssi_dbm: h.rssi_dbm, channel: h.channel });
@@ -91,6 +102,17 @@ impl Receiver {
                 return;
             }
         }
+    }
+
+    /// The card for the screen.
+    #[cfg(feature = "axs15231b")]
+    pub fn card(&mut self, fanet_packets: Option<u32>) -> xng_display::Card {
+        let now = Instant::now();
+        let frames = critical_section::with(|cs| INBOX.borrow_ref(cs).frames);
+        let (since, before) = core::mem::replace(&mut self.counted, (now, frames));
+        let ms = (now - since).as_millis().max(1);
+        let wifi_per_second = (frames.wrapping_sub(before) as u64 * 1000 / ms) as u32;
+        xng_mini_screen::card(&mut self.drones, &xng_mini_screen::Status { wifi_per_second, fanet_packets }, now.as_millis())
     }
 
     pub fn status(&self) {

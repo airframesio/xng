@@ -69,9 +69,33 @@ macro_rules! sx1262 {
 #[cfg(feature = "board-lilygo-t-display-s3-long")]
 macro_rules! sx1262 {
     ($p:ident) => {
-        crate::board::wire!($p.SPI2, sck: $p.GPIO9, mosi: $p.GPIO8, miso: $p.GPIO7, nss: $p.GPIO6, reset: $p.GPIO5, busy: $p.GPIO4)
+        crate::board::wire!($p.SPI3, sck: $p.GPIO9, mosi: $p.GPIO8, miso: $p.GPIO7, nss: $p.GPIO6, reset: $p.GPIO5, busy: $p.GPIO4)
     };
 }
+/// The board's own screen.
+#[cfg(feature = "board-lilygo-t-display-s3-long")]
+macro_rules! screen {
+    ($p:ident) => {{
+        use esp_hal::gpio::{Level, Output, OutputConfig};
+        use esp_hal::{spi::master, time::Rate};
+        let bus = master::Spi::new($p.SPI2, master::Config::default().with_frequency(Rate::from_mhz(32)))
+            .expect("SPI")
+            .with_sck($p.GPIO17)
+            .with_sio0($p.GPIO13)
+            .with_sio1($p.GPIO18)
+            .with_sio2($p.GPIO21)
+            .with_sio3($p.GPIO14);
+        crate::screen::Pins {
+            bus,
+            select: Output::new($p.GPIO12, Level::High, OutputConfig::default()),
+            reset: Output::new($p.GPIO16, Level::High, OutputConfig::default()),
+            backlight: Output::new($p.GPIO1, Level::Low, OutputConfig::default()),
+        }
+    }};
+}
+#[cfg(feature = "axs15231b")]
+pub(crate) use screen;
+
 /// A module on header J1; the wiring is ours and is given in mini/README.md.
 #[cfg(feature = "board-esp32-p4-function-ev")]
 macro_rules! sx1262 {

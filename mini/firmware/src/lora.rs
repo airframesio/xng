@@ -51,6 +51,12 @@ impl Receiver {
         self.start_at = Some(Instant::now() + RETRY);
     }
 
+    /// Packets received so far; `None` while the radio is not listening.
+    #[cfg(feature = "axs15231b")]
+    pub fn packets(&self) -> Option<u32> {
+        self.start_at.is_none().then_some(self.packets)
+    }
+
     pub fn status(&self) {
         println!("# sx1262 packets={} bad={} listening={}", self.packets, self.radio.bad_packets, self.start_at.is_none());
     }
