@@ -31,7 +31,9 @@ drivers are tested on a computer.
 | Bluetooth | Drone Remote ID: Bluetooth 4, and Bluetooth 5 with long range |
 | SX1262, one at a time | FANET, ADS-L (M-band), Meshtastic (LongFast), MeshCore |
 
-- **All radios work at once.** Wi-Fi and Bluetooth share one antenna and take turns.
+- **All radios work at once.** Wi-Fi and Bluetooth share one antenna and take turns:
+  with both on, Bluetooth gets about a fifth of the time. Turn one off to give the
+  other all of it.
 - **The ESP32-P4 has no radio of its own.** `espflash board-info` shows its chip
   revision: `-rev1` is for chips before v3.0. `-rev3` and `esp32-p4-function-ev`
   need v3.0 or newer.

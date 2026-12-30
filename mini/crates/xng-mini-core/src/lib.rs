@@ -22,7 +22,7 @@ mod rid;
 mod settings;
 mod throttle;
 
-pub use bluetooth::{Bluetooth, SCAN_COMMANDS};
+pub use bluetooth::{Bluetooth, scan_commands};
 pub use hop::Hopper;
 pub use line::{FrenchLine, Hex, LoraLine, Mac, RidLine};
 pub use rid::{remote_id, Found, RemoteId};

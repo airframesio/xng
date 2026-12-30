@@ -1,13 +1,13 @@
 //! Remote ID over Bluetooth 4 and 5, with the chip's own radio.
 
-use crate::state::{bump, State};
+use crate::state::{State, bump};
 use alloc::format;
 use embassy_time::{Duration, Instant};
 use esp_hal::peripherals::BT;
 use esp_println::println;
-use esp_radio::ble::{controller::BleConnector, Config};
+use esp_radio::ble::{Config, controller::BleConnector};
 use xng_mini_core::modes::Radio;
-use xng_mini_core::{Bluetooth, RidLine, Throttle, SCAN_COMMANDS};
+use xng_mini_core::{Bluetooth, RidLine, Throttle, scan_commands};
 
 const RETRY: Duration = Duration::from_secs(10);
 /// The controller answers a command within a few milliseconds.
@@ -20,13 +20,15 @@ pub struct Receiver {
     device: Option<BT<'static>>,
     controller: Option<BleConnector<'static>>,
     wanted: bool,
+    /// Wi-Fi listens too.
+    shared: bool,
     step: Step,
     reports: Bluetooth,
     throttle: Throttle<64>,
 }
 
 enum Step {
-    /// Send this command of [`SCAN_COMMANDS`] at this time.
+    /// Send this command of [`scan_commands`] at this time.
     Send(usize, Instant),
     /// Its answer is due by then.
     Wait(usize, Instant),
@@ -36,13 +38,23 @@ enum Step {
 impl Receiver {
     pub fn new(device: BT<'static>) -> Self {
         let step = Step::Send(0, Instant::now());
-        Self { device: Some(device), controller: None, wanted: false, step, reports: Default::default(), throttle: Default::default() }
+        Self {
+            device: Some(device),
+            controller: None,
+            wanted: false,
+            shared: false,
+            step,
+            reports: Default::default(),
+            throttle: Default::default(),
+        }
     }
 
     pub fn poll(&mut self, state: &State, drones: &mut crate::Drones) {
         let wanted = state.job(Radio::Bluetooth).is_some();
-        if wanted != self.wanted {
-            self.wanted = wanted;
+        let shared = state.job(Radio::Wifi).is_some();
+        if (wanted, shared) != (self.wanted, self.shared) {
+            // The first command, a reset, ends a scan with other timing.
+            (self.wanted, self.shared) = (wanted, shared);
             self.step = Step::Send(0, Instant::now());
             state.set_trouble(Radio::Bluetooth, None);
             if let (false, Some(c)) = (wanted, &mut self.controller) {
@@ -61,10 +73,11 @@ impl Receiver {
             }
             return;
         };
+        let commands = scan_commands(self.shared);
         let now = Instant::now();
         match self.step {
             Step::Send(i, at) if wanted && now >= at => {
-                let command = SCAN_COMMANDS[i];
+                let command = commands[i];
                 self.step = match controller.write(command) {
                     Ok(n) if n == command.len() => Step::Wait(i, now + PATIENCE),
                     _ => Self::failed(state, "a command was not taken"),
@@ -77,11 +90,13 @@ impl Receiver {
         // At most one line per call, as for Wi-Fi.
         let mut buf = [0; 300];
         for _ in 0..16 {
-            let Ok(n @ 1..) = controller.next(&mut buf) else { return };
+            let Ok(n @ 1..) = controller.next(&mut buf) else {
+                return;
+            };
             let packet = &buf[..n];
             if let Step::Wait(i, _) = self.step {
-                match Bluetooth::answer(packet, SCAN_COMMANDS[i]) {
-                    Some(0) if i + 1 == SCAN_COMMANDS.len() => {
+                match Bluetooth::answer(packet, commands[i]) {
+                    Some(0) if i + 1 == commands.len() => {
                         println!("# bluetooth listening");
                         self.step = Step::Listen;
                         state.set_trouble(Radio::Bluetooth, None);
