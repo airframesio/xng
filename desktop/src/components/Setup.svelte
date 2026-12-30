@@ -2,7 +2,7 @@
   import { backend } from "../lib/backend";
   import { mhz, rate } from "../lib/format";
   import { FAMILIES, MODES, modeMeta } from "../lib/modes";
-  import { advancedCount, app, saveSettings, settings, type SourceKind } from "../lib/store.svelte";
+  import { advancedCount, app, DISPLAY, saveSettings, settings, type SourceKind } from "../lib/store.svelte";
   import type { ResolvedTune, StationPreview } from "../lib/types";
   import Advanced from "./Advanced.svelte";
   import Icon from "./Icon.svelte";
@@ -232,6 +232,17 @@
           <label class="field">
             <span>Send acarsdec JSON by UDP to</span>
             <input class="input" bind:value={settings.udp} placeholder="host:port, host:port" />
+          </label>
+          <label class="field wide">
+            <span>Pixel display</span>
+            <input
+              class="input"
+              bind:value={settings.display}
+              placeholder={DISPLAY.example}
+              spellcheck="false"
+              autocomplete="off"
+            />
+            <small>{DISPLAY.help}</small>
           </label>
         </div>
       {:else}

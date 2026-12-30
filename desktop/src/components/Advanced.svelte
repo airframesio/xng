@@ -1,6 +1,6 @@
 <script lang="ts">
   import { backend } from "../lib/backend";
-  import { app, resetAdvanced, settings, type Settings } from "../lib/store.svelte";
+  import { app, DISPLAY, resetAdvanced, settings, type Settings } from "../lib/store.svelte";
 
   type TextKey = { [K in keyof Settings]: Settings[K] extends string ? K : never }[keyof Settings];
   type BoolKey = { [K in keyof Settings]: Settings[K] extends boolean ? K : never }[keyof Settings];
@@ -100,7 +100,7 @@
       {@render field("mqtt", "MQTT broker", "mqtt://user:pass@host:1883", "")}
       {@render field("mqttTopic", "MQTT topic prefix", "xng", "")}
       {@render field("zmq", "ZMQ PUB sockets", "tcp://0.0.0.0:5555", "Prefix with connect: to connect out instead of binding.")}
-      {@render field("display", "Pixel display", "driver=timebox-evo,address=11:22:33:44:55:66", "Shows live figures on a paired Divoom Timebox-Evo. Its address is in the Bluetooth settings; on Windows use tcp=host:port instead.")}
+      {@render field("display", "Pixel display", DISPLAY.example, DISPLAY.help)}
     </div>
   </fieldset>
 

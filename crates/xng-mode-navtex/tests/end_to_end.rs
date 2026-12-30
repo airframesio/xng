@@ -296,3 +296,89 @@ fn to_message_emits_navtex_body_from_synth_iq() {
         other => panic!("expected MessageBody::Navtex, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Long runs: one channel, many messages.
+// ---------------------------------------------------------------------------
+
+/// Decode bits the way a live channel gets them, in `chunk`-sample pieces.
+fn run(bits: &[u8], chunk: usize) -> Vec<xng_mode_navtex::NavtexMessage> {
+    // Weak noise under the signal, strong noise where `bits` holds a 2.
+    let mut seed = 1u32;
+    let mut noise = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        seed as f32 / u32::MAX as f32 - 0.5
+    };
+    let mut iq = modulate::modulate_iq(bits, 24_000.0, 3_000.0, 0.8);
+    let per_bit = iq.len() / bits.len();
+    for (i, x) in iq.iter_mut().enumerate() {
+        let n = num_complex::Complex::new(noise(), noise());
+        *x = if bits[i / per_bit] == 2 { n } else { *x + n * 0.1 };
+    }
+    let mut dec = NavtexChannelDecoder::new(24_000.0, 3_000.0).unwrap();
+    let mut out: Vec<_> = iq.chunks(chunk).flat_map(|c| dec.process(c)).collect();
+    out.extend(dec.flush());
+    out.into_iter()
+        .inspect(|f| {
+            // The symbols that go out with a message are that message's own.
+            let again = decode_symbols(&f.symbols, None).expect("symbols decode");
+            assert_eq!(again.message_number, f.message.message_number);
+        })
+        .map(|f| f.message)
+        .collect()
+}
+
+fn on_air(frame: &str) -> Vec<u8> {
+    // Phasing first, as on air, and a letter shift: noise may have read as one
+    // to figures.
+    let mut symbols = [CODE_REP, CODE_ALPHA].repeat(40);
+    symbols.extend([CODE_LTRS; 6]);
+    symbols.extend(frame_to_symbols(frame));
+    modulate::symbols_to_bits(&symbols)
+}
+
+const CHUNKS: [usize; 4] = [655, 24_000, 1_000_000, usize::MAX];
+
+#[test]
+fn reports_every_message_once_whatever_the_chunk_size() {
+    let mut bits = vec![2u8; 4_000];
+    for n in 0..6 {
+        bits.extend(on_air(&format!("ZCZC EA{n:02}\r\nBUOY {n} UNLIT\r\nNNNN\r\n")));
+        // Stations follow each other at any bit alignment, some after silence.
+        bits.extend(vec![2u8; [3, 0, 5_000, 12, 1, 0][n]]);
+    }
+    for chunk in CHUNKS {
+        let got = run(&bits, chunk);
+        let text: Vec<_> = got.iter().map(|m| (m.message_number, m.text.as_str(), m.end_ok)).collect();
+        let want: Vec<_> = (0..6).map(|n| (Some(n as u8), format!("BUOY {n} UNLIT"))).collect();
+        assert_eq!(text, want.iter().map(|(n, t)| (*n, t.as_str(), true)).collect::<Vec<_>>(), "chunks of {chunk}");
+    }
+}
+
+#[test]
+fn a_lost_end_marker_does_not_swallow_the_next_message() {
+    let mut bits = on_air("ZCZC EA01\r\nFIRST\r\n");
+    bits.extend(on_air("ZCZC EA02\r\nSECOND\r\n"));
+    bits.extend(vec![2u8; 8_000]);
+    bits.extend(on_air("ZCZC EA03\r\nTHIRD\r\nNNNN"));
+    for chunk in CHUNKS {
+        let got = run(&bits, chunk);
+        assert_eq!(got.len(), 3, "chunks of {chunk}: {got:?}");
+        assert_eq!((got[0].text.as_str(), got[0].end_ok), ("FIRST", false));
+        // A few characters of noise may be read before the signal is judged gone.
+        assert!(got[1].text.starts_with("SECOND") && got[1].text.len() < 20, "{:?}", got[1].text);
+        assert_eq!((got[2].text.as_str(), got[2].end_ok), ("THIRD", true));
+    }
+}
+
+#[test]
+fn a_long_message_stays_whole() {
+    let body = "WIND NORTH FORCE 7 ".repeat(150);
+    let bits = on_air(&format!("ZCZC EA04\r\n{body}\r\nNNNN"));
+    let got = run(&bits, 24_000);
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].end_ok);
+    assert_eq!(got[0].text, body.trim());
+}

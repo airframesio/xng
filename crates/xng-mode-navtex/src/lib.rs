@@ -122,22 +122,38 @@ pub struct NavtexFrame {
     pub symbols: Vec<u8>,
 }
 
+/// Look for messages once this many new bits have come in: 1 s.
+const SCAN_BITS: usize = 100;
+/// Bits kept while no message has begun, 30 s: plenty for a header and the
+/// phasing signal that finds it.
+const IDLE_BITS: usize = 3_000;
+/// Bits kept from before a header, to lock the phase on.
+const LEAD_BITS: usize = 700;
+/// Longest message, 20 minutes: a station's whole NAVTEX slot is 10.
+const MAX_BITS: usize = 120_000;
+/// A message without its `NNNN` ends when the signal has been gone this long,
+/// 30 s. A shorter fade doesn't end it.
+const LOST_BITS: usize = 3_000;
+/// Share of valid codes over [`LOST_BITS`] below which there is no signal.
+/// Noise makes 35 of 128 (0.27).
+const LOST_SHARE: f32 = 0.4;
+
 /// Decodes one NAVTEX channel out of a wideband capture.
 ///
 /// Mirrors the AIS [`xng_mode_ais::AisChannelDecoder`] contract: owns an
 /// internal [`Ddc`] that mixes by `freq_offset_hz` and decimates the capture
-/// to [`CHANNEL_RATE`], runs the FSK demod, and emits a [`NavtexFrame`] when
-/// a complete `ZCZC … NNNN` message is recovered.
+/// to [`CHANNEL_RATE`], runs the FSK demod, and emits a [`NavtexFrame`] once
+/// per message: at its `NNNN`, or, when that was lost, at the next message's
+/// header or the end of the signal. A message's bits are dropped once it is
+/// out, so memory and work stay bounded however long the decoder runs.
 pub struct NavtexChannelDecoder {
     ddc: Option<Ddc>,
     demod: demod::FskDemod,
-    /// All bits demodulated so far for this channel (NAVTEX bursts are slow
-    /// and long; we buffer the channel's bit history and re-scan on flush).
+    /// Bits of the message being received, or the last [`IDLE_BITS`].
     bits: Vec<u8>,
+    /// Bits added since the last scan.
+    unscanned: usize,
     channel_buf: Vec<Complex<f32>>,
-    /// Texts already reported, to avoid re-emitting the same message as the
-    /// buffer grows.
-    seen: Vec<String>,
 }
 
 impl NavtexChannelDecoder {
@@ -155,56 +171,83 @@ impl NavtexChannelDecoder {
             ddc,
             demod: demod::FskDemod::new(),
             bits: Vec::new(),
+            unscanned: 0,
             channel_buf: Vec::new(),
-            seen: Vec::new(),
         })
     }
 
     /// Feed capture IQ; returns newly completed NAVTEX frames.
     pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<NavtexFrame> {
-        let channel: &[Complex<f32>] = match &mut self.ddc {
-            Some(ddc) => {
-                self.channel_buf.clear();
-                ddc.process(input, &mut self.channel_buf);
-                &self.channel_buf
-            }
-            None => input,
-        };
-        self.demod.process(channel, &mut self.bits);
-
-        // Try all seven 7-bit packing alignments and keep, for each, the
-        // message the verified core decodes. A NAVTEX frame is only reported
-        // once it has a parsed ZCZC header (so partial buffers don't emit
-        // junk) and it hasn't been reported before.
+        let mut channel = std::mem::take(&mut self.channel_buf);
+        channel.clear();
+        match &mut self.ddc {
+            Some(ddc) => ddc.process(input, &mut channel),
+            None => channel.extend_from_slice(input),
+        }
         let mut out = Vec::new();
-        let mut best: Option<NavtexFrame> = None;
-        for phase in 0..7usize {
-            let symbols = demod::pack_codes(&self.bits, phase);
-            if symbols.len() < 4 {
-                continue;
-            }
-            if let Some(message) = decode_symbols(&symbols, None) {
-                if message.header_ok {
-                    // Prefer the alignment yielding the most valid codes /
-                    // the longest text (most fully recovered frame).
-                    let better = match &best {
-                        None => true,
-                        Some(b) => message.text.len() > b.message.text.len(),
-                    };
-                    if better {
-                        best = Some(NavtexFrame { message, symbols });
-                    }
-                }
+        // In steps, so a long chunk is read the way many short ones are.
+        for step in channel.chunks((IDLE_BITS as f64 * CHANNEL_RATE / params::BAUD) as usize) {
+            let before = self.bits.len();
+            self.demod.process(step, &mut self.bits);
+            self.unscanned += self.bits.len() - before;
+            if self.unscanned >= SCAN_BITS {
+                self.scan(false, &mut out);
             }
         }
-        if let Some(frame) = best {
-            let key = frame_key(&frame.message);
-            if !self.seen.contains(&key) {
-                self.seen.push(key);
-                out.push(frame);
-            }
-        }
+        self.channel_buf = channel;
         out
+    }
+
+    /// The message still being received when the input ended, if any.
+    pub fn flush(&mut self) -> Vec<NavtexFrame> {
+        let mut out = Vec::new();
+        self.scan(true, &mut out);
+        self.bits.clear();
+        out
+    }
+
+    /// Move every finished message from `bits` to `out`. `ended`: no more input
+    /// is coming, so whatever has begun is finished.
+    fn scan(&mut self, ended: bool, out: &mut Vec<NavtexFrame>) {
+        self.unscanned = 0;
+        loop {
+            // Which of the seven bit alignments is right is unknown, and a
+            // slipped bit changes it. A header names it.
+            let readings: Vec<Reading> =
+                (0..7).filter_map(|p| Reading::new(&self.bits, p)).collect();
+            let mut headers: Vec<(usize, &Reading, usize)> = readings
+                .iter()
+                .flat_map(|r| message::headers(&r.text).map(move |at| (r.bit_of(at), r, at)))
+                .collect();
+            headers.sort_by_key(|h| h.0);
+            let Some(&(start, reading, at)) = headers.first() else {
+                let old = self.bits.len().saturating_sub(IDLE_BITS);
+                self.bits.drain(..old);
+                return;
+            };
+            let next = headers.get(1).map(|h| h.0);
+
+            let nnnn = reading.text[at..].find("NNNN").map(|n| at + n + 4);
+            let nnnn = nnnn.filter(|&e| next.is_none_or(|n| reading.bit_of(e - 1) < n));
+            let (text_end, bit_end) = if let Some(e) = nnnn {
+                (e, reading.bit_of(e - 1) + 7)
+            } else if let Some(n) = next {
+                (reading.text_before(reading.signal_end(start, n)), n)
+            } else if ended || self.bits.len() - start > MAX_BITS || signal_lost(&self.bits) {
+                (reading.text_before(reading.signal_end(start, self.bits.len())), self.bits.len())
+            } else {
+                self.bits.drain(..start.saturating_sub(LEAD_BITS));
+                return;
+            };
+            out.push(NavtexFrame {
+                message: message::parse(&reading.text[at..text_end.max(at)]),
+                symbols: reading.symbols_between(start, bit_end),
+            });
+            // Keep the repeats sent ahead of the next message's first
+            // characters, but nothing of this one's header.
+            let done = bit_end.saturating_sub(fec::FEC_DISTANCE * 7).max(start + 7);
+            self.bits.drain(..done);
+        }
     }
 
     /// Smoothed channel power level in dBFS.
@@ -213,12 +256,66 @@ impl NavtexChannelDecoder {
     }
 }
 
-/// Dedup key: header identity + body text uniquely names a message.
-fn frame_key(m: &NavtexMessage) -> String {
-    format!(
-        "{:?}{:?}{:?}|{}",
-        m.station, m.subject, m.message_number, m.text
-    )
+/// The channel's bits read as text at one of the seven bit alignments.
+struct Reading {
+    align: usize,
+    symbols: Vec<u8>,
+    first_dx: usize,
+    text: String,
+    /// For each byte of `text`, which DX character it came from.
+    from: Vec<usize>,
+}
+
+impl Reading {
+    fn new(bits: &[u8], align: usize) -> Option<Self> {
+        let symbols = demod::pack_codes(bits, align);
+        let first_dx = fec::find_phase(&symbols)?;
+        let recovered = fec::recover_stream(&symbols, first_dx);
+        let (text, from) = fec::codes_to_text_indexed(&recovered, /* drop_lost = */ true);
+        Some(Self { align, symbols, first_dx, text, from })
+    }
+
+    /// First bit of the DX copy of the character at byte `at` of the text.
+    fn bit_of(&self, at: usize) -> usize {
+        self.align + 7 * (self.first_dx + 2 * self.from[at])
+    }
+
+    /// Length of the text that lies before `bit`.
+    fn text_before(&self, bit: usize) -> usize {
+        self.from.partition_point(|&i| self.align + 7 * (self.first_dx + 2 * i) < bit)
+    }
+
+    /// Where the signal that carries the message at bit `start` stops, looking
+    /// back from `end`, so the noise after it isn't read as text.
+    fn signal_end(&self, start: usize, end: usize) -> usize {
+        const WINDOW: usize = 40;
+        let first = (start - self.align) / 7;
+        let mut end = (end.saturating_sub(self.align) / 7).min(self.symbols.len());
+        while end > first + WINDOW && valid_share(&self.symbols[end - WINDOW..end]) < 0.6 {
+            end -= 1;
+        }
+        self.align + 7 * end
+    }
+
+    /// The symbols of the message between two bits, with the repeats that go
+    /// ahead of it.
+    fn symbols_between(&self, start: usize, end: usize) -> Vec<u8> {
+        let first = ((start - self.align) / 7).saturating_sub(fec::FEC_DISTANCE);
+        let last = (end.saturating_sub(self.align) / 7).min(self.symbols.len());
+        self.symbols[first..last.max(first)].to_vec()
+    }
+}
+
+/// Share of valid 4-of-7 codes.
+fn valid_share(codes: &[u8]) -> f32 {
+    codes.iter().filter(|&&c| ccir476::is_valid_code(c)).count() as f32 / codes.len().max(1) as f32
+}
+
+fn signal_lost(bits: &[u8]) -> bool {
+    bits.len() >= LOST_BITS
+        && (0..7).all(|p| {
+            valid_share(&demod::pack_codes(&bits[bits.len() - LOST_BITS..], p)) < LOST_SHARE
+        })
 }
 
 /// Convert a decoded NAVTEX frame into the normalized bus message.

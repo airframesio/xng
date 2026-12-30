@@ -18,8 +18,8 @@ Status: **WIRED + OFF-AIR-VALIDATED.** Full runtime mode: `Mode::Navtex`,
 `NavtexChannelDecoder` that owns an `xng_dsp::Ddc`. The IQ→symbol front
 end decodes a **real off-air USCG NAVTEX message** (SDRplay's official
 `navtex.zip` IQ demo) char-identical to the fldigi/YaND ground truth —
-29 frames through the built-in DDC, CI floor 25 (`bench/baselines.json`
-`navtex_offair`). The front end's modulate→demod path is additionally
+both messages in the recording (the second is cut off by its end), gated in
+CI (`bench/baselines.json` `navtex_offair`). The front end's modulate→demod path is additionally
 exercised synthetically; the DECODE core stays oracle-anchored.
 
 ## Pipeline
@@ -41,11 +41,13 @@ Two entry points:
 
 - `NavtexChannelDecoder::new(input_rate, freq_offset_hz)` — channelized
   IQ entry (mirrors the AIS `AisChannelDecoder` contract). `process(iq)`
-  feeds the DDC + demod, accumulates the channel's bit history (NAVTEX
-  bursts are slow and long, so bits are buffered and re-scanned), and
-  emits a `NavtexFrame` once a complete `ZCZC … NNNN` message parses.
-  Dedups by header identity + body text so a growing buffer does not
-  re-emit the same message. When `input_rate == CHANNEL_RATE` and offset
+  feeds the DDC + demod, buffers the bits of the message being received,
+  and emits one `NavtexFrame` per message: at its `NNNN`, or, when that was
+  lost (`end_ok = false`), at the next message's header, after 30 s without
+  a signal, or after 20 minutes. The message's bits are then dropped. With
+  no message under way only the last 30 s are kept, so memory and work stay
+  bounded on a receiver that never stops. `flush()` returns the message
+  still coming in when a recording ends. When `input_rate == CHANNEL_RATE` and offset
   is 0 the DDC is skipped (IQ is already channelized).
 - `decode_symbols(symbols, first_dx)` — the verified symbol→message core
   (in `lib.rs`): each element is one packed 7-bit CCIR 476 code. If
@@ -213,8 +215,9 @@ modulate→demod path.
   `navtex.zip` IQ demo (USCG, 2020-09-04), 62.5 kS/s cs16, capture center
   516 kHz / NAVTEX channel 518 kHz, run through `NavtexChannelDecoder`
   (`offset_hz = +2000`). It decodes the **real USCG message
-  char-identical to the fldigi/YaND ground truth**: **29 frames**, CI
-  floor 25 (`bench/baselines.json` `navtex_offair`, `bench/run.sh`). The
+  char-identical to the fldigi/YaND ground truth**: message EA13 whole,
+  then EA26 up to the end of the recording. CI gates the count at exactly 2 and
+  EA13's text (`navtex_offair*` in `bench/baselines.json`, `bench/run.sh`). The
   fixture `navtex_62500.cs16` is a CI-gated release asset (~74 MB, not
   vendored). This capture is what proves the narrow-passband DDC + FSK
   demod actually work on air, not just on synthetic IQ.

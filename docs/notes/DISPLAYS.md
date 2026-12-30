@@ -25,7 +25,8 @@ Linux Bluetooth connection has not been run with a real one yet.
 | `seconds` | how long each figure stays (8) |
 | `size` | for `terminal`, e.g. `64x32` (16x16) |
 
-One of `address`, `port` and `tcp` is needed. Pair the display with the
+A real display needs one of `address`, `port` and `tcp`; `terminal` takes none
+of them. Pair the display with the
 computer first; `xng display find` then prints the value to use, and
 `xng display show` puts up a text. A figure with nothing to say is skipped.
 When xng ends, the display goes back to its clock.
