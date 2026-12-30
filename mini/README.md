@@ -82,7 +82,8 @@ fanet rssi=-97 snr=7.5 freq=868200000 4111ce03...
 ```
 
 Lines that start with `#` are status: once at start, once a minute, and when a
-radio fails. An unchanged Remote ID frame is sent at most once a second. The
+radio fails. An unchanged Remote ID frame is sent at most once a second, or a
+little more often when more than 64 different ones are around. The
 Remote ID lines are those of `xng extern --format odid`.
 [`testdata/lines.txt`](testdata/lines.txt) is checked by the tests at both ends.
 

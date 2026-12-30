@@ -365,8 +365,20 @@ impl FanetPackets {
     /// it is not a FANET frame.
     pub fn decode(&mut self, payload: Vec<u8>, carrier_hz: f64, snr_db: f32) -> Option<MeshFrame> {
         let preset = fanet_preset_for(carrier_hz);
-        let d = fanet::decode(&payload)?;
+        let mut d = fanet::decode(&payload)?;
         let drone = self.drones.drone(&d.kind, &d.details);
+        // The parameters the radio was set to and its SNR; it does not report
+        // the rest of what xng's own demodulator adds here.
+        if let Some(obj) = d.details.as_object_mut() {
+            obj.insert(
+                "lora".into(),
+                serde_json::json!({
+                    "sf": fanet::SF,
+                    "bw_khz": preset.bw_hz / 1000.0,
+                    "snr_db": (snr_db as f64 * 10.0).round() / 10.0,
+                }),
+            );
+        }
         Some(MeshFrame {
             lora: demod::LoraFrame {
                 sf: fanet::SF,

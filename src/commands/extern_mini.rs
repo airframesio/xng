@@ -92,6 +92,7 @@ mod tests {
         assert_eq!((fanet.signal.rssi_db, fanet.signal.snr_db), (Some(-97.0), Some(7.5)));
         let MessageBody::Fanet { kind, details } = &fanet.body else { panic!() };
         assert_eq!((kind.as_str(), details["address"].as_str()), ("tracking", Some("1103CE")));
+        assert_eq!(details["lora"]["snr_db"], 7.5);
         assert!(matches!(&msgs[3].body, MessageBody::Drone { protocol, .. } if protocol == "fanet"));
     }
 

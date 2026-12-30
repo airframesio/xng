@@ -84,7 +84,7 @@ jobs:
           version=$(sed -n '/^\[workspace.package\]/,/^$/s/^version = "\(.*\)"/\1/p' mini/Cargo.toml)
           tag="mini-v$version"
           publish=false
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = tag ]; then
             publish=true
             if [ "$GITHUB_REF_NAME" != "$tag" ]; then
               echo "::error::tag $GITHUB_REF_NAME, but mini/Cargo.toml says $version"; exit 1
