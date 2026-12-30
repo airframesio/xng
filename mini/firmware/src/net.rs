@@ -77,15 +77,21 @@ fn home_network(state: &State) -> Result<StationConfig, String> {
 #[allow(clippy::await_holding_refcell_ref)]
 async fn try_networks(spawner: Spawner, controller: Controller, state: &'static State) {
     let mut stack = None;
+    let mut number = 0;
     loop {
         Timer::after(Duration::from_millis(200)).await;
-        if !state.attempt.replace(false) {
+        if state.settings_number.get() == number {
             continue;
         }
+        number = state.settings_number.get();
+        let outdated = || state.settings_number.get() != number;
         // The answer to the request goes out before the channel changes.
         Timer::after(Duration::from_millis(500)).await;
         let mut held = controller.borrow_mut();
         let _ = with_timeout(Duration::from_secs(5), held.disconnect_async()).await;
+        if !state.api.borrow().settings().wifi.join {
+            continue;
+        }
         let config = home_network(state).and_then(|home| Ok(Wifi::AccessPointStation(home, setup_network(state)?)));
         let ready = config.and_then(|c| held.set_config(&c).map_err(|e| format!("{e:?}")));
         let mut outcome = Err(Why::Other);
@@ -98,7 +104,7 @@ async fn try_networks(spawner: Spawner, controller: Controller, state: &'static 
                         println!("# could not join the Wi-Fi network: {}", text);
                         why
                     });
-                    if outcome.is_ok() || state.attempt.get() {
+                    if outcome.is_ok() || outdated() {
                         break;
                     }
                 }
@@ -112,14 +118,16 @@ async fn try_networks(spawner: Spawner, controller: Controller, state: &'static 
                     state.address.set(Some(c.address.address().octets()));
                     break Ok(());
                 }
-                if since.elapsed() > ADDRESS || state.attempt.get() {
+                if since.elapsed() > ADDRESS || outdated() {
                     break Err(Why::NoAddress);
                 }
                 Timer::after(Duration::from_millis(200)).await;
             };
         }
-        // Unless there is something newer to try.
-        if !state.attempt.get() {
+        if outdated() {
+            // The settings changed meanwhile, perhaps to join none.
+            state.address.set(None);
+        } else {
             state.join.set(outcome.map_or_else(Join::Failed, |()| Join::Joined));
         }
     }
@@ -128,7 +136,9 @@ async fn try_networks(spawner: Spawner, controller: Controller, state: &'static 
 async fn connect(controller: &mut WifiController<'static>) -> Result<(), (Why, String)> {
     match with_timeout(Duration::from_secs(20), controller.connect_async()).await {
         Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err((why(&e), format!("{e:?}"))),
+        // Not all of it: that has the network's name, and logs get passed on.
+        Ok(Err(ConnectionError::Failed(info))) => Err((why(info.reason), format!("{:?}", info.reason))),
+        Ok(Err(e)) => Err((Why::Other, format!("{e:?}"))),
         Err(_) => Err((Why::Other, "no answer".into())),
     }
 }
@@ -168,11 +178,15 @@ pub async fn search_on_request(controller: Controller, state: &'static State) {
 
 /// Make the list of networks. This asks for them, so the board transmits.
 async fn search(state: &State, controller: &mut WifiController<'static>) {
-    let ms = esp_hal::time::Duration::from_millis;
-    let config = ScanConfig::default().with_scan_type(ScanTypeConfig::Active { min: ms(30), max: ms(100) });
-    match with_timeout(Duration::from_secs(12), controller.scan_async(&config)).await {
-        Ok(Ok(found)) => {
-            let found = found.iter().map(|a| Found {
+    // Longer than access points wait between two beacons. With 30 to 100 ms, a
+    // search once missed the strongest network.
+    let long = esp_hal::time::Duration::from_millis(120);
+    let config = ScanConfig::default().with_scan_type(ScanTypeConfig::Active { min: long, max: long });
+    let mut found = Vec::new();
+    // One pass still misses some.
+    for _ in 0..2 {
+        match with_timeout(Duration::from_secs(12), controller.scan_async(&config)).await {
+            Ok(Ok(heard)) => found.extend(heard.iter().map(|a| Found {
                 ssid: a.ssid.as_str().into(),
                 rssi_dbm: a.signal_strength,
                 channel: a.channel,
@@ -181,16 +195,18 @@ async fn search(state: &State, controller: &mut WifiController<'static>) {
                     Some(
                         AuthenticationMethod::Wpa2Personal
                         | AuthenticationMethod::WpaWpa2Personal
-                        | AuthenticationMethod::Wpa3Personal
                         | AuthenticationMethod::Wpa2Wpa3Personal,
                     ) => Security::Password,
+                    // The driver does not do WPA3.
                     _ => Security::Unsupported,
                 },
-            });
-            *state.networks.borrow_mut() = networks(found.collect());
+            })),
+            Ok(Err(e)) => println!("# no search for networks: {:?}", e),
+            Err(_) => println!("# the search for networks did not end"),
         }
-        Ok(Err(e)) => println!("# no search for networks: {:?}", e),
-        Err(_) => println!("# the search for networks did not end"),
+    }
+    if !found.is_empty() {
+        *state.networks.borrow_mut() = networks(found);
     }
     state.scanned.set(Some(Instant::now()));
     state.scan.set(false);
@@ -270,10 +286,9 @@ async fn stay_joined(controller: Controller, state: &'static State) {
     }
 }
 
-fn why(e: &ConnectionError) -> Why {
+fn why(reason: DisconnectReason) -> Why {
     use DisconnectReason::*;
-    let ConnectionError::Failed(info) = e else { return Why::Other };
-    match info.reason {
+    match reason {
         FourWayHandshakeTimeout | HandshakeTimeout | AuthenticationFailed | AuthenticationExpired | MicFailure => Why::Password,
         NoAccessPointFound => Why::NotFound,
         _ => Why::Other,

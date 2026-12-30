@@ -63,7 +63,7 @@ at once, while its own stays open. Ask for `status` every second until `network`
 says `joined`, with the board's new `address`, or `failed`; send the settings again
 to try again. The setup network moves to the other one's channel for this, so a
 phone can lose it for some seconds: go on asking. Then restart the board. If it
-cannot join after that, it opens the setup network again within about a minute, with
+cannot join after that, it opens the setup network again within two minutes, with
 the reason in `status`.
 
 **Finding it afterwards.** Once it has joined a network, the board announces
@@ -171,7 +171,7 @@ all. `jobs` and `name` take effect at once, `wifi` after a restart, which
 
 Wi-Fi networks near the board, the strongest first, one entry per name, at most 24.
 Over USB and in setup mode only: the names tell where a board is. `security` is
-`open`, `password` or `unsupported` (company log-ins and WEP). Over USB a request
+`open`, `password` or `unsupported` (company log-ins, WEP, and WPA3 without WPA2). Over USB a request
 starts a search unless the list is under 10 seconds old: ask again while `scanning`
 is true. In setup mode the list is from just before the setup network opened. The
 board transmits for a search. 404: no Wi-Fi, or older firmware.

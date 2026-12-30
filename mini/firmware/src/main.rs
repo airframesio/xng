@@ -57,12 +57,15 @@ const STATUS_PERIOD: Duration = Duration::from_secs(60);
 /// silence a receiver.
 #[cfg(feature = "wifi")]
 const SETUP_IDLE: Duration = Duration::from_secs(600);
-/// How long the first try to join a network may take.
-#[cfg(feature = "wifi")]
-const TRY_SECONDS: u64 = 75;
 /// How long to hold the button to start or leave setup.
 #[cfg(feature = "wifi")]
 const HOLD: Duration = Duration::from_secs(3);
+
+/// How long the first try to join may take when it neither works nor fails, as
+/// with a network that keeps dropping the board. Two attempts and the wait for
+/// an address take up to 80 seconds.
+#[cfg(feature = "wifi")]
+const TRY_SECONDS: u64 = 120;
 
 #[esp_hal::main]
 async fn main(spawner: embassy_executor::Spawner) {

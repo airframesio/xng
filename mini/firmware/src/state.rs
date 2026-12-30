@@ -66,9 +66,9 @@ pub struct State {
     /// The address on a joined network.
     pub address: Cell<Option<[u8; 4]>>,
     pub join: Cell<Join>,
-    /// In setup mode: try to join the network in the settings.
+    /// Goes up when settings come in during setup, for `net.rs` to try them.
     #[cfg(feature = "wifi")]
-    pub attempt: Cell<bool>,
+    pub settings_number: Cell<u32>,
     /// Wi-Fi networks near the board, and when they were looked for.
     pub networks: RefCell<Vec<Found>>,
     pub scanned: Cell<Option<Instant>>,
@@ -95,7 +95,7 @@ impl State {
             jobs: Default::default(),
             join: Default::default(),
             #[cfg(feature = "wifi")]
-            attempt: Cell::new(false),
+            settings_number: Cell::new(0),
             networks: Default::default(),
             scanned: Cell::new(None),
             scan: Cell::new(false),
@@ -158,7 +158,7 @@ impl State {
     fn try_network(&self, method: &str, status: u16) {
         if self.setup && method == "PUT" && status == 200 {
             let join = self.api.borrow().settings().wifi.join;
-            self.attempt.set(join);
+            bump(&self.settings_number, 1);
             self.address.set(None);
             self.join.set(if join { Join::Joining } else { Join::Off });
         }

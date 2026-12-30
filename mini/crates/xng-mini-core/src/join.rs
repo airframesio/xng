@@ -58,7 +58,7 @@ impl Join {
 pub enum Security {
     Open,
     Password,
-    /// Company log-ins and WEP.
+    /// Company log-ins, WEP, and WPA3 without WPA2.
     Unsupported,
 }
 
