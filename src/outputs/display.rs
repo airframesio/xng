@@ -572,6 +572,8 @@ fn start(frames: &[TimedFrame]) -> &TimedFrame {
 fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_up: &AtomicBool, up: &dyn Fn(bool)) {
     let name = target.name();
     let mut screen: Option<OpenScreen> = None;
+    // A display on the network that stopped answering, maybe with our picture.
+    let mut left: Option<OpenScreen> = None;
     let mut shown: Vec<TimedFrame> = Vec::new();
     let mut sent = Instant::now();
     let mut retry = (Instant::now(), Duration::from_secs(5));
@@ -586,6 +588,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                 Ok(s) => {
                     tracing::info!("display: showing on {name}");
                     screen = Some(s);
+                    left = None;
                     retry.1 = Duration::from_secs(5);
                     shown.clear();
                 }
@@ -613,14 +616,14 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>, given_u
                 }
                 Err(e) => {
                     tracing::warn!("display {name}: {e:#}; reconnecting");
-                    screen = None;
+                    left = screen.take().filter(|s| matches!(s.link, Conn::Http(_)));
                     retry.0 = Instant::now();
                 }
             }
             up(screen.is_some());
         }
     }
-    if let Some(mut s) = screen {
+    if let Some(mut s) = screen.or(left) {
         let _ = s.release();
     }
 }
@@ -793,7 +796,7 @@ impl Http {
         let mut http = Self { agent, url: format!("http://{host}/post"), channel: 0 };
         let answer = http.post(pixoo::GET_CHANNEL.as_bytes())?;
         // It keeps giving this channel while a picture covers it.
-        http.channel = answer["SelectIndex"].as_u64().filter(|c| *c <= 3).unwrap_or(0) as u8;
+        http.channel = answer["SelectIndex"].as_u64().filter(|c| *c <= 4).unwrap_or(0) as u8;
         Ok(http)
     }
 
@@ -1345,6 +1348,23 @@ mod tests {
         assert_eq!(got[1]["Brightness"], 30);
         assert_eq!(got[3]["PicData"].as_str().unwrap().len(), 64 * 64 * 4);
         assert_eq!(got[4]["SelectIndex"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_display_that_failed_gets_its_channel_back_too() {
+        let (addr, got) = pixoo(|m| match m["Command"].as_str() {
+            Some("Channel/GetIndex") => r#"{"error_code": 0, "SelectIndex":4}"#.into(),
+            Some("Draw/SendHttpGif") => r#"{"error_code": 7}"#.into(),
+            _ => r#"{"error_code": 0}"#.into(),
+        });
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=pixoo-64,address={addr},show=messages").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        drop(tx);
+        output.await.unwrap().unwrap();
+        let last = got.try_iter().last().unwrap();
+        assert_eq!((&last["Command"], &last["SelectIndex"]), (&"Channel/SetIndex".into(), &4.into()));
     }
 
     #[test]

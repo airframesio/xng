@@ -21,7 +21,7 @@ const MAX_FRAMES: usize = 60;
 pub const GET_CHANNEL: &str = r#"{"Command":"Channel/GetIndex"}"#;
 
 /// Go to one of the display's own channels: 0 clock faces, 1 cloud, 2
-/// visualizer, 3 custom.
+/// visualizer, 3 custom, 4 black.
 pub fn channel(index: u8) -> Vec<u8> {
     format!(r#"{{"Command":"Channel/SetIndex","SelectIndex":{index}}}"#).into_bytes()
 }
