@@ -591,7 +591,7 @@ enum Command {
     Listen {
         /// SDR device args, e.g. "driver=rtlsdr" (SoapySDR) or
         /// "driver=airspyhf,serial=..." (native backend when built with
-        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr/fobos; add backend=soapy to override).
+        /// --features airspy/airspyhf/hackrf/sdrplay/rtlsdr; fobos is always built in; add backend=soapy to override).
         /// driver=bladerf, driver=plutosdr[,uri=...] and driver=uhd[,type=...]
         /// are native too when built with --features bladerf/pluto/usrp.
         /// SoapySDR devices also take antenna=NAME, ppm=N (frequency

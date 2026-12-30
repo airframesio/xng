@@ -30,6 +30,8 @@ on:
       - "build.rs"
       - ".github/workflows/desktop.yml"
       - ".github/actions/**"
+      - "packaging/*libfobos*"
+      - "packaging/libfobos/**"
   pull_request:
     branches: [ "master" ]
     paths:
@@ -41,6 +43,8 @@ on:
       - "build.rs"
       - ".github/workflows/desktop.yml"
       - ".github/actions/**"
+      - "packaging/*libfobos*"
+      - "packaging/libfobos/**"
   workflow_call:
   workflow_dispatch:
 
@@ -119,7 +123,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt update
-          sudo apt install -y libsoapysdr-dev libairspy-dev libairspyhf-dev \
+          sudo apt install -y libsoapysdr-dev libairspy-dev libairspyhf-dev libusb-1.0-0-dev cmake \
             libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
       - name: Install dependencies (macOS)
         if: runner.os == 'macOS' && runner.arch == 'ARM64'
@@ -179,8 +183,32 @@ jobs:
           else
             echo "No notarization credentials configured: the app will be signed but not notarized."
           fi
+      # libfobos, which the app loads at run time for a Fobos SDR. The
+      # installers carry it as packaging/libfobos.<system>.json says; a
+      # local build without that file is the same app without the library.
+      - name: Build libfobos
+        shell: bash
+        working-directory: .
+        run: packaging/build-libfobos.sh desktop/src-tauri/target/libfobos
       - name: Build installers
-        run: npx tauri build --bundles ${{ matrix.bundles }} -- ${{ matrix.cargo_args }}
+        shell: bash
+        run: |
+          npx tauri build --bundles ${{ matrix.bundles }} \
+            --config src-tauri/packaging/libfobos.${{ runner.os }}.json -- ${{ matrix.cargo_args }}
+      - name: Check that the installer carries libfobos
+        shell: bash
+        working-directory: desktop/src-tauri/target/release/bundle
+        run: |
+          case "${{ runner.os }}" in
+            Linux)
+              dpkg-deb -c deb/*.deb | tee contents
+              grep -q ' ./usr/lib/xng-desktop/libfobos.so.0$' contents
+              grep -q ' ./usr/lib/udev/rules.d/70-xng-desktop-fobos-sdr.rules$' contents ;;
+            macOS) codesign -v macos/XNG.app/Contents/Frameworks/libfobos.0.dylib ;;
+            Windows)
+              7z l nsis/*.exe | tee contents
+              grep -q ' fobos.dll' contents && grep -q ' libusb-1.0.dll' contents ;;
+          esac
       - name: Collect installers
         shell: bash
         run: |

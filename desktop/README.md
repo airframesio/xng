@@ -41,8 +41,8 @@ npm run check              # type-check the UI
 npm run tauri build        # installers for the current OS
 ```
 
-SDR backends are Cargo features, as in the CLI: `soapy` (default), `airspy`,
-`airspyhf`. For example `npm run tauri build -- --features airspy,airspyhf`,
+SDR backends are Cargo features, as in the CLI: `soapy` and `fobos` (default),
+`airspy`, `airspyhf`. For example `npm run tauri build -- --features airspy,airspyhf`,
 or `npm run tauri build -- -- --no-default-features` for a build that only
 decodes recordings.
 
@@ -58,6 +58,10 @@ installers to each tagged release:
 | macOS Apple Silicon and Intel | `.dmg` | SoapySDR, native Airspy and Airspy HF+ (`brew install soapysdr airspy airspyhf`) |
 | Windows x86_64 | `.exe` setup | SoapySDR, once [PothosSDR](https://downloads.myriadrf.org/builds/PothosSDR/) is installed |
 | Windows on ARM | `.exe` setup | Recordings; radios need an ARM64 SoapySDR (PothosSDR is x64 only; the x86_64 setup with PothosSDR under Windows' x64 emulation is untested) |
+
+Every installer also has the native Fobos SDR backend and carries its library,
+libfobos (`src-tauri/packaging/libfobos.*.json`, which the workflow passes to
+Tauri after running `packaging/build-libfobos.sh`).
 
 On Windows the app does not bundle SoapySDR. It starts without it and
 decodes recordings; install PothosSDR to use a radio (an RTL-SDR also needs

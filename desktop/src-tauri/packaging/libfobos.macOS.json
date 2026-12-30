@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": { "target/libfobos/LICENSE-libfobos.txt": "LICENSE-libfobos.txt" },
+    "macOS": {
+      "frameworks": ["target/libfobos/libfobos.0.dylib"]
+    }
+  }
+}

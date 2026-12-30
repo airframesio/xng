@@ -1,0 +1,9 @@
+{
+  "bundle": {
+    "resources": {
+      "target/libfobos/fobos.dll": "fobos.dll",
+      "target/libfobos/libusb-1.0.dll": "libusb-1.0.dll",
+      "target/libfobos/LICENSE-libfobos.txt": "LICENSE-libfobos.txt"
+    }
+  }
+}

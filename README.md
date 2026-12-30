@@ -130,7 +130,7 @@ second-class path — they get every xng output and the application layer.
 | bladeRF x40 / x115, bladeRF 2.0 micro | `driver=bladerf` | **native** (libbladeRF, `--features bladerf`) or SoapySDR | `serial=…` selects a unit. Automatic gain without `--gain`; a gain in dB is clamped to the board's range. The analog filter follows the rate unless `bandwidth=` is given; `bias=1` powers an LNA on the 2.0 micro; `ppm=` corrects the tuning. Counts lost samples exactly, from the FPGA's sample counter. Not yet run on a real board |
 | ADALM-Pluto (PlutoSDR) | `driver=plutosdr` | **native** (libiio, `--features pluto`) or SoapySDR | Finds a Pluto on USB by itself; `uri=usb:1.2.5`, `uri=ip:192.168.2.1` or `hostname=…` chooses one (a networked Pluto needs its address). 260.417 kS/s to 61.44 MS/s (USB 2 limits what arrives without loss to a few MS/s); rates below 2.083 MS/s use the FPGA's divide-by-8. Slow-attack AGC without `--gain`; `ppm=` corrects the tuning. Counts the FPGA's overflows. Checked against Analog Devices' emulator, not yet on a real Pluto |
 | USRP (B200/B210 and minis, N2xx, X3xx, E3xx, …) | `driver=uhd` | **native** (UHD, `--features usrp`) or SoapySDR | The rest of the string goes to UHD as device arguments (`type=b200`, `serial=…`, `addr=…`, `master_clock_rate=…`). `antenna=RX2`, `gain.PGA=…`, `bandwidth=`, `set.clock_source=external\|gpsdo`, `set.subdev=A:0`, `ppm=`. AGC without `--gain` on the AD936x radios (B2xx, E3xx), else 60 % of the gain range. A rate the radio cannot do exactly is refused with the nearest one it offers. Counts UHD's overflows. Not yet run on a real USRP |
-| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, `--features fobos`) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. **HF:** `antenna=HF1` or `antenna=HF2` takes an HF input (0.1–25 MHz, fixed gain): the ADC samples it directly at 50 MS/s and xng converts it down to a 0.25, 0.4, 0.5, 1, 1.25, 2 or 2.5 MS/s capture anywhere in that range (about half of one desktop core), e.g. `--sdr driver=fobos,antenna=HF1 --mode hfdl`. Written against libfobos 2.4.1 and its sources, **not yet run on a radio**; which connector is HF1 and which HF2 follows the library's I/Q order and is the first thing to check |
+| RigExpert Fobos SDR | `driver=fobos` | **native** (libfobos, included in the release packages) or SoapySDR | 50 MHz–6.9 GHz, 14-bit, at 8, 10, 12.5, 16, 20, 25, 32, 40, 50 or 80 MS/s (auto-tune picks the lowest that fits the mode). No AGC: without a gain xng sets LNA 33 dB, VGA 20 dB; set your own with `gain.LNA=0\|17\|33,gain.VGA=0..62` (2 dB steps), or one overall `--gain`, which fills the LNA first. `serial=…` (or its last digits) selects a unit, `ppm=` corrects the tuning, `set.clock=external` takes the 10 MHz reference input. **HF:** `antenna=HF1` or `antenna=HF2` takes an HF input (0.1–25 MHz, fixed gain): the ADC samples it directly at 50 MS/s and xng converts it down to a 0.25, 0.4, 0.5, 1, 1.25, 2 or 2.5 MS/s capture anywhere in that range (about half of one desktop core), e.g. `--sdr driver=fobos,antenna=HF1 --mode hfdl`. Written against libfobos 2.4.1 and its sources, **not yet run on a radio**; which connector is HF1 and which HF2 follows the library's I/Q order and is the first thing to check |
 | Anything else | per its Soapy module | SoapySDR | Any other radio with a SoapySDR module |
 
 `bias=1` / `bias=0` switches the antenna bias tee on the native Airspy R2 /
@@ -257,7 +257,8 @@ install [PothosSDR](https://downloads.myriadrf.org/builds/PothosSDR/), which
 provides SoapySDR and its RTL-SDR, Airspy, HackRF and SDRplay modules; xng
 finds it on `PATH`, in its default install folder, or under
 `SOAPY_SDR_ROOT`. An RTL-SDR also needs the WinUSB driver (Zadig). Without
-PothosSDR, `xng.exe` still runs and decodes IQ recordings.
+PothosSDR, `xng.exe` still runs, decodes IQ recordings and receives with a
+Fobos SDR.
 
 On Windows on ARM, the `aarch64-pc-windows-msvc` zip runs natively and
 decodes IQ recordings with nothing else installed. PothosSDR is x64 only, so
@@ -411,21 +412,36 @@ A USRP also needs UHD's FPGA images (`uhd_images_downloader`). The release
 packages are built without these three, so there the radios keep using
 SoapySDR; `backend=soapy` forces that in any build.
 
-The RigExpert Fobos SDR has a native backend too (`--features fobos`). No
-distribution packages its library yet, so build
-[libfobos](https://github.com/rigexpert/libfobos) first (it needs cmake and
-libusb-1.0, and installs the udev rule that lets you open the radio without
-root; on macOS follow its README):
+#### RigExpert Fobos SDR
+
+The Fobos SDR works out of the box in the release downloads, the desktop app
+and the Docker image. They carry the radio's library,
+[libfobos](https://github.com/rigexpert/libfobos), as a file of its own
+(`libfobos.so.0`, `libfobos.0.dylib` or `fobos.dll` with `libusb-1.0.dll`).
+Keep it beside the xng program, or for `/usr/local/bin/xng` in
+`/usr/local/lib/xng/`.
 
 ```bash
-git clone https://github.com/rigexpert/libfobos && cd libfobos
-git checkout 1e0fab3d   # v2.4.1, the revision xng's CI builds and tests against
-cmake -B build && cmake --build build && sudo cmake --install build
-sudo ldconfig && sudo udevadm control --reload-rules && sudo udevadm trigger   # Linux
-cargo build --release --features fobos    # back in the xng checkout
-xng devices                               # driver=fobos,serial=... (native libfobos)
+xng devices                                           # driver=fobos,serial=... (native libfobos)
+xng listen --sdr driver=fobos --mode acars -r 8000000 -c 131.55M --channels 131.550,131.725
+xng listen --sdr driver=fobos,antenna=HF1 --mode hfdl -r 1000000 -c 8.927M --channels 8.927,8.948
 ```
 
+- **Linux:** the `.deb` packages install the udev rule that lets you open the
+  radio without root (replug it, and be in the `plugdev` group when you work
+  over SSH). With the tarball, copy `70-xng-fobos-sdr.rules` to
+  `/etc/udev/rules.d/`, then `sudo udevadm control --reload-rules` and replug.
+- **macOS:** libfobos uses Homebrew's libusb, which `brew install airspy`
+  brings. If macOS blocks the downloaded library, clear the folder's
+  quarantine flag: `xattr -dr com.apple.quarantine xng-v*-apple-darwin`.
+- **Windows:** the radio needs the WinUSB driver
+  ([Zadig](https://zadig.akeo.ie/)), and works without PothosSDR.
+- **Firmware:** xng needs the regular firmware. A radio loaded with
+  RigExpert's "agile" firmware is reported by `xng devices` and not used.
+
+A build from source has the backend too, but not the library:
+`packaging/build-libfobos.sh DIR` builds the revision xng is tested against,
+and `XNG_FOBOS_LIB=/path/to/libfobos.so.0` names any other build.
 `cargo run --release -p xng-sdr --features fobos --example fobos_probe -- --freq 100.1M`
 is a first-light check: it prints the unit's hardware and firmware versions,
 the sample rate it measures, the signal level and the mean frequency offset of what it hears

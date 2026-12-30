@@ -1,0 +1,3 @@
+# RigExpert Fobos SDR: usable without root, by whoever is logged in at the
+# machine and by members of plugdev.
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="16d0", ATTR{idProduct}=="132e", MODE="0660", GROUP="plugdev", TAG+="uaccess"
