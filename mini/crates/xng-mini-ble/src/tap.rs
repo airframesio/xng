@@ -73,6 +73,12 @@ impl<T: Transport<Error: From<ReadHciError<Infallible>>>> Transport for Tap<'_, 
                 self.radio.push(packet);
                 continue;
             }
+            // Command Complete, Command Status: the host names no command in its errors.
+            if let [4, 0x0E, _, _, lo, hi, status, ..] | [4, 0x0F, _, status, _, lo, hi, ..] = *packet {
+                if status != 0 {
+                    self.radio.refused.set(Some((u16::from_le_bytes([lo, hi]), status)));
+                }
+            }
             let mut rest = packet;
             let kind = PacketKind::read(&mut rest)?;
             return Ok(P::read_hci(kind, &mut rest, rx)?);

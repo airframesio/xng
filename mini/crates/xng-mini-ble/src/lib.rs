@@ -65,6 +65,8 @@ pub struct Radio {
     /// Whether apps may connect.
     pub connectable: Cell<bool>,
     scanning: Cell<Scan>,
+    /// The last command the controller refused, and with which status.
+    refused: Cell<Option<(u16, u8)>>,
     trouble: RefCell<Option<String>>,
     heard: RefCell<(Bluetooth, VecDeque<Advert>)>,
 }
@@ -75,6 +77,7 @@ impl Default for Radio {
             scan: Cell::new(Scan::Off),
             connectable: Cell::new(false),
             scanning: Cell::new(Scan::Off),
+            refused: Cell::new(None),
             trouble: RefCell::default(),
             heard: RefCell::default(),
         }
@@ -127,8 +130,12 @@ pub async fn run<T: Link>(transport: T, radio: &Radio, name: &str, answer: impl 
     let server = Server::new_with_config(config).expect("the table has room");
     loop {
         // Its first step is a reset, which ends whatever went on.
-        let error = session(&transport, radio, name, &server, &answer).await;
+        radio.refused.set(None);
+        let mut error = session(&transport, radio, name, &server, &answer).await;
         radio.scanning.set(Scan::Off);
+        if let Some((command, status)) = radio.refused.get() {
+            error += &format!(" (command {command:#06x}, status {status:#04x})");
+        }
         *radio.trouble.borrow_mut() = Some(error);
         Timer::after(RETRY).await;
     }
