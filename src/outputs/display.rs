@@ -23,6 +23,9 @@ const IO_TIMEOUT: Duration = Duration::from_secs(15);
 /// Pause after each message: a Timebox-Evo disconnects when it gets more
 /// than about 30 a second.
 const PACE: Duration = Duration::from_millis(40);
+/// An unchanged card is sent again after this long, in case the connection
+/// died without a sign.
+const RESEND: Duration = Duration::from_secs(60);
 
 /// One figure a display can show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +489,7 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
     let name = target.name();
     let mut screen: Option<OpenScreen> = None;
     let mut shown: Vec<TimedFrame> = Vec::new();
+    let mut sent = Instant::now();
     let mut retry = (Instant::now(), Duration::from_secs(5));
     for frames in queue {
         if screen.is_none() {
@@ -506,9 +510,16 @@ fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
                 }
             }
         }
-        if let Some(s) = screen.as_mut().filter(|_| shown != frames) {
-            match s.show(&frames) {
-                Ok(()) => shown = frames,
+        if let Some(s) = screen.as_mut() {
+            // An unchanged card is not sent again at once, but a screen that
+            // went away must still be noticed.
+            let same = shown == frames && sent.elapsed() < RESEND;
+            match if same { s.check() } else { s.show(&frames) } {
+                Ok(()) if same => {}
+                Ok(()) => {
+                    shown = frames;
+                    sent = Instant::now();
+                }
                 Err(e) => {
                     tracing::warn!("display {name}: {e:#}; reconnecting");
                     screen = None;
@@ -570,15 +581,27 @@ impl OpenScreen {
         Ok(())
     }
 
-    /// Send one message, and drop the answers: a display that is never read
-    /// from stops listening when its buffer is full.
+    /// Send one message.
     fn send(&mut self, message: &[u8]) -> anyhow::Result<()> {
+        match &mut self.link {
+            Conn::Terminal => return Ok(()),
+            Conn::Tcp(s) => s.write_all(message)?,
+            #[cfg(unix)]
+            Conn::Fd(f) => f.write_all(message)?,
+        }
+        self.check()?;
+        std::thread::sleep(PACE);
+        Ok(())
+    }
+
+    /// Fails when the connection is gone. Drops the display's answers: one
+    /// that is never read from stops listening when its buffer is full.
+    fn check(&mut self) -> anyhow::Result<()> {
         let closed = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
         let mut buf = [0u8; 512];
         match &mut self.link {
             Conn::Terminal => return Ok(()),
             Conn::Tcp(s) => {
-                s.write_all(message)?;
                 s.set_nonblocking(true)?;
                 let end = loop {
                     match s.read(&mut buf) {
@@ -592,12 +615,8 @@ impl OpenScreen {
                 end?;
             }
             #[cfg(unix)]
-            Conn::Fd(f) => {
-                f.write_all(message)?;
-                f.discard_input(&mut buf)?;
-            }
+            Conn::Fd(f) => f.discard_input(&mut buf)?,
         }
-        std::thread::sleep(PACE);
         Ok(())
     }
 }
@@ -982,6 +1001,37 @@ mod tests {
         assert!(got[1..got.len() - 1].iter().all(|p| p[0] == 0x44), "{got:x?}");
         assert!(got.len() >= 4, "{got:x?}");
         assert_eq!(got.last().unwrap()[..2], [0x45, 0x00]);
+    }
+
+    #[tokio::test]
+    async fn a_lost_display_is_noticed_while_the_card_stays_the_same() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let screen = std::thread::spawn(move || {
+            let (mut first, _) = server.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            // Takes the first card whole, then goes away.
+            first.read(&mut buf).unwrap();
+            std::thread::sleep(Duration::from_millis(300));
+            drop(first);
+            // Give up rather than hang when nobody comes back.
+            server.set_nonblocking(true).unwrap();
+            for _ in 0..80 {
+                if server.accept().is_ok() {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            false
+        });
+        // No messages at all: the count stays at 0.
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=timebox-evo,tcp={addr},show=messages,seconds=1").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        let back = tokio::task::spawn_blocking(move || screen.join().unwrap()).await.unwrap();
+        assert!(back, "no new connection");
+        drop(tx);
+        output.await.unwrap().unwrap();
     }
 
     /// A pseudo-terminal stands in for the serial port of a paired display:
