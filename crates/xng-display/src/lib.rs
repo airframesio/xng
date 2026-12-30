@@ -22,6 +22,7 @@ pub mod divoom;
 mod font;
 mod frame;
 mod model;
+pub mod pixoo;
 
 pub use card::{draw, frames, steps, Card, Icon, SCROLL_MS};
 pub use frame::{Canvas, Frame, Rgb, TimedFrame};

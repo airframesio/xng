@@ -1,6 +1,6 @@
 [package]
 name = "xng-display"
-description = "Displays xng can send content to: what a screen can show, cards drawn at any size, and drivers that turn frames into bytes (Divoom Timebox-Evo). no_std, no I/O"
+description = "Displays xng can send content to: what a screen can show, cards drawn at any size, and drivers that turn frames into bytes (Divoom Timebox-Evo, Pixoo 64). no_std, no I/O"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

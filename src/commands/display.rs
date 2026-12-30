@@ -1,13 +1,15 @@
 //! `xng display`: list, find and try the displays `--display` can use.
 
 use crate::outputs::display::DisplayTarget;
+use std::io::Read as _;
 use xng_display::{Card, Icon, Link, Rgb, MODELS};
 
 #[derive(clap::Subcommand)]
 pub enum DisplayCommand {
     /// List the displays xng can drive
     Models,
-    /// Look for known displays among this computer's paired Bluetooth devices
+    /// Look for displays among this computer's paired Bluetooth devices, and on
+    /// its network
     Find,
     /// Put a text on a display, to try it
     Show {
@@ -46,6 +48,7 @@ pub fn run(cmd: DisplayCommand) -> anyhow::Result<()> {
             for m in MODELS {
                 let link = match m.link {
                     Link::BluetoothSerial { .. } => "Bluetooth Classic",
+                    Link::Network => "Wi-Fi",
                     _ => "other",
                 };
                 println!("driver={:<14} {} ({}x{}, {link})", m.id, m.name, m.width, m.height);
@@ -53,12 +56,20 @@ pub fn run(cmd: DisplayCommand) -> anyhow::Result<()> {
             println!("driver={:<14} a picture of the screen in this terminal (size=WxH)", "terminal");
         }
         DisplayCommand::Find => {
-            let found = find()?;
-            for line in &found {
+            // Either search may fail where the other finds something.
+            let (paired, network) = (find_paired(), find_on_network());
+            for line in paired.iter().chain(&network).flatten() {
                 println!("{line}");
             }
-            if found.is_empty() {
-                println!("No known display among the paired Bluetooth devices. Pair it in the system's Bluetooth settings first.");
+            match &paired {
+                Ok(p) if p.is_empty() => println!("No known display among the paired Bluetooth devices. Pair it in the system's Bluetooth settings first."),
+                Ok(_) => {}
+                Err(e) => println!("Bluetooth: {e:#}"),
+            }
+            match &network {
+                Ok(n) if n.is_empty() => println!("No Divoom display on this computer's network."),
+                Ok(_) => {}
+                Err(e) => println!("Network: {e:#}"),
             }
         }
         DisplayCommand::Show { display, icon, title, detail, text } => {
@@ -69,8 +80,38 @@ pub fn run(cmd: DisplayCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `--display` values for the Divoom displays on this computer's network. They
+/// don't announce themselves, so every address near this one is asked.
+fn find_on_network() -> anyhow::Result<Vec<String>> {
+    // Sends nothing: it only makes the system choose the way out.
+    let way_out = std::net::UdpSocket::bind("0.0.0.0:0")?;
+    way_out.connect("192.0.2.1:9").map_err(|_| anyhow::anyhow!("not connected"))?;
+    let std::net::IpAddr::V4(own) = way_out.local_addr()?.ip() else { anyhow::bail!("no IPv4 address") };
+    let near = |n| std::net::Ipv4Addr::new(own.octets()[0], own.octets()[1], own.octets()[2], n);
+    let mut found = Vec::new();
+    std::thread::scope(|s| {
+        let asked: Vec<_> = (1..255).map(near).filter(|a| *a != own).map(|a| s.spawn(move || is_divoom((a, 80).into()).then_some(a))).collect();
+        found.extend(asked.into_iter().filter_map(|t| t.join().ok().flatten()));
+    });
+    Ok(found.iter().map(|a| format!("--display driver=pixoo-64,address={a}   # a Divoom display with Wi-Fi")).collect())
+}
+
+/// Whether a Divoom display answers there. It says `Hello World divoom!`.
+fn is_divoom(address: std::net::SocketAddr) -> bool {
+    let wait = std::time::Duration::from_secs(2);
+    // Most addresses have nobody: don't wait long for them.
+    if std::net::TcpStream::connect_timeout(&address, wait / 2).is_err() {
+        return false;
+    }
+    let agent = ureq::AgentBuilder::new().timeout(wait).redirects(0).build();
+    let answer = agent.get(&format!("http://{address}/get")).call().ok();
+    let mut text = String::new();
+    answer.is_some_and(|a| std::io::Read::take(a.into_reader(), 100).read_to_string(&mut text).is_ok())
+        && text.to_ascii_lowercase().contains("divoom")
+}
+
 /// `--display` values for the paired displays.
-fn find() -> anyhow::Result<Vec<String>> {
+fn find_paired() -> anyhow::Result<Vec<String>> {
     if cfg!(target_os = "macos") {
         let out = said("system_profiler", &["-json", "SPBluetoothDataType"])?;
         return Ok(from_system_profiler(&serde_json::from_str(&out)?));
@@ -94,7 +135,7 @@ fn said(program: &str, args: &[&str]) -> anyhow::Result<String> {
 
 fn model_of(name: &str) -> Option<&'static str> {
     let name = name.to_ascii_lowercase();
-    MODELS.iter().find(|m| name.starts_with(m.bluetooth_name)).map(|m| m.id)
+    MODELS.iter().find(|m| m.bluetooth_name.is_some_and(|b| name.starts_with(b))).map(|m| m.id)
 }
 
 /// Lines like `Device 11:22:33:44:55:66 TimeBox-Evo-audio`.
@@ -127,6 +168,7 @@ fn from_system_profiler(report: &serde_json::Value) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write as _;
 
     #[cfg(unix)]
     #[test]
@@ -136,6 +178,25 @@ mod tests {
             assert!(said("sh", &["-c", script]).unwrap_err().to_string().ends_with(": no controller"));
         }
         assert!(said("sh", &["-c", "exit 3"]).unwrap_err().to_string().contains('3'));
+    }
+
+    #[test]
+    fn a_divoom_is_known_by_its_greeting() {
+        let says = |text: &'static str| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = server.local_addr().unwrap();
+            std::thread::spawn(move || {
+                for stream in server.incoming() {
+                    let mut stream = stream.unwrap();
+                    let _ = stream.read(&mut [0; 1024]);
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{text}", text.len());
+                }
+            });
+            address
+        };
+        assert!(is_divoom(says("Hello World divoom!\n")));
+        assert!(!is_divoom(says("<html>a router</html>")));
+        assert!(!is_divoom(std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap()));
     }
 
     #[test]
