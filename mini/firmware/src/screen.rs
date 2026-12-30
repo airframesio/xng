@@ -55,9 +55,14 @@ impl Screen {
             failed: false,
         };
         // Display off, sleep in, sleep out, display on. The panel keeps the
-        // rest of its settings itself.
-        for (command, wait_ms) in [(0x28, 20), (0x10, 20), (0x11, 200), (0x29, 0)] {
-            screen.command(command, &[]);
+        // rest of its settings itself. Sleep in has no parameters by the
+        // datasheet, but LilyGo's driver sends 32 zero bytes with it and does
+        // not wait. Tried on the board: with a plain sleep in and a wait of
+        // 20 ms, the panel stays blank.
+        for (command, data, wait_ms) in
+            [(0x28, &[][..], 20), (0x10, &[0; 32], 0), (0x11, &[], 200), (0x29, &[], 0)]
+        {
+            screen.command(command, data);
             delay.delay_millis(wait_ms);
         }
         screen
