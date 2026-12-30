@@ -277,7 +277,8 @@ can get lost too.
 
 **Whether it worked.** The new version is on trial first: it has to run for 20
 seconds, and to join the network again if the board was on one. Otherwise the old
-version comes back by itself after about 3 minutes, also when the new one does not start. Ask
+version comes back by itself after about 3 minutes, also when the new one
+crashes at its start or hangs. Ask
 for `status` until `update.state` is `idle`:
 
 - `state`: `idle`, `receiving` (with `received` and `size`), `restarting` or `trial`.

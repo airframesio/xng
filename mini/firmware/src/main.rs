@@ -90,10 +90,11 @@ async fn main(spawner: embassy_executor::Spawner) {
     // Memory the boot loader is done with.
     #[cfg(feature = "wifi")]
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: 64 * 1024);
-    esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
 
     println!("# {} {} {}", xng_mini_core::api::product(board::RADIOS).1, env!("CARGO_PKG_VERSION"), board::NAME);
 
+    // First of all: going back from firmware that crashes further on depends
+    // on this.
     let flash = esp_hal::flash::Flash::new(p.FLASH, Default::default()).expect("flash");
     #[allow(unused_mut)]
     let (mut store, mut settings) = store::Store::open(flash);
@@ -106,6 +107,7 @@ async fn main(spawner: embassy_executor::Spawner) {
         watchdog.set_stage_action(RwdtStage::Stage0, RwdtStageAction::ResetSystem);
         watchdog.enable();
     }
+    esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
     #[cfg(feature = "wifi")]
     if settings.key.is_empty() {
         let mut random = [0; 12];
