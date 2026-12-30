@@ -75,7 +75,7 @@ ISO 8473 style) follow the cross-verified tables in docs/notes/STDC.md.
   whose own cited bibliography is the IMO/USCG International SafetyNET
   Manual; Scytale-C is the upstream origin of the inmarsatc reference this
   crate already cross-verifies against (facts only; re-derived in Rust).
-  On-air layout (C2-repeat byte stripped):
+  On-air layout (station byte stripped):
     · Rectangular (04/34): `[0]` bit7 N(0)/S(1) + bits6-0 SW-corner lat°,
       `[1]` SW-corner lon°, `[2]` bit7 E(0)/W(1) + bits6-0 north extent°,
       `[3]` east extent°.
@@ -84,7 +84,7 @@ ISO 8473 style) follow the cross-verified tables in docs/notes/STDC.md.
       (15-bit NM).
     · NAVAREA/METAREA (31) and Coastal (13/73): `[0]` area number (1–21),
       and for Coastal `[1]` coastal-area letter A–Z, `[2]` subject
-      indicator (A/L nav, B/E met) per Manual Annex 4 §5.3/§3.3.
+      indicator, per Manual Annex 4 §5.3/§3.3.
   This is the only known open decode of the C3 binary — inmarsatc,
   SatDump, sdrangel and inmarsat-sniffer all carry the EGC address as raw
   bytes (each marks the area decode "TODO" / `lat = NaN`). Verified

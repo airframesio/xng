@@ -1641,7 +1641,19 @@ impl ModeChannel {
             vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
-        // Multi-channel Aero and STD-C: the front end's last partial block.
+        // STD-C: group calls whose end hasn't come.
+        if let Self::StdC(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_stdc::CHANNEL_RATE);
+            let packets = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = packets.len() as u64;
+            let ok = packets.iter().filter(|p| p.checksum_ok).count() as u64;
+            let msgs = packets.iter().map(|p| xng_mode_stdc::to_message(p, freq, level, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
+        // Multi-channel Aero and STD-C: the front end's last partial block, then STD-C's open group calls.
         if let Self::AeroShared(dec) = self {
             let decoded = dec.finish();
             aero_shared_out(dec, decoded, freqs, base_index, base, out);
