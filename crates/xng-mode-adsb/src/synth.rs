@@ -159,6 +159,7 @@ pub fn velocity_frame(
     gs_kt: f64,
     track_deg: f64,
     vrate_fpm: Option<i32>,
+    vrate_baro: bool,
 ) -> [u8; 14] {
     let tr = track_deg.to_radians();
     let vx = gs_kt * tr.sin(); // east
@@ -170,7 +171,7 @@ pub fn velocity_frame(
         None => (0, 0),
     };
     // ME (56b): TC(5)=19 · ST(3)=1 · IC(1) · RESV(1) · NACv(3) · Dew(1) ·
-    //   Vew(10) · Dns(1) · Vns(10) · VrSrc(1)=GNSS · Svr(1) · VR(9) · RESV(2) ·
+    //   Vew(10) · Dns(1) · Vns(10) · VrSrc(1) · Svr(1) · VR(9) · RESV(2) ·
     //   Sdif(1) · Ddif(7)
     let mut me: u64 = 19;
     me = (me << 3) | 1; // subtype 1 (subsonic ground speed)
@@ -181,7 +182,7 @@ pub fn velocity_frame(
     me = (me << 10) | v_ew;
     me = (me << 1) | s_ns;
     me = (me << 10) | v_ns;
-    me = (me << 1) | 0; // vertical-rate source = GNSS
+    me = (me << 1) | (vrate_baro && vrate_fpm.is_some()) as u64; // vertical-rate source: 0 GNSS, 1 barometric
     me = (me << 1) | svr;
     me = (me << 9) | vr;
     me = (me << 2) | 0; // reserved
@@ -204,6 +205,7 @@ pub fn synth_frames(
     gs_kt: Option<f64>,
     track_deg: Option<f64>,
     vrate_fpm: Option<i32>,
+    vrate_baro: bool,
 ) -> Vec<[u8; 14]> {
     let mut out = Vec::new();
     if let (Some(la), Some(lo)) = (lat, lon) {
@@ -216,7 +218,7 @@ pub fn synth_frames(
         }
     }
     if let (Some(gs), Some(tr)) = (gs_kt, track_deg) {
-        out.push(velocity_frame(src, icao, gs, tr, vrate_fpm));
+        out.push(velocity_frame(src, icao, gs, tr, vrate_fpm, vrate_baro));
     }
     out
 }
@@ -317,7 +319,7 @@ mod tests {
     #[test]
     fn velocity_round_trips_through_decoder() {
         // Due west at 420 kt, descending 1024 fpm.
-        let f = velocity_frame(EsSource::Adsb, 0x40621D, 420.0, 270.0, Some(-1024));
+        let f = velocity_frame(EsSource::Adsb, 0x40621D, 420.0, 270.0, Some(-1024), false);
         assert!(crc_clean(&f), "parity clean");
         assert_eq!(f[4] >> 3, 19, "TC19");
         let v = velocity_of(&f);
@@ -325,12 +327,14 @@ mod tests {
         assert!((v.speed_kt - 420.0).abs() < 1.0, "speed {}", v.speed_kt);
         assert!((v.track_deg - 270.0).abs() < 0.5, "track {}", v.track_deg);
         assert_eq!(v.vertical_rate_fpm, Some(-1024), "vrate");
+        assert!(!v.vr_baro_source, "GNSS rate");
 
         // A north-east climb exercises the other quadrant + positive vrate.
-        let v2 = velocity_of(&velocity_frame(EsSource::Adsb, 0x40621D, 300.0, 45.0, Some(1472)));
+        let v2 = velocity_of(&velocity_frame(EsSource::Adsb, 0x40621D, 300.0, 45.0, Some(1472), true));
         assert!((v2.speed_kt - 300.0).abs() < 1.0, "speed {}", v2.speed_kt);
         assert!((v2.track_deg - 45.0).abs() < 0.5, "track {}", v2.track_deg);
         assert_eq!(v2.vertical_rate_fpm, Some(1472), "vrate");
+        assert!(v2.vr_baro_source, "barometric rate");
     }
 
     #[test]
@@ -346,15 +350,16 @@ mod tests {
             Some(450.0),
             Some(90.0),
             Some(0),
+            false,
         );
         assert_eq!(v.len(), 4, "even + odd + ident + velocity");
         // Position only (no callsign, no velocity) → just the even/odd pair.
         let p =
-            synth_frames(EsSource::Adsb, 0x40621D, Some(52.2), Some(3.9), None, None, None, None, None);
+            synth_frames(EsSource::Adsb, 0x40621D, Some(52.2), Some(3.9), None, None, None, None, None, false);
         assert_eq!(p.len(), 2, "even + odd");
         // No position → nothing (a payload-less ES is pointless).
         assert!(
-            synth_frames(EsSource::Adsb, 0x40621D, None, None, Some(35000), None, None, None, None)
+            synth_frames(EsSource::Adsb, 0x40621D, None, None, Some(35000), None, None, None, None, false)
                 .is_empty()
         );
     }

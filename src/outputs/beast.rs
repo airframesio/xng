@@ -95,6 +95,7 @@ pub fn format_beast(msg: &Message) -> Vec<Vec<u8>> {
                 if fix.speed_is_airspeed { None } else { fix.speed_kt },
                 fix.track_deg,
                 fix.vertical_rate_fpm,
+                fix.vertical_rate_baro,
             )
             .iter()
             .filter_map(|f| wrap_beast(f, ticks, sig))
@@ -241,7 +242,7 @@ mod tests {
                 details: serde_json::json!({
                     "address": "a1b2c3", "callsign": "N12345",
                     "geometric_altitude": 9500, "lat": 37.6189, "lon": -122.3750,
-                    "ground_speed": 142.0, "true_track": 271.0, "vertical_rate": -640,
+                    "ground_speed": 142.0, "true_track": 271.0, "vertical_velocity_barometric": -640,
                 }),
             },
             raw: None,
@@ -259,6 +260,8 @@ mod tests {
             assert_eq!(f[0], 0x1a);
             assert_eq!(f[1], b'3', "long (DF17) frame");
         }
+        let fix = aircraft_fix(&msg).unwrap();
+        assert_eq!((fix.vertical_rate_fpm, fix.vertical_rate_baro), (Some(-640), true));
     }
 
     // `--mode-s-only`: a UAT position is converted for the map's sake, and

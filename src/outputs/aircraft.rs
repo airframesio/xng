@@ -23,6 +23,8 @@ pub(crate) struct AircraftFix {
     pub speed_is_airspeed: bool,
     pub track_deg: Option<f64>,
     pub vertical_rate_fpm: Option<i32>,
+    /// `vertical_rate_fpm` came from pressure altitude, not GNSS (UAT says which).
+    pub vertical_rate_baro: bool,
     pub squawk: Option<String>,
     /// Provenance class for synthesized 1090 frames (Beast): native ADS-B vs
     /// a TIS-B / ADS-R rebroadcast (from a UAT 978 address qualifier). Drives
@@ -102,6 +104,7 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
             speed_is_airspeed: speed_type.as_deref() == Some("AS"),
             track_deg: *track_deg,
             vertical_rate_fpm: *vertical_rate_fpm,
+            vertical_rate_baro: false,
             squawk: squawk.clone(),
             source: AircraftSource::Adsb,
         }),
@@ -118,6 +121,8 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
             vertical_rate_fpm: ["vertical_velocity_geometric", "vertical_velocity_barometric", "vertical_rate"]
                 .iter()
                 .find_map(|k| ji(details, k)),
+            vertical_rate_baro: ji(details, "vertical_velocity_geometric").is_none()
+                && ji(details, "vertical_velocity_barometric").is_some(),
             squawk: None,
             // UAT address qualifier (DO-282B 2.2.4.5.1.2) → 1090 re-encode
             // provenance. ICAO-addressed sources keep their class: adsb_icao →
@@ -156,6 +161,7 @@ pub(crate) fn aircraft_fix(msg: &Message) -> Option<AircraftFix> {
                 speed_is_airspeed: false,
                 track_deg: None,
                 vertical_rate_fpm: None,
+                vertical_rate_baro: false,
                 // HFDL-7: dumphfdl's --freq-as-squawk convention — convey the
                 // HFDL channel frequency (kHz) in the Basestation/Beast squawk
                 // slot so SBS consumers see which channel carried the fix.
@@ -193,6 +199,7 @@ fn acars_fix(a: &xng_types::AcarsCore) -> Option<AircraftFix> {
         speed_is_airspeed: false,
         track_deg: None,
         vertical_rate_fpm: None,
+        vertical_rate_baro: false,
         squawk: None,
         source: AircraftSource::Acars,
     };
