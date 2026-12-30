@@ -142,9 +142,20 @@ pub fn recover_stream(symbols: &[u8], first_dx: usize) -> Vec<Recovered> {
 /// alignment with the source is preserved; pass `drop_lost = true` to omit
 /// them instead.
 pub fn codes_to_text(recovered: &[Recovered], drop_lost: bool) -> String {
+    codes_to_text_indexed(recovered, drop_lost).0
+}
+
+/// [`codes_to_text`], also returning for each byte of the text the index in
+/// `recovered` it came from.
+pub(crate) fn codes_to_text_indexed(
+    recovered: &[Recovered],
+    drop_lost: bool,
+) -> (String, Vec<usize>) {
     let mut figs = false;
     let mut s = String::new();
-    for r in recovered {
+    let mut from = Vec::new();
+    for (i, r) in recovered.iter().enumerate() {
+        from.resize(s.len(), i.saturating_sub(1));
         let code = match r.code {
             Some(c) => c,
             None => {
@@ -166,7 +177,8 @@ pub fn codes_to_text(recovered: &[Recovered], drop_lost: bool) -> String {
             }
         }
     }
-    s
+    from.resize(s.len(), recovered.len().saturating_sub(1));
+    (s, from)
 }
 
 #[cfg(test)]

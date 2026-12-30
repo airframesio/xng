@@ -1768,6 +1768,20 @@ impl ModeChannel {
             out.push(ChannelOut { freq, level, msgs, seen: obs.len() as u64, ok });
             return;
         }
+        if let Self::Navtex(dec) = self {
+            // A message cut short by the end of the recording.
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_navtex::CHANNEL_RATE);
+            let level = dec.level_dbfs();
+            let msgs: Vec<Message> = dec
+                .flush()
+                .iter()
+                .map(|f| xng_mode_navtex::to_message(f, freq, level, prov.clone()))
+                .collect();
+            let seen = msgs.len() as u64;
+            out.push(ChannelOut { freq, level, msgs, seen, ok: seen });
+            return;
+        }
         if let Self::Flex(dec) = self {
             // Pages still waiting for a fragment when the recording ended.
             let freq = freqs[0];

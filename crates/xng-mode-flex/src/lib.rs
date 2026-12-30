@@ -936,13 +936,18 @@ fn collect_message(
     body
 }
 
+/// Drop all but the last `n` items.
+fn keep_last<T>(v: &mut Vec<T>, n: usize) {
+    v.drain(..v.len().saturating_sub(n));
+}
+
 /// One full demod+decode lane for a single FLEX information rate.
 ///
 /// A lane owns its own demod (2-level [`demod::FskDemod`] for 1600 bps, or
 /// 4-level [`demod::SymbolDemod`] for 3200 / 6400 bps), the recovered
-/// bit/symbol stream, and its incremental scan cursor. `decode_new` re-scans
-/// only the newly demodulated tail (plus one frame of overlap) and returns the
-/// frames found there. Sync 1 + the FIW are always 1600 sym/s 2-level on air,
+/// bit/symbol stream. `decode_new` scans the newly demodulated tail plus one
+/// frame of overlap, returns the frames found there, and then drops everything
+/// but that overlap, so a lane's memory doesn't grow while it runs. Sync 1 + the FIW are always 1600 sym/s 2-level on air,
 /// but for the 4-level lanes the lane's [`demod::SymbolDemod`] reads them as the
 /// outer symbols {0,3}; the lane's `decode_symbols` only accepts a Sync 1 whose
 /// **A-code resolves to this lane's rate**, so a 3200-sym/s burst never decodes
@@ -956,9 +961,9 @@ struct Lane {
     /// the synthetic modulate→demod tests, where the whole frame is one rate).
     sym_demod: Option<demod::SymbolDemod>,
     baud: u32,
-    /// Recovered bits (2-level) or symbols 0..=3 (single-rate 4-level).
+    /// Recovered bits (2-level) or symbols 0..=3 (single-rate 4-level): the
+    /// last frame's worth, plus whatever hasn't been scanned yet.
     stream: Vec<u8>,
-    scanned_to: usize,
     /// Off-air two-clock recovery for 4-level (auto path only): real FLEX sends
     /// Sync 1 + FIW at 1600 sym/s and DATA at the mode rate, a transition no
     /// single demod handles — so buffer channel IQ and recover per frame.
@@ -968,8 +973,8 @@ struct Lane {
     /// ([`decode_alpha_offair`]). Fixed-rate lanes (the synthetic modulate→demod
     /// and hand-built-frame tests, whose frames omit the header) stay synthetic.
     live: bool,
+    /// Channel IQ for the off-air 4-level lane, kept like `stream`.
     iq: Vec<Complex<f32>>,
-    iq_scanned_to: usize,
     level: f32,
 }
 
@@ -1008,11 +1013,9 @@ impl Lane {
             sym_demod,
             baud,
             stream: Vec::new(),
-            scanned_to: 0,
             offair_4level,
             live,
             iq: Vec::new(),
-            iq_scanned_to: 0,
             level: 0.0,
         }
     }
@@ -1035,45 +1038,35 @@ impl Lane {
     }
 
     /// Decode newly available data (with one frame of overlap so a frame
-    /// straddling a chunk boundary still completes).
+    /// straddling a chunk boundary still completes), then forget what no later
+    /// frame can need.
     fn decode_new(&mut self) -> Vec<FlexFrame> {
         if self.offair_4level {
             // Off-air two-clock recovery over the new IQ tail + one frame overlap.
-            let spb = CHANNEL_RATE / self.mode.sym_rate as f64;
-            let frame_samples =
-                ((64.0 + 48.0 + 80.0) + demod::data_symbols(self.mode.sym_rate) as f64) * spb;
-            let start = self.iq_scanned_to.saturating_sub(frame_samples as usize);
             let mut out = Vec::new();
-            for (mode, fiw, phases) in demod::recover_4level_frames(&self.iq[start..], self.baud) {
+            for (mode, fiw, phases) in demod::recover_4level_frames(&self.iq, self.baud) {
                 out.extend(decode_recovered_frames(mode, fiw, &phases, self.baud));
             }
-            self.iq_scanned_to = self.iq.len();
+            keep_last(&mut self.iq, demod::frame_samples(self.mode));
             return out;
         }
-        if self.mode.levels == 2 && self.live {
+        if self.mode.levels == 2 && !self.live {
+            let out = decode_bits_inner(&self.stream, self.baud, false);
+            keep_last(&mut self.stream, 32 + 16 + (1 + frame::WORDS_PER_PHASE) * 32);
+            return out;
+        }
+        let out = if self.mode.levels == 2 {
             // Real 2-level FLEX has the same frame layout as 4-level (dotting,
             // FIW, Sync 2, then the column-interleaved data block), so run the
             // bits through the symbol path: bit 1 is the top level, bit 0 the
             // bottom one (`sym > 1` gives the bit back).
-            let overlap = 64 + 48 + 80 + demod::data_symbols(self.mode.sym_rate);
-            let start = self.scanned_to.saturating_sub(overlap);
-            let syms: Vec<u8> = self.stream[start..].iter().map(|&b| if b != 0 { 3 } else { 0 }).collect();
-            let d = decode_symbols_inner(&syms, self.baud, true);
-            self.scanned_to = self.stream.len();
-            d
-        } else if self.mode.levels == 2 {
-            let overlap = 32 + 16 + (1 + frame::WORDS_PER_PHASE) * 32;
-            let start = self.scanned_to.saturating_sub(overlap);
-            let d = decode_bits_inner(&self.stream[start..], self.baud, self.live);
-            self.scanned_to = self.stream.len();
-            d
+            let syms: Vec<u8> = self.stream.iter().map(|&b| if b != 0 { 3 } else { 0 }).collect();
+            decode_symbols_inner(&syms, self.baud, true)
         } else {
-            let overlap = 64 + 48 + 80 + demod::data_symbols(self.mode.sym_rate);
-            let start = self.scanned_to.saturating_sub(overlap);
-            let d = decode_symbols_inner(&self.stream[start..], self.baud, self.live);
-            self.scanned_to = self.stream.len();
-            d
-        }
+            decode_symbols_inner(&self.stream, self.baud, self.live)
+        };
+        keep_last(&mut self.stream, 64 + 48 + 80 + demod::data_symbols(self.mode.sym_rate));
+        out
     }
 
     /// Smoothed channel power level in dBFS.
@@ -1126,7 +1119,11 @@ pub struct FlexChannelDecoder {
     ddc: Option<Ddc>,
     mode: LaneMode,
     channel_buf: Vec<Complex<f32>>,
-    seen: Vec<String>,
+    /// Channel samples taken in so far.
+    samples: u64,
+    /// Pages reported lately, with `samples` at the time: the overlap between
+    /// scans finds the same page again.
+    seen: Vec<(u64, String)>,
     assembler: Assembler,
 }
 
@@ -1138,6 +1135,9 @@ const FRAGMENT_WAIT_FRAMES: u32 = 4;
 /// A temporary address assignment is forgotten this many frames after the
 /// frame it named.
 const GROUP_WAIT_FRAMES: u32 = 2;
+/// How long a reported page is remembered, in channel samples (10 s, over five
+/// frames). A page can only be found twice within one frame's overlap.
+const SEEN_SAMPLES: u64 = 10 * CHANNEL_RATE as u64;
 
 fn frame_pos(f: &FlexFrame) -> u32 {
     f.cycle as u32 * 128 + f.frame as u32
@@ -1300,6 +1300,7 @@ impl FlexChannelDecoder {
             ddc: Self::make_ddc(input_rate, freq_offset_hz)?,
             mode: LaneMode::Fixed(Lane::new(baud)),
             channel_buf: Vec::new(),
+            samples: 0,
             seen: Vec::new(),
             assembler: Assembler::default(),
         })
@@ -1326,6 +1327,7 @@ impl FlexChannelDecoder {
                 locked: None,
             },
             channel_buf: Vec::new(),
+            samples: 0,
             seen: Vec::new(),
             assembler: Assembler::default(),
         })
@@ -1370,6 +1372,12 @@ impl FlexChannelDecoder {
             None => input,
         };
 
+        // Counted from before this chunk, so the last chunk's pages are still
+        // known however long this one is.
+        let oldest = self.samples.saturating_sub(SEEN_SAMPLES);
+        self.seen.retain(|(at, _)| *at >= oldest);
+        self.samples += channel.len() as u64;
+
         let decoded = match &mut self.mode {
             LaneMode::Fixed(lane) => {
                 lane.feed(channel);
@@ -1397,6 +1405,13 @@ impl FlexChannelDecoder {
                     }
                     if let Some(i) = winner {
                         *locked = Some(i);
+                        // The other lanes are never fed again.
+                        for (j, lane) in lanes.iter_mut().enumerate() {
+                            if j != i {
+                                lane.stream = Vec::new();
+                                lane.iq = Vec::new();
+                            }
+                        }
                     }
                     decoded
                 }
@@ -1414,8 +1429,8 @@ impl FlexChannelDecoder {
                 f.long_address,
                 f.text
             );
-            if !self.seen.contains(&key) {
-                self.seen.push(key);
+            if !self.seen.iter().any(|(_, k)| *k == key) {
+                self.seen.push((self.samples, key));
                 self.assembler.push(f, &mut out);
             }
         }
@@ -2493,4 +2508,58 @@ mod tests {
         assert_eq!(details["group"], serde_json::json!([1420033, 1420999]));
     }
 
+
+    /// A real-FLEX 6400 bps frame as sent: Sync 1 and FIW at 1600 sym/s, then
+    /// Sync 2 and data at 3200 sym/s.
+    fn two_clock_6400_iq(frame_no: u32, capcode: u32) -> Vec<Complex<f32>> {
+        let mut words = build_numeric_frame(capcode, 1, frame_no, &[1, 2, 3, 4, 5]);
+        // A busy frame: the timing search needs words that aren't idle.
+        for (k, w) in words.iter_mut().enumerate().skip(5) {
+            *w = bch::encode((k as u32 * 23_456) & 0x1F_FFFF);
+        }
+        let phases = vec![words[1..].to_vec(); 4];
+        let slow = demod::FlexMode::from_baud(3200).unwrap();
+        let fast = demod::FlexMode::from_baud(6400).unwrap();
+        let head = modulate::frame_symbols(64, slow, demod::A_CODE_3200_4, words[0], 0, &[]);
+        let head = &head[..64 + 64 + 16 + 32];
+        let mut tail: Vec<u8> = (0..80).map(|i| if i % 2 == 0 { 3 } else { 0 }).collect();
+        // Phases C and D arrive with the opposite polarity (`recover_data_phases`).
+        let data = modulate::interleave_phases(fast, &phases);
+        tail.extend(data.iter().enumerate().map(|(i, &s)| if i % 2 == 1 { 3 - s } else { s }));
+        let mut iq = modulate::modulate_symbols_iq(head, CHANNEL_RATE, 1600.0, 0.0, 1.0);
+        iq.extend(modulate::modulate_symbols_iq(&tail, CHANNEL_RATE, 3200.0, 0.0, 1.0));
+        modulate::add_awgn(&iq, 30.0, frame_no as u64 + 1)
+    }
+
+    #[test]
+    fn auto_lanes_stay_one_frame_long() {
+        let noise = modulate::add_awgn(&vec![Complex::new(0.1, 0.0); 64_000], 0.0, 7);
+        let mut dec = FlexChannelDecoder::new_auto(CHANNEL_RATE, 0.0).unwrap();
+        for _ in 0..10 {
+            dec.process(&noise);
+            let LaneMode::Auto { lanes, .. } = &dec.mode else { panic!("auto") };
+            for lane in lanes {
+                assert!(lane.stream.len() <= 3_008 && lane.iq.len() <= 118_880, "{} bps lane", lane.baud);
+            }
+        }
+    }
+
+    #[test]
+    fn every_6400_frame_is_found_at_any_chunk_size() {
+        let mut iq = Vec::new();
+        for n in 0..4 {
+            iq.extend(two_clock_6400_iq(n, 500_000 + n));
+        }
+        iq.extend(vec![Complex::new(0.0, 0.0); 4_000]);
+        for chunk in [1_747, 7_000, 64_000, iq.len()] {
+            let mut dec = FlexChannelDecoder::new_auto(CHANNEL_RATE, 0.0).unwrap();
+            let caps: Vec<u32> = iq.chunks(chunk).flat_map(|c| dec.process(c)).map(|f| f.capcode).collect();
+            // All four phases carry the page. The timing search can settle one
+            // symbol late, which only swaps phases, so look for each page rather
+            // than for an exact list.
+            for want in 500_000..500_004 {
+                assert!(caps.contains(&want), "chunks of {chunk}: no {want} in {caps:?}");
+            }
+        }
+    }
 }

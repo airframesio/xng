@@ -94,7 +94,7 @@ receiver's 8. The new sections at the end of this file carry those tables.
 | AIS | 87 (53 unique) | AIS-catcher v0.71 80 default (m12), 87 model 2 | 5 min, Sacramento, 96 kS/s | floor 85 |
 | Iridium IDA | 758 | gr-iridium 573 | 300 s Airspy R2 | oracle tests |
 | Radiosonde (RS41) | 119 | rs1729 `rs41mod` 119 (100%) | radiosonde_auto_rx 96 kS/s | floor 110 |
-| NAVTEX | 29 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | floor 25 |
+| NAVTEX | 2 | fldigi/YaND (real USCG msg, char-identical) | SDRplay navtex.zip 62.5 kS/s | exactly 2 |
 | UAT 978 | 1142/1143 at 6 dB, 1105 at 5 dB | dump978-fa 52 at 6 dB, 7 at 5 dB | **generated**: 1143 real frames re-modulated, 8-bit, 2.083 MS/s | floor 350 of 408 at 5 dB, noise ceiling 0 |
 | ACARS (POA) | 18 CRC-OK | acarsdec 3.7 18 (17 clean + 1 corrected) | Opflasher 3.0 MS/s (100k slice) | floor 17 |
 | POCSAG | 3/3 messages exact | multimon-ng test suite 3/3 | multimon-ng samples 512/1200/2400 (audio) | floor 3, ceiling 3 |
@@ -487,8 +487,10 @@ release asset), 62.5 kS/s cs16, center 516 kHz, NAVTEX at 518 kHz. xng `-m navte
 decodes the real US Coast Guard message **character-identical** to the
 fldigi-derived CCIR-476/FEC-B oracle (and the YaND output in the bundled
 screenshot). This exercises the narrow-passband DDC fix — at 62.5 kS/s the old
-final-stage filter buried the ±85 Hz FSK (0 frames); the fix recovers 29 frames.
-CI floor 25.
+final-stage filter buried the ±85 Hz FSK (0 frames). The recording
+holds two messages, EA13 and the start of EA26; both are reported, once each. (Until
+December 2026 the count was 29: EA13 again each time it grew, and never EA26.) CI
+gates exactly 2, and EA13's text.
 
 ## Airband voice (AM)
 
