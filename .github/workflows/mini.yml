@@ -89,7 +89,9 @@ jobs:
             if [ "$GITHUB_REF" != refs/heads/master ]; then
               echo "::error::releases are published from master"; exit 1
             fi
-            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            # An empty list when there is none; an error stops the run.
+            taken=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq "map(select(.ref == \"refs/tags/$tag\")) | length")
+            if [ "$taken" != 0 ]; then
               echo "::error::$tag already exists; raise the version in mini/Cargo.toml"; exit 1
             fi
           fi

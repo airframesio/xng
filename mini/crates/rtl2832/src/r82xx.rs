@@ -778,7 +778,8 @@ impl R82xx {
         let vco_power_ref = vco_power_ref(self.chip, self.blog);
         let vco_fine_tune = (data[4] & 0x30) >> 4;
         if vco_fine_tune > vco_power_ref {
-            div_num -= 1;
+            // Already the smallest above 885 MHz.
+            div_num = div_num.saturating_sub(1);
         } else if vco_fine_tune < vco_power_ref {
             div_num += 1;
         }
