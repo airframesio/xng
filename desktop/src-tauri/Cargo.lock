@@ -6982,6 +6982,7 @@ dependencies = [
  "clap",
  "flate2",
  "jpeg-encoder",
+ "libc",
  "num-complex",
  "quinn",
  "ratatui",
@@ -7002,6 +7003,7 @@ dependencies = [
  "uuid",
  "webpki-roots 0.26.11",
  "xng-acars",
+ "xng-display",
  "xng-dsp",
  "xng-mode-acars",
  "xng-mode-adsb",
@@ -7081,6 +7083,10 @@ dependencies = [
  "xng-sdr",
  "xng-types",
 ]
+
+[[package]]
+name = "xng-display"
+version = "0.46.1"
 
 [[package]]
 name = "xng-dsp"

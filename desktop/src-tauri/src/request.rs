@@ -114,6 +114,8 @@ pub struct OutputsRequest {
     pub mqtt: Option<String>,
     pub mqtt_topic: Option<String>,
     pub zmq: Vec<String>,
+    /// A screen for live figures, as `--display`.
+    pub display: Option<String>,
     pub own_ship_mmsi: Option<u32>,
 }
 
@@ -241,6 +243,7 @@ impl SessionRequest {
             mqtt: nonempty(&o.mqtt),
             mqtt_topic: nonempty(&o.mqtt_topic).unwrap_or_else(|| "xng".into()),
             zmq: nonempty_list(&o.zmq),
+            display: outputs::display::targets(nonempty(&o.display).as_slice())?,
             airframes: Some(outputs::airframes::cli_router(o.feed_airframes, &ident, &[mode])),
             own_ship_mmsi: o.own_ship_mmsi,
             sonde: Default::default(),

@@ -1,0 +1,1012 @@
+//! Display output: rotate live figures over a screen near the receiver
+//! (`--display`), such as a Divoom Timebox-Evo. What to show and how it is
+//! drawn is in the `xng-display` crate, shared with the other Airframes
+//! apps; this file turns the message stream into cards and carries the
+//! bytes to the screen.
+
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::str::FromStr;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
+use tokio::sync::broadcast;
+use xng_display::{Card, Icon, Link, Model, Rgb, TimedFrame};
+use xng_types::{Message, MessageBody};
+
+/// A target counts as heard for this long after its last message.
+const HEARD: Duration = Duration::from_secs(60);
+/// Vessels at anchor report every three minutes.
+const VESSEL_HEARD: Duration = Duration::from_secs(600);
+/// Longest wait for a screen to take a message or a connection.
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+/// Pause after each message: a Timebox-Evo disconnects when it gets more
+/// than about 30 a second.
+const PACE: Duration = Duration::from_millis(40);
+
+/// One figure a display can show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    /// Messages in the last minute.
+    Messages,
+    /// Aircraft heard in the last minute.
+    Aircraft,
+    /// The closest aircraft (needs the receiver's position).
+    Nearest,
+    /// Vessels heard in the last ten minutes.
+    Vessels,
+    /// Drones heard in the last minute.
+    Drones,
+    /// The flight of the latest ACARS message.
+    Latest,
+}
+
+impl View {
+    const ALL: [(&'static str, View); 6] = [
+        ("messages", View::Messages),
+        ("aircraft", View::Aircraft),
+        ("nearest", View::Nearest),
+        ("vessels", View::Vessels),
+        ("drones", View::Drones),
+        ("latest", View::Latest),
+    ];
+}
+
+/// Where a display's bytes go.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Path {
+    /// Bluetooth Classic, straight from this computer (Linux).
+    Bluetooth { address: [u8; 6], channel: u8 },
+    /// A serial port the system made for the paired display.
+    Port(String),
+    /// `host:port` of something that passes bytes on to the display.
+    Tcp(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Screen {
+    Model(&'static Model, Path),
+    /// A picture of the screen on stderr, to see it without one.
+    Terminal { width: u16, height: u16 },
+}
+
+/// A display and what to show on it, from `key=value,...`:
+///
+/// - `driver`: a model from `xng display models`, or `terminal`
+/// - `address` (and `channel`), `port` or `tcp`: how to reach it
+/// - `brightness`: 0 to 100
+/// - `show`: figures to rotate, joined by `+` (all by default)
+/// - `seconds`: how long each stays (8)
+/// - `size`: `WxH`, for `terminal` (16x16)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DisplayTarget {
+    screen: Screen,
+    brightness: Option<u8>,
+    show: Vec<View>,
+    dwell: Duration,
+}
+
+fn parse_address(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0; 6];
+    let mut parts = s.split([':', '-']);
+    for b in &mut out {
+        let p = parts.next().filter(|p| p.len() == 2 && p.bytes().all(|c| c.is_ascii_hexdigit()))?;
+        *b = u8::from_str_radix(p, 16).ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+impl FromStr for DisplayTarget {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let mut keys: HashMap<&str, &str> = HashMap::new();
+        for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+            let (k, v) = part.split_once('=').ok_or_else(|| format!("display {s:?}: {part:?} is not key=value"))?;
+            if keys.insert(k.trim(), v.trim()).is_some() {
+                return Err(format!("display {s:?}: {} is given twice", k.trim()));
+            }
+        }
+        let driver = keys.remove("driver").ok_or_else(|| format!("display {s:?}: driver=... is missing (see `xng display models`)"))?;
+        let screen = if driver.eq_ignore_ascii_case("terminal") {
+            let size = keys.remove("size").unwrap_or("16x16");
+            let (width, height) = size
+                .split_once('x')
+                .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                .filter(|(w, h): &(u16, u16)| (5..=400).contains(w) && (5..=400).contains(h))
+                .ok_or_else(|| format!("display size {size:?}: WIDTHxHEIGHT, 5 to 400 each"))?;
+            Screen::Terminal { width, height }
+        } else {
+            let model = xng_display::model(driver)
+                .ok_or_else(|| format!("unknown display {driver:?} (see `xng display models`)"))?;
+            let paths = [keys.remove("address"), keys.remove("port"), keys.remove("tcp")];
+            let channel = keys.remove("channel");
+            let path = match paths {
+                [Some(a), None, None] => {
+                    let default = match model.link {
+                        Link::BluetoothSerial { channel } => channel,
+                        _ => 1,
+                    };
+                    Path::Bluetooth {
+                        address: parse_address(a).ok_or_else(|| format!("display address {a:?}: like 11:22:33:44:55:66"))?,
+                        channel: match channel {
+                            None => default,
+                            Some(c) => c
+                                .parse()
+                                .ok()
+                                .filter(|c| (1..=30).contains(c))
+                                .ok_or_else(|| format!("display channel {c:?}: 1 to 30"))?,
+                        },
+                    }
+                }
+                [None, Some(p), None] => Path::Port(p.to_owned()),
+                [None, None, Some(t)] if t.rsplit_once(':').is_some_and(|(h, p)| !h.is_empty() && p.parse::<u16>().is_ok()) => {
+                    Path::Tcp(t.to_owned())
+                }
+                [None, None, Some(t)] => return Err(format!("display tcp {t:?}: host:port")),
+                _ => return Err(format!("display {s:?}: give one of address=, port= or tcp=")),
+            };
+            if channel.is_some() && !matches!(path, Path::Bluetooth { .. }) {
+                return Err(format!("display {s:?}: channel= goes with address="));
+            }
+            Screen::Model(model, path)
+        };
+        let brightness = match keys.remove("brightness") {
+            None => None,
+            Some(b) => {
+                Some(b.parse().ok().filter(|b| *b <= 100).ok_or_else(|| format!("display brightness {b:?}: 0 to 100"))?)
+            }
+        };
+        let show = match keys.remove("show") {
+            None => View::ALL.iter().map(|(_, v)| *v).collect(),
+            Some(list) => list
+                .split('+')
+                .map(|name| {
+                    View::ALL.iter().find(|(n, _)| n.eq_ignore_ascii_case(name.trim())).map(|(_, v)| *v).ok_or_else(|| {
+                        let names: Vec<_> = View::ALL.iter().map(|(n, _)| *n).collect();
+                        format!("display show {name:?}: one of {}", names.join(", "))
+                    })
+                })
+                .collect::<Result<_, _>>()?,
+        };
+        let seconds = keys.remove("seconds").unwrap_or("8");
+        let dwell = seconds
+            .parse()
+            .ok()
+            .filter(|s| (1..=3600).contains(s))
+            .map(Duration::from_secs)
+            .ok_or_else(|| format!("display seconds {seconds:?}: 1 to 3600"))?;
+        if let Some(k) = keys.keys().min() {
+            return Err(format!("display {s:?}: {k:?} is not a setting of {driver}"));
+        }
+        Ok(Self { screen, brightness, show, dwell })
+    }
+}
+
+/// Parse a list of targets, as given on the command line or in a station
+/// file.
+pub fn targets(specs: &[String]) -> anyhow::Result<Vec<DisplayTarget>> {
+    specs.iter().map(|s| s.parse().map_err(|e: String| anyhow::anyhow!(e))).collect()
+}
+
+impl DisplayTarget {
+    fn frames(&self, card: &Card) -> Vec<TimedFrame> {
+        let (w, h) = match &self.screen {
+            Screen::Model(m, _) => (m.width, m.height),
+            Screen::Terminal { width, height } => (*width, *height),
+        };
+        xng_display::frames(card, w, h)
+    }
+
+    fn name(&self) -> String {
+        match &self.screen {
+            Screen::Terminal { .. } => "terminal".into(),
+            Screen::Model(m, Path::Bluetooth { address: a, .. }) => {
+                format!("{} {:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}", m.name, a[0], a[1], a[2], a[3], a[4], a[5])
+            }
+            Screen::Model(m, Path::Port(p) | Path::Tcp(p)) => format!("{} on {p}", m.name),
+        }
+    }
+
+    /// Put one card up and leave it there.
+    pub fn show_once(&self, card: &Card) -> anyhow::Result<()> {
+        let mut screen = OpenScreen::open(self)?;
+        screen.show(&self.frames(card))?;
+        // Closing at once can cut off what is still on its way.
+        if !matches!(screen.link, Conn::Terminal) {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        Ok(())
+    }
+}
+
+/// An aircraft as last heard.
+#[derive(Default)]
+struct Aircraft {
+    callsign: Option<String>,
+    position: Option<(f64, f64, Instant)>,
+    altitude_ft: Option<i32>,
+}
+
+/// What the message stream adds up to.
+struct Figures {
+    receiver: Option<(f64, f64)>,
+    start: Instant,
+    /// Messages per second of the last minute: (second since start, count).
+    rate: [(u64, u32); 60],
+    aircraft: HashMap<String, (Instant, Aircraft)>,
+    vessels: HashMap<u32, Instant>,
+    drones: HashMap<String, Instant>,
+    latest: Option<(Instant, String, String)>,
+    /// Emergencies by aircraft or drone.
+    alerts: HashMap<String, (Instant, Card)>,
+}
+
+/// Up to four characters.
+fn short(n: u64) -> String {
+    match n {
+        0..=9_999 => n.to_string(),
+        10_000..=999_999 => format!("{}K", n / 1000),
+        _ => format!("{}M", (n / 1_000_000).min(999)),
+    }
+}
+
+fn distance_nm(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (la, lb) = (a.0.to_radians(), b.0.to_radians());
+    let (dlat, dlon) = (lb - la, (b.1 - a.1).to_radians());
+    let h = (dlat / 2.0).sin().powi(2) + la.cos() * lb.cos() * (dlon / 2.0).sin().powi(2);
+    2.0 * 3440.065 * h.sqrt().min(1.0).asin()
+}
+
+impl Figures {
+    fn new(receiver: Option<(f64, f64)>, now: Instant) -> Self {
+        Self {
+            receiver,
+            start: now,
+            rate: [(0, 0); 60],
+            aircraft: HashMap::new(),
+            vessels: HashMap::new(),
+            drones: HashMap::new(),
+            latest: None,
+            alerts: HashMap::new(),
+        }
+    }
+
+    /// Count a message. True when it reports an emergency not known yet.
+    fn add(&mut self, msg: &Message, now: Instant) -> bool {
+        if !msg.decode.crc_ok {
+            return false;
+        }
+        let second = now.duration_since(self.start).as_secs();
+        let slot = &mut self.rate[(second % 60) as usize];
+        if slot.0 != second {
+            *slot = (second, 0);
+        }
+        slot.1 += 1;
+
+        let mut alert = None;
+        if let Some(fix) = super::aircraft::aircraft_fix(msg) {
+            let squawk = match &msg.body {
+                MessageBody::ModeS { squawk, .. } => squawk.as_deref(),
+                _ => None,
+            };
+            let (heard, a) = self.aircraft.entry(fix.icao.clone()).or_insert_with(|| (now, Aircraft::default()));
+            *heard = now;
+            if let Some(c) = fix.callsign.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()) {
+                a.callsign = Some(c);
+            }
+            if let (Some(lat), Some(lon)) = (fix.lat, fix.lon) {
+                a.position = Some((lat, lon, now));
+            }
+            a.altitude_ft = fix.altitude_ft.or(a.altitude_ft);
+            let who = a.callsign.clone().unwrap_or_else(|| fix.icao.clone());
+            let meaning = match squawk {
+                Some("7500") => Some("Hijack"),
+                Some("7600") => Some("Radio failure"),
+                Some("7700") => Some("Emergency"),
+                _ => None,
+            };
+            if let (Some(title), Some(code)) = (meaning, squawk) {
+                alert = Some((fix.icao, code.to_owned(), title, who));
+            }
+        }
+        match &msg.body {
+            // Ships only: not base stations, buoys, aircraft or beacons.
+            MessageBody::Ais { mmsi: Some(m), .. } if (200_000_000..800_000_000).contains(m) => {
+                self.vessels.insert(*m, now);
+            }
+            MessageBody::Drone { protocol, details, .. } => {
+                if let Some(id) = details.get(xng_types::drone::ID).and_then(|v| v.as_str()) {
+                    let key = format!("{protocol}:{id}");
+                    self.drones.insert(key.clone(), now);
+                    if details.get(xng_types::drone::EMERGENCY).and_then(|v| v.as_bool()) == Some(true) {
+                        alert = Some((key, "UAS".into(), "Drone emergency", id.to_owned()));
+                    }
+                }
+            }
+            MessageBody::Acars(a) => {
+                let who = [&a.flight, &a.tail].into_iter().flatten().map(|s| s.trim()).find(|s| !s.is_empty());
+                if let Some(who) = who {
+                    self.latest = Some((now, who.to_owned(), format!("{} label {}", msg.mode, a.label)));
+                }
+            }
+            _ => {}
+        }
+        let Some((key, value, title, detail)) = alert else { return false };
+        let card = Card { icon: Icon::Alert, value, title: title.into(), detail, color: Rgb::RED };
+        !self.alerts.insert(key, (now, card)).is_some_and(|(t, _)| now.duration_since(t) < HEARD)
+    }
+
+    fn forget(&mut self, now: Instant) {
+        let fresh = |t: &Instant, limit| now.duration_since(*t) < limit;
+        self.aircraft.retain(|_, (t, _)| fresh(t, HEARD));
+        self.vessels.retain(|_, t| fresh(t, VESSEL_HEARD));
+        self.drones.retain(|_, t| fresh(t, HEARD));
+        self.alerts.retain(|_, (t, _)| fresh(t, HEARD));
+        self.latest.take_if(|(t, ..)| !fresh(t, VESSEL_HEARD));
+    }
+
+    /// The emergency heard last.
+    fn alert(&self) -> Option<Card> {
+        self.alerts.values().max_by_key(|(t, _)| *t).map(|(_, c)| c.clone())
+    }
+
+    /// The card for a view; `None` when there is nothing to say.
+    fn card(&self, view: View, now: Instant) -> Option<Card> {
+        let count = |icon, n: usize, title: &str, detail: &str, color| {
+            (n > 0).then(|| Card { icon, value: short(n as u64), title: title.into(), detail: detail.into(), color })
+        };
+        match view {
+            View::Messages => {
+                let second = now.duration_since(self.start).as_secs();
+                let n = self.rate.iter().filter(|(s, _)| s + 60 > second).map(|(_, n)| *n as u64).sum();
+                Some(Card {
+                    icon: Icon::Signal,
+                    value: short(n),
+                    title: "Messages".into(),
+                    detail: "last minute".into(),
+                    color: Rgb::GREEN,
+                })
+            }
+            View::Aircraft => count(Icon::Aircraft, self.aircraft.len(), "Aircraft", "last minute", Rgb::BLUE),
+            View::Vessels => count(Icon::Vessel, self.vessels.len(), "Vessels", "last 10 minutes", Rgb(0, 200, 200)),
+            View::Drones => count(Icon::Drone, self.drones.len(), "Drones", "last minute", Rgb::VIOLET),
+            View::Latest => {
+                let (_, who, detail) = self.latest.as_ref()?;
+                Some(Card {
+                    icon: Icon::Message,
+                    value: who.clone(),
+                    title: "Latest".into(),
+                    detail: detail.clone(),
+                    color: Rgb::AMBER,
+                })
+            }
+            View::Nearest => {
+                let receiver = self.receiver?;
+                let (nm, icao, a) = self
+                    .aircraft
+                    .iter()
+                    .filter_map(|(icao, (_, a))| {
+                        let (lat, lon, t) = a.position?;
+                        (now.duration_since(t) < HEARD).then(|| (distance_nm(receiver, (lat, lon)), icao, a))
+                    })
+                    .min_by(|x, y| x.0.total_cmp(&y.0))?;
+                let altitude = a.altitude_ft.map(|ft| format!(" {ft} ft")).unwrap_or_default();
+                Some(Card {
+                    icon: Icon::Aircraft,
+                    value: a.callsign.clone().unwrap_or_else(|| icao.clone()),
+                    title: "Nearest".into(),
+                    detail: format!("{nm:.0} NM{altitude}"),
+                    color: Rgb::AMBER,
+                })
+            }
+        }
+    }
+}
+
+/// Takes turns between the views that have something to show, with an
+/// active emergency as every other card.
+struct Rotation {
+    show: Vec<View>,
+    next: usize,
+    alert_last: bool,
+}
+
+impl Rotation {
+    fn card(&mut self, figures: &Figures, now: Instant) -> Card {
+        let alert = figures.alert();
+        if let (Some(card), false) = (alert, self.alert_last) {
+            self.alert_last = true;
+            return card;
+        }
+        self.alert_last = false;
+        for _ in 0..self.show.len() {
+            let view = self.show[self.next % self.show.len()];
+            self.next += 1;
+            if let Some(card) = figures.card(view, now) {
+                return card;
+            }
+        }
+        // None of the chosen figures has anything yet.
+        figures.card(View::Messages, now).unwrap_or_default()
+    }
+}
+
+/// Show live figures until the bus closes, then hand the screen back.
+pub async fn run(
+    mut rx: broadcast::Receiver<Arc<Message>>,
+    target: DisplayTarget,
+    receiver: Option<(f64, f64)>,
+) -> std::io::Result<()> {
+    let mut figures = Figures::new(receiver, Instant::now());
+    let mut rotation = Rotation { show: target.show.clone(), next: 0, alert_last: false };
+    // The screen gets its own thread: Bluetooth can take seconds, and must
+    // not hold up decoding. One card waits at most; later ones are skipped
+    // while the screen is busy.
+    let (cards, queue) = mpsc::sync_channel::<Vec<TimedFrame>>(1);
+    let (done_tx, done) = tokio::sync::oneshot::channel::<()>();
+    let screen = target.clone();
+    std::thread::Builder::new().name("display".into()).spawn(move || {
+        drive(&screen, queue);
+        let _ = done_tx.send(());
+    })?;
+    let mut change = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        tokio::select! {
+            msg = rx.recv() => match msg {
+                Ok(msg) => {
+                    if figures.add(&msg, Instant::now()) {
+                        rotation.alert_last = false;
+                        change = tokio::time::Instant::now();
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(n)) => tracing::warn!("display output lagged, dropped {n} messages"),
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+            _ = tokio::time::sleep_until(change) => {
+                let now = Instant::now();
+                figures.forget(now);
+                let frames = target.frames(&rotation.card(&figures, now));
+                // Let a scrolling text finish.
+                let scroll = if frames.len() > 1 { frames.iter().map(|f| f.ms as u64).sum() } else { 0 };
+                change = tokio::time::Instant::now() + target.dwell.max(Duration::from_millis(scroll + 500));
+                if let Err(mpsc::TrySendError::Disconnected(_)) = cards.try_send(frames) {
+                    break;
+                }
+            }
+        }
+    }
+    drop(cards);
+    let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+    Ok(())
+}
+
+/// Keep the screen connected and show what comes in.
+fn drive(target: &DisplayTarget, queue: mpsc::Receiver<Vec<TimedFrame>>) {
+    let name = target.name();
+    let mut screen: Option<OpenScreen> = None;
+    let mut shown: Vec<TimedFrame> = Vec::new();
+    let mut retry = (Instant::now(), Duration::from_secs(5));
+    for frames in queue {
+        if screen.is_none() {
+            if Instant::now() < retry.0 {
+                continue;
+            }
+            match OpenScreen::open(target) {
+                Ok(s) => {
+                    tracing::info!("display: showing on {name}");
+                    screen = Some(s);
+                    retry.1 = Duration::from_secs(5);
+                    shown.clear();
+                }
+                Err(e) => {
+                    tracing::warn!("display {name}: {e:#}; trying again in {}s", retry.1.as_secs());
+                    retry = (Instant::now() + retry.1, (retry.1 * 2).min(Duration::from_secs(300)));
+                    continue;
+                }
+            }
+        }
+        if let Some(s) = screen.as_mut().filter(|_| shown != frames) {
+            match s.show(&frames) {
+                Ok(()) => shown = frames,
+                Err(e) => {
+                    tracing::warn!("display {name}: {e:#}; reconnecting");
+                    screen = None;
+                    retry.0 = Instant::now();
+                }
+            }
+        }
+    }
+    if let Some(mut s) = screen {
+        let _ = s.release();
+    }
+}
+
+enum Conn {
+    Terminal,
+    Tcp(TcpStream),
+    #[cfg(unix)]
+    Fd(unix::Fd),
+}
+
+struct OpenScreen {
+    model: Option<&'static Model>,
+    link: Conn,
+}
+
+impl OpenScreen {
+    fn open(target: &DisplayTarget) -> anyhow::Result<Self> {
+        let (model, link) = match &target.screen {
+            Screen::Terminal { .. } => (None, Conn::Terminal),
+            Screen::Model(m, path) => (Some(*m), connect(path)?),
+        };
+        let mut open = Self { model, link };
+        if let (Some(m), Some(b)) = (model, target.brightness) {
+            open.send(&m.protocol.brightness(b))?;
+        }
+        Ok(open)
+    }
+
+    fn show(&mut self, frames: &[TimedFrame]) -> anyhow::Result<()> {
+        let Some(model) = self.model else {
+            // For a scrolling text, the moment it starts at the left edge.
+            let width = xng_display::Canvas::size(&frames[0].frame).0 as usize;
+            let still = &frames[(width - 1).min(frames.len() - 1)].frame;
+            std::io::stderr().write_all(terminal_picture(still).as_bytes())?;
+            return Ok(());
+        };
+        for m in model.protocol.show(frames)? {
+            self.send(&m)?;
+        }
+        Ok(())
+    }
+
+    /// Hand the screen back to its own content.
+    fn release(&mut self) -> anyhow::Result<()> {
+        if let Some(m) = self.model {
+            self.send(&m.protocol.release())?;
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+
+    /// Send one message, and drop the answers: a display that is never read
+    /// from stops listening when its buffer is full.
+    fn send(&mut self, message: &[u8]) -> anyhow::Result<()> {
+        let closed = || std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let mut buf = [0u8; 512];
+        match &mut self.link {
+            Conn::Terminal => return Ok(()),
+            Conn::Tcp(s) => {
+                s.write_all(message)?;
+                s.set_nonblocking(true)?;
+                let end = loop {
+                    match s.read(&mut buf) {
+                        Ok(0) => break Err(closed()),
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break Ok(()),
+                        Err(e) => break Err(e),
+                    }
+                };
+                s.set_nonblocking(false)?;
+                end?;
+            }
+            #[cfg(unix)]
+            Conn::Fd(f) => {
+                f.write_all(message)?;
+                f.discard_input(&mut buf)?;
+            }
+        }
+        std::thread::sleep(PACE);
+        Ok(())
+    }
+}
+
+fn connect(path: &Path) -> anyhow::Result<Conn> {
+    match path {
+        Path::Tcp(addr) => {
+            let mut last = anyhow::anyhow!("{addr}: no address found");
+            for a in addr.to_socket_addrs()? {
+                match TcpStream::connect_timeout(&a, IO_TIMEOUT) {
+                    Ok(s) => {
+                        s.set_nodelay(true)?;
+                        s.set_write_timeout(Some(IO_TIMEOUT))?;
+                        return Ok(Conn::Tcp(s));
+                    }
+                    Err(e) => last = e.into(),
+                }
+            }
+            Err(last)
+        }
+        #[cfg(unix)]
+        Path::Port(p) => Ok(Conn::Fd(unix::Fd::open_port(p)?)),
+        #[cfg(target_os = "linux")]
+        Path::Bluetooth { address, channel } => Ok(Conn::Fd(unix::Fd::connect_rfcomm(*address, *channel)?)),
+        #[allow(unreachable_patterns)]
+        _ => anyhow::bail!(
+            "address= works on Linux only and port= not on Windows; on a Mac use port=/dev/cu.... (see `xng display find`), elsewhere tcp=host:port"
+        ),
+    }
+}
+
+/// Two rows of pixels per line of text, in colour.
+fn terminal_picture(frame: &xng_display::Frame) -> String {
+    use std::fmt::Write as _;
+    let (w, h) = xng_display::Canvas::size(frame);
+    let mut out = String::new();
+    for y in (0..h).step_by(2) {
+        for x in 0..w {
+            let (a, b) = (frame.get(x, y), frame.get(x, y + 1));
+            let _ = write!(out, "\x1b[38;2;{};{};{}m\x1b[48;2;{};{};{}m▀", a.0, a.1, a.2, b.0, b.1, b.2);
+        }
+        out.push_str("\x1b[0m\n");
+    }
+    out
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::IO_TIMEOUT;
+    use std::fs::File;
+    use std::io::{Error, ErrorKind, Read, Result, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+
+    /// A non-blocking serial port or socket.
+    pub struct Fd(File);
+
+    impl Fd {
+        /// Open a serial port and take it out of terminal mode, which would
+        /// change and echo bytes.
+        pub fn open_port(path: &str) -> anyhow::Result<Self> {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+                .open(path)
+                .map_err(|e| anyhow::anyhow!("{path}: {e}"))?;
+            // SAFETY: the descriptor is open for the whole block, and
+            // `tcgetattr` fills `t` before it is used.
+            unsafe {
+                let mut t: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(file.as_raw_fd(), &mut t) != 0 {
+                    anyhow::bail!("{path} is not a serial port");
+                }
+                libc::cfmakeraw(&mut t);
+                if libc::tcsetattr(file.as_raw_fd(), libc::TCSANOW, &t) != 0 {
+                    return Err(Error::last_os_error().into());
+                }
+            }
+            Ok(Self(file))
+        }
+
+        /// Connect to a Bluetooth Classic serial port with the kernel's own
+        /// sockets, so no Bluetooth library is needed.
+        #[cfg(target_os = "linux")]
+        pub fn connect_rfcomm(address: [u8; 6], channel: u8) -> anyhow::Result<Self> {
+            use std::os::fd::FromRawFd;
+            const BTPROTO_RFCOMM: i32 = 3;
+            /// `struct sockaddr_rc` of the kernel's `net/bluetooth/rfcomm.h`.
+            #[repr(C)]
+            struct SockaddrRc {
+                family: libc::sa_family_t,
+                address: [u8; 6],
+                channel: u8,
+            }
+            // SAFETY: plain socket call; the result is checked, and owned by
+            // the `File` from then on.
+            let mut fd = unsafe {
+                let fd = libc::socket(
+                    libc::AF_BLUETOOTH,
+                    libc::SOCK_STREAM | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+                    BTPROTO_RFCOMM,
+                );
+                if fd < 0 {
+                    anyhow::bail!(
+                        "no Bluetooth here ({}); in a container, Bluetooth needs host networking",
+                        Error::last_os_error()
+                    );
+                }
+                Self(File::from_raw_fd(fd))
+            };
+            // The kernel keeps addresses last byte first.
+            let mut reversed = address;
+            reversed.reverse();
+            let to = SockaddrRc { family: libc::AF_BLUETOOTH as libc::sa_family_t, address: reversed, channel };
+            // SAFETY: `to` is a sockaddr_rc and its size is passed with it.
+            let r = unsafe {
+                libc::connect(fd.0.as_raw_fd(), (&raw const to).cast(), std::mem::size_of::<SockaddrRc>() as libc::socklen_t)
+            };
+            let result = if r == 0 {
+                Ok(())
+            } else {
+                match Error::last_os_error() {
+                    e if e.raw_os_error() == Some(libc::EINPROGRESS) => fd.finish_connect(),
+                    e => Err(e),
+                }
+            };
+            result.map_err(|e| {
+                anyhow::anyhow!("no connection on channel {channel}: {e} (is it on, paired with this computer, and not in use by a phone? `sdptool browse` lists its channels)")
+            })?;
+            Ok(fd)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn finish_connect(&mut self) -> Result<()> {
+            let mut p = libc::pollfd { fd: self.0.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: one valid pollfd.
+            match unsafe { libc::poll(&mut p, 1, IO_TIMEOUT.as_millis() as i32) } {
+                0 => return Err(ErrorKind::TimedOut.into()),
+                n if n < 0 => return Err(Error::last_os_error()),
+                _ => {}
+            }
+            let mut error: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `error` and `len` are valid for the size given.
+            let r = unsafe {
+                libc::getsockopt(self.0.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut error).cast(), &mut len)
+            };
+            match (r, error) {
+                (0, 0) => Ok(()),
+                (0, e) => Err(Error::from_raw_os_error(e)),
+                _ => Err(Error::last_os_error()),
+            }
+        }
+
+        /// Write everything. Waits by trying again: `poll` does not work on
+        /// serial ports on macOS.
+        pub fn write_all(&mut self, mut data: &[u8]) -> Result<()> {
+            let mut deadline = Instant::now() + IO_TIMEOUT;
+            while !data.is_empty() {
+                match self.0.write(data) {
+                    Ok(0) => return Err(ErrorKind::WriteZero.into()),
+                    Ok(n) => {
+                        data = &data[n..];
+                        deadline = Instant::now() + IO_TIMEOUT;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() > deadline {
+                            return Err(ErrorKind::TimedOut.into());
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        /// Read and drop whatever has arrived.
+        pub fn discard_input(&mut self, buf: &mut [u8]) -> Result<()> {
+            loop {
+                match self.0.read(buf) {
+                    Ok(0) => return Err(ErrorKind::ConnectionReset.into()),
+                    Ok(_) => {}
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use xng_types::{AcarsCore, AppInfo, DecodeQuality, Mode, Provenance, StationIdentity};
+
+    fn message(mode: Mode, body: MessageBody) -> Message {
+        Message {
+            mode,
+            timestamp: chrono::Utc::now(),
+            frequency_hz: 1_090_000_000,
+            signal: Default::default(),
+            decode: DecodeQuality { crc_ok: true, fec_corrected: None, errors: None },
+            body,
+            raw: None,
+            source: Provenance { station: StationIdentity::new("T"), app: AppInfo::xng(), sdr: None, channel: None },
+        }
+    }
+
+    fn aircraft(icao: &str, callsign: Option<&str>, at: Option<(f64, f64)>, squawk: Option<&str>) -> Message {
+        message(
+            Mode::Adsb,
+            MessageBody::ModeS {
+                df: 17,
+                icao: Some(icao.into()),
+                callsign: callsign.map(Into::into),
+                altitude_ft: at.map(|_| 35_000),
+                squawk: squawk.map(Into::into),
+                lat: at.map(|p| p.0),
+                lon: at.map(|p| p.1),
+                speed_kt: None,
+                speed_type: None,
+                track_deg: None,
+                vertical_rate_fpm: None,
+                comm_b: None,
+                adsb_status: None,
+            },
+        )
+    }
+
+    #[test]
+    fn selectors() {
+        let t: DisplayTarget = "driver=timebox-evo, address=11:22:33:aa:BB:cc, brightness=40, show=aircraft+latest, seconds=5".parse().unwrap();
+        assert_eq!(t.show, [View::Aircraft, View::Latest]);
+        assert_eq!((t.brightness, t.dwell), (Some(40), Duration::from_secs(5)));
+        assert_eq!(t.name(), "Divoom Timebox-Evo 11:22:33:AA:BB:CC");
+        let Screen::Model(_, Path::Bluetooth { address, channel: 1 }) = t.screen else { panic!("{t:?}") };
+        assert_eq!(address, [0x11, 0x22, 0x33, 0xaa, 0xbb, 0xcc]);
+        for good in [
+            "driver=timebox-evo,port=/dev/cu.TimeBox-Evo-audio",
+            "driver=timebox-evo,tcp=pi.local:7000",
+            "driver=timebox-evo,address=11-22-33-44-55-66,channel=2",
+            "driver=terminal",
+            "driver=terminal,size=64x32",
+        ] {
+            good.parse::<DisplayTarget>().unwrap_or_else(|e| panic!("{good}: {e}"));
+        }
+        for bad in [
+            "",
+            "timebox-evo",
+            "driver=pixoo-9000,address=11:22:33:44:55:66",
+            "driver=timebox-evo",
+            "driver=timebox-evo,address=11:22:33:44:55",
+            "driver=timebox-evo,address=11:22:33:44:55:66:77",
+            "driver=timebox-evo,address=11:22:33:44:55:+6",
+            "driver=timebox-evo,address=11:22:33:44:55:66,port=/dev/x",
+            "driver=timebox-evo,address=11:22:33:44:55:66,channel=0",
+            "driver=timebox-evo,port=/dev/x,channel=1",
+            "driver=timebox-evo,tcp=nohost",
+            "driver=timebox-evo,tcp=h:1,brightness=101",
+            "driver=timebox-evo,tcp=h:1,show=weather",
+            "driver=timebox-evo,tcp=h:1,seconds=0",
+            "driver=timebox-evo,tcp=h:1,size=16x16",
+            "driver=timebox-evo,tcp=h:1,tcp=h:2",
+            "driver=terminal,size=0x9",
+        ] {
+            assert!(bad.parse::<DisplayTarget>().is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn figures_count_what_was_heard_and_forget_it() {
+        let t0 = Instant::now();
+        let at = |s| t0 + Duration::from_secs(s);
+        let mut f = Figures::new(Some((47.0, -122.0)), t0);
+        assert_eq!(f.card(View::Aircraft, t0), None);
+        assert_eq!(f.card(View::Messages, t0).unwrap().value, "0");
+        f.add(&aircraft("A00001", Some("FAR1 "), Some((49.0, -122.0)), None), at(1));
+        f.add(&aircraft("A00002", None, Some((47.1, -122.0)), None), at(2));
+        f.add(&aircraft("A00002", Some("NEAR2"), None, None), at(2));
+        let mut noise = aircraft("A00003", None, None, None);
+        noise.decode.crc_ok = false;
+        f.add(&noise, at(2));
+        assert_eq!(f.card(View::Aircraft, at(3)).unwrap().value, "2");
+        assert_eq!(f.card(View::Messages, at(3)).unwrap().value, "3");
+        let near = f.card(View::Nearest, at(3)).unwrap();
+        assert_eq!((near.value.as_str(), near.detail.as_str()), ("NEAR2", "6 NM 35000 ft"));
+
+        let ais = |mmsi| message(Mode::Ais, MessageBody::Ais { nmea: vec![], msg_type: Some(1), mmsi: Some(mmsi), details: None });
+        f.add(&ais(366_000_001), at(3));
+        f.add(&ais(3_669_999), at(3)); // a base station
+        assert_eq!(f.card(View::Vessels, at(4)).unwrap().value, "1");
+
+        let acars = AcarsCore { flight: Some("BA0117".into()), label: "H1".into(), ..Default::default() };
+        f.add(&message(Mode::AcarsPoa, MessageBody::Acars(acars)), at(4));
+        assert_eq!(f.card(View::Latest, at(5)).unwrap().value, "BA0117");
+
+        f.forget(at(70));
+        assert_eq!(f.card(View::Aircraft, at(70)), None);
+        assert_eq!(f.card(View::Nearest, at(70)), None);
+        assert_eq!(f.card(View::Messages, at(70)).unwrap().value, "0");
+        assert_eq!(f.card(View::Vessels, at(70)).unwrap().value, "1");
+        f.forget(at(700));
+        assert_eq!(f.card(View::Vessels, at(700)), None);
+        assert_eq!(f.card(View::Latest, at(700)), None);
+    }
+
+    #[test]
+    fn an_emergency_takes_every_other_turn_while_it_lasts() {
+        let t0 = Instant::now();
+        let mut f = Figures::new(None, t0);
+        let mut r = Rotation { show: vec![View::Messages, View::Aircraft], next: 0, alert_last: false };
+        assert!(!f.add(&aircraft("A00001", Some("DAL9"), None, Some("1200")), t0));
+        assert!(f.add(&aircraft("A00001", None, None, Some("7700")), t0));
+        assert!(!f.add(&aircraft("A00001", None, None, Some("7700")), t0), "already known");
+        let icons: Vec<_> = (0..4).map(|_| r.card(&f, t0).icon).collect();
+        assert_eq!(icons, [Icon::Alert, Icon::Signal, Icon::Alert, Icon::Aircraft]);
+        let c = f.alert().unwrap();
+        assert_eq!((c.value.as_str(), c.title.as_str(), c.detail.as_str()), ("7700", "Emergency", "DAL9"));
+        f.forget(t0 + HEARD);
+        assert_eq!(f.alert(), None);
+    }
+
+    #[test]
+    fn counts_stay_within_four_characters() {
+        for (n, s) in [(0, "0"), (9_999, "9999"), (10_500, "10K"), (999_999, "999K"), (2_000_000, "2M")] {
+            assert_eq!(short(n), s);
+        }
+    }
+
+    /// Split a byte stream into Divoom messages, checking each one.
+    fn payloads(mut bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        while !bytes.is_empty() {
+            assert_eq!(bytes[0], 1);
+            let len = u16::from_le_bytes([bytes[1], bytes[2]]) as usize;
+            let (payload, rest) = bytes[3..].split_at(len - 2);
+            let sum = bytes[1..len + 1].iter().map(|b| *b as u32).sum::<u32>() as u16;
+            assert_eq!(rest[..2], sum.to_le_bytes());
+            assert_eq!(rest[2], 2);
+            out.push(payload.to_vec());
+            bytes = &rest[3..];
+        }
+        out
+    }
+
+    /// The whole output against a stand-in display that answers every read,
+    /// drops the first connection, and records the second.
+    #[tokio::test]
+    async fn a_display_gets_brightness_cards_and_its_clock_back_after_a_dropped_connection() {
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        let screen = std::thread::spawn(move || {
+            let (mut first, _) = server.accept().unwrap();
+            let mut buf = [0u8; 64];
+            first.read(&mut buf).unwrap();
+            drop(first);
+            let (mut second, _) = server.accept().unwrap();
+            let mut all = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = second.read(&mut buf) {
+                all.extend_from_slice(&buf[..n]);
+                let _ = second.write_all(&[1, 6, 0, 4, 0x44, 0x55, 0, 0xa3, 0, 2]);
+            }
+            all
+        });
+        let (tx, rx) = broadcast::channel(16);
+        let target = format!("driver=timebox-evo,tcp={addr},brightness=30,seconds=1").parse().unwrap();
+        let output = tokio::spawn(run(rx, target, None));
+        for _ in 0..12 {
+            let _ = tx.send(Arc::new(aircraft("A00001", Some("N1"), None, None)));
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+        drop(tx);
+        tokio::time::timeout(Duration::from_secs(10), output).await.expect("the output ends with the bus").unwrap().unwrap();
+        let got = payloads(&screen.join().unwrap());
+        assert_eq!(got[0], [0x74, 30]);
+        assert!(got[1..got.len() - 1].iter().all(|p| p[0] == 0x44), "{got:x?}");
+        assert!(got.len() >= 4, "{got:x?}");
+        assert_eq!(got.last().unwrap()[..2], [0x45, 0x00]);
+    }
+
+    /// A pseudo-terminal stands in for the serial port of a paired display:
+    /// the bytes must come out as they went in.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_serial_port_passes_every_byte_unchanged() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        // SAFETY: plain libc calls on a descriptor owned by `master`.
+        let (mut master, path) = unsafe {
+            let fd = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+            assert!(fd >= 0 && libc::grantpt(fd) == 0 && libc::unlockpt(fd) == 0);
+            let mut name = [0 as libc::c_char; 64];
+            assert_eq!(libc::ptsname_r(fd, name.as_mut_ptr(), name.len()), 0);
+            (std::fs::File::from_raw_fd(fd), std::ffi::CStr::from_ptr(name.as_ptr()).to_str().unwrap().to_owned())
+        };
+        assert!(master.as_raw_fd() >= 0);
+        let target: DisplayTarget = format!("driver=timebox-evo,port={path}").parse().unwrap();
+        // Colours that a terminal would translate: newline, return, ^C, ^D.
+        let card = Card { value: "42".into(), color: Rgb(0x0a, 0x0d, 0x03), ..Default::default() };
+        let mut open = OpenScreen::open(&target).unwrap();
+        open.show(&target.frames(&card)).unwrap();
+        let want: Vec<u8> = xng_display::divoom::show(&target.frames(&card)).unwrap().concat();
+        let mut got = vec![0; want.len()];
+        master.read_exact(&mut got).unwrap();
+        assert_eq!(got, want);
+    }
+}

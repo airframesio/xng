@@ -365,6 +365,7 @@ pub fn station_preview(path: &std::path::Path) -> anyhow::Result<StationPreview>
         ("gsmtap", o.gsmtap.is_some()),
         ("mqtt", o.mqtt.is_some()),
         ("zmq", !o.zmq.is_empty()),
+        ("display", !o.display.is_empty()),
     ]
     .into_iter()
     .filter_map(|(name, on)| on.then_some(name))
