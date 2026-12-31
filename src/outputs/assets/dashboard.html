@@ -2275,12 +2275,14 @@ function aeroMapName(m) {
 function syncAeroBeams(s) {
   if (!layerControl) return;
   let old = aeroBeamLayers;
+  const before = old.map(x => ({ channels: x.channels, on: map.hasLayer(x.layer) }));
   aeroBeamLayers = [];
   const saved = f => loadPref('xng.aeroBeams.' + f);
   for (const m of s.aero_beam_maps || []) {
     const joined = old.filter(x => x.channels.some(f => m.channels_hz.includes(f)));
     old = old.filter(x => !joined.includes(x));
-    const on = joined.length ? joined.some(x => map.hasLayer(x.layer)) : m.channels_hz.some(f => saved(f) === '1');
+    const was = before.filter(x => x.channels.some(f => m.channels_hz.includes(f)));
+    const on = was.length ? was.some(x => x.on) : m.channels_hz.some(f => saved(f) === '1');
     const o = joined.shift() || { layer: L.layerGroup(), name: '', drawn: '' };
     for (const x of joined) { layerControl.removeLayer(x.layer); map.removeLayer(x.layer); }
     if (on && !map.hasLayer(o.layer)) o.layer.addTo(map);
