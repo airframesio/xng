@@ -342,10 +342,11 @@ pub fn decode(label: &str, text: &str, downlink: bool) -> AppDecode {
         Some(AcarsApp::ShortOps(r)) => r.oooi(),
         _ => None,
     });
-    // Free-text position reports (labels 20/POS, 4J, H1 POS) → lat/lon.
-    out.position = position::decode(label, text).or_else(|| out.app.as_ref().and_then(app_position));
+    // Free-text position reports (labels 20/POS, 4J, H1 POS) → lat/lon. On
+    // H1 the report can sit behind a sublabel (`#M1BPOS...`), so use `body`.
+    out.position = position::decode(label, body).or_else(|| out.app.as_ref().and_then(app_position));
     // Winds-aloft / met from the 4J POSWX position-weather report.
-    out.met = met::decode(label, text);
+    out.met = met::decode(label, body);
     out
 }
 
