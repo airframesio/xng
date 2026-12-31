@@ -194,6 +194,8 @@ type Emit<'a> = &'a mut dyn FnMut(Message);
 trait Channel: Send {
     fn process(&mut self, iq: &[Iq], src: &Provenance, emit: Emit);
     fn level(&self) -> f32;
+    /// Gives out what the decoder still holds, before it goes.
+    fn finish(&mut self, _src: &Provenance, _emit: Emit) {}
 }
 
 /// A decoder whose `process` returns frames that turn into messages one by
@@ -266,10 +268,37 @@ adapt!(hfdl, xng_mode_hfdl, HfdlChannelDecoder, xng::pdu::HfdlEvent);
 adapt!(aero, xng_mode_aero, AeroChannelDecoder, xng::AeroEvent);
 adapt!(sarsat, xng_mode_sarsat, SarsatChannelDecoder, xng::BeaconFrame);
 adapt!(dsc, xng_mode_dsc, DscChannelDecoder, xng::DscMessage);
-adapt!(stdc, xng_mode_stdc, StdcChannelDecoder, xng::packet::StdcPacket);
 adapt!(aprs, xng_mode_aprs, AprsChannelDecoder, xng::AprsFrame);
 adapt!(pocsag, xng_mode_pocsag, PocsagChannelDecoder, xng::PocsagFrame);
 adapt!(atcs, xng_mode_atcs, AtcsChannelDecoder, xng::AtcsDecoded);
+
+/// STD-C holds group calls until their end comes.
+struct StdC {
+    dec: xng_mode_stdc::StdcChannelDecoder,
+    f: u64,
+}
+
+impl StdC {
+    fn give(&self, packets: &[xng_mode_stdc::packet::StdcPacket], src: &Provenance, emit: Emit) {
+        for x in packets {
+            emit(xng_mode_stdc::to_message(x, self.f, self.dec.level_dbfs(), src.clone()));
+        }
+    }
+}
+
+impl Channel for StdC {
+    fn process(&mut self, iq: &[Iq], src: &Provenance, emit: Emit) {
+        let packets = self.dec.process(iq);
+        self.give(&packets, src, emit);
+    }
+    fn level(&self) -> f32 {
+        self.dec.level_dbfs()
+    }
+    fn finish(&mut self, src: &Provenance, emit: Emit) {
+        let packets = self.dec.finish();
+        self.give(&packets, src, emit);
+    }
+}
 
 /// First half of the work: samples to channels. A device with two cores runs
 /// this on one and [`Back`] on the other.
@@ -340,13 +369,15 @@ impl Back {
         }
     }
 
-    /// Decodes what still waits for a batch, before this decoder goes.
+    /// Decodes what still waits for a batch and gives out what the decoders
+    /// hold, before they go.
     pub fn finish(&mut self, emit: Emit) {
         for (p, w) in self.parts.iter_mut().zip(&mut self.waiting) {
             if !w.is_empty() {
                 p.process(w, &self.source, emit);
                 w.clear();
             }
+            p.finish(&self.source, emit);
         }
     }
 
@@ -512,7 +543,7 @@ fn one(kind: Kind, rate: f64, off: f64, f: u64) -> Result<Box<dyn Channel>, Stri
             },
             level: |d: &Navtex| d.level_dbfs(),
         }),
-        Kind::StdC => simple!(stdc::xng::StdcChannelDecoder::new(rate, off)?, f, stdc),
+        Kind::StdC => Box::new(StdC { dec: xng_mode_stdc::StdcChannelDecoder::new(rate, off)?, f }),
         Kind::Aprs => simple!(aprs::xng::AprsChannelDecoder::new(rate, off)?, f, aprs),
         Kind::Pocsag => simple!(pocsag::xng::PocsagChannelDecoder::new_auto(rate, off)?, f, pocsag),
         Kind::Flex => Box::new(Simple {
@@ -580,6 +611,7 @@ mod tests {
     use std::sync::Arc;
     use xng_types::{AppInfo, StationIdentity};
 
+    /// Counts samples, and 1000 for being told to finish.
     struct Count(Arc<AtomicUsize>);
 
     impl Channel for Count {
@@ -588,6 +620,9 @@ mod tests {
         }
         fn level(&self) -> f32 {
             0.0
+        }
+        fn finish(&mut self, _: &Provenance, _: Emit) {
+            self.0.fetch_add(1000, Relaxed);
         }
     }
 
@@ -601,6 +636,6 @@ mod tests {
         }
         assert_eq!(heard.load(Relaxed), 120);
         b.finish(&mut |_| {});
-        assert_eq!(heard.load(Relaxed), 150);
+        assert_eq!(heard.load(Relaxed), 1150, "the last 30 samples, and the decoder finished");
     }
 }

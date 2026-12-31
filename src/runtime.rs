@@ -1653,7 +1653,19 @@ impl ModeChannel {
             vdl2_shared_out(dec, decoded, freqs, base_index, base, out);
             return;
         }
-        // Multi-channel Aero and STD-C: the front end's last partial block.
+        // STD-C: group calls whose end hasn't come.
+        if let Self::StdC(dec) = self {
+            let freq = freqs[0];
+            let prov = base.for_channel(base_index, freq, xng_mode_stdc::CHANNEL_RATE);
+            let packets = dec.finish();
+            let level = dec.level_dbfs();
+            let seen = packets.len() as u64;
+            let ok = packets.iter().filter(|p| p.checksum_ok).count() as u64;
+            let msgs = packets.iter().map(|p| xng_mode_stdc::to_message(p, freq, level, prov.clone())).collect();
+            out.push(ChannelOut { freq, level, msgs, seen, ok });
+            return;
+        }
+        // Multi-channel Aero and STD-C: the front end's last partial block, then STD-C's open group calls.
         if let Self::AeroShared(dec) = self {
             let decoded = dec.finish();
             aero_shared_out(dec, decoded, freqs, base_index, base, out);
@@ -2912,6 +2924,11 @@ impl DedupFilter {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         raw.hash(&mut h);
         msg.mode.as_str().hash(&mut h);
+        // An STD-C group call can carry the same bytes with and without its
+        // (empty) last part: the whole one isn't a repeat of the other.
+        if let MessageBody::StdC { details, .. } = &msg.body {
+            details["complete"].as_bool().hash(&mut h);
+        }
         let key = h.finish();
         match self.seen.get(&key) {
             Some(t) if now.duration_since(*t) < DEDUP_WINDOW => true,
@@ -3423,6 +3440,28 @@ mod tests {
         assert!(g.pass(&ais_msg(1, 8, None, 1005), &cfg, 1005.0));
         assert!(g.pass(&ais_msg(5, 7, None, 1006), &cfg, 1006.0));
         assert!(g.pass(&ais_msg(5, 7, None, 1007), &cfg, 1007.0));
+    }
+
+    /// A group call without its empty last part, then the whole one: the same
+    /// bytes, but not a repeat.
+    #[test]
+    fn a_whole_group_call_is_not_a_repeat_of_a_partial_one() {
+        let call = |complete: bool| {
+            let mut m = acars_msg("H1");
+            m.mode = Mode::StdC;
+            m.raw = Some(b"TEXT".to_vec());
+            m.body = MessageBody::StdC {
+                name: "egc-message".into(),
+                text: Some("TEXT".into()),
+                details: serde_json::json!({ "complete": complete }),
+            };
+            m
+        };
+        let mut dedup = DedupFilter::new();
+        assert!(!dedup.is_duplicate(&call(false)));
+        assert!(!dedup.is_duplicate(&call(true)));
+        assert!(dedup.is_duplicate(&call(false)));
+        assert!(dedup.is_duplicate(&call(true)));
     }
 
     #[test]

@@ -24,9 +24,6 @@ fn checksum_ok(packet: &[u8]) -> bool {
         return false;
     }
     let rx = (packet[n - 2], packet[n - 1]);
-    if rx == (0, 0) {
-        return true; // accepted in re-encapsulated multiframe content
-    }
     let mut zeroed = packet.to_vec();
     zeroed[n - 2] = 0;
     zeroed[n - 1] = 0;
@@ -419,7 +416,7 @@ pub enum AreaShape {
     /// C2 = 31 — NAVAREA / METAREA number (C3 = two digits X1X2, 01–21).
     NavMetArea,
     /// C2 = 13 / 73 — coastal warning area, C3 = X1X2 B1 B2 (NAVAREA
-    /// number + coastal-area letter A–Z + subject indicator A/L).
+    /// number + coastal-area letter A–Z + subject indicator).
     Coastal,
     /// C2 = 00 — all ships (no geographic addressing).
     AllShips,
@@ -488,7 +485,7 @@ fn area_roman(n: u8) -> String {
 
 /// Decode the on-air binary C3 address code into machine-readable geometry.
 ///
-/// `payload` is the C3 address field with the leading C2-repeat byte
+/// `payload` is the C3 address field with the leading station byte
 /// already stripped (`address[1..]`).
 ///
 /// Oracle for the on-air **binary packing**: Scytale-C
@@ -500,20 +497,19 @@ fn area_roman(n: u8) -> String {
 /// sdrangel and inmarsat-sniffer carry the EGC address as raw bytes only —
 /// each marks the area decode "TODO" / `lat = NaN`). Facts only; re-derived.
 ///
-/// On-air byte layout (the C2-repeat byte already removed):
+/// On-air byte layout (the station byte already removed):
 ///   Rectangular (04/34): [0] bit7 N(0)/S(1) | bits6-0 SW-corner lat°,
-///     [1] SW-corner lon°, [2] bit7 E(0)/W(1) | bits6-0 north extent (NM),
-///     [3] east extent (NM).
+///     [1] SW-corner lon°, [2] bit7 E(0)/W(1) | bits6-0 north extent°,
+///     [3] east extent°.
 ///   Circular (14/24/44): [0] bit7 N/S | bits6-0 centre lat°, [1] centre
 ///     lon°, [2] bit7 E/W | bits6-0 radius hi, [3] radius lo (15-bit NM).
 ///   NAVAREA/METAREA (31) and Coastal (13/73): [0] area number (1–21).
 ///
-/// Note on units: the manual's *MSI-provider* C3 string states rectangular
-/// extent in degrees (worked example `60N010W30025` = 30°/25°), but the
-/// LES re-encodes the on-air binary field as nautical miles (Scytale-C); the
-/// circular radius is nautical miles in both. Both the raw on-air integer
-/// (`*_extent_nm` / `radius_nm`) and the derived corner/centre degrees are
-/// surfaced so a map layer can plot without re-deriving the packing.
+/// Units: rectangular extents are whole degrees, as in the manual's C3 string
+/// (`60N010W30025` = 30° north, 25° east), the circular radius is nautical
+/// miles. Scytale-C calls the extents nautical miles, but off air the Arctic
+/// warnings send 50°N 98°W with 18 and 30 (Hudson Bay) and 68°N 170°W with 8
+/// and 32 (Beaufort Sea): sea areas in degrees, specks in miles.
 fn egc_area(service: u8, address: &[u8]) -> Option<serde_json::Value> {
     let (shape, c3_format) = area_shape(service)?;
     let shape_name = match shape {
@@ -523,8 +519,8 @@ fn egc_area(service: u8, address: &[u8]) -> Option<serde_json::Value> {
         AreaShape::Coastal => "coastal",
         AreaShape::AllShips => "all-ships",
     };
-    // address[0] repeats the C2 service code; the geographic payload (the
-    // C3 address code) is the remaining bytes.
+    // address[0] is the sending station; the C3 address code and a 2-byte
+    // check of the header are the remaining bytes.
     let payload: &[u8] = address.get(1..).unwrap_or(&[]);
     let mut area = json!({
         "shape": shape_name,
@@ -555,20 +551,20 @@ fn egc_area(service: u8, address: &[u8]) -> Option<serde_json::Value> {
 }
 
 /// Decode the rectangular-area C3 binary (4 payload bytes) into SW-corner
-/// lat/lon degrees + north/east extent in NM. Layout per Scytale-C
-/// `ReturnRectangularArea` (oracle above).
+/// lat/lon + north/east extent, all in degrees. Layout per Scytale-C
+/// `ReturnRectangularArea`, units per the manual (see [`egc_area`]).
 fn rectangular_geom(p: &[u8]) -> Option<serde_json::Value> {
     if p.len() < 4 {
         return None;
     }
     let lat = (p[0] & 0x7F) as i32 * if p[0] & 0x80 != 0 { -1 } else { 1 };
     let lon = p[1] as i32 * if p[2] & 0x80 != 0 { -1 } else { 1 };
-    let north_nm = (p[2] & 0x7F) as i32;
-    let east_nm = p[3] as i32;
+    let north = (p[2] & 0x7F) as i32;
+    let east = p[3] as i32;
     Some(json!({
         "sw_corner": { "lat_deg": lat, "lon_deg": lon },
-        "north_extent_nm": north_nm,
-        "east_extent_nm": east_nm,
+        "north_extent_deg": north,
+        "east_extent_deg": east,
         "lat_hemisphere": if p[0] & 0x80 != 0 { "S" } else { "N" },
         "lon_hemisphere": if p[2] & 0x80 != 0 { "W" } else { "E" },
     }))
@@ -592,6 +588,26 @@ fn circular_geom(p: &[u8]) -> Option<serde_json::Value> {
     }))
 }
 
+/// Subject indicator of a coastal warning (IMO MSC.1/Circ.1613/Rev.2 §11.3;
+/// H and I are not used).
+fn coastal_subject(letter: char) -> Option<&'static str> {
+    Some(match letter {
+        'A' => "navigational-warnings",
+        'B' => "meteorological-warnings",
+        'C' => "ice-reports",
+        'D' => "search-and-rescue-and-piracy",
+        'E' => "meteorological-forecasts",
+        'F' => "pilot-service",
+        'G' => "ais",
+        'J' => "satellite-navigation",
+        'K' => "other-navigational-aids",
+        'L' => "other-navigational-warnings",
+        'V'..='Y' => "special-services",
+        'Z' => "no-messages-on-hand",
+        _ => return None,
+    })
+}
+
 /// Decode the NAVAREA/METAREA (31) or coastal (13/73) C3 binary: the first
 /// payload byte is the area number (1–21). Layout per Scytale-C
 /// `ReturnNavArea` / `ReturnCoastalArea` (oracle above).
@@ -604,7 +620,7 @@ fn nav_met_geom(shape: AreaShape, p: &[u8]) -> Option<serde_json::Value> {
     });
     if shape == AreaShape::Coastal {
         // Coastal: X1X2 area number, then B1 = coastal-area letter (A–Z),
-        // B2 = subject indicator (A/L navigational, B/E meteorological).
+        // B2 = subject indicator.
         // Per IMO SafetyNET Manual Annex 4 part A §5.3 / part B §3.3.
         let m = obj.as_object_mut().unwrap();
         if let Some(&b1) = p.get(1) {
@@ -615,15 +631,10 @@ fn nav_met_geom(shape: AreaShape, p: &[u8]) -> Option<serde_json::Value> {
         }
         if let Some(&b2) = p.get(2) {
             let c = (b2 & 0x7F) as char;
-            let subj = match c {
-                'A' => Some("navigational-warnings"),
-                'L' => Some("other-navigational-warnings"),
-                'B' => Some("meteorological-warnings"),
-                'E' => Some("meteorological-forecasts"),
-                _ => None,
-            };
-            if let Some(s) = subj {
+            if c.is_ascii_uppercase() {
                 m.insert("subject_indicator".to_string(), json!(c.to_string()));
+            }
+            if let Some(s) = coastal_subject(c) {
                 m.insert("subject".to_string(), json!(s));
             }
         }
@@ -706,9 +717,48 @@ fn decode_payload(presentation: u8, payload: &[u8]) -> (Option<String>, serde_js
 /// Walks the 640-byte frame body, validating and parsing packets;
 /// maintains multiframe (0xBD/0xBE), EGC, and logical-channel assembly.
 pub struct PacketParser {
-    multiframe: Option<(usize, Vec<u8>)>,
+    multiframe: Option<Multiframe>,
+    /// Number of the frame being parsed, from its bulletin board.
+    frame_number: Option<u16>,
+    /// The same, counted on when a bulletin board can't be read.
+    clock: Option<u16>,
+    /// Frames since the last one whose number could be read.
+    unread: u32,
+    /// Group calls given up on, see [`Self::take_expired`].
+    expired: Vec<StdcPacket>,
     egc: Vec<EgcAssembly>,
     channels: Vec<LcnAssembly>,
+}
+
+/// First pieces of a packet split over the end of a frame.
+struct Multiframe {
+    data: Vec<u8>,
+    /// Frame of the latest piece.
+    frame_number: u16,
+}
+
+/// Frames in a day, the range of the frame number.
+const FRAMES_PER_DAY: u16 = 10_000;
+/// A message with no new part for this many frames is given up on.
+const MAX_AGE: u32 = 8;
+/// A group call given up on later than this (about 15 minutes, after an
+/// outage) is dropped: it would pass for a new one.
+const MAX_LATE: u32 = 100;
+
+/// What stands in the text where a part of a group call was not received.
+const MISSING_PART: &str = "[MISSING PART]";
+
+/// Total length of the packet that starts `buf`, check included; None when
+/// too short to tell.
+fn packet_len(buf: &[u8]) -> Option<usize> {
+    let desc = *buf.first()?;
+    Some(if desc & 0x80 == 0 {
+        (desc & 0x0F) as usize + 1
+    } else if desc & 0x40 == 0 {
+        *buf.get(1)? as usize + 2
+    } else {
+        ((*buf.get(1)? as usize) << 8 | *buf.get(2)? as usize) + 3
+    })
 }
 
 struct EgcAssembly {
@@ -717,7 +767,9 @@ struct EgcAssembly {
     priority: u8,
     presentation: u8,
     address: Vec<u8>,
-    parts: Vec<(u16, Vec<u8>)>, // key = pkt_seq*2 + (part==2)
+    parts: Vec<(u16, EgcPart)>, // key = pkt_seq*2 + (part==2)
+    /// Key of the last part, once one without "more to come" was seen.
+    end: Option<u16>,
     /// True if any constituent part used the double-header format
     /// (descriptors 0xB1/0xB2) rather than the single 0xB0 header. STD-C
     /// carries long EGC messages as a 0xB1 (header) + 0xB2 (continuation)
@@ -735,22 +787,56 @@ struct LcnAssembly {
 
 impl PacketParser {
     pub fn new() -> Self {
-        Self { multiframe: None, egc: Vec::new(), channels: Vec::new() }
+        Self { multiframe: None, frame_number: None, clock: None, unread: 0, expired: Vec::new(), egc: Vec::new(), channels: Vec::new() }
     }
 
     /// Parse one decoded 640-byte frame; returns events (parsed packets
     /// plus completed EGC/LCN messages).
     pub fn parse_frame(&mut self, frame: &[u8]) -> Vec<StdcPacket> {
+        self.frame_number = (frame.len() >= 14 && frame[0] == 0x7D && checksum_ok(&frame[..14]))
+            .then(|| u16::from_be_bytes([frame[2], frame[3]]))
+            .filter(|n| *n < FRAMES_PER_DAY);
+        // Frames lost in an outage never get here: count them by number.
+        let lost = match (self.clock, self.frame_number) {
+            (Some(a), Some(b)) => ((b + FRAMES_PER_DAY - a) % FRAMES_PER_DAY).saturating_sub(1) as u32,
+            _ => 0,
+        };
+        // They count for what was already waiting at the last number read. What
+        // came since, in a frame with a damaged number, may be newer than the gap.
+        let unread = self.unread;
+        let aged = |age: u32| age + 1 + if age >= unread { lost } else { 0 };
+        self.unread = if self.frame_number.is_some() { 0 } else { unread + 1 };
+        self.clock = self.frame_number.or(self.clock.map(|n| (n + 1) % FRAMES_PER_DAY));
         for a in &mut self.egc {
-            a.age += 1;
+            a.age = aged(a.age);
         }
         for c in &mut self.channels {
-            c.age += 1;
+            c.age = aged(c.age);
         }
-        self.egc.retain(|a| a.age < 8);
-        self.channels.retain(|c| c.age < 8);
+        self.channels.retain(|c| c.age < MAX_AGE);
+        // A group call whose end was lost: keep what was received.
+        while let Some(i) = self.egc.iter().position(|a| a.age >= MAX_AGE) {
+            let a = self.egc.remove(i);
+            if a.age <= MAX_LATE {
+                self.expired.push(egc_message(a));
+            }
+        }
         let mut out = Vec::new();
         self.parse_stream(frame, &mut out);
+        out
+    }
+
+    /// Group calls whose end never came, with the gaps marked. Kept apart from
+    /// [`Self::parse_frame`]'s: the current frame's quality isn't theirs.
+    pub fn take_expired(&mut self) -> Vec<StdcPacket> {
+        std::mem::take(&mut self.expired)
+    }
+
+    /// End of the signal: the group calls still waiting for their end, with
+    /// the gaps marked.
+    pub fn finish(&mut self) -> Vec<StdcPacket> {
+        let mut out = self.take_expired();
+        out.extend(self.egc.drain(..).map(egc_message));
         out
     }
 
@@ -761,19 +847,7 @@ impl PacketParser {
             if desc == 0x00 {
                 break; // padding to end of frame
             }
-            let len = if desc & 0x80 == 0 {
-                (desc & 0x0F) as usize + 1
-            } else if desc & 0x40 == 0 {
-                if p + 1 >= buf.len() {
-                    break;
-                }
-                buf[p + 1] as usize + 2
-            } else {
-                if p + 2 >= buf.len() {
-                    break;
-                }
-                ((buf[p + 1] as usize) << 8 | buf[p + 2] as usize) + 3
-            };
+            let Some(len) = packet_len(&buf[p..]) else { break };
             if len < 3 || p + len > buf.len() {
                 break;
             }
@@ -915,32 +989,34 @@ impl PacketParser {
                 return; // EGC parts surface only as assembled messages
             }
             0xBD => {
-                if body.len() > 4 {
-                    let inner = &body[2..body.len() - 2];
-                    if !inner.is_empty() {
-                        let inner_len = if inner[0] & 0x80 == 0 {
-                            (inner[0] & 0x0F) as usize + 1
-                        } else if inner[0] & 0x40 == 0 {
-                            inner.get(1).map(|&l| l as usize + 2).unwrap_or(0)
-                        } else {
-                            ((inner.get(1).copied().unwrap_or(0) as usize) << 8
-                                | inner.get(2).copied().unwrap_or(0) as usize)
-                                + 3
-                        };
-                        self.multiframe = Some((inner_len, inner.to_vec()));
-                    }
-                }
+                self.multiframe = self
+                    .frame_number
+                    .filter(|_| body.len() > 4)
+                    .map(|n| Multiframe { data: body[2..body.len() - 2].to_vec(), frame_number: n });
                 return;
             }
             0xBE => {
-                if let Some((need, acc)) = &mut self.multiframe {
-                    if body.len() > 4 {
-                        acc.extend_from_slice(&body[2..body.len() - 2]);
+                let (Some(mut m), Some(now)) = (self.multiframe.take(), self.frame_number) else { return };
+                // The rest comes in the very next frame. Nothing else tells the
+                // pieces of different packets apart, so be sure of it.
+                if (m.frame_number + 1) % FRAMES_PER_DAY != now || body.len() <= 4 {
+                    return;
+                }
+                m.data.extend_from_slice(&body[2..body.len() - 2]);
+                match packet_len(&m.data) {
+                    // A split packet comes without its own check (each piece
+                    // has one): put it back.
+                    Some(need) if m.data.len() + 2 == need => {
+                        m.data.extend([0, 0]);
+                        let (a, b) = checksum(&m.data);
+                        m.data.truncate(need - 2);
+                        m.data.extend([a, b]);
+                        self.parse_stream(&m.data, out);
                     }
-                    if acc.len() + 2 >= *need {
-                        let (_, acc) = self.multiframe.take().unwrap();
-                        self.parse_stream(&acc, out);
-                    }
+                    // Not seen on air: a packet with its check.
+                    Some(need) if m.data.len() >= need => self.parse_stream(&m.data, out),
+                    // Goes on in the next frame.
+                    _ => self.multiframe = Some(Multiframe { frame_number: now, ..m }),
                 }
                 return;
             }
@@ -1103,7 +1179,7 @@ impl PacketParser {
         let idx = self
             .egc
             .iter()
-            .position(|a| a.msg_seq == part.msg_seq)
+            .position(|a| a.msg_seq == part.msg_seq && a.service == part.service && a.address[0] == part.address[0])
             .unwrap_or_else(|| {
                 self.egc.push(EgcAssembly {
                     msg_seq: part.msg_seq,
@@ -1112,6 +1188,7 @@ impl PacketParser {
                     presentation: part.presentation,
                     address: part.address.clone(),
                     parts: Vec::new(),
+                    end: None,
                     double_header: false,
                     age: 0,
                 });
@@ -1123,7 +1200,11 @@ impl PacketParser {
         a.double_header |= part.double_header_part != 0;
         let key = part.pkt_seq as u16 * 2 + (part.double_header_part == 2) as u16;
         if !a.parts.iter().any(|(k, _)| *k == key) {
-            a.parts.push((key, part.payload.clone()));
+            a.parts.push((key, part.clone()));
+        }
+        if !part.continuation {
+            // Both halves of the last pair say so; the second may be empty.
+            a.end = Some(part.pkt_seq as u16 * 2 + (part.double_header_part != 0) as u16);
         }
         // Complete when a terminating part arrives (single header or
         // part 2) with continuation cleared.
@@ -1131,47 +1212,75 @@ impl PacketParser {
         if !terminal {
             return None;
         }
-        let mut done = self.egc.swap_remove(idx);
-        done.parts.sort_by_key(|(k, _)| *k);
-        let mut payload = Vec::new();
-        for (_, p) in &done.parts {
-            payload.extend_from_slice(p);
+        Some(egc_message(self.egc.swap_remove(idx)))
+    }
+}
+
+/// Put a group call together from its parts, marking the gaps.
+fn egc_message(mut done: EgcAssembly) -> StdcPacket {
+    done.parts.sort_by_key(|(k, _)| *k);
+    // Packets count from 1. A double header has two halves, each with a key of
+    // its own; a single one takes both keys.
+    let count = |keys: u16| if done.double_header { keys } else { keys.div_ceil(2) };
+    let mut runs: Vec<Vec<u8>> = vec![Vec::new()];
+    let (mut next, mut missing) = (2, 0);
+    for (k, p) in &done.parts {
+        if *k > next {
+            missing += count(k - next);
+            runs.push(Vec::new());
         }
-        let (text, extra) = decode_payload(done.presentation, &payload);
-        let mut details = json!({
-            "service": egc_service_name(done.service),
-            "service_long": egc_service_long_name(done.service),
-            "service_code": done.service,
-            "priority": PRIORITY[done.priority as usize],
-            "msg_seq": done.msg_seq,
-            "address_hex": hex(&done.address),
-            "parts": done.parts.len(),
-            // VERIFY-6: distinguish the single 0xB0 header from the
-            // double 0xB1+0xB2 header pair on the assembled message.
-            "header_format": if done.double_header { "double-0xB1+0xB2" } else { "single-0xB0" },
-        });
-        if let Some(area) = egc_area(done.service, &done.address) {
-            if let Some(obj) = details.as_object_mut() {
-                obj.insert("area".to_string(), area);
-            }
+        next = if p.double_header_part == 0 { k + 2 } else { k + 1 };
+        runs.last_mut().unwrap().extend_from_slice(&p.payload);
+    }
+    if done.end.is_none_or(|end| next <= end) {
+        missing += done.end.map_or(0, |end| count(end + 1 - next));
+        runs.push(Vec::new());
+    }
+    let payload = runs.concat();
+    let (mut text, extra) = decode_payload(done.presentation, &payload);
+    if text.is_some() && runs.len() > 1 {
+        // The way of reading was chosen from the whole message.
+        let read = if done.presentation == 6 { ita2_decode } else { ia5 };
+        text = Some(runs.iter().map(|r| read(r)).collect::<Vec<_>>().join(MISSING_PART));
+    }
+    let mut details = json!({
+        "service": egc_service_name(done.service),
+        "service_long": egc_service_long_name(done.service),
+        "service_code": done.service,
+        "priority": PRIORITY[done.priority as usize],
+        "msg_seq": done.msg_seq,
+        "address_hex": hex(&done.address),
+        "parts": done.parts.len(),
+        "sat_les": sat_les(done.address[0]),
+        // The text marks the gaps. The count is a minimum when the end of the
+        // call wasn't received.
+        "complete": runs.len() == 1,
+        "missing_parts": missing,
+        // VERIFY-6: distinguish the single 0xB0 header from the
+        // double 0xB1+0xB2 header pair on the assembled message.
+        "header_format": if done.double_header { "double-0xB1+0xB2" } else { "single-0xB0" },
+    });
+    if let Some(area) = egc_area(done.service, &done.address) {
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("area".to_string(), area);
         }
-        if let (Some(obj), Some(eobj)) = (details.as_object_mut(), extra.as_object()) {
-            for (k, v) in eobj {
-                obj.insert(k.clone(), v.clone());
-            }
+    }
+    if let (Some(obj), Some(eobj)) = (details.as_object_mut(), extra.as_object()) {
+        for (k, v) in eobj {
+            obj.insert(k.clone(), v.clone());
         }
-        Some(StdcPacket {
-            // Reflect the constituent descriptor so the header format is
-            // observable on the packet itself, not just in details.
-            descriptor: if done.double_header { 0xB1 } else { 0xB0 },
-            name: "egc-message",
-            checksum_ok: true,
-            text,
-            details,
-            fec_corrected: None,
-            uw_ber_ppt: None,
-            raw: payload,
-        })
+    }
+    StdcPacket {
+        // Reflect the constituent descriptor so the header format is
+        // observable on the packet itself, not just in details.
+        descriptor: if done.double_header { 0xB1 } else { 0xB0 },
+        name: "egc-message",
+        checksum_ok: true,
+        text,
+        details,
+        fec_corrected: None,
+        uw_ber_ppt: None,
+        raw: payload,
     }
 }
 
@@ -1225,7 +1334,7 @@ mod tests {
     }
 
     /// Build a medium-format EGC packet with an explicit on-air address
-    /// field (the full address including the leading C2-repeat byte), used
+    /// field (the full address including the leading station byte), used
     /// to exercise the C3 geometry decode end-to-end. IA5 presentation.
     #[allow(clippy::too_many_arguments)]
     fn egc_packet_with_address(desc: u8, service: u8, prio: u8, seq: u16, pkt_no: u8, address: &[u8], text: &[u8]) -> Vec<u8> {
@@ -1515,6 +1624,186 @@ mod tests {
         assert_eq!(ev2[0].text.as_deref(), Some("DOUBLE HEADER"));
         assert_eq!(ev2[0].details["header_format"], "double-0xB1+0xB2");
         assert_eq!(ev2[0].descriptor, 0xB1);
+    }
+
+    /// Frame `number`: bulletin board, then `packets`.
+    fn frame(number: u16, packets: &[Vec<u8>]) -> Vec<u8> {
+        let [hi, lo] = number.to_be_bytes();
+        let mut f = build_packet(&[0x7D, 1, hi, lo, 0, 0, 1, 0x10, 0, 0, 0, 0]);
+        f.extend(packets.concat());
+        f
+    }
+
+    /// Split a packet as on air: its own check is left out, each piece has one.
+    fn split(packet: &[u8], at: usize) -> [Vec<u8>; 2] {
+        let body = &packet[..packet.len() - 2];
+        let piece = |desc: u8, part: &[u8]| build_packet(&[&[desc, part.len() as u8 + 2][..], part].concat());
+        [piece(0xBD, &body[..at]), piece(0xBE, &body[at..])]
+    }
+
+    fn egc_events(p: &mut PacketParser, frame: &[u8]) -> Vec<StdcPacket> {
+        let mut ev = p.parse_frame(frame);
+        ev.extend(p.take_expired());
+        ev.into_iter().filter(|e| e.name == "egc-message").collect()
+    }
+
+    /// Off air, 2026-12-28: a 254-byte `B2` sent as 10 + 242 bytes, 2 short of
+    /// its length, the check being left out.
+    #[test]
+    fn packet_split_over_two_frames_is_joined() {
+        let long = [b'A'; 240];
+        let b1 = egc_packet(0xB1, 0x31, true, 1, 300, 1, b"SIXTEEN LETTERS ");
+        let b2 = egc_packet(0xB2, 0x31, false, 1, 300, 1, &long);
+        assert_eq!(b2.len(), 254);
+        for at in [1, 2, 10, 106, 251] {
+            let [bd, be] = split(&b2, at);
+            // Over midnight too: the frame number goes from 9999 to 0.
+            for number in [5_000, 9_999] {
+                let mut p = PacketParser::new();
+                assert!(egc_events(&mut p, &frame(number, &[b1.clone(), bd.clone()])).is_empty());
+                let ev = egc_events(&mut p, &frame((number + 1) % 10_000, std::slice::from_ref(&be)));
+                assert_eq!(ev.len(), 1, "split at {at}");
+                assert_eq!(ev[0].text.as_ref().unwrap().len(), 256);
+                assert_eq!((&ev[0].details["complete"], &ev[0].details["missing_parts"]), (&json!(true), &json!(0)));
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_of_different_packets_are_not_joined() {
+        let b2 = |seq, c| egc_packet(0xB2, 0x31, false, 1, seq, 1, &[c; 240]);
+        let [bd, be] = split(&b2(1, b'A'), 100);
+        // The frame in between was lost, or can't be ruled out.
+        let mut p = PacketParser::new();
+        p.parse_frame(&frame(10, std::slice::from_ref(&bd)));
+        assert!(egc_events(&mut p, &frame(12, std::slice::from_ref(&be))).is_empty());
+        p.parse_frame(&frame(10, std::slice::from_ref(&bd)));
+        assert!(egc_events(&mut p, &be).is_empty());
+        // No such frame number.
+        p.parse_frame(&frame(u16::MAX, std::slice::from_ref(&bd)));
+        assert!(egc_events(&mut p, &frame(0, std::slice::from_ref(&be))).is_empty());
+        // Too long together.
+        let [_, longer] = split(&b2(2, b'B'), 90);
+        let mut p = PacketParser::new();
+        p.parse_frame(&frame(10, std::slice::from_ref(&bd)));
+        assert!(egc_events(&mut p, &frame(11, &[longer])).is_empty());
+    }
+
+    #[test]
+    fn missing_parts_of_a_group_call_are_marked() {
+        let part = |desc, more, pkt, text: &[u8]| egc_packet(desc, 0x31, more, 1, 400, pkt, text);
+        let all = [
+            part(0xB1, true, 1, b"ONE "), part(0xB2, true, 1, b"TWO "),
+            part(0xB1, false, 2, b"THREE "), part(0xB2, false, 2, b"FOUR"),
+        ];
+        let run = |skip: &[usize]| {
+            let left: Vec<_> = (0..4).filter(|i| !skip.contains(i)).map(|i| all[i].clone()).collect();
+            let mut p = PacketParser::new();
+            let mut ev = egc_events(&mut p, &left.concat());
+            for _ in 0..8 {
+                ev.extend(egc_events(&mut p, &[0]));
+            }
+            assert_eq!(ev.len(), 1, "without {skip:?}");
+            (ev[0].text.clone().unwrap(), ev[0].details["complete"].clone(), ev[0].details["missing_parts"].clone())
+        };
+        assert_eq!(run(&[]), ("ONE TWO THREE FOUR".into(), json!(true), json!(0)));
+        assert_eq!(run(&[0]), ("[MISSING PART]TWO THREE FOUR".into(), json!(false), json!(1)));
+        assert_eq!(run(&[1, 2]), ("ONE [MISSING PART]FOUR".into(), json!(false), json!(2)));
+        // The end never came: given out after eight frames. The first half of the
+        // last pair tells how much is missing; without it nothing does.
+        assert_eq!(run(&[3]), ("ONE TWO THREE [MISSING PART]".into(), json!(false), json!(1)));
+        assert_eq!(run(&[2, 3]), ("ONE TWO [MISSING PART]".into(), json!(false), json!(0)));
+        // The last half may be empty.
+        let mut p = PacketParser::new();
+        let ev = egc_events(&mut p, &[part(0xB1, false, 1, b"ONE"), part(0xB2, false, 1, b"")].concat());
+        assert_eq!((ev[0].text.as_deref(), &ev[0].details["complete"]), (Some("ONE"), &json!(true)));
+        // Single headers count one packet each.
+        let single = |more, pkt, text: &[u8]| egc_packet(0xB0, 0x31, more, 1, 500, pkt, text);
+        let mut p = PacketParser::new();
+        let ev = egc_events(&mut p, &[single(true, 1, b"ONE "), single(true, 2, b"TWO "), single(false, 3, b"THREE")].concat());
+        assert_eq!((ev[0].text.as_deref(), &ev[0].details["complete"]), (Some("ONE TWO THREE"), &json!(true)));
+        let ev = egc_events(&mut p, &[single(true, 1, b"ONE "), single(false, 3, b"THREE")].concat());
+        assert_eq!((ev[0].text.as_deref(), &ev[0].details["missing_parts"]), (Some("ONE [MISSING PART]THREE"), &json!(1)));
+        // Both kinds in one call.
+        let ev = egc_events(&mut p, &[single(true, 1, b"ONE "), egc_packet(0xB1, 0x31, false, 1, 500, 2, b"TWO "), egc_packet(0xB2, 0x31, false, 1, 500, 2, b"THREE")].concat());
+        assert_eq!((ev[0].text.as_deref(), &ev[0].details["complete"]), (Some("ONE TWO THREE"), &json!(true)));
+        // An odd presentation code: a short tail is read like the rest.
+        let odd = |more, pkt, text: &[u8]| egc_packet_pres(0xB0, 0x31, more, 1, 501, pkt, 3, text);
+        let ev = egc_events(&mut p, &[odd(true, 1, &[b'A'; 60]), odd(false, 3, b"NN\x03\x01")].concat());
+        assert!(ev[0].text.as_ref().unwrap().contains("[MISSING PART]NN"), "{:?}", ev[0].text);
+    }
+
+    /// The signal goes away in the middle of a call and comes back later: the
+    /// frame number tells how much later.
+    #[test]
+    fn an_outage_ends_a_call() {
+        let part = |desc, pkt, text: &[u8]| egc_packet(desc, 0x31, desc == 0xB1 && pkt == 1, 1, 700, pkt, text);
+        for (gap, want) in [(20, vec!["OLD [MISSING PART]", "[MISSING PART]NEW"]), (420, vec!["[MISSING PART]NEW"])] {
+            let mut p = PacketParser::new();
+            assert!(egc_events(&mut p, &frame(9_990, &[part(0xB1, 1, b"OLD ")])).is_empty());
+            // The same call again, without its first half: no old text in it.
+            let ev = egc_events(&mut p, &frame((9_990 + gap) % 10_000, &[part(0xB2, 1, b"NEW")]));
+            let mut got: Vec<_> = ev.iter().map(|e| e.text.as_deref().unwrap()).collect();
+            got.sort_by_key(|t| !t.starts_with("OLD"));
+            assert_eq!(got, want, "after {gap} frames");
+        }
+    }
+
+    /// The first frame after an outage has a damaged bulletin board: the outage,
+    /// seen one frame later, doesn't count for a call that starts there.
+    #[test]
+    fn a_call_starting_in_a_damaged_frame_after_an_outage_is_kept() {
+        let part = |desc, msg, text: &[u8]| egc_packet(desc, 0x31, desc == 0xB1, 1, msg, 1, text);
+        for (gap, old) in [(30, 1), (400, 0)] {
+            let mut p = PacketParser::new();
+            assert!(egc_events(&mut p, &frame(100, &[part(0xB1, 800, b"OLD ")])).is_empty());
+            let mut damaged = frame(100 + gap, &[part(0xB1, 801, b"NEW ")]);
+            damaged[5] ^= 0xFF;
+            let mut ev = egc_events(&mut p, &damaged);
+            ev.extend(egc_events(&mut p, &frame(101 + gap, &[part(0xB2, 801, b"CALL")])));
+            let texts = |start: &str| ev.iter().filter_map(|e| e.text.clone()).filter(|t| t.starts_with(start)).collect::<Vec<_>>();
+            assert_eq!(texts("NEW"), ["NEW CALL"], "after {gap} frames");
+            assert_eq!(texts("OLD").len(), old, "after {gap} frames");
+            assert_eq!(ev.len(), 1 + old);
+        }
+    }
+
+    #[test]
+    fn open_calls_come_out_at_the_end() {
+        let mut p = PacketParser::new();
+        assert!(egc_events(&mut p, &frame(1, &[egc_packet(0xB1, 0x31, true, 1, 900, 1, b"START ")])).is_empty());
+        let ev = p.finish();
+        assert_eq!(ev.len(), 1);
+        assert_eq!((ev[0].text.as_deref(), &ev[0].details["complete"]), (Some("START [MISSING PART]"), &json!(false)));
+        assert!(p.finish().is_empty());
+    }
+
+    #[test]
+    fn a_joined_packet_has_its_check_again() {
+        let whole = build_packet(&[&[0x83, 17, 1, 2, 3, 0x44][..], &[0; 11]].concat());
+        assert_ne!(whole[whole.len() - 2..], [0, 0]);
+        let [bd, be] = split(&whole, 9);
+        let mut p = PacketParser::new();
+        p.parse_frame(&frame(1, &[bd]));
+        let ev = p.parse_frame(&frame(2, &[be]));
+        assert_eq!(ev.iter().find(|e| e.descriptor == 0x83).unwrap().raw, whole);
+    }
+
+    #[test]
+    fn same_number_from_two_stations_stays_apart() {
+        let call = |station: u8, desc, more, text: &[u8]| {
+            let mut b = egc_packet(desc, 0x31, more, 1, 600, 1, text);
+            b.truncate(b.len() - 2);
+            b[8] = station;
+            build_packet(&b)
+        };
+        let mut p = PacketParser::new();
+        let ev = egc_events(&mut p, &[
+            call(0x28, 0xB1, true, b"ONE "), call(0x0C, 0xB1, true, b"TWO "),
+            call(0x28, 0xB2, false, b"A"), call(0x0C, 0xB2, false, b"B"),
+        ].concat());
+        assert_eq!(ev.iter().map(|e| e.text.clone().unwrap()).collect::<Vec<_>>(), ["ONE A", "TWO B"]);
+        assert_eq!(ev.iter().map(|e| e.details["sat_les"]["les"].as_u64().unwrap()).collect::<Vec<_>>(), [40, 12]);
     }
 
     #[test]
@@ -1815,14 +2104,14 @@ mod tests {
 
     #[test]
     fn egc_area_structures_address_by_shape() {
-        // Rectangular service: 7-byte address, byte[0] = C2 repeat (0x04),
+        // Rectangular service: 7-byte address, byte[0] = station,
         // remaining 6 bytes carry the C3 rectangular area code.
         let addr = [0x04, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
         let area = egc_area(0x04, &addr).unwrap();
         assert_eq!(area["shape"], "rectangular");
         assert_eq!(area["c2"], 0x04);
         assert_eq!(area["c3_format"], "D1D2La D3D4D5Lo D6D7 D8D9D10");
-        // Payload is address[1..] — the C2-repeat byte is stripped.
+        // Payload is address[1..] — the station byte is stripped.
         assert_eq!(area["address_payload_hex"], "112233445566");
         // NAVAREA service: 4-byte address.
         let nav = egc_area(0x31, &[0x31, 0x0C, 0x00, 0x00]).unwrap();
@@ -1847,7 +2136,7 @@ mod tests {
         // SafetyNET Manual 2019, Annex 4 part A §5.3 example: a rectangle
         // whose SW corner is 60°N 010°W, extending 30° north and 25° east,
         // is coded as the C3 string "60N010W30025". Per the Scytale-C
-        // on-air binary layout (C2-repeat byte stripped):
+        // on-air binary layout (station byte stripped):
         //   [0] N(0)<<7 | 60       = 0x3C
         //   [1] lon 010            = 0x0A
         //   [2] W(1)<<7 | north 30 = 0x9E
@@ -1858,8 +2147,8 @@ mod tests {
         assert_eq!(g["sw_corner"]["lon_deg"], -10);
         assert_eq!(g["lat_hemisphere"], "N");
         assert_eq!(g["lon_hemisphere"], "W");
-        assert_eq!(g["north_extent_nm"], 30);
-        assert_eq!(g["east_extent_nm"], 25);
+        assert_eq!(g["north_extent_deg"], 30);
+        assert_eq!(g["east_extent_deg"], 25);
     }
 
     #[test]
@@ -1924,6 +2213,23 @@ mod tests {
         assert_eq!(gm["coordinator"], "Japan");
         assert_eq!(gm["coastal_area"], "B");
         assert_eq!(gm["subject"], "meteorological-forecasts");
+        // "C" = ice reports. The top bit is parity. "H" is not used: the letter
+        // is shown without a name.
+        let gc = nav_met_geom(AreaShape::Coastal, &[0x05, 0x45, 0x43]).unwrap();
+        assert_eq!((gc["coastal_area"].as_str(), gc["subject"].as_str()), (Some("E"), Some("ice-reports")));
+        let gh = nav_met_geom(AreaShape::Coastal, &[0x05, 0x45, 0xC8]).unwrap();
+        assert_eq!((gh["subject_indicator"].as_str(), gh["subject"].as_str()), (Some("H"), None));
+    }
+
+    /// Off air, 2026-12-23, two Arctic warnings: the extents reach the far side
+    /// of Hudson Bay and of the Beaufort Sea only in degrees.
+    #[test]
+    fn rectangle_extents_are_degrees() {
+        for (p, want) in [([0x32, 0x62, 0x92, 0x1E], [50, -98, 18, 30]), ([0x44, 0xAA, 0x88, 0x20], [68, -170, 8, 32])] {
+            let g = rectangular_geom(&p).unwrap();
+            let got = [&g["sw_corner"]["lat_deg"], &g["sw_corner"]["lon_deg"], &g["north_extent_deg"], &g["east_extent_deg"]];
+            assert_eq!(got.map(|v| v.as_i64().unwrap()), want);
+        }
     }
 
     #[test]
@@ -1957,7 +2263,7 @@ mod tests {
     fn egc_message_carries_structured_area() {
         let mut p = PacketParser::new();
         // Circular distress alert (C2 = 0x14) — egc_packet writes 0xAB as
-        // the address bytes; address[0] is the C2-repeat slot.
+        // the address bytes; address[0] is the station.
         let frame = egc_packet(0xB0, 0x14, false, 3, 1, 1, b"TEST");
         let e = &p.parse_frame(&frame)[0];
         assert_eq!(e.details["area"]["shape"], "circular");
@@ -1968,9 +2274,9 @@ mod tests {
     fn egc_message_carries_decoded_circular_geometry_end_to_end() {
         // Full EGC assembly path surfaces the decoded geometry in `details`.
         // Build a circular (C2 = 0x14) packet whose 6-byte C3 address (after
-        // the C2-repeat byte) encodes the manual's "14N 66W 300" circle.
+        // the station byte) encodes the manual's "14N 66W 300" circle.
         let mut p = PacketParser::new();
-        // address = [C2-repeat, p0, p1, p2, p3, pad, pad]; 7 bytes total.
+        // address = [station, p0, p1, p2, p3, pad, pad]; 7 bytes total.
         let address: [u8; 7] = [0x14, 0x0E, 0x42, 0x81, 0x2C, 0x00, 0x00];
         let frame = egc_packet_with_address(0xB0, 0x14, 3, 1, 1, &address, b"DISTRESS RELAY");
         let e = &p.parse_frame(&frame)[0];

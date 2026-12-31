@@ -125,8 +125,7 @@ zero offset).
   len = (b1<<8|b2) + 3. Descriptor 0x00 = padding (stop).
 - **Checksum** (last 2 bytes, ISO-8473 / Fletcher style): C0 += B,
   C1 += C0 over the packet with the two checksum bytes zeroed;
-  CB1 = u8(C0 − C1), CB2 = u8(C1 − 2·C0). A transmitted `00 00` is
-  accepted (re-encapsulated multiframe content). Packets failing the
+  CB1 = u8(C0 − C1), CB2 = u8(C1 − 2·C0). Packets failing the
   checksum are silently skipped; only checksum-valid packets emit.
 
 ### Packet types decoded (descriptor → name + fields)
@@ -154,8 +153,10 @@ Each descriptor surfaces only the fields actually present in the packet
   surface only as the assembled `egc-message`, with the
   `details["header_format"]` field recording which header form produced
   it (VERIFY-6).
-- **0xBD / 0xBE multiframe** start / continue — reassembled into a byte
-  stream and **re-parsed recursively** through the packet walker.
+- **0xBD / 0xBE multiframe** start / continue — a packet split over the end
+  of a frame. The pieces carry a check each; the packet's own two check
+  bytes are **not sent**, so the pieces add up to its length minus 2. Joined
+  only when the frame numbers follow on, then parsed as usual.
 - **0x6C signalling-channel**: 8-bit `services` byte, uplink
   channel-number word → **uplink MHz** = (word − 6000)·0.0025 + 1626.5
   (downlink helper: (word − 8000)·0.0025 + 1530.0), and the 28-entry
@@ -199,15 +200,19 @@ service code) then payload; 2-byte checksum.
   part A §5.2–5.3), **and** the on-air binary C3 address code is now
   decoded into machine-readable geometry. The structured `details["area"]`
   object carries `shape`, `c2`, the `c3_format` digit-layout string, the
-  raw `address_payload_hex` (the leading C2-repeat byte stripped), and a
+  raw `address_payload_hex` (the leading station byte stripped), and a
   nested `geometry` object — see the EGC geometry table below.
-- Assembly (`push_egc`): keyed by message sequence; parts ordered by
+- Assembly (`push_egc`): keyed by station, service and message sequence; parts ordered by
   pkt_seq·2 + (part==2); complete when a terminating part arrives
-  (single header, or part 2) with continuation cleared; entries age out
-  after 8 frames.
+  (single header, or part 2) with continuation cleared. Packets count from
+  1 and with a double header each has both halves, so gaps show:
+  `complete`, `missing_parts`, and `[MISSING PART]` in the text. A call
+  whose end is lost comes out after 8 frames with `complete: false` (after
+  an outage of over 100 frames it is dropped), or at the end of the signal. `sat_les` is the sending
+  station, the first address byte.
 - **Single vs double header (VERIFY-6, resolved)**: STD-C carries a long
-  EGC message as a 0xB1 (header / part 1, continuation set) + 0xB2
-  (continuation, part 2) pair; a short self-contained message uses a
+  EGC message as a 0xB1 (header / part 1) + 0xB2
+  (part 2) pair, continuation set in both except in the last pair; a short self-contained message uses a
   single 0xB0. The assembled `egc-message` records which form produced
   it: `details["header_format"]` is `"double-0xB1+0xB2"` when any
   constituent part used a 0xB1/0xB2 descriptor, else `"single-0xB0"`
@@ -219,14 +224,14 @@ service code) then payload; 2-byte checksum.
 
 The on-air binary C3 address code is decoded into signed degrees /
 nautical miles and emitted as `details["area"]["geometry"]`. Layout is
-read on the C3 payload (the address field with the leading C2-repeat byte
+read on the C3 payload (the address field with the leading station byte
 stripped). **This is the only known open decode of the C3 binary** —
 inmarsatc, SatDump, sdrangel and inmarsat-sniffer all carry the EGC
 address as raw bytes (each marks the area decode "TODO" / `lat = NaN`).
 
-| Shape | C2 | On-air C3 bytes (post C2-repeat) | `geometry` fields emitted |
+| Shape | C2 | On-air C3 bytes (after the station byte) | `geometry` fields emitted |
 |---|---|---|---|
-| Rectangular | 04, 34 | `[0]` bit7 N(0)/S(1) ∣ bits6-0 SW-lat°; `[1]` SW-lon°; `[2]` bit7 E(0)/W(1) ∣ bits6-0 north extent NM; `[3]` east extent NM | `sw_corner.{lat_deg,lon_deg}` (signed), `north_extent_nm`, `east_extent_nm`, `lat_hemisphere`, `lon_hemisphere` |
+| Rectangular | 04, 34 | `[0]` bit7 N(0)/S(1) ∣ bits6-0 SW-lat°; `[1]` SW-lon°; `[2]` bit7 E(0)/W(1) ∣ bits6-0 north extent°; `[3]` east extent° | `sw_corner.{lat_deg,lon_deg}` (signed), `north_extent_deg`, `east_extent_deg`, `lat_hemisphere`, `lon_hemisphere` |
 | Circular | 14, 24, 44 | `[0]` bit7 N/S ∣ bits6-0 centre lat°; `[1]` centre lon°; `[2]` bit7 E/W ∣ bits6-0 radius hi; `[3]` radius lo (15-bit NM) | `center.{lat_deg,lon_deg}` (signed), `radius_nm`, `lat_hemisphere`, `lon_hemisphere` |
 | NAVAREA/METAREA | 31 | `[0]` area number 1–21 | `area_number`, `area_roman` (e.g. "XII"), `coordinator` |
 | Coastal / NAVTEX | 13, 73 | `[0]` area number; `[1]` coastal-area letter A–Z; `[2]` subject indicator | `area_number`, `area_roman`, `coordinator`, `coastal_area`, `subject_indicator`, `subject` |
@@ -236,15 +241,19 @@ address as raw bytes (each marks the area decode "TODO" / `lat = NaN`).
   hemisphere bit lives in C3 byte `[2]` bit7 (set → west, negative
   `lon_deg`). Both the signed degrees **and** the explicit
   `lat_hemisphere`/`lon_hemisphere` strings are surfaced.
-- **Units note**: the manual's *MSI-provider* rectangular C3 _string_
-  states the extent in degrees (worked example `60N010W30025` = 30°/25°),
-  but the LES re-encodes the on-air binary field in **nautical miles**
-  (Scytale-C). The raw on-air integer (`*_extent_nm` / `radius_nm`) and
-  the corner/centre degrees are both surfaced so a map layer plots without
-  re-deriving the packing.
-- **Coastal subject indicator** (byte `[2]`, IMO Manual Annex 4 §5.3/§3.3):
-  `A` navigational-warnings, `L` other-navigational-warnings, `B`
-  meteorological-warnings, `E` meteorological-forecasts.
+- **Units note**: rectangular extents are whole **degrees**, as in the
+  manual's C3 string (`60N010W30025` = 30° north, 25° east); the circular
+  radius is nautical miles. Scytale-C calls the extents nautical miles, but
+  off air the Arctic warnings send 50°N 98°W with 18 and 30 (Hudson Bay) and
+  68°N 170°W with 8 and 32 (Beaufort Sea): sea areas in degrees, specks in
+  miles.
+- **Coastal subject indicator** (byte `[2]`, IMO MSC.1/Circ.1613/Rev.2
+  §11.3): `A` navigational-warnings, `B` meteorological-warnings, `C`
+  ice-reports, `D` search-and-rescue-and-piracy, `E`
+  meteorological-forecasts, `F` pilot-service, `G` ais, `J`
+  satellite-navigation, `K` other-navigational-aids, `L`
+  other-navigational-warnings, `V`-`Y` special-services, `Z`
+  no-messages-on-hand. `H` and `I` are not used.
 - **NAVAREA/METAREA coordinator** table (issuing authority for area 1–21)
   is verbatim from Scytale-C `ReturnNavMetAreaCoordinator`.
 
@@ -302,7 +311,7 @@ emitted as a `message` event. Stale channels age out after 8 frames.
   origin of the inmarsatc reference this crate already cross-verifies
   against (facts only; re-derived in Rust). Verified against the manual's
   published worked examples — rectangular `60N010W30025` (SW 60°N 010°W,
-  30 NM N, 25 NM E), circular `56N034W035` (centre 56°N 034°W, r 35 NM)
+  30° N, 25° E), circular `56N034W035` (centre 56°N 034°W, r 35 NM)
   and body example `14N 66W 300` (centre 14°N 66°W, r 300 NM) — each
   re-encodes bit-exact through the Scytale-C layout and is pinned as an
   inline test vector. A southern/eastern case (38°S 164°E, r 999 NM)
@@ -381,10 +390,9 @@ dedicated field in the normalized model) is carried as
   nautical miles for rectangular, circular, NAVAREA/METAREA and
   coastal/NAVTEX areas, emitted as `details["area"]["geometry"]` (see the
   EGC geometry table). The binary packing is sourced from Scytale-C and
-  pinned to the SafetyNET Manual worked examples. Remaining gap: no EGC
-  area packet appears in the vendored off-air fixture, so the geometry
-  path is verified against the manual's worked-example byte layouts (round-
-  trip + Scytale-C) rather than against a real area-addressed capture.
+  pinned to the SafetyNET Manual worked examples and, for rectangles, to
+  two off-air warnings. No EGC area packet appears in the vendored off-air
+  fixture; circles and coastal areas rest on the manual's worked examples.
 - The remaining control descriptors (0x2A inbound-message-ack, 0x91
   distress-alert-ack, 0x9A enhanced-data-report-ack, 0xA0
   distress-test-request, 0xAC request-status, 0xAD test-result) are
@@ -411,14 +419,13 @@ dedicated field in the normalized model) is carried as
 1. Coded-pair order: 133-output first (171-first → garbage).
 2. Bit packing is LSB-first per byte (chainback + byte reversal).
 3. Scrambler init 0x80, not 0x40.
-4. Accept checksum `00 00` inside multiframe content.
+4. A packet split over two frames (BD/BE) comes without its own check.
 5. Packet length fields exclude the descriptor byte(s) — add 1/2/3.
 6. 180° ambiguity is resolved at the UW (both polarities), not in demod.
 7. Gardner must be gated on carrier lock or frames slip and corrupt.
 8. EGC C3 geometry: longitude hemisphere bit is in byte `[2]` bit7 (with
    the N/S extent / radius), not on the longitude byte itself; and the
-   rectangular extent is on-air nautical miles even though the manual's
-   MSI-provider string states degrees.
+   rectangular extent is in degrees, not nautical miles.
 9. RRC matched filter is the receive RRC half — its TX counterpart must
    use the same β (`RRC_BETA` = 0.6) or the cascade is not Nyquist. The
    `with_matched_filter(_, false)` path is for the BER oracle only;

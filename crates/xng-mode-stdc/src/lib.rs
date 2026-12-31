@@ -107,6 +107,7 @@ impl StdcChannelDecoder {
                     pkt.uw_ber_ppt = Some(stats.uw_ber_ppt);
                     out.push(pkt);
                 }
+                out.extend(self.parser.take_expired());
                 self.syms.drain(..frame::FRAME_SYMBOLS);
                 self.demod.locked = true;
                 self.since_lock = 0;
@@ -125,6 +126,7 @@ impl StdcChannelDecoder {
                     pkt.uw_ber_ppt = Some(stats.uw_ber_ppt);
                     out.push(pkt);
                 }
+                out.extend(self.parser.take_expired());
                 self.syms.drain(..frame::FRAME_SYMBOLS);
                 self.demod.locked = true;
                 self.since_lock = 0;
@@ -137,6 +139,11 @@ impl StdcChannelDecoder {
             }
         }
         out
+    }
+
+    /// End of the signal: the group calls still waiting for their end.
+    pub fn finish(&mut self) -> Vec<packet::StdcPacket> {
+        self.parser.finish()
     }
 
     pub fn level_dbfs(&self) -> f32 {

@@ -76,16 +76,16 @@ ISO 8473 style) follow the cross-verified tables in docs/notes/STDC.md.
   whose own cited bibliography is the IMO/USCG International SafetyNET
   Manual; Scytale-C is the upstream origin of the inmarsatc reference this
   crate already cross-verifies against (facts only; re-derived in Rust).
-  On-air layout (C2-repeat byte stripped):
+  On-air layout (station byte stripped):
     · Rectangular (04/34): `[0]` bit7 N(0)/S(1) + bits6-0 SW-corner lat°,
-      `[1]` SW-corner lon°, `[2]` bit7 E(0)/W(1) + bits6-0 north extent
-      (NM), `[3]` east extent (NM).
+      `[1]` SW-corner lon°, `[2]` bit7 E(0)/W(1) + bits6-0 north extent°,
+      `[3]` east extent°.
     · Circular (14/24/44): `[0]` bit7 N/S + bits6-0 centre lat°, `[1]`
       centre lon°, `[2]` bit7 E/W + bits6-0 radius hi, `[3]` radius lo
       (15-bit NM).
     · NAVAREA/METAREA (31) and Coastal (13/73): `[0]` area number (1–21),
       and for Coastal `[1]` coastal-area letter A–Z, `[2]` subject
-      indicator (A/L nav, B/E met) per Manual Annex 4 §5.3/§3.3.
+      indicator, per Manual Annex 4 §5.3/§3.3.
   This is the only known open decode of the C3 binary — inmarsatc,
   SatDump, sdrangel and inmarsat-sniffer all carry the EGC address as raw
   bytes (each marks the area decode "TODO" / `lat = NaN`). Verified
@@ -96,11 +96,10 @@ ISO 8473 style) follow the cross-verified tables in docs/notes/STDC.md.
   (centre 14°N 66°W, r 300 nm) — each round-trips bit-exact through the
   Scytale-C layout, pinned as inline test vectors. The NAVAREA/METAREA
   coordinator table is verbatim from Scytale-C
-  `ReturnNavMetAreaCoordinator`. Unit note: the manual's MSI-provider
-  rectangular C3 *string* states extent in degrees, but the LES re-encodes
-  the on-air binary field as nautical miles (Scytale-C); the raw on-air
-  integer (`*_extent_nm` / `radius_nm`) and the corner/centre degrees are
-  both surfaced so a map layer plots without re-deriving the packing.
+  `ReturnNavMetAreaCoordinator`. Unit note: rectangular extents are
+  degrees, per the manual's C3 string and off-air Arctic warnings, not
+  nautical miles as in Scytale-C; the circular radius is nautical miles.
+  Coastal subject indicators: IMO MSC.1/Circ.1613/Rev.2 §11.3.
 
 Demodulator: textbook coherent BPSK — square-law FFT coarse frequency
 estimation, decision-directed Costas loop, Gardner timing — written

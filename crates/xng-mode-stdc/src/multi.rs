@@ -129,7 +129,11 @@ impl StdcMultiChannelDecoder {
             Front::FastConv(f) => f.flush(&mut self.bufs),
             Front::Channelized(_) => {}
         }
-        self.run_backs()
+        let mut out = self.run_backs();
+        for (packets, dec) in out.iter_mut().zip(&mut self.backs) {
+            packets.extend(dec.finish());
+        }
+        out
     }
 
     fn run_backs(&mut self) -> Vec<Vec<StdcPacket>> {
