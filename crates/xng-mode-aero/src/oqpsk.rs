@@ -495,6 +495,8 @@ pub struct HrFramer {
     pub reasm: su::Reassembler,
     /// Channel lists for logged-on aircraft, sent in two units.
     channel_lists: su::ChannelLists,
+    /// The spot-beam map, sent in parts.
+    beam_map: su::SpotBeamMap,
     /// Structured (non-user-data) P-channel SUs decoded this push, drained
     /// per chunk (see [`su::parse_p_su`]).
     pub su_events: Vec<serde_json::Value>,
@@ -549,6 +551,7 @@ impl HrFramer {
             collecting: None,
             reasm: su::Reassembler::new(),
             channel_lists: su::ChannelLists::default(),
+            beam_map: su::SpotBeamMap::default(),
             su_events: Vec::new(),
             last_header: None,
             last_fec_corrected: None,
@@ -565,6 +568,7 @@ impl HrFramer {
         self.collecting = None;
         self.reasm = su::Reassembler::new();
         self.channel_lists.suspend();
+        self.beam_map.suspend();
         self.bits_since_uw = usize::MAX / 2;
     }
 
@@ -589,6 +593,7 @@ impl HrFramer {
                             self.su_events.push(a);
                         }
                         self.su_events.extend(self.channel_lists.push(su_bytes));
+                        self.su_events.extend(self.beam_map.push(su_bytes));
                         if let Some(u) = self.reasm.push(su_bytes) {
                             out.push(u);
                         }
