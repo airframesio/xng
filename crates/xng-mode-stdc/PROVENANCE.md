@@ -22,7 +22,8 @@ ISO 8473 style) follow the cross-verified tables in docs/notes/STDC.md.
 - **frame_number → UTC-of-day** and **channel-frequency formula**:
   oracle is docs/notes/STDC.md (frame = 8.64 s exactly, 10000 frames/day;
   uplink/downlink MHz formulas), cross-checked against inmarsatc
-  `decode_7D` timestamp and `uplinkChannelMhz`/`downlinkChannelMhz`.
+  `decode_7D` timestamp and `uplinkChannelMhz`. The downlink base (1530.0)
+  is measured off air: `downlinkChannelMhz` adds 1530.5, 0.5 MHz too high.
   Both are deterministic mappings with deterministic tests; the off-air
   capture validates them on real bytes (frame 5987 → 14:22:07; the real
   0x6C uplink word 0x2748 → 1636.64 MHz, inside the L-band uplink band).

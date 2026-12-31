@@ -158,7 +158,7 @@ Each descriptor surfaces only the fields actually present in the packet
   stream and **re-parsed recursively** through the packet walker.
 - **0x6C signalling-channel**: 8-bit `services` byte, uplink
   channel-number word → **uplink MHz** = (word − 6000)·0.0025 + 1626.5
-  (downlink helper: (word − 8000)·0.0025 + 1530.5), and the 28-entry
+  (downlink helper: (word − 8000)·0.0025 + 1530.0), and the 28-entry
   `tdm_slots` array (4 two-bit codes per byte).
 - **0x92 login-ack**: login-ack length, LES id, downlink MHz, station
   start, and (when the list is present) station count + a `stations`
@@ -269,7 +269,9 @@ emitted as a `message` event. Stale channels age out after 8 frames.
 
 - **frame_number → UTC-of-day** and **channel-frequency formulas**:
   deterministic; cross-checked against inmarsatc `decode_7D` /
-  `uplinkChannelMhz` / `downlinkChannelMhz`. Validated on the real
+  `uplinkChannelMhz`. `downlinkChannelMhz` has the same step but a base
+  0.5 MHz higher (1530.5); ours (1530.0) is measured off air, see
+  `PROVENANCE.md`. Validated on the real
   capture (frame 5987 → 14:22:07; uplink word 0x2748 → 1636.64 MHz,
   inside the L-band uplink band).
 - **Ocean region** (sat/LES bits 7-6: AOR-W / AOR-E / POR / IOR) +

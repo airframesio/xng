@@ -121,33 +121,36 @@
   /* Running build, shown dim next to the station name in the header. */
   #head .ver { color: #565f89; font-size: 11px; font-weight: 400; }
   /* Collapsible SDR / receiver status pane (collapsed by default). */
-  #sdr { border-bottom: 1px solid #1c2230; flex: none; }
-  #sdrhdr { padding: 5px 12px; display: flex; align-items: baseline; gap: 6px; cursor: pointer; user-select: none; color: #8b93b3; }
-  #sdrhdr:hover { background: #11141c; }
-  #sdrhdr .tw { color: #565f89; width: 1em; display: inline-block; }
-  #sdrhdr .sub { color: #565f89; font-size: 11px; }
-  #sdrbody { padding: 2px 12px 8px 12px; }
-  #sdrbody[hidden] { display: none; }
-  #sdrbody table { width: 100%; border-collapse: collapse; }
-  #sdrbody td { padding: 1px 8px 1px 0; vertical-align: baseline; white-space: nowrap; }
-  #sdrbody td.k { color: #565f89; }
-  #sdrbody .sdrhead { color: #73daca; padding-top: 5px; }
-  #sdrbody .live { color: #9ece6a; }
-  #sdrbody .stale { color: #e0af68; }
-  #sdrbody .dead, #sdrbody .none { color: #565f89; }
+  #sdr, #chan { border-bottom: 1px solid #1c2230; flex: none; }
+  #sdrhdr, #chanhdr { width: 100%; box-sizing: border-box; background: none; border: 0; font: inherit; text-align: left; padding: 5px 12px; display: flex; align-items: baseline; gap: 6px; cursor: pointer; user-select: none; color: #8b93b3; }
+  #sdrhdr:hover, #chanhdr:hover { background: #11141c; }
+  #sdrhdr .tw, #chanhdr .tw { color: #565f89; width: 1em; display: inline-block; }
+  #sdrhdr .sub, #chanhdr .sub { color: #565f89; font-size: 11px; }
+  #sdrbody, #chanbody { padding: 2px 12px 8px 12px; }
+  #sdrbody[hidden], #chanbody[hidden] { display: none; }
+  #sdrbody table, #chanbody table { width: 100%; border-collapse: collapse; }
+  #sdrbody td, #chanbody td { padding: 1px 8px 1px 0; vertical-align: baseline; white-space: nowrap; }
+  #sdrbody td.k, #chanbody td.k { color: #565f89; }
+  #sdrbody .sdrhead, #chanbody .sdrhead { color: #73daca; padding-top: 5px; }
+  #sdrbody .live, #chanbody .live { color: #9ece6a; }
+  #sdrbody .stale, #chanbody .stale { color: #e0af68; }
+  #sdrbody .dead, #sdrbody .none, #chanbody .dead, #chanbody .none { color: #565f89; }
   /* Compact per-receiver table: one row each, status dot for liveness. */
-  #sdrbody table.sdrtab td { padding: 2px 10px 2px 0; }
+  #sdrbody table.sdrtab td, #chanbody table.sdrtab td { padding: 2px 10px 2px 0; }
   #sdrbody svg.sscan { display: block; margin-top: 4px; border: 1px solid #1c2230; border-radius: 3px; }
   #sdrbody .sscan-ax { display: flex; justify-content: space-between; color: #565f89; font-size: 10px; }
-  #sdrbody .sdrtab th { text-align: left; font-weight: 400; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: #565f89; padding: 0 10px 3px 0; }
-  #sdrbody .sdrtab td.rx { color: #c8ccd4; }
-  #sdrbody .sdrtab td.mode { color: #7dcfff; }
-  #sdrbody .sdrtab td.freq { color: #a9b1d6; font-variant-numeric: tabular-nums; }
-  #sdrbody .sdrtab td.ch { color: #565f89; }
-  #sdrbody .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: #565f89; vertical-align: middle; }
-  #sdrbody .dot.live { background: #9ece6a; box-shadow: 0 0 5px #9ece6a88; }
-  #sdrbody .dot.stale { background: #e0af68; }
-  #sdrbody .dot.dead { background: #f7768e; }
+  #sdrbody .sdrtab th, #chanbody .sdrtab th { text-align: left; font-weight: 400; font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: #565f89; padding: 0 10px 3px 0; }
+  #sdrbody .sdrtab td.rx, #chanbody .sdrtab td.rx { color: #c8ccd4; }
+  #sdrbody .sdrtab td.mode, #chanbody .sdrtab td.mode { color: #7dcfff; }
+  #sdrbody .sdrtab td.freq, #chanbody .sdrtab td.freq { color: #a9b1d6; font-variant-numeric: tabular-nums; }
+  #sdrbody .sdrtab td.ch, #chanbody .sdrtab td.ch { color: #565f89; }
+  #sdrbody .dot, #chanbody .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; margin-right: 7px; background: #565f89; vertical-align: middle; }
+  #sdrbody .dot.live, #chanbody .dot.live { background: #9ece6a; box-shadow: 0 0 5px #9ece6a88; }
+  #sdrbody .dot.stale, #chanbody .dot.stale { background: #e0af68; }
+  #sdrbody .dot.dead, #chanbody .dot.dead { background: #f7768e; }
+  #chanbody { max-height: 45vh; overflow-y: auto; }
+  #chanbody .add { color: #e0af68; }
+  #chanbody .sdrtab td.what { white-space: normal; width: 100%; }
   /* Fixed-width icons so layer-control rows align despite emoji width. */
   .lyr-ic { display: inline-block; width: 1.5em; text-align: center; font-style: normal; }
   .rx-ic { font-size: 17px; text-align: center; line-height: 22px; filter: drop-shadow(0 0 3px #000); }
@@ -160,8 +163,12 @@
 <div id="side">
   <div id="head"><span><b id="station">xng station</b> <span class="ver" id="ver"></span></span><span class="hr"><span class="sub" id="status"></span><select id="altunit" title="Altitude unit" aria-label="Altitude unit"></select></span></div>
   <div id="sdr">
-    <div id="sdrhdr" title="Show receiver / SDR status"><span class="tw" id="sdrtw">▸</span><span>SDR status</span><span class="sub" id="sdrsum"></span></div>
+    <button type="button" id="sdrhdr" aria-expanded="false" aria-controls="sdrbody" title="Show receiver / SDR status"><span class="tw" id="sdrtw">▸</span><span>SDR status</span><span class="sub" id="sdrsum"></span></button>
     <div id="sdrbody" hidden></div>
+  </div>
+  <div id="chan" hidden>
+    <button type="button" id="chanhdr" aria-expanded="false" aria-controls="chanbody" title="Channels programmed here, and the ones the network names"><span class="tw" id="chantw">▸</span><span>Channels</span><span class="sub" id="chansum"></span></button>
+    <div id="chanbody" hidden></div>
   </div>
   <div id="enttabs"></div>
   <div id="entities"></div>
@@ -2833,11 +2840,23 @@ collapseBtn.onclick = () => setLogMin(!document.body.classList.contains('logmin'
 function setSdrOpen(open) {
   document.getElementById('sdrbody').hidden = !open;
   document.getElementById('sdrtw').textContent = open ? '▾' : '▸';
+  document.getElementById('sdrhdr').setAttribute('aria-expanded', open);
   localStorage.setItem('xng.sdr', open ? '1' : '0');
   if (open && state) renderSdr(state);
 }
 document.getElementById('sdrhdr').onclick = () => setSdrOpen(document.getElementById('sdrbody').hidden);
 if (localStorage.getItem('xng.sdr') === '1') setSdrOpen(true);
+
+// Channel list pane: the same, for every mode with programmed channels.
+function setChanOpen(open) {
+  document.getElementById('chanbody').hidden = !open;
+  document.getElementById('chantw').textContent = open ? '▾' : '▸';
+  document.getElementById('chanhdr').setAttribute('aria-expanded', open);
+  localStorage.setItem('xng.chan', open ? '1' : '0');
+  if (open && state) renderChannels(state);
+}
+document.getElementById('chanhdr').onclick = () => setChanOpen(document.getElementById('chanbody').hidden);
+if (localStorage.getItem('xng.chan') === '1') setChanOpen(true);
 
 // Draggable pane sizes, persisted. The horizontal handle resizes the
 // side panel width; the vertical handle resizes the entities/log split.
@@ -3156,6 +3175,61 @@ function renderSdr(s) {
     (s.fpv_scan || []).map(fpvScanHtml).join('');
 }
 
+// Channels by service: the programmed ones, then those the network named in its
+// broadcasts and assignments that nobody here listens to.
+const CHAN_GROUPS = [
+  ['monitored', 'Monitored', ''],
+  ['not-monitored', 'Not monitored', 'named by the network and inside the received band, so they can be added'],
+  ['out-of-band', 'Outside the received band', 'past what the radio passes cleanly: may need another center frequency, sample rate or radio'],
+  ['voice', 'Voice, per call', 'handed out for one call at a time, listed for an hour'],
+  ['other-satellite', 'Other satellites', 'start channels of satellites not heard here'],
+];
+function renderChannels(s) {
+  const all = s.channels || [];
+  document.getElementById('chan').hidden = !all.length;
+  if (!all.length) return;
+  const count = st => all.filter(c => c.state === st).length;
+  const extra = count('not-monitored') + count('out-of-band');
+  document.getElementById('chansum').textContent = `${count('monitored')} monitored` + (all.some(c => c.named) ? ` · ${extra} not monitored` : '');
+  const body = document.getElementById('chanbody');
+  if (body.hidden) return;
+  const ago = t => {
+    if (t == null) return '';
+    const a = Math.max(0, s.now - t);
+    return a < 7200 ? fmtAge(a) : a < 172800 ? `${Math.floor(a / 3600)}h` : `${Math.floor(a / 86400)}d`;
+  };
+  // Columns only as needed: four decimals where a channel has them, `named`
+  // where the network names channels, `what` where there is something to say.
+  const row = (c, decimals, naming, saying) => {
+    const n = c.named, on = c.state === 'monitored';
+    const age = c.seen == null ? null : s.now - c.seen;
+    // Quiet is not dead: an idle channel can go hours without a message.
+    const cls = age == null || age >= 900 ? 'none' : age < 60 ? 'live' : 'stale';
+    const sat = (n ? n.satellites : []).map(x => `sat ${x.id}, ${Math.abs(x.lon)}°${x.lon < 0 ? 'W' : 'E'}`).join(' + ');
+    const use = n ? n.uses.join(' + ') : '';
+    const what = [use, c.label || (n ? n.stations.join(', ') : ''), sat, n && n.bit_rate ? `${n.bit_rate} bps` : '', n && n.spot_beam ? 'spot beam' : '']
+      .filter(Boolean).join(' · ');
+    const tip = n ? `Named ${n.count} time${n.count === 1 ? '' : 's'}, first ${ago(n.first)} ago, last ${ago(n.last)} ago` : 'Programmed; not named by the network lately';
+    return `<tr title="${escapeHtml(tip)}"><td class="freq">${on ? `<span class="dot ${cls}"></span>` : ''}${(c.freq_hz / 1e6).toFixed(decimals)}</td>` +
+      (on ? `<td class="ch">${c.frames}</td><td class="${cls}">${c.seen == null ? 'none' : ago(c.seen)}</td>` : '') +
+      (naming ? `<td class="ch">${n ? n.count : '–'}</td>` : '') + (on ? '' : `<td class="ch">${n ? ago(n.last) : ''}</td>`) + `<td class="what">${saying ? escapeHtml(what) : ''}</td></tr>`;
+  };
+  const top = body.scrollTop;
+  const group = (list, [st, title, note]) => {
+    const rows = list.filter(c => c.state === st);
+    if (!rows.length) return '';
+    const svc = list[0].service;
+    const decimals = list.some(c => c.freq_hz % 1000) ? 4 : 3;
+    const naming = list.some(c => c.named), saying = naming || rows.some(c => c.label);
+    return `<div class="sdrhead${st === 'not-monitored' ? ' add' : ''}">${escapeHtml(svc)}: ${title} <span class="sub">${rows.length}${note ? ' · ' + note : ''}</span></div>` +
+      `<table class="sdrtab"><tr class="sdrhdr-row"><th>MHz</th>${st === 'monitored' ? '<th>msgs</th><th>last msg</th>' + (naming ? '<th>named</th>' : '') : '<th>named</th><th>last</th>'}<th>${saying ? 'what' : ''}</th></tr>${rows.map(c => row(c, decimals, naming, saying)).join('')}</table>`;
+  };
+  body.innerHTML = [...new Set(all.map(c => c.service))]
+    .map(svc => all.filter(c => c.service === svc))
+    .map(list => CHAN_GROUPS.map(g => group(list, g)).join('')).join('');
+  body.scrollTop = top;
+}
+
 // Analog FPV detector: every plan channel it has measured as a bar (level
 // over the noise floor; green where a transmitter is confirmed video, amber
 // where a carrier has no line sync), then the transmitters on the air.
@@ -3468,6 +3542,7 @@ function render() {
     (s.receiver_estimate ? ` · rx ${s.receiver_estimate.lat.toFixed(3)}, ${s.receiver_estimate.lon.toFixed(3)}` +
       (s.receiver_estimate.settled ? '' : ' (provisional)') : '');
   renderSdr(s);
+  renderChannels(s);
 
   const rate = rates();
   document.getElementById('chips').innerHTML = Object.entries(s.totals)

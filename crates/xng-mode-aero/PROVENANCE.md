@@ -237,14 +237,17 @@ P-channel SUs are classified into JSON values surfaced as
   an inferred direction (AES-initiated request/log-off vs GES-issued
   confirm/reject/interrogation/prompt/reassignment; acknowledge either
   way). JAERO only *names* these types; xng emits structured session
-  events.
+  events. The further fields of 0x11 (previous satellite, spot beam, initial
+  EIRP, class and voice codes) and 0x15 (acknowledged SU types) follow
+  ARINC 741P2 Attachment 2F-13A, examples 2 and 4, checked on off-air units.
 - AERO-1.2 — Call_announcement (0x21) and T_channel_assignment (0x51):
   0x21 carries an incoming-call channel-pair announcement; JAERO routes
   it through `SendCAssignment`, reusing the C-channel-assignment octet
   layout (AES 2–4, GES 5, rx octets 7/8 → ×0.0025 +1510.0 MHz, tx octets
   9/10 → ×0.0025 +1611.5 MHz, spot-beam flags in the high octets). 0x51
   is the reservation T-channel assignment; JAERO names it and decodes no
-  further fields, so xng surfaces the named event with AES/GES only.
+  further fields. xng adds AES/GES and, from off-air units, the Q and
+  reference numbers.
 - AERO-1.3 — AES system-table broadcast (0x05/0x07/0x0A/0x0C):
   - 0x0C satellite_identification: seqno = (byte3>>2)&0x3F; satid =
     ((byte3<<4)&0x30) | ((byte4>>4)&0x0F); longitude = byte6 × 1.5°
@@ -258,7 +261,8 @@ P-channel SUs are classified into JSON values surfaced as
     from the base: lsu≤1 ⇒ {Psmc(RX), Rsmc0(TX), Rsmc1(TX)}; lsu=2 ⇒
     {Rsmc2..4(TX)}; lsu=3 ⇒ {Rsmc5..7(TX)} (JAERO `aerol.cpp`).
   - 0x07 GES_beam_support and 0x0A broadcast_index: named by JAERO with no
-    further field decode; surfaced as named events (raw bytes carried).
+    further field decode; surfaced as named events (raw bytes carried), 0x0A
+    only when it isn't empty.
   byteN above = our su[N-1] (JAERO's 1-based octet indexing).
 - AERO-1.4 — remaining P-channel control/user-data types JAERO enumerates
   in `AEROTypeP` (`aerol.h`); only 0x40 carries fields JAERO decodes:
@@ -272,7 +276,9 @@ P-channel SUs are classified into JSON values surfaced as
   - 0x28 Data_EIRP_table_broadcast_complete_sequence, 0x41
     T_channel_control_ISU, 0x61 Request_for_acknowledgement (RQA), 0x62
     Acknowledge (RACK/TACK): JAERO names these and decodes no further
-    fields; surfaced as named events.
+    fields. 0x28 stays a named event. The Q/reference numbers and resend
+    list of 0x61/0x62, and the channel lists of 0x40/0x41 with the 0xC0
+    unit after them, were worked out from off-air units.
   - 0x74/0x76 User_data_3-/4-octet_LSDU_RLS_P_channel: short LSDU user-data
     types JAERO names but does not run through the ISU/SSU reassembler;
     surfaced as a named `short-lsdu` event carrying the LSDU octet length
