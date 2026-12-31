@@ -1936,6 +1936,17 @@ return { AIRCRAFT_ICONS, aircraftIconKey, aircraftIconSvg, aircraftIconScale, ai
 </script>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" crossorigin="anonymous"></script>
 <script>
+// Saved choices (localStorage). The browser can block storage or have no room
+// left; a choice that can't be saved is kept here and lasts until a reload.
+const unsavedPrefs = new Map();
+function loadPref(key) {
+  if (unsavedPrefs.has(key)) return unsavedPrefs.get(key);
+  try { return localStorage.getItem(key); } catch (e) { return null; }
+}
+function savePref(key, value) {
+  try { localStorage.setItem(key, value); unsavedPrefs.delete(key); } catch (e) { unsavedPrefs.set(key, value); }
+}
+
 const map = L.map('map', { zoomControl: true }).setView([40, -95], 4);
 map.attributionControl.addAttribution('silhouettes &copy; <a href="https://github.com/plane-watch/pw-silhouettes">Plane Watch</a>');
 
@@ -2076,12 +2087,12 @@ let droneIndex = {}; // entity key -> drone object from /api/state, rebuilt each
 // (otherwise empty) group so it lives in the Leaflet layer control — the real
 // work is the showAllTrails flag read in upsert().
 const trailLayer = L.layerGroup();
-let showAllTrails = localStorage.getItem('xng.trails') === '1';
+let showAllTrails = loadPref('xng.trails') === '1';
 
 // Aircraft from the --beast-in feed. Another empty group: the toggle only sets
 // showRemote, read in render().
 const remoteLayer = L.layerGroup();
-let showRemote = localStorage.getItem('xng.remote') !== '0';
+let showRemote = loadPref('xng.remote') !== '0';
 
 // Optional Iridium overlays: satellite positions + the targeted ring/beam
 // ground footprints (cf. iridium-toolkit live-map). Added to the control only
@@ -2099,7 +2110,7 @@ const deviceLayer = L.layerGroup();
 // satellite overrides it to show only that one. `patternShowAll` tracks the
 // checkbox intent; `patternForcing` marks our own programmatic add/remove (when
 // a pin reveals a pattern) so it isn't mistaken for a user toggle.
-let patternShowAll = localStorage.getItem('xng.patternLayer') === '1';
+let patternShowAll = loadPref('xng.patternLayer') === '1';
 let patternForcing = false;
 // Beam outline: 'cells' = the service cell each beam covers (a cone from the
 // measured table); 'fcc' = its RF reach, the FCC filing's -10 dB contour
@@ -2107,12 +2118,12 @@ let patternForcing = false;
 // beams overlap and leave no gaps); 'fcc4' = the filing's -4 dB main lobe
 // (gaps open where three beams meet).
 const BEAM_MODELS = ['cells', 'fcc', 'fcc4'];
-let beamModel = BEAM_MODELS.includes(localStorage.getItem('xng.beamModel'))
-  ? localStorage.getItem('xng.beamModel') : 'cells';
+let beamModel = BEAM_MODELS.includes(loadPref('xng.beamModel'))
+  ? loadPref('xng.beamModel') : 'cells';
 let lastIridiumState = null;
 // Beams a satellite closes (IBC sv_blocking: on, but no new connections; or
 // some acquisition classes closed) are greyed out; this hides them instead.
-let hideClosedBeams = localStorage.getItem('xng.hideClosedBeams') === '1';
+let hideClosedBeams = loadPref('xng.hideClosedBeams') === '1';
 
 // Build the layer control ONCE, after the first snapshot, with only the
 // overlays relevant to the modes that are actually running (or already
@@ -2145,9 +2156,9 @@ function buildLayerControl(s) {
     overlays['<i class="lyr-ic">◎</i>Spot beams'] = ringLayer;
     overlays['<i class="lyr-ic">⬡</i>Beam pattern'] = patternLayer;
     overlays['<i class="lyr-ic">📟</i>Iridium terminals'] = deviceLayer;
-    if (localStorage.getItem('xng.satLayer') !== '0') satLayer.addTo(map);
-    if (localStorage.getItem('xng.ringLayer') !== '0') ringLayer.addTo(map);
-    if (localStorage.getItem('xng.deviceLayer') !== '0') deviceLayer.addTo(map);
+    if (loadPref('xng.satLayer') !== '0') satLayer.addTo(map);
+    if (loadPref('xng.ringLayer') !== '0') ringLayer.addTo(map);
+    if (loadPref('xng.deviceLayer') !== '0') deviceLayer.addTo(map);
     if (patternShowAll) patternLayer.addTo(map);
     const pick = L.control({ position: 'topright' });
     pick.onAdd = () => {
@@ -2164,14 +2175,14 @@ function buildLayerControl(s) {
       sel.value = beamModel;
       sel.addEventListener('change', () => {
         beamModel = sel.value;
-        localStorage.setItem('xng.beamModel', beamModel);
+        savePref('xng.beamModel', beamModel);
         if (lastIridiumState) syncIridium(lastIridiumState);
       });
       const hide = d.querySelector('input');
       hide.checked = hideClosedBeams;
       hide.addEventListener('change', () => {
         hideClosedBeams = hide.checked;
-        localStorage.setItem('xng.hideClosedBeams', hideClosedBeams ? '1' : '0');
+        savePref('xng.hideClosedBeams', hideClosedBeams ? '1' : '0');
         if (lastIridiumState) syncIridium(lastIridiumState);
       });
       return d;
@@ -2228,21 +2239,21 @@ function renderReceiverEstimate(s) {
 map.on('overlayadd overlayremove', e => {
   if (e.layer === trailLayer) {
     showAllTrails = map.hasLayer(trailLayer);
-    localStorage.setItem('xng.trails', showAllTrails ? '1' : '0');
+    savePref('xng.trails', showAllTrails ? '1' : '0');
     render();
     return;
   }
   if (e.layer === remoteLayer) {
     showRemote = map.hasLayer(remoteLayer);
-    localStorage.setItem('xng.remote', showRemote ? '1' : '0');
+    savePref('xng.remote', showRemote ? '1' : '0');
     render();
     return;
   }
   if (!patternForcing) { patternShowAll = map.hasLayer(patternLayer); applyPatternFilter(); }
-  localStorage.setItem('xng.satLayer', map.hasLayer(satLayer) ? '1' : '0');
-  localStorage.setItem('xng.ringLayer', map.hasLayer(ringLayer) ? '1' : '0');
-  localStorage.setItem('xng.patternLayer', patternShowAll ? '1' : '0');
-  localStorage.setItem('xng.deviceLayer', map.hasLayer(deviceLayer) ? '1' : '0');
+  savePref('xng.satLayer', map.hasLayer(satLayer) ? '1' : '0');
+  savePref('xng.ringLayer', map.hasLayer(ringLayer) ? '1' : '0');
+  savePref('xng.patternLayer', patternShowAll ? '1' : '0');
+  savePref('xng.deviceLayer', map.hasLayer(deviceLayer) ? '1' : '0');
 });
 const satMarkers = new Map();  // sat id -> {marker, trail}
 const ringMarkers = new Map(); // "sat-beam" -> coverage-cell L.circle
@@ -2391,7 +2402,7 @@ function regionAltUnit() {
   return 'ft';
 }
 let altUnit = 'auto';
-try { const v = localStorage.getItem('xng.altunit'); if (ALT_UNITS.includes(v)) altUnit = v; } catch (e) { /* storage blocked */ }
+{ const v = loadPref('xng.altunit'); if (ALT_UNITS.includes(v)) altUnit = v; }
 const altUnitNow = () => altUnit === 'auto' ? regionAltUnit() : altUnit;
 const FT_PER_M = 3.28084;
 // Meters to feet, leaving a missing or non-numeric value as it is.
@@ -2415,7 +2426,7 @@ function fmtAlt(ft, elev) {
   sel.value = altUnit;
   sel.onchange = () => {
     altUnit = sel.value;
-    try { localStorage.setItem('xng.altunit', altUnit); } catch (e) { /* storage blocked */ }
+    savePref('xng.altunit', altUnit);
     render();
   };
 })();
@@ -2747,7 +2758,7 @@ window.selectEntity = selectEntity;
 window.clearMsg = () => { selectedMsg = null; renderEntCard(); };
 window.toggleMode = m => { hiddenModes.has(m) ? hiddenModes.delete(m) : hiddenModes.add(m); render(); };
 window.toggleTerminals = () => {
-  localStorage.setItem('xng.terminals', localStorage.getItem('xng.terminals') === '1' ? '0' : '1');
+  savePref('xng.terminals', loadPref('xng.terminals') === '1' ? '0' : '1');
   render();
 };
 window.toggleMsg = id => { expanded.has(id) ? expanded.delete(id) : expanded.add(id); render(); };
@@ -2757,7 +2768,7 @@ window.toggleMsg = id => { expanded.has(id) ? expanded.delete(id) : expanded.add
 const acExpanded = new Set();
 let sortCol = 'seen', sortDir = 'desc';
 // Active entities-table tab ('all' or an entity type). Persisted.
-let entTab = localStorage.getItem('xng.enttab') || 'all';
+let entTab = loadPref('xng.enttab') || 'all';
 // ONE delegated click handler for the entities table (rows AND sortable column
 // headers). Rows carry their identity in escaped data-* attributes (read back
 // via dataset, never re-parsed as HTML/JS), so attacker-controlled fields
@@ -2802,7 +2813,7 @@ document.getElementById('enttabs').addEventListener('click', e => {
   const t = e.target.closest('[data-tab]');
   if (!t) return;
   entTab = t.dataset.tab;
-  localStorage.setItem('xng.enttab', entTab);
+  savePref('xng.enttab', entTab);
   sortCol = 'seen'; sortDir = 'desc';
   render();
 });
@@ -2815,11 +2826,10 @@ document.getElementById('pause').onclick = function () {
 document.getElementById('search').oninput = () => render();
 // Frames that failed their CRC/parity check are garbage text (weak signal or
 // noise) and are never fed, so the log hides them unless asked.
-let showBad = false;
-try { showBad = localStorage.getItem('xng.showbad') === '1'; } catch (e) {}
+let showBad = loadPref('xng.showbad') === '1';
 document.getElementById('badtoggle').onclick = function () {
   showBad = !showBad;
-  try { localStorage.setItem('xng.showbad', showBad ? '1' : '0'); } catch (e) {}
+  savePref('xng.showbad', showBad ? '1' : '0');
   render();
 };
 
@@ -2831,7 +2841,7 @@ function setLogMin(min) {
   document.body.classList.toggle('logmin', min);
   collapseBtn.textContent = min ? '▸' : '▾';
   collapseBtn.classList.toggle('on', min);
-  localStorage.setItem('xng.logmin', min ? '1' : '0');
+  savePref('xng.logmin', min ? '1' : '0');
   setTimeout(() => map.invalidateSize(), 50);
 }
 collapseBtn.onclick = () => setLogMin(!document.body.classList.contains('logmin'));
@@ -2841,33 +2851,33 @@ function setSdrOpen(open) {
   document.getElementById('sdrbody').hidden = !open;
   document.getElementById('sdrtw').textContent = open ? '▾' : '▸';
   document.getElementById('sdrhdr').setAttribute('aria-expanded', open);
-  localStorage.setItem('xng.sdr', open ? '1' : '0');
+  savePref('xng.sdr', open ? '1' : '0');
   if (open && state) renderSdr(state);
 }
 document.getElementById('sdrhdr').onclick = () => setSdrOpen(document.getElementById('sdrbody').hidden);
-if (localStorage.getItem('xng.sdr') === '1') setSdrOpen(true);
+if (loadPref('xng.sdr') === '1') setSdrOpen(true);
 
 // Channel list pane: the same, for every mode with programmed channels.
 function setChanOpen(open) {
   document.getElementById('chanbody').hidden = !open;
   document.getElementById('chantw').textContent = open ? '▾' : '▸';
   document.getElementById('chanhdr').setAttribute('aria-expanded', open);
-  localStorage.setItem('xng.chan', open ? '1' : '0');
+  savePref('xng.chan', open ? '1' : '0');
   if (open && state) renderChannels(state);
 }
 document.getElementById('chanhdr').onclick = () => setChanOpen(document.getElementById('chanbody').hidden);
-if (localStorage.getItem('xng.chan') === '1') setChanOpen(true);
+if (loadPref('xng.chan') === '1') setChanOpen(true);
 
 // Draggable pane sizes, persisted. The horizontal handle resizes the
 // side panel width; the vertical handle resizes the entities/log split.
 function restore(key, varName) {
-  const v = localStorage.getItem(key);
+  const v = loadPref(key);
   if (v) document.documentElement.style.setProperty(varName, v);
 }
 restore('xng.sw', '--sw');
 restore('xng.eh', '--eh');
 restore('xng.ch', '--ch');
-if (localStorage.getItem('xng.logmin') === '1') setLogMin(true);
+if (loadPref('xng.logmin') === '1') setLogMin(true);
 
 function drag(handle, onMove) {
   handle.addEventListener('mousedown', e => {
@@ -2887,7 +2897,7 @@ function drag(handle, onMove) {
 drag(document.getElementById('hres'), ev => {
   const w = Math.min(Math.max(window.innerWidth - ev.clientX, 280), window.innerWidth - 200);
   document.documentElement.style.setProperty('--sw', w + 'px');
-  localStorage.setItem('xng.sw', w + 'px');
+  savePref('xng.sw', w + 'px');
 });
 drag(document.getElementById('vres'), ev => {
   const side = document.getElementById('side').getBoundingClientRect();
@@ -2895,7 +2905,7 @@ drag(document.getElementById('vres'), ev => {
   const h = Math.min(Math.max(ev.clientY - top, 60), side.bottom - top - 80);
   const pct = (h / side.height * 100).toFixed(1) + '%';
   document.documentElement.style.setProperty('--eh', pct);
-  localStorage.setItem('xng.eh', pct);
+  savePref('xng.eh', pct);
 });
 // Detail pane height: drag its bottom edge (#cres). logpane (flex:1) absorbs
 // the delta, so the entcard top stays put and only its height changes.
@@ -2904,7 +2914,7 @@ drag(document.getElementById('cres'), ev => {
   const top = document.getElementById('entcard').getBoundingClientRect().top;
   const h = Math.min(Math.max(ev.clientY - top, 70), side.bottom - top - 80);
   document.documentElement.style.setProperty('--ch', h + 'px');
-  localStorage.setItem('xng.ch', h + 'px');
+  savePref('xng.ch', h + 'px');
 });
 
 function upsert(key, lat, lon, icon, label, popup, trail, color, layer) {
@@ -3900,7 +3910,7 @@ function render() {
   const terms = isAll ? (s.iridium_terminals || []) : [];
   if (terms.length) {
     const ncol = tab.cols.length + 2;
-    const showTerm = localStorage.getItem('xng.terminals') === '1';
+    const showTerm = loadPref('xng.terminals') === '1';
     rows.push(`<tr class="row" data-act="term">` +
       `<td colspan="${ncol}" style="color:#565f89">📟 ${terms.length} Iridium SBD terminal${terms.length > 1 ? 's' : ''} — click to ${showTerm ? 'hide' : 'show'}</td></tr>`);
     if (showTerm) {
