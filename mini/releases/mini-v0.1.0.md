@@ -18,9 +18,10 @@ board into a receiver. Airwaves OS Mini has a settings page; xng-mini only decod
 - **Updates over Wi-Fi and Bluetooth**, from the settings page or an app. A version that
   does not work on a board makes way for the old one again.
 - **A status screen** on the LilyGo T-Display S3 Long.
-- **`xng extern --format mini`** reads what the boards send. It is on xng's master
-  branch and will be in the first xng release after 0.47.0.
+- **`xng extern --format mini`** reads what the boards send. It needs xng
+  0.48.0 or later.
 
 **This release is barely tested.** It has run on one board, a LilyGo T-Display S3
-Long, which received Wi-Fi and Bluetooth but had no drone in range. The other boards,
+Long, which received Wi-Fi and Bluetooth and was updated over both, but had no drone
+in range. The other boards,
 the SX1262 and the RTL-SDR have not been tried. Reports are welcome.

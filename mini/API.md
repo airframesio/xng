@@ -264,7 +264,8 @@ POST /api/v1/update  {"image": "lilygo-t-display-s3-long", "size": 1428896, "sha
 Then send it in order, each `block` as the raw body of
 `PUT /api/v1/update/<id>/<offset>`, the last one with what is left. These need no
 signature: the hash was signed. Each answer has `received`; go on from there. A block
-may be sent again when its answer was lost. After the last one the board checks the
+may be sent again when its answer was lost, also over a new connection: keep trying for
+up to 60 seconds, as connections do break off. After the last one the board checks the
 hash, answers `{"received": 1428896, "restarting": true}` and restarts. That answer
 can get lost too.
 
@@ -277,8 +278,9 @@ can get lost too.
 
 **Whether it worked.** The new version is on trial first: it has to run for 20
 seconds, and to join the network again if the board was on one. Otherwise the old
-version comes back by itself after about 3 minutes, also when the new one
-crashes at its start or hangs. Ask
+version comes back by itself: within seconds when the new one crashes at its start,
+after about 3 and a half minutes when it hangs or cannot join. The board does not
+answer in the meantime if it hangs, so wait 4 minutes before you call it lost. Ask
 for `status` until `update.state` is `idle`:
 
 - `state`: `idle`, `receiving` (with `received` and `size`), `restarting` or `trial`.
